@@ -32,6 +32,8 @@
  *   POST /console/vaults/export  stream an owned vault's portable-md export
  *                            tarball back as a download (the same mint seam,
  *                            read verb — see handleExportPost)
+ *   POST /console/vaults/disconnect  end one app's access to a vault (console-leave.ts)
+ *   POST /console/delete     delete the account, 24 hours to undo (console-leave.ts)
  *   POST /console/checklist  mark a getting-started item done (or `hidden` to
  *                            dismiss the card) → 302 to the item's destination
  *                            (door items) or /console
@@ -121,6 +123,7 @@ import {
   unhideChecklist,
 } from "./checklist.ts";
 import { latestUsageForVaults } from "./usage.ts";
+import { listVaultConnections } from "./oauth-connections.ts";
 import { isTotpEnrolled } from "./two-factor.ts";
 import {
   type ConsoleVaultCard,
@@ -355,12 +358,12 @@ function cardFor(name: string, deps: OAuthDeps, more = false): ConsoleVaultCard 
  * for GET /console and every error re-render, so the first-run hero vs
  * checklist-plus-cards decision lives in exactly one place.
  */
-async function renderConsoleFor(
+export async function renderConsoleFor(
   db: D1Database,
   req: Request,
   deps: OAuthDeps,
   user: User,
-  opts: { error?: string; notice?: string; firstRun?: FirstRunValues } = {},
+  opts: { error?: string; notice?: string; firstRun?: FirstRunValues; deleteError?: string } = {},
 ): Promise<Response> {
   const vaults = await listVaultsForOwner(db, user.id);
   const cards = vaults.map((v) => cardFor(v.name, deps, vaults.length > 1));
@@ -375,6 +378,16 @@ async function renderConsoleFor(
     // attachment blobs. They are separate pooled budgets, so the card renders
     // them as two meters; summing here is what hid the split.
     card.usage = row ? { notesBytes: row.dbBytes, attachmentBytes: row.r2Bytes, day: row.day } : null;
+  }
+  // Connected apps (T-476): who reaches each vault, each with a Disconnect button (console-leave.ts).
+  for (const card of cards) {
+    card.connections = (await listVaultConnections(db, user.id, card.name)).map((c) => ({
+      clientId: c.client_id,
+      name: c.client_name,
+      access: c.access,
+      everywhere: c.covers === "account",
+      connectedAt: c.connected_at,
+    }));
   }
   // History (Wave 4e): restore points from the D1 snapshot mirror — paid
   // plans see the list + restore doors; free plans see the teaser (their
@@ -478,6 +491,8 @@ async function renderConsoleFor(
       // Operators get the quiet Admin header link (the surface itself 404s
       // for everyone else — admin.ts).
       isOperator: user.role === "operator",
+      deleteError: opts.deleteError,
+      hasSubscription: user.stripeSubscriptionId !== null,
     }),
     200,
     csrfExtra(csrf.setCookie),
@@ -574,7 +589,18 @@ export async function handleConsoleGet(db: D1Database, req: Request, deps: OAuth
     user.pendingPlan === planChosenParam
       ? trialTierChosenMessage(planChosenParam)
       : null;
-  const notice = created
+  // Disconnect confirmation (console-leave.ts) — only for a vault this user owns (same rule as pack_added).
+  const disconnectedParam = params.get("disconnected");
+  const disconnectedVault =
+    disconnectedParam && vaults.some((v) => v.name === disconnectedParam) ? disconnectedParam : null;
+  const disconnectedNotice = disconnectedVault
+    ? params.get("everywhere")
+      ? "Disconnected. It can no longer reach any of your vaults."
+      : `Disconnected. It can no longer reach ${disconnectedVault}.`
+    : null;
+  const notice = disconnectedNotice
+    ? disconnectedNotice
+    : created
     ? `Your vault "${created}" is ready — open your notes, or connect your AI below.`
     : importNotice
     ? importNotice

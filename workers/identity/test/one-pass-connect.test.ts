@@ -271,7 +271,7 @@ describe("one-pass connect — the full flow across cloud. and my.", () => {
     expect(html).not.toContain("Email me a sign-in link");
     expect(html).toContain("Connect Claude");
     expect(html).toContain(`<strong>Claude</strong> wants to read and write notes in <strong>${vault}</strong>.`);
-    expect(html).toContain("disconnect it anytime from your vault's settings");
+    expect(html).toContain("disconnect it anytime from your Parachute account page, under Connected apps");
     expect(html).toContain('action="/oauth/authorize"'); // posts back to my. (relative)
 
     const back = await approveOnMy(jar, html);

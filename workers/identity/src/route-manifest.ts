@@ -61,7 +61,7 @@ export const CEREMONY_PREFIXES = [
   "/login", // login GET/POST + /login/2fa (subsumed by the prefix)
   "/logout", // logout POST
   "/auth", // magic-link request (/auth/magic) + verify (/auth/verify) + its short-form code (/auth/code)
-  "/console", // account console + every /console/* action (vaults, security, plan, packs, checklist, promo, import/export/restore)
+  "/console", // account console + every /console/* action (vaults, security, plan, packs, checklist, promo, import/export/restore, disconnect, delete)
   "/admin", // operator admin console + /admin/* (users, vaults, plan, suspend)
   "/billing", // Stripe checkout / portal / webhook / mock-checkout
   "/unsubscribe", // onboarding-drip one-click unsubscribe (GET/POST)

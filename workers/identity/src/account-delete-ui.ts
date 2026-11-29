@@ -65,6 +65,20 @@ export function renderUndoDone(p: { signInUrl: string; billingResumed: boolean }
   );
 }
 
+/** After Delete my account on the console (T-476): what was done, and the way back. */
+export function renderDeleteDone(p: { email: string; undoExpiresAt: string; undoUrl: string; noticeSent: boolean; signInUrl: string }): string {
+  return page(
+    "Your account is closed — Parachute",
+    `<h1>Your account is closed</h1>
+     <div class="card" data-testid="delete-done">
+       <p>You are signed out everywhere, and connected apps can no longer reach your vaults. Nothing is erased yet.</p>
+       <p>${p.noticeSent ? `We sent a restore link to <strong>${esc(p.email)}</strong>. ` : ""}You can undo this until ${esc(humanUtc(p.undoExpiresAt))}. After that, your vaults and everything in them are erased for good.</p>
+       <a class="secondary" style="display:block;text-align:center;text-decoration:none;padding:.62rem 1rem" href="${esc(p.undoUrl)}">Changed your mind? Restore it</a>
+     </div>
+     <div class="foot"><a href="${esc(p.signInUrl)}">Go to Parachute</a></div>`,
+  );
+}
+
 export function renderUndoProblem(p: { title: string; message: string; signInUrl: string }): string {
   return page(
     `${p.title} — Parachute`,

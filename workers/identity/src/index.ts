@@ -27,6 +27,7 @@ import {
   handleSignupGet,
   handleSignupPost,
 } from "./console.ts";
+import { handleConsoleDeletePost, handleConsoleDisconnectPost } from "./console-leave.ts";
 import {
   handleCodeVerifyPost,
   handleHandleClaimPost,
@@ -321,6 +322,10 @@ app.post("/console/vaults/export", (c) => handleExportPost(c.env.DB, c.req.raw, 
 // name validation + the account's vault limit (an import CREATES a vault), then the
 // uploaded tar is forwarded to the new vault's DO via the internal-import mint
 // seam. A failed forward rolls the vault row back. Multipart form upload.
+// Leaving (T-476, console-leave.ts): disconnect one app from a vault, and delete the account. Session + CSRF +
+// same-origin (+ ownership for the vault), then the same functions the /account API calls.
+app.post("/console/vaults/disconnect", (c) => handleConsoleDisconnectPost(c.env.DB, c.req.raw, depsFor(c.env)));
+app.post("/console/delete", (c) => handleConsoleDeletePost(c.env, c.req.raw, depsFor(c.env), senderFor(c.env)));
 app.post("/console/vaults/import", (c) => handleImportPost(c.env.DB, c.req.raw, depsFor(c.env)));
 // Seed-pack apply (the "Add the Surface Starter guide" button): session + CSRF
 // + ownership, then a server-side call to the vault worker with an internally

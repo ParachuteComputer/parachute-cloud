@@ -1,7 +1,7 @@
 /**
  * Connected apps (T-318) — which OAuth clients hold access to one of your
  * vaults, and a way to disconnect one. The promise the consent page and the
- * app's Connect AI make ("Disconnect anytime from your vault's settings") is
+ * console make ("disconnect it anytime", under Connected apps on the console, T-476) is
  * kept here.
  *
  *   GET    /account/vaults/<name>/connections              account:<id>:read
