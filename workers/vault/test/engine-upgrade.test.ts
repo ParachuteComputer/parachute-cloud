@@ -129,7 +129,11 @@ describe("engine upgrade on an existing vault DO", () => {
       expect(String(revisions.sql)).toMatch(/\bvia_kind\s+TEXT,/);
       const tags = engine.find((o: any) => o.name === "tags") as any;
       expect(String(tags.sql)).toMatch(/\bkind TEXT\n, created_by TEXT, created_via TEXT\)$/);
-      expect(engine.filter((o: any) => !additive.has(String(o.name)) && !search093.has(String(o.name))).map(withoutKind)).toEqual(
+      // T-476 picks (core key-names.ts, who wrote in words): one table, key_names, created by initSchema with no
+      // SCHEMA_VERSION bump; the rollback engines never read or write it, and a vault keeps its rows across a rollback.
+      const keyNames = engine.find((o: any) => o.name === "key_names") as any;
+      expect(keyNames?.sql).toBe("CREATE TABLE key_names (via TEXT PRIMARY KEY, name TEXT, kind TEXT, seen_at TEXT NOT NULL)");
+      expect(engine.filter((o: any) => !additive.has(String(o.name)) && !search093.has(String(o.name)) && !String(o.name).startsWith("sqlite_autoindex_key_names") && o.name !== "key_names").map(withoutKind)).toEqual(
         ROLLBACK_ENGINE_DDL.objects.filter((o) => !search093.has(o.name)),
       );
       expect(engine.filter((o: any) => additive.has(String(o.name)))).toEqual([

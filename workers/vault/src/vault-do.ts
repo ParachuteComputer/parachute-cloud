@@ -46,7 +46,7 @@ import { withValidators } from "@openparachute/core/src/http-validators.js";
 const ONE_RECORD = /^\/vault\/[^/]+\/api\/(notes|records)\/[^/]+$/;
 import { handleNotes, r2Key, type RestDeps } from "./rest/notes.js";
 import { RECORDS_REQUESTS, TYPES_REQUESTS, recordsDoor, recordsRoute, withNotesDeprecation } from "./rest/records.js";
-import { handleDeletedNotes, handleHistoryCompact } from "./rest/history.js";
+import { handleDeletedNotes, handleHistoryCompact, handleWriters } from "./rest/history.js";
 import { handleTags, handleFindPath } from "./rest/tags.js";
 import { handleDoctor } from "./rest/doctor.js";
 import { handleVault, type VaultConfigLike } from "./rest/vault.js";
@@ -894,9 +894,9 @@ export class VaultDO extends DurableObject {
   // client class (identity health counters), here under `name:mcp …`/`name:rest …` and this hop's client. The client
   // id alone can't tell a hop from a direct call (POST /account/vaults/:name/token mints the same id), so neither is
   // dropped; read the two sinks apart.
-  private async countNameUse(name: string, kind: "old" | "new", request: Request, auth: { via: string | null }): Promise<void> {
+  private async countNameUse(name: string, kind: "old" | "new", request: Request, auth: { via: string | null; clientId?: string | null }): Promise<void> {
     if (!this.stateLoaded || this.destroyed) return;
-    await this.names.count(name, kind, clientOf(request, auth.via));
+    await this.names.count(name, kind, clientOf(request, auth.via, auth.clientId));
   }
 
   /** What every server-side error line names (error-log.ts): the worker version and the DO's id, never the vault's name. */
@@ -1553,6 +1553,7 @@ export class VaultDO extends DurableObject {
       return scrubResponseByScope(await handleNotes(request, this.store, apiPath.slice(6), deps, scope, writeCtx), scope);
     }
     if (isDeletedList) return handleDeletedNotes(request, this.store);
+    if (request.method === "GET" && apiPath === "/writers") return handleWriters(this.store, scope);
     if (apiPath === "/history/compact") {
       if (request.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
       return handleHistoryCompact(request, this.store);
@@ -1573,8 +1574,8 @@ export class VaultDO extends DurableObject {
     // → verb=admin above, cloud#134 A.1 review follow-up): the applier upserts
     // tag schemas, the same operation PUT /tags/:name requires admin for.
     // Idempotent per item via core's applier, so re-POSTing is always safe.
-    // The console's "Add the Surface Starter guide" button is the primary
-    // caller (via the identity worker's server-side mint, which mints admin).
+    // Callers: the identity worker's POST /console/packs (a server-side admin mint; the account page no longer shows its
+    // button, T-476 picks) and any admin key.
     if (apiPath.startsWith("/packs/")) {
       return this.handleApplyPack(request, apiPath.slice(7));
     }
@@ -1912,6 +1913,8 @@ export class VaultDO extends DurableObject {
       return apiPath.endsWith("/versions") ? json({ versions: [], total: 0 }) : notFound();
     }
     if (request.method === "GET" && apiPath === "/tags") return null;
+    // Who wrote (T-476 picks): nothing for a typed key, as versions strip who wrote for it (the box's handleWriters).
+    if (request.method === "GET" && apiPath === "/writers") return json({ writers: [] });
     // Live (SSE): a hidden tag in the subscription's query matches nothing, as on the list.
     if (request.method === "GET" && apiPath === "/subscribe") return this.scopedQueryRequest(request, new URL(request.url), scope);
     if (request.method === "GET" && apiPath === "/vault") {
@@ -1956,6 +1959,9 @@ export class VaultDO extends DurableObject {
       return { error: json({ error: "Unauthorized", message: "this token's account no longer owns this vault" }, 401) };
     }
     if (auth.jti && auth.clientId === APP_KEY_CLIENT_ID) await this.appKeys.noteUse(auth.jti, auth.exp);
+    // Who is about to write (T-476 picks): this vault's own store keeps the key's kind and plain name with its writes
+    // (core key-names.ts; GET /api/writers). Per store, never module-wide: names are unique only per account.
+    if (auth.writer) this.store.rememberWriter(auth.writer.key, auth.writer.label);
     // A typed key (T-476): its grant is read from this vault's own table now, and the request is narrowed to it.
     return narrowToGrant(auth, this.store, vaultName);
   }

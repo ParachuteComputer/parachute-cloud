@@ -26,7 +26,7 @@ import {
 import { createLocalJWKSet, decodeJwt } from "jose";
 import type { Env } from "./env.js";
 import { APP_KEY_CLIENT_ID } from "./app-keys.js";
-import { keyVia, parseActsForClaim, parseKeyClaim, rememberKeyKind, StampClaimError } from "@openparachute/core/src/write-stamp.js";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
 
 export const SCOPE_READ = "vault:read";
 export const SCOPE_WRITE = "vault:write";
@@ -84,6 +84,13 @@ export interface AuthResult {
   grant?: string | null;
   /** The named key this token is (the `key` claim, or the 0.8 shape's `permissions.app_key`), or null. */
   keyName?: string | null;
+  /**
+   * The key that writes, with its kind (the `key` claim, or an 0.8-shape app key as kind app), and its plain name (the
+   * token's `key_label`, core write-stamp.ts parseKeyLabel; display only). The DO hands both to its own store before
+   * the request's writes (vault-do.ts authenticate → store.rememberWriter), so each vault keeps its own writers' names:
+   * a key name is unique only per account, and several vaults share an isolate.
+   */
+  writer?: { key: StampKey; label: string | null } | null;
   /**
    * The validated JWT's `client_id` claim (null for the operator bearer or a
    * token without one). The internal config seam gates on
@@ -637,8 +644,14 @@ export async function authenticateVaultToken(
   // generic one. The 0.8 shape (`permissions.app_key` alone) still names the key and can't act for anyone.
   let stampKey: ReturnType<typeof parseKeyClaim>;
   let actsFor: string | null;
+  let keyLabel: string | null = null;
   try {
-    stampKey = parseKeyClaim(decodeJwt(token) as Record<string, unknown>);
+    const payload = decodeJwt(token) as Record<string, unknown>;
+    stampKey = parseKeyClaim(payload);
+    // The key's plain name, signed beside it (an approved OAuth app's name, identity oauth-token.ts oauthAppKey; core
+    // write-stamp.ts parseKeyLabel cleans it): kept with the key's writes for GET /api/writers, shown only, never
+    // refused or used to decide anything. Handed to the vault's own store by the DO (AuthResult.writer).
+    keyLabel = parseKeyLabel(payload);
     actsFor = parseActsForClaim(claims.permissions, stampKey);
   } catch (err) {
     if (err instanceof StampClaimError) {
@@ -699,6 +712,9 @@ export async function authenticateVaultToken(
       acts_for: actsFor,
       grant,
       keyName,
+      writer: stampKey !== null
+        ? { key: stampKey, label: keyLabel }
+        : appKeyName !== null ? { key: { name: appKeyName, kind: "app" }, label: null } : null,
       clientId: claims.clientId ?? null,
       exp,
       jti: claims.jti ?? null,

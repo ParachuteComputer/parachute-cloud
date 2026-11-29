@@ -429,7 +429,8 @@ describe("MCP — vault-info (server-layer override)", () => {
   it("P2: map includes created path and tag counts alongside welcome seeds", async () => {
     const proj = await mapProjection();
     expect(proj.map.path_buckets).toContainEqual({ name: "People", count: 1 });
-    expect(proj.map.tags).toContainEqual({ name: "person", count: 2 });
+    // core #183 (merged into the pin): each map tag also says whether it is a type or a plain tag.
+    expect(proj.map.tags).toContainEqual(expect.objectContaining({ name: "person", count: 2 }));
   });
 
   it("P3: map total equals unfiled notes plus path-bucket counts", async () => {
