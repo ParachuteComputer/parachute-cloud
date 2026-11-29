@@ -183,11 +183,11 @@ const STYLE = `
   .copyrow pre{flex:1;margin:0}
   .copybtn{flex:none;background:var(--fill);border:1px solid var(--line);border-radius:var(--radius-chip);padding:.4rem .85rem;font-size:.85rem;font-weight:600;color:var(--accent-soft-ink)}
   .copybtn:hover{background:var(--fill-hover)}
-  ul.history{list-style:none;padding:0;margin:.3rem 0 0}
-  ul.history li{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap;border-top:1px solid var(--line);padding:.45rem .1rem;font-size:.9rem}
-  ul.history li:first-child{border-top:0}
+  ul.history,ul.conn{list-style:none;padding:0;margin:.3rem 0 0}
+  ul.history li,ul.conn li{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap;border-top:1px solid var(--line);padding:.45rem .1rem;font-size:.9rem}
+  ul.history li:first-child,ul.conn li:first-child{border-top:0}
   ul.history .when{font-family:var(--mono);font-size:.84rem}
-  ul.history form{margin-left:auto}
+  ul.history form,ul.conn form{margin-left:auto}
   .lead{margin:0 0 1.1rem;color:var(--ink);font-size:1rem;line-height:1.5}
   .lead p{margin:0}
   .pricepill{display:inline-block;background:var(--accent-soft);border:1px solid var(--accent-soft-line);color:var(--accent-soft-ink);padding:.32rem .7rem;border-radius:var(--pill);font-family:var(--font-round);font-size:.86rem;font-weight:600}
@@ -607,7 +607,7 @@ export function renderConsent(props: ConsentProps): string {
            ${nothingToPick ? "" : `<button class="primary" type="submit" name="decision" value="approve" style="margin-top:0">Allow</button>`}
          </div>
        </form>
-       <p class="muted" style="margin:.9rem 0 0">You can disconnect it anytime from your vault's settings.</p>
+       <p class="muted" style="margin:.9rem 0 0" data-testid="consent-disconnect">You can disconnect it anytime from your Parachute account page, under Connected apps.</p>
        <details data-testid="consent-scopes"><summary>Technical details</summary><p class="muted" style="margin:0">Scopes requested:</p><ul class="muted" style="margin:.3rem 0 0;padding-left:1.1rem">${rawScopes}</ul></details>
      </div>
      <p class="muted foot">issued by <strong>${esc(issuerHost)}</strong></p>`,
@@ -1185,6 +1185,20 @@ export interface ConsoleVaultCard {
   usage?: { notesBytes: number; attachmentBytes: number; day: string } | null;
   /** Snapshot history (Wave 4e); undefined → caller didn't look it up. */
   history?: VaultHistory;
+  /** The apps and AIs that reach this vault (oauth-connections.ts); undefined → caller didn't look it up. */
+  connections?: ConsoleConnection[];
+}
+
+/** One connected app on a vault card, with its Disconnect button. */
+export interface ConsoleConnection {
+  clientId: string;
+  /** The app's own registered name (untrusted, escaped), or null. */
+  name: string | null;
+  access: "read" | "write" | "admin";
+  /** Connected to every vault in the account: disconnecting it here disconnects it from all of them. */
+  everywhere: boolean;
+  /** ISO-8601 time the person approved it. */
+  connectedAt: string;
 }
 
 /** State for the getting-started checklist card (null → don't render it). */
@@ -1237,6 +1251,10 @@ export interface ConsoleProps {
   vaultLimitOverride?: number | null;
   /** Operator account → the quiet "Admin" header link (/admin). */
   isOperator?: boolean;
+  /** A refused Delete my account (wrong email, or the request failed): shown in that section, opened. */
+  deleteError?: string;
+  /** A live subscription: the delete section says it stops renewing (account-delete.ts deferBilling). */
+  hasSubscription?: boolean;
   /**
    * Stripe config present (billing-config.ts) → free users get the Upgrade
    * buttons, paid users the Manage-billing door. False (today's deploy,
@@ -1323,7 +1341,7 @@ function connectAiContent(v: ConsoleVaultCard): string {
         <li>Paste the URL above and connect</li>
       </ol>
     </div>
-    <p class="muted" style="margin:.65rem 0 0">Disconnect anytime from your vault&#39;s settings in the app.</p>
+    <p class="muted" style="margin:.65rem 0 0">To disconnect an AI later, use Connected apps on this vault.</p>
     <p class="muted" style="margin:.65rem 0 0"><strong>Other AIs:</strong> that same URL works in any MCP-compatible client — paste it wherever your AI asks for an MCP server.</p>
     <p class="muted" style="margin:.45rem 0 0">Command line: <code>${esc(v.connectCmd)}</code></p>
     <p class="muted" style="margin:.45rem 0 0">Need more detail? See the <a href="https://parachute.computer/guides/connect-your-ai/" target="_blank" rel="noopener">Connect your AI guide</a>.</p>`;
@@ -1401,6 +1419,62 @@ function historySection(v: ConsoleVaultCard, csrfToken: string): string {
     </details>`;
 }
 
+const ACCESS_WORDS: Record<ConsoleConnection["access"], string> = {
+  read: "can read",
+  write: "can read and change",
+  admin: "can read, change and manage",
+};
+
+/**
+ * Connected apps (T-476): every app or AI that reaches this vault, each with a Disconnect button
+ * (POST /console/vaults/disconnect). The promise the consent page makes ("disconnect it anytime") is kept here.
+ */
+function connectedSection(v: ConsoleVaultCard, csrfToken: string): string {
+  if (!v.connections) return "";
+  const body =
+    v.connections.length === 0
+      ? `<p class="muted" style="margin:.2rem 0 0">Nothing is connected to this vault.</p>`
+      : `<ul class="conn">
+      ${v.connections
+        .map(
+          (c) => `<li data-testid="connection">
+        <strong>${esc(c.name ?? "An unnamed app")}</strong>
+        <span class="muted">${ACCESS_WORDS[c.access]}${c.everywhere ? " all your vaults" : ""} &middot; since ${esc(c.connectedAt.slice(0, 10))}</span>
+        <form class="inline" method="post" action="/console/vaults/disconnect">
+          <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+          <input type="hidden" name="vault" value="${esc(v.name)}">
+          <input type="hidden" name="client_id" value="${esc(c.clientId)}">
+          <button class="linkbtn" type="submit">${c.everywhere ? "Disconnect from all vaults" : "Disconnect"}</button>
+        </form>
+      </li>`,
+        )
+        .join("\n")}
+    </ul>`;
+  return `<div data-testid="vault-connected" style="margin-top:1.1rem;border-top:1px solid var(--line);padding-top:.9rem">
+      <p style="margin:0;font-size:.9rem;font-weight:600">Connected apps</p>
+      ${body}
+    </div>`;
+}
+
+/**
+ * Delete my account (T-476) — the same request the API makes (account-delete.ts requestAccountDeletion), in its own
+ * words: closed at once, 24 hours to undo from the mail, then erased. Closed by default; opened on a refusal.
+ */
+function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: boolean, error?: string): string {
+  return `<details data-testid="delete-account"${error ? " open" : ""} style="margin-top:1.6rem">
+    <summary style="color:var(--muted)">Delete my account</summary>
+    <p class="muted" style="margin:.2rem 0 .5rem">Your account closes at once: you are signed out everywhere and every connected app loses access. For 24 hours you can undo it from the email we send you. After that, your vaults and everything in them are erased for good.${hasSubscription ? " Your subscription stops renewing." : ""}</p>
+    ${hasVaults ? `<p class="muted" style="margin:0 0 .5rem">Download everything first: each vault above has a <strong>Download everything</strong> button.</p>` : ""}
+    <form method="post" action="/console/delete">
+      <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+      <label for="delete-confirm">Type your email to confirm</label>
+      <input id="delete-confirm" name="confirm" type="text" inputmode="email" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      ${error ? `<div class="err" data-testid="delete-error">${esc(error)}</div>` : ""}
+      <button class="secondary" type="submit" style="color:var(--danger)">Delete my account</button>
+    </form>
+  </details>`;
+}
+
 function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId): string {
   // Storage line: the latest rollup row as TWO meters, each against its own
   // POOLED plan budget (vaultUsageLine — plans.ts owns the copy and the
@@ -1421,6 +1495,7 @@ function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId): string
       <summary>Connect your AI</summary>
       ${connectAiContent(v)}
     </details>
+    ${connectedSection(v, csrfToken)}
     <details>
       ${/* TODO(console-launch): "Building a surface?" / "surface (UI)" is insider
            jargon a fresh cloud user won't parse — reword to plain "Build a custom
@@ -1806,6 +1881,7 @@ export function renderConsole(props: ConsoleProps): string {
     totalUsedBytes,
     atVaultCap,
     isOperator,
+    deleteError,
     billingConfigured,
     mockBillingEnabled,
     hasBillingAccount,
@@ -1906,6 +1982,7 @@ export function renderConsole(props: ConsoleProps): string {
        ${notice ? `<div class="notice">${esc(notice)}</div>` : ""}
        ${firstRunHero(csrfToken, firstRun ?? {}, error)}
        ${plansSectionHtml}
+       ${deleteSection(csrfToken, false, props.hasSubscription === true, deleteError)}
        ${consoleScript(csrfToken)}`,
     );
   }
@@ -1958,6 +2035,7 @@ export function renderConsole(props: ConsoleProps): string {
      </section>
      ${plansSectionHtml}
      ${restoreFoot}
+     ${deleteSection(csrfToken, true, props.hasSubscription === true, deleteError)}
      ${consoleScript(csrfToken)}`,
   );
 }
