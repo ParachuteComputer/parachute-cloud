@@ -1314,6 +1314,9 @@ export class VaultDO extends DurableObject {
             return this.ctx.storage.put("config", this.config);
           },
           hybridAuto: () => this.config?.search?.auto_hybrid,
+          // T-476: links into the person's app stand on the origin that serves it (APP_ORIGIN: my.parachute.computer;
+          // on staging the identity worker's own). A door that serves no web app (a personal one) sets none: no links.
+          appOrigin: this.env.APP_ORIGIN ?? null,
         },
         {
           provider: this.attachmentTickets,
