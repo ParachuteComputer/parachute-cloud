@@ -11,7 +11,7 @@ import { base, freshVault, mintToken, op } from "./helpers.ts";
 /**
  * The MCP Skills extension (io.modelcontextprotocol/skills, SEP-2640) on 2026-07-28 connections (T-476), as a box
  * serves it (parachute-core packages/vault/src/mcp-skills.ts): claude.ai and Claude Code call `skills/list` after
- * connecting, and find the vault's `vault-guide`, `live-page` and its own `skill` records. The door contracts
+ * connecting, and find the vault's `vault-guide`, `pages-and-applets` and its own `skill` records. The door contracts
  * (core contracts/suites/door/skills.test.ts) hold the same against the box; this file holds the parts only this door
  * can break: the wiring into its own 2026-07-28 handler, the connection's own reach, and the Durable Object boundary.
  *
@@ -91,7 +91,7 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     expect(body.result.capabilities).toHaveProperty("tools");
   });
 
-  it("a read key lists vault-guide, live-page and the vault's own skill, and reads every file back as its digest says", async () => {
+  it("a read key lists vault-guide, pages-and-applets and the vault's own skill, and reads every file back as its digest says", async () => {
     const v = freshVault();
     await seedSkills(v, [
       { path: "Skills/Field Notes", content: "# Field notes\n\nSee [the checklist](checklist.md).", description: "How to write up a site visit." },
@@ -105,10 +105,10 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     expect(list.result.resultType).toBe("complete");
     expect(list.result.cacheScope).toBe("private");
     const skills: any[] = list.result.skills;
-    expect(skills.map((s) => s.frontmatter.name)).toEqual(["vault-guide", "live-page", "field-notes"]);
+    expect(skills.map((s) => s.frontmatter.name)).toEqual(["vault-guide", "pages-and-applets", "field-notes"]);
     expect(skills.map((s) => s.uri)).toEqual([
       "skill://parachute/vault-guide/SKILL.md",
-      "skill://parachute/live-page/SKILL.md",
+      "skill://parachute/pages-and-applets/SKILL.md",
       "skill://vault/field-notes/SKILL.md",
     ]);
     const mine = skills[2];
@@ -130,8 +130,15 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     expect(md).toContain("See [the checklist](checklist.md).");
     const checklist = (await modern(v, token, "resources/read", { uri: "skill://vault/field-notes/checklist.md" })).result.contents[0].text;
     expect(checklist).toBe("- date\n- who was there");
-    const live = (await modern(v, token, "resources/read", { uri: skills[1].resources[0].uri })).result.contents[0].text;
+    // The engine's skill for building a screen over the vault: the entry (how to choose) and a recipe for each place.
+    const build = skills[1];
+    expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "applet.md", "live-page.md"]);
+    const file = async (name: string) => (await modern(v, token, "resources/read", { uri: `skill://parachute/pages-and-applets/${name}` })).result.contents[0].text as string;
+    expect(await file("SKILL.md")).toContain("Should this live here in our chat, or in your Parachute app?");
+    const live = await file("live-page.md");
     expect(live).toContain("if_updated_at: record.updatedAt");
+    expect(live).toMatch(/Refresh button that calls `invalidate`/);
+    expect(await file("applet.md")).toMatch(/send the \*\*whole\*\* `applet` object/);
 
     const got = await modern(v, token, "skills/get", { uri: mine.uri });
     expect(got.result.skill).toEqual(mine);
@@ -157,7 +164,7 @@ describe("MCP 2026-07-28: the Skills extension", () => {
 
     // The body must not read a different resource than Mcp-Name says (a gateway may allow-list on it).
     const uri = "skill://vault/care/SKILL.md";
-    for (const [label, header] of [["missing", null], ["another", "skill://parachute/live-page/SKILL.md"]] as const) {
+    for (const [label, header] of [["missing", null], ["another", "skill://parachute/pages-and-applets/SKILL.md"]] as const) {
       const res = await modernFetch(v, token, "resources/read", { uri }, { "Mcp-Name": header });
       expect(res.status, label).toBe(400);
       const body = (await res.json()) as any;
@@ -177,7 +184,7 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     const skills = (await modern(v, token, "skills/list")).result.skills;
     expect(skills.map((s: any) => s.uri)).toEqual([
       "skill://parachute/vault-guide/SKILL.md",
-      "skill://parachute/live-page/SKILL.md",
+      "skill://parachute/pages-and-applets/SKILL.md",
       "skill://vault/care/SKILL.md",
     ]);
     expect(skills[2].frontmatter.description).toBe("The first path.");
@@ -203,8 +210,8 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     await seedSkills(a, [{ path: "Skills/only-in-a", content: "A's own.", description: "Vault A's skill." }]);
     await seedSkills(b, [{ path: "Skills/only-in-b", content: "B's own.", description: "Vault B's skill." }]);
     const namesIn = async (v: string, token: string) => (await modern(v, token, "skills/list")).result.skills.map((s: any) => s.frontmatter.name);
-    expect(await namesIn(a, await readKey(a))).toEqual(["vault-guide", "live-page", "only-in-a"]);
-    expect(await namesIn(b, await readKey(b))).toEqual(["vault-guide", "live-page", "only-in-b"]);
+    expect(await namesIn(a, await readKey(a))).toEqual(["vault-guide", "pages-and-applets", "only-in-a"]);
+    expect(await namesIn(b, await readKey(b))).toEqual(["vault-guide", "pages-and-applets", "only-in-b"]);
     const aRead = await modern(a, await readKey(a), "resources/read", { uri: "skill://vault/only-in-b/SKILL.md" });
     expect(aRead.error.code).toBe(-32602);
     // A key for vault A at vault B's door is refused before any skill is read.
@@ -236,7 +243,7 @@ describe("MCP 2026-07-28: the Skills extension", () => {
       key: { name: "tasks-only", kind: "agent" },
       permissions: { app_key: "tasks-only", grant: "tasks-only" },
     });
-    expect(await namesIn(a, typed)).toEqual(["vault-guide", "live-page"]);
+    expect(await namesIn(a, typed)).toEqual(["vault-guide", "pages-and-applets"]);
 
     // A typed key whose grant reaches `skill` lists the skill: its own query-records is what reads them.
     const g = await op(a, "/api/grants/skills-reader", {
@@ -252,7 +259,7 @@ describe("MCP 2026-07-28: the Skills extension", () => {
       key: { name: "skills-reader", kind: "agent" },
       permissions: { app_key: "skills-reader", grant: "skills-reader" },
     });
-    expect(await namesIn(a, skillReader)).toEqual(["vault-guide", "live-page", "only-in-a"]);
+    expect(await namesIn(a, skillReader)).toEqual(["vault-guide", "pages-and-applets", "only-in-a"]);
   });
 
   it("a 2025 connection is the door as before: skills/list is an unknown method", async () => {
@@ -315,7 +322,7 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     const token = await readKey(v);
     await rows();
     const list = await modern(v, token, "skills/list");
-    expect(list.result.skills.map((s: any) => s.frontmatter.name)).toEqual(["vault-guide", "live-page", "care"]);
+    expect(list.result.skills.map((s: any) => s.frontmatter.name)).toEqual(["vault-guide", "pages-and-applets", "care"]);
     const listed = await rows();
     await modern(v, token, "resources/read", { uri: "skill://vault/care/SKILL.md" });
     const read = await rows();
@@ -330,7 +337,7 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     const fit = Math.floor(MAX_SKILL_READ_BYTES / body.length);
     await seedSkills(v, Array.from({ length: fit + 6 }, (_, i) => ({ path: `Skills/big-${i}`, content: body, description: `Big ${i}.` })));
     const names = (await modern(v, await readKey(v), "skills/list")).result.skills.map((s: any) => s.frontmatter.name);
-    expect(names.slice(0, 2)).toEqual(["vault-guide", "live-page"]);
+    expect(names.slice(0, 2)).toEqual(["vault-guide", "pages-and-applets"]);
     expect(names).toHaveLength(2 + fit);
   });
 });

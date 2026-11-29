@@ -558,5 +558,28 @@ describe("check beyond the cap (#439): a type's default can't publish for a type
   });
 });
 
+describe("the engine's applet_manifest warning (core #180) and a typed key", () => {
+  it("a key that can't see the `applet` tag isn't told of it in a write's reply; the owner's key is", async () => {
+    const { v, r1 } = await world("tkapplet");
+    // the owner tags the recipe `applet` too: a record the app can't run as an applet (no manifest, not tsx)
+    expect((await op(v, `/api/notes/${r1}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tags: { add: ["applet"] }, force: true }) })).status).toBe(200);
+    // the owner's write key: the write's reply says so (the engine's warning reaches this door)
+    const owner = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write` });
+    const told = await tool(v, owner, "update-note", { id: r1, content: "soup, by the owner", force: true });
+    expect(told.ok, told.text).toBe(true);
+    expect((told.out.warnings ?? []).map((w: any) => w.code)).toContain("applet_manifest");
+    // a key held to recipes: the write lands, and nothing in its reply names the tag it can't see
+    await fileGrant(v, "claude-ap", { recipe: ALL });
+    const k = await typedKey(v, "claude-ap");
+    const upd = await tool(v, k, "update-note", { id: r1, content: "soup, by the key", force: true });
+    expect(upd.ok, upd.text).toBe(true);
+    expect(upd.out.tags).toEqual(["recipe"]);
+    expect(upd.text).not.toContain("applet");
+    const rec = await tool(v, k, "update-record", { id: r1, body: "soup, by the key again", force: true });
+    expect(rec.ok, rec.text).toBe(true);
+    expect(rec.text).not.toContain("applet");
+  });
+});
+
 // keep env referenced (DO helpers in other files use it; this file reaches the vault only over SELF)
 void env;
