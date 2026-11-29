@@ -68,6 +68,8 @@ describe("Parachute's own web app signs in without a page", () => {
     expect(b.page).toBe(false);
     expect(b.code).toBeTruthy();
     expect((await redeem(b)).scope.split(" ").sort()).toEqual([`vault:${p.v}:read`, `vault:${p.v}:write`]);
+    // As Allow on the page would: the vault's own scopes beside the every-vault grant, which stays.
+    expect(await grantOf(p.id, clientId)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:*:write`, `vault:${p.v}:read`, `vault:${p.v}:write`].sort());
   });
 
   test("signing in again on the same device asks nothing", async () => {
