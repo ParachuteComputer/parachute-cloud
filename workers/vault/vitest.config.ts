@@ -65,7 +65,8 @@ function project(name: string, billingMode: "paid" | "open_beta", files: { inclu
               ENVIRONMENT: "test",
               ISSUER_ORIGIN: "https://id.test.example",
               CONSOLE_PUBLIC_ORIGIN: "https://my.test.example",
-              APP_ORIGIN: "https://my.test.example",
+              // (not the console's origin above: a link built on the wrong one must fail a test)
+              APP_ORIGIN: "https://app.test.example",
               VAULT_BASE_DOMAIN: "u.parachute.computer",
               CAP_BYTES: "2000000",
               VAULT_AUTH_TOKEN: "test-operator-token",

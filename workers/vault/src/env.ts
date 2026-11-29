@@ -55,7 +55,8 @@ export interface Env {
    * Where a person opens the Parachute app in a browser (T-476): the origin whose identity worker serves the app's
    * web build (`https://my.parachute.computer` in production; the identity worker's own origin on staging). A write's
    * reply builds its `link` on it and vault-info names it. Unset (a personal door, which serves no web app): no
-   * links, and vault-info says `app: null`. The same name and value as the identity worker's APP_ORIGIN.
+   * links, and vault-info says `app: null`. On Parachute Cloud, the same value as the identity worker's APP_ORIGIN
+   * (test-bun/app-origin.test.ts holds the two together).
    */
   APP_ORIGIN?: string;
   /**

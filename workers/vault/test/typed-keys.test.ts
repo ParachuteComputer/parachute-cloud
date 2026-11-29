@@ -9,6 +9,7 @@
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { base, createNote, freshVault, mintToken, op } from "./helpers.ts";
+import { appAddress } from "../src/mcp.js";
 
 const BOTH_ACCEPT = "application/json, text/event-stream";
 const ALL = ["read", "create", "update", "delete"];
@@ -559,19 +560,24 @@ describe("check beyond the cap (#439): a type's default can't publish for a type
 });
 
 // T-476 (core #181, app-links.ts): after a write the person gets a link into their own Parachute app. This door's app
-// is the console's origin (CONSOLE_PUBLIC_ORIGIN: my.parachute.computer; `https://my.test.example` here). The door
+// is the console's origin (CONSOLE_PUBLIC_ORIGIN: my.parachute.computer; `https://app.test.example` here). The door
 // contracts hold the shapes on every door (core contracts/suites/door/app-links); these hold this door's origin and
 // that a typed key's link says nothing it can't see.
 describe("links into the person's Parachute app (core #181) on this door", () => {
-  it("vault-info names the console's origin; a write's reply carries its link there; an applet's opens the applet and the record it claims", async () => {
+  it("a door with no app origin, or one that isn't an origin, has no app address: no links (a personal door sets none)", () => {
+    for (const none of [undefined, null, "", "http://x.example", "https://x.example/app", "not a url"]) expect(appAddress(none, "v"), String(none)).toBeNull();
+    expect(appAddress("https://my.parachute.computer", "home")).toEqual({ origin: "https://my.parachute.computer", vault: "home" });
+  });
+
+  it("vault-info names the app's origin; a write's reply carries its link there; an applet's opens the applet and the record it claims", async () => {
     const { v, r1 } = await world("tklinks");
     const owner = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write` });
     const info = await tool(v, owner, "vault-info", {});
-    expect(info.out.coordinates.app).toBe("https://my.test.example");
-    expect(info.out.coordinates.record_link).toBe(`https://my.test.example/v/${v}/n/<id>`);
+    expect(info.out.coordinates.app).toBe("https://app.test.example");
+    expect(info.out.coordinates.record_link).toBe(`https://app.test.example/v/${v}/n/<id>`);
     const changed = await tool(v, owner, "update-record", { id: r1, body: "soup, changed", force: true });
     expect(changed.ok, changed.text).toBe(true);
-    expect(changed.out.link).toBe(`https://my.test.example/v/${v}/n/${r1}`);
+    expect(changed.out.link).toBe(`https://app.test.example/v/${v}/n/${r1}`);
     expect(changed.out.open_in).toBeUndefined();
     // an applet that opens recipes in food/
     const applet = await tool(v, owner, "create-record", {
@@ -580,25 +586,25 @@ describe("links into the person's Parachute app (core #181) on this door", () =>
     });
     expect(applet.ok, applet.text).toBe(true);
     expect(applet.out.warnings).toBeUndefined();
-    expect(applet.out.link).toBe(`https://my.test.example/v/${v}/a/${applet.out.id}`);
+    expect(applet.out.link).toBe(`https://app.test.example/v/${v}/a/${applet.out.id}`);
     const again = await tool(v, owner, "update-record", { id: r1, body: "soup, changed again", force: true });
-    expect(again.out.open_in).toEqual([{ applet: "Cookbook", link: `https://my.test.example/v/${v}/a/${applet.out.id}?note=${r1}` }]);
+    expect(again.out.open_in).toEqual([{ applet: "Cookbook", link: `https://app.test.example/v/${v}/a/${applet.out.id}?note=${r1}` }]);
 
     // a key held to recipes: its link is the record's, and no applet is named (it can't see the `applet` tag)
     await fileGrant(v, "claude-links", { recipe: ALL });
     const k = await typedKey(v, "claude-links");
     const typed = await tool(v, k, "update-record", { id: r1, body: "soup, by the key", force: true });
     expect(typed.ok, typed.text).toBe(true);
-    expect(typed.out.link).toBe(`https://my.test.example/v/${v}/n/${r1}`);
+    expect(typed.out.link).toBe(`https://app.test.example/v/${v}/n/${r1}`);
     expect(typed.out.open_in).toBeUndefined();
     expect(typed.text).not.toContain("Cookbook");
     // the owner tags the recipe `applet` too: the key still gets a record's link, never an applet's address
     expect((await op(v, `/api/notes/${r1}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tags: { add: ["applet"] }, force: true }) })).status).toBe(200);
     const hidden = await tool(v, k, "update-record", { id: r1, body: "soup, by the key again", force: true });
-    expect(hidden.out.link).toBe(`https://my.test.example/v/${v}/n/${r1}`);
+    expect(hidden.out.link).toBe(`https://app.test.example/v/${v}/n/${r1}`);
     expect(hidden.text).not.toContain("/a/");
     const seen = await tool(v, owner, "update-record", { id: r1, body: "soup, by the owner", force: true });
-    expect(seen.out.link).toBe(`https://my.test.example/v/${v}/a/${r1}`);
+    expect(seen.out.link).toBe(`https://app.test.example/v/${v}/a/${r1}`);
   });
 });
 
@@ -620,7 +626,7 @@ describe("the engine's applet_manifest warning (core #180) and a typed key", () 
     expect(upd.ok, upd.text).toBe(true);
     expect(upd.out.tags).toEqual(["recipe"]);
     expect(upd.text).not.toContain("applet");
-    expect(upd.out.link).toBe(`https://my.test.example/v/${v}/n/${r1}`);
+    expect(upd.out.link).toBe(`https://app.test.example/v/${v}/n/${r1}`);
     const rec = await tool(v, k, "update-record", { id: r1, body: "soup, by the key again", force: true });
     expect(rec.ok, rec.text).toBe(true);
     expect(rec.text).not.toContain("applet");

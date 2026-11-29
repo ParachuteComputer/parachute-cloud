@@ -241,6 +241,13 @@ function recordRefusal(r: McpRefusal): McpRefusal {
   return { error_type, message, ...recordErrorData(rest) };
 }
 
+/** This vault's address in the person's Parachute app, from the origin that serves the app; null when the door has
+ *  none it can build a link on (T-476). */
+export function appAddress(origin: string | null | undefined, vaultName: string): AppAddress | null {
+  const ok = appOrigin(origin);
+  return ok ? { origin: ok, vault: vaultName } : null;
+}
+
 /**
  * The connect-time server instruction: the same brief a box sends (core `projectionToMarkdown`, from the vault's own
  * projection, in record words), so a model connecting here is told the same things: the vault's name and addresses,
@@ -254,13 +261,6 @@ function recordRefusal(r: McpRefusal): McpRefusal {
  * `reach` (0.9.1, SPEC §3.4) is the engine's sentence for what this connection can read (`connectionReachFor`), on
  * the line under the one that names the vault.
  */
-/** This vault's address in the person's Parachute app, from the origin that serves the app; null when the door has
- *  none it can build a link on (T-476). */
-export function appAddress(origin: string | null | undefined, vaultName: string): AppAddress | null {
-  const ok = appOrigin(origin);
-  return ok ? { origin: ok, vault: vaultName } : null;
-}
-
 export function serverInstruction(
   vaultName: string,
   description: string | null,
