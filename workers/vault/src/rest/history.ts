@@ -60,10 +60,9 @@ export async function handleDeletedNotes(req: Request, store: Store): Promise<Re
 /**
  * GET /api/writers — who wrote, in words (T-476 picks; core key-names.ts): each key this vault has a plain name or kind
  * for, `{writers: [{via, name, kind, seen_at}]}`, the most recent writer first. Read, gated at the DO dispatch boundary.
- * A tag-scoped pass (a typed key) gets an empty list, as on the box (packages/vault/src/routes.ts handleWriters):
- * versions strip who wrote for it too. vault-do.ts grantedRestGate answers it so before this runs; this holds anyway.
+ * A typed key never reaches here: vault-do.ts grantedRestGate answers it an empty list, as the box does for a
+ * tag-scoped pass (packages/vault/src/routes.ts handleWriters).
  */
-export async function handleWriters(store: Store, scope: { raw: readonly string[] | null }): Promise<Response> {
-  if (scope.raw !== null) return json({ writers: [] });
+export async function handleWriters(store: Store): Promise<Response> {
   return json({ writers: await store.listKeyNames() });
 }

@@ -29,6 +29,7 @@
  * points at THIS resource's PRM, so a bare 401 walks a spec-following client to
  * discovery.
  */
+import { APP_KEY_CLIENT_ID } from "./account-keys.ts";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "@openparachute/core/src/mcp-refusal.js";
 import { withRefusalDocs } from "@openparachute/core/src/docs-tool.js";
@@ -513,8 +514,9 @@ async function handleModern(m: JsonRpcMessage, ctx: AccountToolContext): Promise
 function nameCounter(counting: AccountMcpCounting, db: D1Database, auth: { key?: AccountToolContext["key"]; clientId?: string | null }): (tool: string, kind: "old" | "new") => void {
   let client: Promise<string> | null = null;
   const clientOf = async (): Promise<string> => {
-    // An approved OAuth app's key is named for its client id: count it by its connector class, as before it had one.
-    if (auth.key && auth.key.name !== auth.clientId) return `key:${auth.key.kind}`;
+    // Only a key minted at /account/keys counts as a key; an approved OAuth app (which now carries a key too) is
+    // counted by its connector class, as before it had one.
+    if (auth.key && auth.clientId === APP_KEY_CLIENT_ID) return `key:${auth.key.kind}`;
     if (!auth.clientId) return "unknown";
     try {
       return connectorClass(auth.clientId, (await getClient(db, auth.clientId))?.redirectUris ?? null);

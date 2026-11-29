@@ -1553,7 +1553,7 @@ export class VaultDO extends DurableObject {
       return scrubResponseByScope(await handleNotes(request, this.store, apiPath.slice(6), deps, scope, writeCtx), scope);
     }
     if (isDeletedList) return handleDeletedNotes(request, this.store);
-    if (request.method === "GET" && apiPath === "/writers") return handleWriters(this.store, scope);
+    if (request.method === "GET" && apiPath === "/writers") return handleWriters(this.store);
     if (apiPath === "/history/compact") {
       if (request.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
       return handleHistoryCompact(request, this.store);

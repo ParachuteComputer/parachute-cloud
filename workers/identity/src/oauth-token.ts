@@ -45,17 +45,16 @@ import { namedVaultsInScopes, unownedNamedVaults } from "./vaults.ts";
 import { APP_KEY_CLIENT_ID, APP_KEY_NAME_RE } from "./account-keys.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { CONSOLE_CLIENT_ID } from "./drip.ts";
+import { parseKeyLabel } from "@openparachute/core/src/write-stamp.js";
 
 /** Clients whose tokens have their own rules for the write stamp, never an approved app's key (below). */
 const OWN_STAMP_CLIENTS = new Set([CONSOLE_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, APP_KEY_CLIENT_ID]);
-/** A key label's length, as the engine cuts it (core write-stamp.ts KEY_LABEL_MAX). */
-const KEY_LABEL_MAX = 64;
 
 /**
  * An approved OAuth app is a named key (T-476 picks, "changes say who"; the box's hub does the same, core
  * oauth-handlers.ts appKeyClaims): its access token carries `key: {name: <client_id>, kind: "app"}`, so the vault
  * stamps its writes `via key:<client_id>` instead of the bare `mcp`/`api`, and `key_label`, the name the person
- * approved on the consent page (the client's `client_name`, trimmed, at most 64), so the vault can say who wrote in
+ * approved on the consent page (the client's `client_name`, cleaned and cut to 64 as core's parseKeyLabel does), so the vault can say who wrote in
  * words (GET /api/writers). Both are labels: no vault rule reads an OAuth app's key name for access (a typed key's
  * grant needs `permissions.grant`, which OAuth never signs). Not for the console's first-party id, the account token
  * or app keys, which mint elsewhere with their own stamp. A client id that isn't a key name (core KEY_NAME_RE; DCR
@@ -64,7 +63,8 @@ const KEY_LABEL_MAX = 64;
  */
 function oauthAppKey(client: OAuthClient): { key?: { name: string; kind: "app" }; keyLabel?: string } {
   if (OWN_STAMP_CLIENTS.has(client.clientId) || !APP_KEY_NAME_RE.test(client.clientId)) return {};
-  const label = typeof client.clientName === "string" ? [...client.clientName.trim()].slice(0, KEY_LABEL_MAX).join("").trim() : "";
+  // Cleaned and cut exactly as the vault reads it (core write-stamp.ts parseKeyLabel), so what is signed is what shows.
+  const label = parseKeyLabel({ key_label: client.clientName });
   return { key: { name: client.clientId, kind: "app" }, ...(label ? { keyLabel: label } : {}) };
 }
 

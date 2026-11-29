@@ -30,6 +30,10 @@ describe("an approved app's token names its key", () => {
     const long = await seedApprovedClient({ clientName: "A".repeat(70) });
     const a = decodeJwtPayload((await mintInitialPair(long.clientId, id, { scope: `vault:ak-${long.clientId.slice(0, 6)}:read` })).access_token);
     expect(a.key_label).toBe("A".repeat(64));
+    // Cleaned before it is cut, as the vault reads it: invisible padding can't push the name out.
+    const padded = await seedApprovedClient({ clientName: "\u200b".repeat(60) + "Claude Desktop" });
+    const p = decodeJwtPayload((await mintInitialPair(padded.clientId, id, { scope: `vault:ak-${padded.clientId.slice(0, 6)}:read` })).access_token);
+    expect(p.key_label).toBe("Claude Desktop");
     const nameless = await seedApprovedClient();
     const b = decodeJwtPayload((await mintInitialPair(nameless.clientId, id, { scope: `vault:ak-${nameless.clientId.slice(0, 6)}:read` })).access_token);
     expect(b.key).toEqual({ name: nameless.clientId, kind: "app" });

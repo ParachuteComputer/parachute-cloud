@@ -645,8 +645,10 @@ export async function authenticateVaultToken(
   let stampKey: ReturnType<typeof parseKeyClaim>;
   let actsFor: string | null;
   let keyLabel: string | null = null;
+  // The signature is already verified (validateHubJwt above): decoded once here, for the stamp and for exp/iat below.
+  let payload: Record<string, unknown> = {};
   try {
-    const payload = decodeJwt(token) as Record<string, unknown>;
+    payload = decodeJwt(token) as Record<string, unknown>;
     stampKey = parseKeyClaim(payload);
     // The key's plain name, signed beside it (an approved OAuth app's name, identity oauth-token.ts oauthAppKey; core
     // write-stamp.ts parseKeyLabel cleans it): kept with the key's writes for GET /api/writers, shown only, never
@@ -680,15 +682,8 @@ export async function authenticateVaultToken(
 
   // The signature is already verified (validateHubJwt above); decoding the
   // payload for `exp` is safe. `jti` is surfaced by scope-guard's claims.
-  let exp: number | null = null;
-  let iat: number | null = null;
-  try {
-    const payload = decodeJwt(token);
-    exp = typeof payload.exp === "number" ? payload.exp : null;
-    iat = typeof payload.iat === "number" ? payload.iat : null;
-  } catch {
-    exp = null;
-  }
+  const exp = typeof payload.exp === "number" ? payload.exp : null;
+  const iat = typeof payload.iat === "number" ? payload.iat : null;
 
   return {
     ok: true,
