@@ -78,11 +78,11 @@ const INVALID_PARAMS = -32602;
 export function vaultSkillMethods(input: VaultSkillsInput): (method: string, params: Record<string, unknown> | undefined) => Promise<SkillsReply> {
   let server: Promise<BuiltSkill[]> | null = null;
   let vault: Promise<BuiltSkill[]> | null = null;
-  const serverSkills = () => (server ??= buildServerSkills(input));
+  const serverOwn = () => (server ??= buildServerSkills(input));
   const vaultOwn = () => (vault ??= buildVaultSkills(input));
-  const all = async () => [...(await serverSkills()), ...(await vaultOwn())];
+  const all = async () => [...(await serverOwn()), ...(await vaultOwn())];
   const holding = (uri: string) =>
-    uri.startsWith(`skill://${SERVER_PREFIX}/`) ? serverSkills() : uri.startsWith(`skill://${VAULT_PREFIX}/`) ? vaultOwn() : Promise.resolve([]);
+    uri.startsWith(`skill://${SERVER_PREFIX}/`) ? serverOwn() : uri.startsWith(`skill://${VAULT_PREFIX}/`) ? vaultOwn() : Promise.resolve([]);
   return async (method, params) => {
     const uri = params?.uri;
     switch (method) {
