@@ -1210,7 +1210,7 @@ export async function handleChecklistRestorePost(db: D1Database, req: Request, d
   return redirectResponse("/console");
 }
 
-// --- seed packs (the "Building a surface?" button) --------------------------
+// --- seed packs (POST /console/packs; the account page no longer shows its button, T-476 picks) ---
 
 /**
  * Packs the console offers. Only `surface-starter` today (ratified 2026-07-02:

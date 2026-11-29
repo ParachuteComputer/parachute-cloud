@@ -1496,19 +1496,6 @@ function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId): string
       ${connectAiContent(v)}
     </details>
     ${connectedSection(v, csrfToken)}
-    <details>
-      ${/* TODO(console-launch): "Building a surface?" / "surface (UI)" is insider
-           jargon a fresh cloud user won't parse — reword to plain "Build a custom
-           app over your vault" language (or gate behind a friendlier framing). */ ""}
-      <summary>Building a surface?</summary>
-      <p class="muted" style="margin:.2rem 0 0">Seed this vault with the <strong>Surface Starter</strong> guide — a living note that walks your connected AI through building a custom surface (UI) over the vault. It's not seeded by default; adding it again is harmless.</p>
-      <form method="post" action="/console/packs">
-        <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
-        <input type="hidden" name="vault" value="${esc(v.name)}">
-        <input type="hidden" name="pack" value="surface-starter">
-        <button class="secondary" type="submit" style="margin-top:.7rem">Add the Surface Starter guide</button>
-      </form>
-    </details>
     ${historySection(v, csrfToken)}
     <form method="post" action="/console/vaults/export" data-testid="vault-export" style="margin-top:.8rem">
       <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
@@ -1859,7 +1846,7 @@ function sectionNav(vaults: ConsoleVaultCard[], hasPlans: boolean): string {
   }
   if (hasPlans) links.push(`<a href="#plans">Plan</a>`);
   links.push(`<a href="/console/security">Security</a>`);
-  return `<nav class="secnav" data-testid="section-nav" aria-label="Console sections">${links.join("")}</nav>`;
+  return `<nav class="secnav" data-testid="section-nav" aria-label="Account sections">${links.join("")}</nav>`;
 }
 
 /**
@@ -1977,7 +1964,7 @@ export function renderConsole(props: ConsoleProps): string {
     // header's trial banner "Change plan" / #plans anchor resolves — before this
     // the zero-vault screen linked to a #plans that never rendered (FIX 1).
     return page(
-      "Console — Parachute",
+      "Your account — Parachute",
       `${header("Name your vault")}
        ${notice ? `<div class="notice">${esc(notice)}</div>` : ""}
        ${firstRunHero(csrfToken, firstRun ?? {}, error)}
@@ -2024,7 +2011,7 @@ export function renderConsole(props: ConsoleProps): string {
   // scroll; the vault list + create door live under the #vaults anchor it points
   // to.
   return page(
-    "Console — Parachute",
+    "Your account — Parachute",
     `${header("Your vaults")}
      ${sectionNav(vaults, plansSectionHtml !== "")}
      ${notice ? `<div class="notice">${esc(notice)}</div>` : ""}

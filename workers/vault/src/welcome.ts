@@ -26,8 +26,7 @@
  *     self-hosted bun vault gets.
  *
  * (`surface-starter` is deliberately NOT default-seeded — ratified 2026-07-02.
- * It's applied on demand via POST /api/packs/surface-starter, which the
- * console's "Add the Surface Starter guide" button drives.)
+ * It's applied on demand via POST /api/packs/surface-starter; the account page no longer offers it, T-476 picks.)
  *
  * What stays HERE is the DO-side policy, not the content: the
  * `welcome_seeded` marker key, the seed-both-packs orchestration, and the
@@ -42,6 +41,7 @@ import {
   GETTING_STARTED_PACK,
   GETTING_STARTED_PATH,
   TAGS_GRAPH_PATH,
+  YOURS_TO_KEEP_PATH,
   type SeedPack,
   applySeedPack,
   welcomePack,
@@ -134,6 +134,10 @@ function newestFirst(pack: SeedPack): SeedPack {
  * text upstream fails loudly here instead of silently keeping a stale edit.
  * The new wording holds whether or not the vault declares `capture` (the
  * default seed omits it; an explicit welcome-pack apply declares it).
+ *
+ * T-476 picks: core's Yours to keep note now says the download is in the Parachute app's Settings › Your account.
+ * On Cloud that screen isn't in the app yet; the download is on the account page, so the edit says that. Drop it
+ * once the app's Settings › Your account ships (the core text is then true here too).
  */
 export const CLOUD_GUIDE_EDITS: ReadonlyArray<{ path: string; from: string; to: string }> = [
   {
@@ -159,6 +163,13 @@ uses; no predefined types.`,
     to: `small welcome web tagged \`guide\`; no predefined types. (The Notes app tags
 new notes \`capture\` only if the person turns on its inbox option, "Tag new
 notes as an inbox".)`,
+  },
+  {
+    path: YOURS_TO_KEEP_PATH,
+    from: `On Parachute Cloud, it's Download everything, in Settings ›
+Your account in the Parachute app.`,
+    to: `On Parachute Cloud, it's Download everything, on your account
+page (where you manage your plan and vaults).`,
   },
 ];
 
