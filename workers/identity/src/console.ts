@@ -123,7 +123,7 @@ import {
   unhideChecklist,
 } from "./checklist.ts";
 import { latestUsageForVaults } from "./usage.ts";
-import { listVaultConnections } from "./oauth-connections.ts";
+import { listConnectionsForVaults } from "./oauth-connections.ts";
 import { isTotpEnrolled } from "./two-factor.ts";
 import {
   type ConsoleVaultCard,
@@ -380,8 +380,9 @@ export async function renderConsoleFor(
     card.usage = row ? { notesBytes: row.dbBytes, attachmentBytes: row.r2Bytes, day: row.day } : null;
   }
   // Connected apps (T-476): who reaches each vault, each with a Disconnect button (console-leave.ts).
+  const connections = await listConnectionsForVaults(db, user.id, cards.map((c) => c.name));
   for (const card of cards) {
-    card.connections = (await listVaultConnections(db, user.id, card.name)).map((c) => ({
+    card.connections = (connections.get(card.name) ?? []).map((c) => ({
       clientId: c.client_id,
       name: c.client_name,
       access: c.access,

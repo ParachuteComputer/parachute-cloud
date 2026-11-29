@@ -9,6 +9,7 @@
  * Connections are made by the real consent + token endpoints, as connections.test.ts does.
  */
 import { env } from "cloudflare:test";
+import { composedWildcardVaultsScope } from "@openparachute/door-contract";
 import { describe, expect, test } from "vitest";
 import app from "../src/index.ts";
 import { handleConsoleDeletePost } from "../src/console-leave.ts";
@@ -139,6 +140,22 @@ describe("console — Connected apps on each vault card", () => {
 });
 
 describe("console — Disconnect (POST /console/vaults/disconnect)", () => {
+  test("an app connected to every vault says so on each card, and Disconnect ends it everywhere", async () => {
+    const { userId, vault, other, sessionId } = await owner("dce");
+    const { clientId } = await seedApprovedClient({ clientName: "Agent" });
+    await env.DB.prepare("INSERT INTO grants (user_id, client_id, scopes, granted_at) VALUES (?, ?, ?, ?)")
+      .bind(userId, clientId, composedWildcardVaultsScope(userId, "read"), new Date().toISOString())
+      .run();
+    const html = await consolePage(sessionId);
+    expect(html.split("Disconnect from all vaults").length - 1).toBe(2);
+    expect(html).toContain("can read all your vaults");
+
+    const res = await app.fetch(post("/console/vaults/disconnect", { __csrf: CSRF, vault, client_id: clientId }, sessionId), env);
+    const location = res.headers.get("location")!;
+    expect(await listVaultConnections(env.DB, userId, other)).toEqual([]);
+    expect(await consolePage(sessionId, location.slice("/console".length))).toContain("It can no longer reach any of your vaults.");
+  });
+
   test("disconnects: the app is gone from the list, its refresh token stops working, the console says so", async () => {
     const { userId, vault, sessionId } = await owner("dc");
     const { clientId } = await seedApprovedClient({ clientName: "Claude" });

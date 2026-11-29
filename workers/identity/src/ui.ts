@@ -183,15 +183,11 @@ const STYLE = `
   .copyrow pre{flex:1;margin:0}
   .copybtn{flex:none;background:var(--fill);border:1px solid var(--line);border-radius:var(--radius-chip);padding:.4rem .85rem;font-size:.85rem;font-weight:600;color:var(--accent-soft-ink)}
   .copybtn:hover{background:var(--fill-hover)}
-  ul.history{list-style:none;padding:0;margin:.3rem 0 0}
-  ul.history li{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap;border-top:1px solid var(--line);padding:.45rem .1rem;font-size:.9rem}
-  ul.history li:first-child{border-top:0}
-  ul.conn{list-style:none;padding:0;margin:.3rem 0 0}
-  ul.conn li{display:flex;align-items:baseline;gap:.5rem;flex-wrap:wrap;border-top:1px solid var(--line);padding:.4rem .1rem;font-size:.9rem}
-  ul.conn li:first-child{border-top:0}
-  ul.conn form{margin-left:auto}
+  ul.history,ul.conn{list-style:none;padding:0;margin:.3rem 0 0}
+  ul.history li,ul.conn li{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap;border-top:1px solid var(--line);padding:.45rem .1rem;font-size:.9rem}
+  ul.history li:first-child,ul.conn li:first-child{border-top:0}
   ul.history .when{font-family:var(--mono);font-size:.84rem}
-  ul.history form{margin-left:auto}
+  ul.history form,ul.conn form{margin-left:auto}
   .lead{margin:0 0 1.1rem;color:var(--ink);font-size:1rem;line-height:1.5}
   .lead p{margin:0}
   .pricepill{display:inline-block;background:var(--accent-soft);border:1px solid var(--accent-soft-line);color:var(--accent-soft-ink);padding:.32rem .7rem;border-radius:var(--pill);font-family:var(--font-round);font-size:.86rem;font-weight:600}
@@ -1448,7 +1444,7 @@ function connectedSection(v: ConsoleVaultCard, csrfToken: string): string {
           <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
           <input type="hidden" name="vault" value="${esc(v.name)}">
           <input type="hidden" name="client_id" value="${esc(c.clientId)}">
-          <button class="linkbtn" type="submit">Disconnect</button>
+          <button class="linkbtn" type="submit">${c.everywhere ? "Disconnect from all vaults" : "Disconnect"}</button>
         </form>
       </li>`,
         )

@@ -235,6 +235,45 @@ export async function listVaultConnections(db: D1Database, userId: string, vault
 }
 
 /**
+ * The connections for several vaults at once, for the console's cards (T-476): one read of the user's grants, the
+ * same rule as {@link listVaultConnections}, without the last-used lookup (the console doesn't show it).
+ */
+export async function listConnectionsForVaults(
+  db: D1Database,
+  userId: string,
+  vaults: readonly string[],
+): Promise<Map<string, Array<Omit<VaultConnection, "last_used_at">>>> {
+  const out = new Map<string, Array<Omit<VaultConnection, "last_used_at">>>(vaults.map((v) => [v, []]));
+  if (vaults.length === 0) return out;
+  const res = await db
+    .prepare(
+      `SELECT g.client_id, g.scopes, g.granted_at, c.client_name
+         FROM grants g LEFT JOIN clients c ON c.client_id = g.client_id
+        WHERE g.user_id = ?
+        ORDER BY g.granted_at DESC`,
+    )
+    .bind(userId)
+    .all<GrantJoinRow>();
+  for (const row of res.results ?? []) {
+    if (FIRST_PARTY_CLIENTS.has(row.client_id)) continue;
+    const scopes = splitScopes(row.scopes);
+    for (const vault of vaults) {
+      const reach = vaultReach(scopes, vault, userId);
+      if (!reach) continue;
+      out.get(vault)!.push({
+        client_id: row.client_id,
+        client_name: row.client_name,
+        connected_at: row.granted_at,
+        access: reach.access,
+        covers: reach.covers,
+        scopes: reach.scopes,
+      });
+    }
+  }
+  return out;
+}
+
+/**
  * Disconnect `clientId` from `vault` for `userId` (see the module note for the
  * three effects). Returns null when there is no such connection, else the
  * number of live token rows revoked.
