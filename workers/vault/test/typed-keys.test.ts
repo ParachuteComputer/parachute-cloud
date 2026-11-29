@@ -604,7 +604,8 @@ describe("links into the person's Parachute app (core #181) on this door", () =>
 
 describe("the engine's applet_manifest warning (core #180) and a typed key", () => {
   it("a key that can't see the `applet` tag isn't told of it in a write's reply; the owner's key is", async () => {
-    const { v, r1 } = await world("tkapplet");
+    // (the vault's name is in every reply's `link`, so it must not hold the word this test looks for)
+    const { v, r1 } = await world("tkwarn");
     // the owner tags the recipe `applet` too: a record the app can't run as an applet (no manifest, not tsx)
     expect((await op(v, `/api/notes/${r1}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tags: { add: ["applet"] }, force: true }) })).status).toBe(200);
     // the owner's write key: the write's reply says so (the engine's warning reaches this door)
@@ -619,6 +620,7 @@ describe("the engine's applet_manifest warning (core #180) and a typed key", () 
     expect(upd.ok, upd.text).toBe(true);
     expect(upd.out.tags).toEqual(["recipe"]);
     expect(upd.text).not.toContain("applet");
+    expect(upd.out.link).toBe(`https://my.test.example/v/${v}/n/${r1}`);
     const rec = await tool(v, k, "update-record", { id: r1, body: "soup, by the key again", force: true });
     expect(rec.ok, rec.text).toBe(true);
     expect(rec.text).not.toContain("applet");
