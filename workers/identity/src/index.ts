@@ -27,6 +27,7 @@ import {
   handleSignupGet,
   handleSignupPost,
 } from "./console.ts";
+import { handleConsoleDeletePost, handleConsoleDisconnectPost } from "./console-leave.ts";
 import {
   handleCodeVerifyPost,
   handleHandleClaimPost,
@@ -317,6 +318,10 @@ app.post("/console/vaults/restore", (c) => handleRestorePost(c.env.DB, c.req.raw
 // seam as the packs button) and streams the vault worker's export tarball back
 // with Content-Disposition: attachment — no token ever lands in a URL.
 app.post("/console/vaults/export", (c) => handleExportPost(c.env.DB, c.req.raw, depsFor(c.env)));
+// Leaving (T-476, console-leave.ts): disconnect one app from a vault, and delete the account. Session + CSRF +
+// same-origin (+ ownership for the vault), then the same functions the /account API calls.
+app.post("/console/vaults/disconnect", (c) => handleConsoleDisconnectPost(c.env.DB, c.req.raw, depsFor(c.env)));
+app.post("/console/delete", (c) => handleConsoleDeletePost(c.env, c.req.raw, depsFor(c.env), senderFor(c.env)));
 // The import door (the other half of the export door): session + CSRF + vault-
 // name validation + the account's vault limit (an import CREATES a vault), then the
 // uploaded tar is forwarded to the new vault's DO via the internal-import mint
