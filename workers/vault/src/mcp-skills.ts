@@ -5,7 +5,8 @@
  * `SKILL.md`, and a file of it, when it needs them. Three sources, one list, in the box's order:
  *
  *   - `vault-guide` (generated): how to work with THIS vault, from the types this connection may see (no vault scan).
- *   - `live-page` (written in core): how to build a live Claude artifact on this connector.
+ *   - `pages-and-applets` (written in core): how to build a screen over the vault, a live page in the chat or an
+ *     applet in the Parachute app, and how to choose (core #180; it took over `live-page`).
  *   - the vault's own: records of type `skill`, read through this connection's own `query-records`, so a key lists
  *     only the skill records it could read anyway (a typed key's scope included).
  *
@@ -22,10 +23,10 @@ import type { VaultProjection } from "@openparachute/core/src/vault-projection.j
 import { SKILL_TYPE } from "@openparachute/core/src/skills.js";
 import { byteLength } from "@openparachute/core/src/history.js";
 import {
-  LIVE_PAGE_SKILL,
   MAX_FILES_PER_SKILL,
   MAX_VAULT_SKILLS,
-  vaultGuideFiles,
+  PAGES_AND_APPLETS,
+  serverSkills,
   vaultSkills,
   type SkillRecordLike,
 } from "@openparachute/core/src/skill-files.js";
@@ -131,7 +132,7 @@ function kindOf(v: unknown): string {
 }
 
 /** The server's two skills. Their names are never served from the vault's records. */
-const SERVER_SKILL_NAMES: ReadonlySet<string> = new Set(["vault-guide", "live-page"]);
+const SERVER_SKILL_NAMES: ReadonlySet<string> = new Set(["vault-guide", PAGES_AND_APPLETS]);
 
 /** One skill's entry and files, or null when the SDK won't serve it (as on a box, it is then left out). */
 async function built(prefix: string, name: string, files: Record<string, string>): Promise<BuiltSkill | null> {
@@ -148,9 +149,11 @@ async function built(prefix: string, name: string, files: Record<string, string>
 }
 
 async function buildServerSkills(input: VaultSkillsInput): Promise<BuiltSkill[]> {
-  const guide = await built(SERVER_PREFIX, "vault-guide", vaultGuideFiles(input.vaultName, { tags: input.guideTags() } as VaultProjection));
-  const live = await built(SERVER_PREFIX, "live-page", { "SKILL.md": LIVE_PAGE_SKILL });
-  return [guide, live].filter((s): s is BuiltSkill => s !== null);
+  // The engine's own list, in its order (core skill-files.ts serverSkills): this door adds none and drops none.
+  const all = await Promise.all(
+    serverSkills(input.vaultName, { tags: input.guideTags() } as VaultProjection).map((s) => built(SERVER_PREFIX, s.name, s.files)),
+  );
+  return all.filter((s): s is BuiltSkill => s !== null);
 }
 
 async function buildVaultSkills(input: VaultSkillsInput): Promise<BuiltSkill[]> {
