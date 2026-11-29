@@ -96,6 +96,13 @@ export interface SignAccessTokenOpts {
    * outside its fixed surface), so an older vault keeps serving the key as before.
    */
   key?: { name: string; kind: "person" | "agent" | "app" | "service" };
+  /**
+   * Optional top-level `key_label` beside `key` (T-476 picks, "changes say who"): the key's plain name for a person to
+   * read, here the name the person approved on the consent page (the OAuth client's `client_name`). Display only: the
+   * vault keeps it with the key's writes and names the writer by it (core write-stamp.ts parseKeyLabel, GET
+   * /api/writers); nothing decides access by it. Ignored without `key`.
+   */
+  keyLabel?: string;
 }
 
 export interface SignedAccessToken {
@@ -120,6 +127,7 @@ export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts)
     ...(opts.permissions !== undefined ? { permissions: opts.permissions } : {}),
     ...(opts.emailVerified !== undefined ? { email_verified: opts.emailVerified } : {}),
     ...(opts.key !== undefined ? { key: opts.key } : {}),
+    ...(opts.key !== undefined && opts.keyLabel ? { key_label: opts.keyLabel } : {}),
   })
     .setProtectedHeader({ alg: SIGNING_ALGORITHM, kid: key.kid })
     .setSubject(opts.sub)

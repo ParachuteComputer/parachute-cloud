@@ -42,6 +42,31 @@ import {
 import { type OAuthDeps, buildServicesCatalog, jsonResponse } from "./oauth-shared.ts";
 import { getUserById } from "./users.ts";
 import { namedVaultsInScopes, unownedNamedVaults } from "./vaults.ts";
+import { APP_KEY_CLIENT_ID, APP_KEY_NAME_RE } from "./account-keys.ts";
+import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
+import { CONSOLE_CLIENT_ID } from "./drip.ts";
+
+/** Clients whose tokens have their own rules for the write stamp, never an approved app's key (below). */
+const OWN_STAMP_CLIENTS = new Set([CONSOLE_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, APP_KEY_CLIENT_ID]);
+/** A key label's length, as the engine cuts it (core write-stamp.ts KEY_LABEL_MAX). */
+const KEY_LABEL_MAX = 64;
+
+/**
+ * An approved OAuth app is a named key (T-476 picks, "changes say who"; the box's hub does the same, core
+ * oauth-handlers.ts appKeyClaims): its access token carries `key: {name: <client_id>, kind: "app"}`, so the vault
+ * stamps its writes `via key:<client_id>` instead of the bare `mcp`/`api`, and `key_label`, the name the person
+ * approved on the consent page (the client's `client_name`, trimmed, at most 64), so the vault can say who wrote in
+ * words (GET /api/writers). Both are labels: no vault rule reads an OAuth app's key name for access (a typed key's
+ * grant needs `permissions.grant`, which OAuth never signs). Not for the console's first-party id, the account token
+ * or app keys, which mint elsewhere with their own stamp. A client id that isn't a key name (core KEY_NAME_RE; DCR
+ * ids are UUIDs and fit) gets neither. Never kind "person" here: which client counts as the person's own app is a
+ * separate decision.
+ */
+function oauthAppKey(client: OAuthClient): { key?: { name: string; kind: "app" }; keyLabel?: string } {
+  if (OWN_STAMP_CLIENTS.has(client.clientId) || !APP_KEY_NAME_RE.test(client.clientId)) return {};
+  const label = typeof client.clientName === "string" ? [...client.clientName.trim()].slice(0, KEY_LABEL_MAX).join("").trim() : "";
+  return { key: { name: client.clientId, kind: "app" }, ...(label ? { keyLabel: label } : {}) };
+}
 
 /**
  * The optional top-level `vault` field of the token response — app-client's
@@ -342,6 +367,7 @@ async function handleTokenAuthorizationCode(
     issuer: deps.issuer,
     vaultScope: [],
     now: deps.now,
+    ...oauthAppKey(client),
   });
   // Access + refresh share `jti` (revocation acts on the shared jti/family).
   const refresh = await signRefreshToken(db, {
@@ -417,7 +443,7 @@ async function handleTokenRefresh(
     const tip = live.length === 1 ? live[0]! : null;
     const isImmediatePredecessor = tip !== null && row.rotatedTo !== null && row.rotatedTo === tip.jti;
     if (withinWindow && isImmediatePredecessor && tip) {
-      return rotateAndRespond(db, tip, deps, now);
+      return rotateAndRespond(db, client, tip, deps, now);
     }
     await revokeFamilyOf(db, row.familyId, now);
     return jsonResponse({ error: "invalid_grant", error_description: "refresh_token revoked" }, 400);
@@ -425,7 +451,7 @@ async function handleTokenRefresh(
   if (now.getTime() > new Date(row.expiresAt).getTime()) {
     return jsonResponse({ error: "invalid_grant", error_description: "refresh_token expired" }, 400);
   }
-  return rotateAndRespond(db, row, deps, now);
+  return rotateAndRespond(db, client, row, deps, now);
 }
 
 async function revokeFamilyOf(db: D1Database, familyId: string, now: Date): Promise<void> {
@@ -443,6 +469,8 @@ async function revokeFamilyOf(db: D1Database, familyId: string, now: Date): Prom
  */
 async function rotateAndRespond(
   db: D1Database,
+  /** The refreshing client, already checked to be the row's (`row.clientId === client.clientId`). */
+  client: OAuthClient,
   row: RefreshTokenRow,
   deps: OAuthDeps,
   now: Date,
@@ -463,6 +491,8 @@ async function rotateAndRespond(
     issuer: deps.issuer,
     vaultScope: [],
     now: deps.now,
+    // The same key and name on every rotation, so the app's writes keep one writer.
+    ...oauthAppKey(client),
   });
   const prepared = await prepareRefreshToken(db, {
     jti: access.jti,

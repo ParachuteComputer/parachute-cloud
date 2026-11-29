@@ -234,11 +234,14 @@ export interface AccountToolContext {
    */
   principal: AttributionPrincipal;
   /**
-   * The named key this connection is (`{name, kind}`), from the account token's signed `key` claim — set only on a
-   * multi-vault key minted at `POST /account/keys {vaults}`. Every write hop carries it, so the vault stamps the
-   * write `via key:<name>` exactly as if the key had written there itself. Absent for an OAuth connection.
+   * The named key this connection is (`{name, kind}`), from the account token's signed `key` claim: a multi-vault
+   * key minted at `POST /account/keys {vaults}`, or an approved OAuth app (named for its client id, oauth-token.ts
+   * oauthAppKey). Every write hop carries it, so the vault stamps the write `via key:<name>` exactly as if the key had
+   * written there itself.
    */
   key?: { name: string; kind: "person" | "agent" | "app" | "service" };
+  /** The key's plain name (`key_label`, an OAuth app's approved name), carried on the hop beside `key`; shown only. */
+  keyLabel?: string;
   /** Count one use of an account-door tool name, old or new (T-456; account-mcp-http.ts). */
   countName?: (tool: string, kind: "old" | "new") => void;
 }
@@ -672,7 +675,7 @@ function writeTool(name: string, description: string): AccountMcpTool {
         jsonBody: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: rest } },
         signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
         ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
-        ...(ctx.key ? { key: ctx.key } : {}),
+        ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
       });
       type RpcAnswer = {
         result?: { isError?: unknown; structuredContent?: { error_type?: unknown }; content?: { text?: unknown }[] };

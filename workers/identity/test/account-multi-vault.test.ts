@@ -19,7 +19,7 @@ import { describe, expect, test } from "vitest";
 import worker from "../src/index.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { signAccessToken } from "../src/tokens.ts";
-import { ISSUER, decodeJwtPayload, seedUser, seedVault } from "./helpers.ts";
+import { ISSUER, REDIRECT_URI, decodeJwtPayload, mintInitialPair, seedApprovedClient, seedUser, seedVault } from "./helpers.ts";
 import { flushHealthBuffer } from "../src/health-counters.ts";
 
 type Hop = { url: string; vault: string; claims: Record<string, any>; body: any };
@@ -171,6 +171,24 @@ describe("one multi-vault door: a key read on A and write on B", () => {
     expect(w.ok, JSON.stringify(w)).toBe(true);
     expect(a.hops[1]!.claims.scope).toBe(`vault:${o.B}:write`);
     expect(a.hops[1]!.claims.key).toBeUndefined();
+  });
+
+  test("an approved app's write through the door carries its key and the name the person approved (T-476 picks)", async () => {
+    const a = app();
+    const o = await owner();
+    const { clientId } = await seedApprovedClient({ clientName: "Claude", redirectUris: [REDIRECT_URI, "https://claude.ai/api/mcp/auth_callback"] });
+    const grant = (await mintInitialPair(clientId, o.id, { scope: `account:${o.id}:vaults:${o.B}:write` })).access_token;
+    const w = await a.tool(grant, "create-note", { vault: o.B, path: "x", content: "y" });
+    expect(w.ok, JSON.stringify(w)).toBe(true);
+    const hop = a.hops.at(-1)!;
+    expect(hop.claims.key).toEqual({ name: clientId, kind: "app" });
+    expect(hop.claims.key_label).toBe("Claude");
+    expect(hop.claims.client_id).toBe(ACCOUNT_TOKEN_CLIENT_ID);
+    // Its names are still counted by its connector class, not as a key (its key is named for its client id).
+    await new Promise((r) => setTimeout(r, 50));
+    await flushHealthBuffer(env as never);
+    const rows = await env.DB.prepare("SELECT outcome FROM health_counters WHERE subject = 'name:account_create-note'").all<{ outcome: string }>();
+    expect((rows.results ?? []).map((r) => r.outcome)).toContain("old:claude");
   });
 
   test("a write must name the vault, and the refusal lists the vaults the key reaches with its level on each", async () => {
