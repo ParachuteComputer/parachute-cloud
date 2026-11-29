@@ -171,6 +171,9 @@ ISSUER_ORIGIN = "https://cloud.parachute.computer"
 # Where a person finds their connection URL (the app front door). The seeded
 # Connect-your-AI guide names it; unset falls back to ISSUER_ORIGIN (T-318).
 CONSOLE_PUBLIC_ORIGIN = "https://my.parachute.computer"
+# Where a person opens the Parachute app in a browser (T-476): a write's reply builds its `link` here, and
+# vault-info names it. The identity worker serves the app at this origin (its own APP_ORIGIN).
+APP_ORIGIN = "https://my.parachute.computer"
 # ADDITIVE set of extra token `iss` values to accept beyond ISSUER_ORIGIN
 # (comma-separated). scope-guard unions this with ISSUER_ORIGIN and verifies the
 # signature FIRST regardless of `iss`, so widening it never weakens auth. UNSET =
@@ -249,6 +252,7 @@ binding = "AI"
 [env.staging.vars]
 ISSUER_ORIGIN = "https://parachute-identity-staging.parachute-staging.workers.dev"
 CONSOLE_PUBLIC_ORIGIN = "https://parachute-identity-staging.parachute-staging.workers.dev"
+APP_ORIGIN = "https://parachute-identity-staging.parachute-staging.workers.dev"
 # ADDITIVE extra-`iss` set (see the top-level [vars] note). UNSET = today's
 # single-ISSUER_ORIGIN match. The staging soak first runs it unset (behavior
 # unchanged), then sets a synthetic second value pointing at the SAME staging

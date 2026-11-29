@@ -187,3 +187,11 @@ curl -K acct.curl -X POST https://<identity>/account/vaults/<vault>/restore -d '
 The newest snapshot (or `{"key": "..."}` from `GET /account/vaults/<vault>/snapshots`) becomes a new vault,
 `<vault>-restored-<date>`. To snapshot one vault now (before something risky):
 `curl -H "Authorization: Bearer $(cat private/ops-run-token)" -X POST https://<identity>/ops/snapshot-run -d '{"vault":"<vault>"}'`.
+
+## Links into the Parachute app
+
+After an AI creates or changes a record, Parachute Cloud's reply carries a link into the person's Parachute app
+(`<app>/v/<vault>/n/<id>`). A personal door serves no web app, so it sets no `APP_ORIGIN` on the vault worker, gives
+no link, and `vault-info` says `app: null`; the AI tells you the record's path instead, and it opens in your phone or
+desktop app. If you serve the Parachute app's web build somewhere that can sign in to this door, add
+`APP_ORIGIN = "https://<that origin>"` under `[vars]` in `vault.toml.tmpl`.

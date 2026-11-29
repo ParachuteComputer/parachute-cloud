@@ -42,6 +42,7 @@ import { buildVaultProjection, connectionReach, projectionToMarkdown, resolveTag
 import { loadSchemaConfig } from "@openparachute/core/src/schema-defaults.js";
 import { listTagRecords } from "@openparachute/core/src/tag-schemas.js";
 import type { Store } from "@openparachute/core/src/types.js";
+import { appCoordinates, appOrigin, type AppAddress } from "@openparachute/core/src/app-links.js";
 import type { AttachmentTicket, AttachmentTicketProvider } from "@openparachute/core/src/attachment/tickets.js";
 import { declaresFilesExtension, MAX_INLINE_ATTACHMENT_BYTES, schemaForClient } from "@openparachute/core/src/attachment/inline.js";
 import type { Attachment } from "@openparachute/core/src/types.js";
@@ -253,6 +254,13 @@ function recordRefusal(r: McpRefusal): McpRefusal {
  * `reach` (0.9.1, SPEC §3.4) is the engine's sentence for what this connection can read (`connectionReachFor`), on
  * the line under the one that names the vault.
  */
+/** This vault's address in the person's Parachute app, from the origin that serves the app; null when the door has
+ *  none it can build a link on (T-476). */
+export function appAddress(origin: string | null | undefined, vaultName: string): AppAddress | null {
+  const ok = appOrigin(origin);
+  return ok ? { origin: ok, vault: vaultName } : null;
+}
+
 export function serverInstruction(
   vaultName: string,
   description: string | null,
@@ -366,6 +374,10 @@ export const CLOUD_HYBRID_AUTO_DEFAULT = false;
  * equivalent seam.
  */
 export interface VaultInfoContext {
+  /** Where this vault's person opens the Parachute app (T-476, core app-links.ts): the origin that serves it
+   *  (`APP_ORIGIN`: my.parachute.computer). A write's reply builds its links on it, and vault-info names it. Absent
+   *  or not an origin (a personal door serves no web app): no links, and vault-info says `app: null`. */
+  appOrigin?: string | null;
   /** The bun:sqlite-`Database`-shaped DB handle (the DO's DatabaseShim / store.db)
    *  for `buildVaultProjection`. */
   db: Database;
@@ -499,6 +511,8 @@ function overrideVaultInfo(
         base_url: `${base}/vault/${vaultName}`,
         rest_api: `${base}/vault/${vaultName}/api`,
         mcp: `${base}/vault/${vaultName}/mcp`,
+        // T-476: where the person's Parachute app is, and the address of any record there (as a box says it).
+        ...appCoordinates(appAddress(ctx.appOrigin, vaultName)),
       },
       tags: projection.tags,
       indexed_fields: projection.indexed_fields,
@@ -534,6 +548,8 @@ function visibleTools(
   attachmentTickets: { provider: AttachmentTicketProvider; urlBase: string; storeUpload?: (ticket: AttachmentTicket, bytes: Uint8Array) => Promise<Attachment> },
   attachmentBytes?: AttachmentBytesProvider,
   hybridAuto?: () => boolean | null | undefined,
+  /** Where the person's Parachute app is: a write's reply carries its link there (T-476). */
+  app: AppAddress | null = null,
 ): McpToolDef[] {
   // Write-attribution: refine the credential class to the `mcp` channel, but
   // keep `operator` and `nostr:<pubkey>` — each names something more specific
@@ -549,6 +565,10 @@ function visibleTools(
   const idVis = scope ? idVisibility(store.db as never, scope) : undefined;
   const toolOpts: Parameters<typeof generateMcpTools>[1] = {
     writeContext,
+    // T-476: a write's reply carries the record's (or applet's) ready address in the person's Parachute app, and the
+    // applets that open it. A typed key's link is made from the record as it sees it (core app-links.ts).
+    app,
+    ...(scope ? { linkTagVisible: (t: string) => tagVisibleInScope(t, scope.allowed, scope.raw) } : {}),
     ...(vis && idVis
       ? {
           expandVisibility: vis,
@@ -1110,7 +1130,8 @@ export async function handleMcp(
   const origin = publicOrigin(req);
   const ticketUrlBase = `${origin.replace(/\/$/, "")}/vault/${vaultName}`;
   const ticketSeam = { provider: tickets.provider, urlBase: ticketUrlBase, storeUpload: tickets.storeUpload };
-  const all = visibleTools(store, vaultName, auth, ticketSeam, tickets.bytes, vaultInfo.hybridAuto);
+  const app = appAddress(vaultInfo.appOrigin, vaultName);
+  const all = visibleTools(store, vaultName, auth, ticketSeam, tickets.bytes, vaultInfo.hybridAuto, app);
   // Wire the server-layer vault-info override onto core's tools (core ships a
   // placeholder execute — "must be configured by the server layer"), then the
   // 0.9 shape and the scope filter. Parity with bun's mcp-tools.ts: override
@@ -1123,7 +1144,7 @@ export async function handleMcp(
   // `on_behalf_of`; the call runs on the same tools built for that "by", with the token's own scopes.
   applyOnBehalf(tools, auth, (by) => {
     const forBy: AuthResult = { ...auth, actor: by, acts_for: null };
-    const twin = visibleTools(store, vaultName, forBy, ticketSeam, tickets.bytes, vaultInfo.hybridAuto);
+    const twin = visibleTools(store, vaultName, forBy, ticketSeam, tickets.bytes, vaultInfo.hybridAuto, app);
     overrideVaultInfo(twin, { vaultName, auth: forBy, description, origin, ctx: vaultInfo });
     return scopedTools(store, twin, vaultName, forBy, countName, docs);
   });
