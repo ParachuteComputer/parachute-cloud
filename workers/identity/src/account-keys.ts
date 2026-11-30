@@ -57,6 +57,7 @@ export const APP_KEY_MAX_TTL_SECONDS = 365 * 24 * 60 * 60;
 export const APP_KEY_MIN_TTL_SECONDS = 60;
 export const APP_KEY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const VAULT_NAME_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const CLIENT_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-\d+)?$/i;
 const BODY_FIELDS = new Set(["name", "vault", "can", "expires_in", "on_behalf_of", "vaults", "types", "kind"]);
 /** A type a key may be held to (core grants.ts): printable ASCII with no space, not `*`; at most 64 on one key. */
 const TYPE_NAME_RE = /^[!-~]{1,128}$/;
@@ -199,6 +200,12 @@ async function mintKey(db: D1Database, req: Request, deps: OAuthDeps, userId: st
   const { name, vault, can, expires_in } = body;
   if (typeof name !== "string" || !APP_KEY_NAME_RE.test(name)) {
     return err(400, "invalid_name", "name: letters, digits, '.', '_' and '-', up to 80, starting with a letter or digit");
+  }
+  // T-476 picks: an approved OAuth app writes as `key:<its client id>` (a UUID, oauth-token.ts oauthAppKey), and the app
+  // trusts the kind a vault keeps for that via (Parachute's own web app is kind "person"). A key named like a client id
+  // would write under that via: no key may take a UUID's shape (or one with "-2"…, as a box names a second sign-in).
+  if (CLIENT_ID_SHAPE.test(name)) {
+    return err(400, "invalid_name", "name: that has the shape of an app's id; choose a name of your own (e.g. \"notes-sync\")");
   }
   const kind = body.kind;
   if (kind !== undefined && kind !== "app" && kind !== "agent") {

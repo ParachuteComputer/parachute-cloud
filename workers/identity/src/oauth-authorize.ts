@@ -22,14 +22,14 @@ import {
   unnamedVaultVerbs,
   widenUnnamedVaultVerb,
 } from "./audience.ts";
-import { type OAuthClient, approveClient, getClient, requireRegisteredRedirectUri } from "./clients.ts";
+import { type OAuthClient, approveClient, getClient, redirectsAreFirstParty, requireRegisteredRedirectUri } from "./clients.ts";
 import {
   earlierSameAppReach,
   findSupersededConnections,
   isVouchedClient,
   retireSupersededConnections,
 } from "./oauth-connections.ts";
-import { GrantWriteConflictError, isCoveredByGrant, recordGrant } from "./grants.ts";
+import { findGrant, GrantWriteConflictError, isCoveredByGrant, recordGrant } from "./grants.ts";
 import { listVaultsForOwner, unownedNamedVaults, userOwnsVault } from "./vaults.ts";
 import {
   SESSION_COOKIE,
@@ -243,6 +243,10 @@ async function perVaultConsentScopes(
  * never reaches this list. Shared by the authorize gate and the consent submit so
  * both agree on what an account-vaults request is.
  */
+/** A named vault at read or write: what the app's own web client asks for a vault (never admin). */
+const OWN_VAULT_ASK = /^vault:[a-z0-9][a-z0-9-]*:(read|write)$/;
+const sameScopes = (a: readonly string[], b: readonly string[]) => a.length === b.length && [...a].sort().join(" ") === [...b].sort().join(" ");
+
 function accountVaultsRequestScopes(scopes: readonly string[]): string[] {
   return scopes.filter((s) => s.startsWith("account:"));
 }
@@ -377,6 +381,10 @@ async function issueAuthCodeRedirect(
   const u = new URL(params.redirectUri);
   u.searchParams.set("code", code.code);
   if (params.state) u.searchParams.set("state", params.state);
+  // RFC 9207: which issuer answered, so a client that started a sign-in with another hub refuses this code instead of
+  // posting it to that hub (an authorization-server mix-up; T-476 Fable review: with the account page skipped for
+  // Parachute's own web app, a stranger's hub could otherwise relay a sign-in here and take the code with no tap).
+  u.searchParams.set("iss", deps.issuer);
   return redirectResponse(u.toString());
 }
 
@@ -446,6 +454,12 @@ async function authorizeCore(
   if (!session) return renderLoginPage(req, params, undefined, client.clientName);
   // Both consent surfaces below label an app Parachute can't vouch for (T-419).
   const unverified = !isVouchedClient(client, resolveBoundOrigins(deps));
+  // Parachute's own web app (T-476 picks, "fewer Allows"): a client whose EVERY return is Cloud's own
+  // `/oauth/callback` (clients.ts redirectsAreFirstParty, the rule that lets it carry the name Parachute). Its code can
+  // only land on Cloud's own page, which redeems it only with the PKCE secret and state it kept, so the page that asks
+  // "may this app see your vaults?" guards nothing for it. Not the installed app's loopback client (cloud #425): any
+  // program on the device can hold that port. test/own-app-signin.test.ts holds the rule.
+  const ownWebApp = redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps));
 
   // Account-vaults (Wave A) — a wholly separate consent surface from the vault
   // picker. Refuse a mixed/foreign-id request, then ALWAYS render consent (never
@@ -455,6 +469,17 @@ async function authorizeCore(
   if (accountVaultsScopes.length > 0) {
     const refused = denyMixedOrForeignAccountVaults(accountVaultsScopes, requestedScopes, session.userId, params);
     if (refused) return refused;
+    // Its first sign-in on a device, or a later one: the account page's own defaults (any vault, read & write, may
+    // create vaults), without the page, when it holds no grant yet or exactly those. A grant the person narrowed on an
+    // earlier page is never widened silently: they see the page. No earlier connection is replaced.
+    if (ownWebApp) {
+      const defaults = [composedWildcardVaultsScope(session.userId, "write"), composedVaultCreateScope(session.userId)];
+      const prior = await findGrant(db, session.userId, client.clientId);
+      // Only the account family counts: the vault scopes a later sign-in added beside it (below) narrow nothing.
+      if (!prior || sameScopes(prior.scopes.filter((s) => s.startsWith(`account:${session.userId}:`)), defaults)) {
+        return recordGrantAndRedirect(db, params, defaults, session.userId, client, session.id, deps, false);
+      }
+    }
     const csrf = ensureCsrfToken(req);
     const extra: Record<string, string> = csrf.setCookie ? { "set-cookie": csrf.setCookie } : {};
     const consentUser = await getUserById(db, session.userId);
@@ -496,6 +521,15 @@ async function authorizeCore(
   // Skip-consent when a prior grant covers the request. Unnamed vault verbs
   // always render consent (the vault choice isn't recorded literally).
   const hasUnnamedVault = unnamedVaultVerbs(requestedScopes).length > 0;
+  // The app's own web client asking for one of the person's vaults (owned: checked just above), read or write, while
+  // its grant already reaches every vault at write: the vault it just made, or another one. The same as Allow on the
+  // page with its box for other connections left unticked (no other device's Parachute is replaced), without the page.
+  if (ownWebApp && !hasUnnamedVault && requestedScopes.length > 0 && requestedScopes.every((s) => OWN_VAULT_ASK.test(s))) {
+    const prior = await findGrant(db, session.userId, client.clientId);
+    if (prior?.scopes.includes(composedWildcardVaultsScope(session.userId, "write"))) {
+      return recordGrantAndRedirect(db, params, requestedScopes, session.userId, client, session.id, deps, false);
+    }
+  }
   if (!hasUnnamedVault && (await isCoveredByGrant(db, session.userId, client.clientId, requestedScopes))) {
     const redirect = await issueAuthCodeRedirect(db, params, requestedScopes, session.userId, session.id, deps);
     if (redirect) return redirect;

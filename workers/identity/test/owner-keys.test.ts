@@ -381,6 +381,19 @@ describe("app keys (/account/keys)", () => {
     return { id, bearer: `Bearer ${token}` };
   }
 
+  test("no key takes the shape of an app's id: it would write under that app's stamp (T-476 picks)", async () => {
+    const a = app();
+    const { bearer } = await owner(a);
+    for (const name of ["3f2a1b4c-0d9e-4f8a-b7c6-1234567890ab", "3F2A1B4C-0D9E-4F8A-B7C6-1234567890AB-2"]) {
+      const r = await a.call("/account/keys", { method: "POST", auth: bearer, body: { name, vault: "arcade", can: "write" } });
+      expect(r.status, name).toBe(400);
+      expect(r.json.error).toBe("invalid_name");
+      const m = await a.call("/account/keys", { method: "POST", auth: bearer, body: { name, vaults: { arcade: "read" } } });
+      expect(m.status, `multi ${name}`).toBe(400);
+    }
+    expect((await a.call("/account/keys", { method: "POST", auth: bearer, body: { name: "notes-sync", vault: "arcade", can: "write" } })).status).toBe(201);
+  });
+
   test("a write key: named, one vault at read+write, never admin, long-lived, not first-party", async () => {
     const a = app();
     const { id, bearer } = await owner(a);

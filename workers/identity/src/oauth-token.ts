@@ -28,7 +28,7 @@ import {
   parseComposedAccountScope,
 } from "@openparachute/door-contract";
 import { inferAudience } from "./audience.ts";
-import { type OAuthClient, getClient, verifyClientSecret } from "./clients.ts";
+import { type OAuthClient, getClient, redirectsAreFirstParty, verifyClientSecret } from "./clients.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
   REFRESH_GRACE_MS,
@@ -39,7 +39,7 @@ import {
   signAccessToken,
   signRefreshToken,
 } from "./tokens.ts";
-import { type OAuthDeps, buildServicesCatalog, jsonResponse } from "./oauth-shared.ts";
+import { type OAuthDeps, buildServicesCatalog, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
 import { getUserById } from "./users.ts";
 import { namedVaultsInScopes, unownedNamedVaults } from "./vaults.ts";
 import { APP_KEY_CLIENT_ID, APP_KEY_NAME_RE } from "./account-keys.ts";
@@ -61,11 +61,17 @@ const OWN_STAMP_CLIENTS = new Set([CONSOLE_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, A
  * ids are UUIDs and fit) gets neither. Never kind "person" here: which client counts as the person's own app is a
  * separate decision.
  */
-function oauthAppKey(client: OAuthClient): { key?: { name: string; kind: "app" }; keyLabel?: string } {
+function oauthAppKey(client: OAuthClient, deps: OAuthDeps): { key?: { name: string; kind: "app" | "person" }; keyLabel?: string } {
   if (OWN_STAMP_CLIENTS.has(client.clientId) || !APP_KEY_NAME_RE.test(client.clientId)) return {};
   // Cleaned and cut exactly as the vault reads it (core write-stamp.ts parseKeyLabel), so what is signed is what shows.
   const label = parseKeyLabel({ key_label: client.clientName });
-  return { key: { name: client.clientId, kind: "app" }, ...(label ? { keyLabel: label } : {}) };
+  // Parachute's own web app (T-476 picks, "fewer Allows"): a client whose every return is Cloud's own /oauth/callback
+  // (clients.ts redirectsAreFirstParty: the rule that lets it carry the name Parachute and skip the consent page,
+  // oauth-authorize.ts ownWebApp) writes as the person: kind "person". Only here: account keys are app or agent
+  // (account-keys.ts), so on this door kind "person" means the person's own Parachute app and nothing else, and the
+  // app may trust a record whose last write says so (an applet's Allow kept for the person's other devices).
+  const kind = redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps)) ? "person" : "app";
+  return { key: { name: client.clientId, kind }, ...(label ? { keyLabel: label } : {}) };
 }
 
 /**
@@ -367,7 +373,7 @@ async function handleTokenAuthorizationCode(
     issuer: deps.issuer,
     vaultScope: [],
     now: deps.now,
-    ...oauthAppKey(client),
+    ...oauthAppKey(client, deps),
   });
   // Access + refresh share `jti` (revocation acts on the shared jti/family).
   const refresh = await signRefreshToken(db, {
@@ -492,7 +498,7 @@ async function rotateAndRespond(
     vaultScope: [],
     now: deps.now,
     // The same key and name on every rotation, so the app's writes keep one writer.
-    ...oauthAppKey(client),
+    ...oauthAppKey(client, deps),
   });
   const prepared = await prepareRefreshToken(db, {
     jti: access.jti,
