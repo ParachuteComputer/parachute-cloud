@@ -346,7 +346,7 @@ function magicError(req: Request, message: string, email: string): Response {
  * EXISTING account never takes a pending password (sendSignInLink doesn't
  * even store one for it). `bound` tells the caller to clear the cookie.
  */
-async function resolveVerifiedUser(
+export async function resolveVerifiedUser(
   db: D1Database,
   consumed: ConsumedMagicLink,
   now: Date,

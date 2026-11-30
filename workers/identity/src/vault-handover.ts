@@ -41,6 +41,7 @@ import { getUserById, type User } from "./users.ts";
 import { EMAIL_RE, normalizeEmail } from "./validation.ts";
 import { CAP_PUSH_MAX_ATTEMPTS, callVaultApi, pushVaultCap } from "./vault-call.ts";
 import { getVault } from "./vaults.ts";
+import { activeMemberIds, endMembersAfterHandover, handoverMemberStatements } from "./vault-members.ts";
 
 /** How long an offer stays open. */
 export const OFFER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -85,7 +86,7 @@ export const HANDOVER_CARRIES_OVER = [
  *     mint racing the batch signs: the vault itself refuses every token of the old owner from the handover on,
  *     told by {@link pushOwnerCut} after the batch.
  */
-function endOldOwnerReach(
+export function endOldOwnerReach(
   db: D1Database,
   p: { oldOwner: string; vault: string; nowIso: string; grants: { client_id: string; scopes: string }[] },
   closedHere: { sql: string; binds: unknown[] },
@@ -322,6 +323,8 @@ export async function handleHandoverAccept(db: D1Database, req: Request, deps: O
     .bind(offer.from_user_id)
     .all<{ client_id: string; scopes: string }>();
 
+  // T-476: the people on the vault, before the batch ends their rows (their reach ends after it).
+  const members = await activeMemberIds(db, offer.vault_id);
   const res = await db.batch([
     // 1. The owner change, every condition checked inside the write.
     db
@@ -346,6 +349,8 @@ export async function handleHandoverAccept(db: D1Database, req: Request, deps: O
     ...endOldOwnerReach(db, { oldOwner: offer.from_user_id, vault: vault.name, nowIso, grants: grants.results ?? [] }, closedHere),
     auditInsert(db, { action: "vault_handover_given", targetHash: await auditTargetHash(offer.from_user_id), vaultId: offer.vault_id, offerId: offer.id, at: nowIso }, closedHere),
     auditInsert(db, { action: "vault_handover_received", targetHash: await auditTargetHash(me.id), vaultId: offer.vault_id, offerId: offer.id, at: nowIso }, closedHere),
+    // 5. Every person on it ends, and every open invite is taken back (T-476): a handover ends every credential.
+    ...handoverMemberStatements(db, offer.vault_id, nowIso, closedHere),
   ]);
 
   if ((res[1]?.meta.changes ?? 0) === 0) {
@@ -357,6 +362,7 @@ export async function handleHandoverAccept(db: D1Database, req: Request, deps: O
   }
 
   const cutNow = await pushOwnerCut(db, deps, vault.name, offer.from_user_id, me.id, nowIso);
+  await endMembersAfterHandover(db, deps, vault.name, members, me.id);
   await pushVaultCap(db, deps, me.id, vault.name, planEntitlement(entitlementPlanFor(me.plan, me.pendingPlan, billingModeOf(deps))));
   return ok({ id: offer.id, vault: vault.name, status: "accepted", already: false, accepted_at: nowIso, cut_now: cutNow });
 }

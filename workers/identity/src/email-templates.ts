@@ -388,3 +388,54 @@ export function feedbackCopy(opts: { unsubscribeUrl: string }): DripCopy {
     }),
   };
 }
+
+// --- sharing a vault by email (T-476) -------------------------------------------------------------------------------
+
+/**
+ * The invite (T-476, sharing by email): fixed words, with only the owner's name for themself, the vault's name, what
+ * the person may do and the link. The link only shows the invite: joining mails a code to this address, so a
+ * forwarded mail or a scanner that opens every link lets nobody in. `from` and `vault` are the owner's words, already
+ * held to 40 characters with no control characters (vault-members.ts); escaped here for the HTML part.
+ */
+export function vaultInviteEmail(opts: { from: string; vault: string; can: "read" | "write"; link: string; until: string }): EmailBodies {
+  const subject = `${opts.from} invites you to ${opts.vault} on Parachute`;
+  const what = opts.can === "write" ? "You can read it and change it." : "You can read it.";
+  const intro = `${opts.from} invites you to ${opts.vault}, a notebook in Parachute. ${what}`;
+  const how = "Open the invite, then type the code we mail you. No password, no app, and it's free.";
+  const footerNote = `The invite works until ${opts.until}. If you weren't expecting it, ignore this email: nothing opens without the code.`;
+  const text = [intro, "", how, "", opts.link, "", footerNote].join("\n");
+  const html = shell({
+    title: subject,
+    preheader: `${what} Open the invite, then type the code we mail you.`,
+    cardRows: [
+      heading(`${opts.from} invites you to ${opts.vault}`),
+      para(`${escapeHtml(intro)} ${escapeHtml(how)}`, { pad: "0 0 22px" }),
+      button(opts.link, "Open the invite", "0 0 26px"),
+      fine(
+        `Or paste this link into your browser:<br><a class="link" href="${escapeHtml(opts.link)}" target="_blank" style="color:${LIGHT.coral};word-break:break-all;">${escapeHtml(opts.link)}</a>`,
+      ),
+      fine(escapeHtml(footerNote), { border: true }),
+    ],
+  });
+  return { subject, text, html };
+}
+
+/** The code that opens an invite (T-476): the magic-link row's own 6-digit code, mailed only to the invited address. */
+export function joinCodeEmail(opts: { from: string; vault: string; code: string }): EmailBodies {
+  const formatted = formatCode(opts.code);
+  const subject = `Your code for ${opts.vault}: ${formatted}`;
+  const intro = `Type this code where you opened ${opts.from}'s invite to ${opts.vault}.`;
+  const footerNote = "It works once and for 10 minutes. If you didn't ask for it, ignore this email.";
+  const text = [intro, "", formatted, "", footerNote].join("\n");
+  const html = shell({
+    title: subject,
+    preheader: `Your code: ${formatted}`,
+    cardRows: [
+      heading(`Your code for ${opts.vault}`),
+      para(escapeHtml(intro), { pad: "0 0 22px" }),
+      codePanel("Your code:", formatted),
+      fine(escapeHtml(footerNote), { border: true }),
+    ],
+  });
+  return { subject, text, html };
+}

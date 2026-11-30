@@ -1,0 +1,361 @@
+/**
+ * T-476, sharing a vault by email (vault-members.ts), through the whole router (`worker.fetch`) and the real OAuth
+ * authorize / token handlers, as Parachute's own web app calls them. The vault's Durable Object is a recording stub
+ * (VAULT_SERVICE); what the vault does with a member cut is pinned in workers/vault/test/member-cut.test.ts.
+ *
+ *   - Invite by email; the link's code shows the invite and opens nothing; Join mails a code; the code accepts.
+ *   - A member signs in through Parachute's own web app to the shared vault, at their level, never admin; no other
+ *     app gets a token for it; nobody else can mint for it.
+ *   - Each member's token can be ended: End and Leave revoke it, refuse its refresh, and tell the vault.
+ *   - Cloud's one-owner assumptions, each with a test: the mint gates (tokens), handover, account delete, vault
+ *     delete and a name taken again; the owner-only doors (the account token mint, keys, inviting).
+ *   - Names: a member's stamp reads as the name they were invited by, after they're ended too.
+ */
+import { env } from "cloudflare:test";
+import { describe, expect, test } from "vitest";
+import worker from "../src/index.ts";
+import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
+import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
+import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
+import { handleToken } from "../src/oauth-token.ts";
+import { signAccessToken } from "../src/tokens.ts";
+import { ISSUER, authorizeGetReq, bridgeTarget, db, decodeJwtPayload, deps, makePkce, seedApprovedClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
+
+type Call = { url: string; body: any; sub: string | null };
+const OWN = `${ISSUER}/oauth/callback`;
+
+function app() {
+  const calls: Call[] = [];
+  const e = {
+    ...env,
+    VAULT_SERVICE: {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+        const text = await req.clone().text();
+        calls.push({ url: req.url, body: text ? JSON.parse(text) : null, sub: bearer ? String(decodeJwtPayload(bearer).sub) : null });
+        return Response.json({ ok: true });
+      },
+    },
+  };
+  const call = async (path: string, init: { method?: string; auth?: string; body?: unknown; origin?: string; cookie?: string } = {}) => {
+    const body = init.body === undefined ? undefined : JSON.stringify(init.body);
+    const res = await worker.fetch(
+      new Request(`${ISSUER}${path}`, {
+        method: init.method ?? "GET",
+        headers: {
+          ...(init.auth ? { authorization: init.auth } : {}),
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...(init.origin ? { origin: init.origin } : {}),
+          ...(init.cookie ? { cookie: init.cookie } : {}),
+        },
+        body,
+      }),
+      e as never,
+    );
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {}
+    return { status: res.status, json, headers: res.headers };
+  };
+  const cuts = () => calls.filter((c) => c.url.endsWith("/api/internal/member-cut")).map((c) => c.body);
+  return { call, calls, cuts };
+}
+
+let seq = 0;
+const uniq = (p: string) => `${p}${Date.now().toString(36)}${seq++}`;
+
+async function accountBearer(userId: string, clientId = ACCOUNT_TOKEN_CLIENT_ID) {
+  const s = await signAccessToken(env.DB, { sub: userId, scopes: [`account:${userId}:admin`], audience: ACCOUNT_TOKEN_AUDIENCE, clientId, issuer: ISSUER, vaultScope: [], ttlSeconds: 600, emailVerified: true });
+  return `Bearer ${s.token}`;
+}
+/** A vault token as the owner's own Parachute holds it (client parachute-app), or as another app would. */
+async function vaultBearer(userId: string, vault: string, verbs: string[], clientId = "parachute-app") {
+  const s = await signAccessToken(env.DB, { sub: userId, scopes: verbs.map((v) => `vault:${vault}:${v}`), audience: `vault.${vault}`, clientId, issuer: ISSUER, vaultScope: [vault], ttlSeconds: 600, emailVerified: true });
+  return `Bearer ${s.token}`;
+}
+async function person(name: string) {
+  const email = `${uniq(name)}@example.com`;
+  const { id } = await seedUser(email);
+  return { id, email, auth: await accountBearer(id) };
+}
+
+/** Aaron owns a vault; Bo and Cy are made-up people with accounts; Dee has none yet. */
+async function scene() {
+  const a = app();
+  const aaron = await person("aaron");
+  const bo = await person("bo");
+  const v = uniq("podcast");
+  await seedVault(v, aaron.id);
+  return { a, aaron, bo, v };
+}
+
+const inviteBy = (a: ReturnType<typeof app>, auth: string, v: string, body: Record<string, unknown>) =>
+  a.call(`/account/vaults/${v}/invites`, { method: "POST", auth, body });
+const codeOf = (r: { headers: Headers }) => r.headers.get("x-parachute-dev-invite-link")!.split("#")[1]!;
+
+/** Invite `email`, join and accept with the mailed code, as the invite page does. */
+async function letIn(a: ReturnType<typeof app>, ownerAuth: string, v: string, email: string, can: "read" | "write" = "write", name = "Bo") {
+  const made = await inviteBy(a, ownerAuth, v, { email, name, can, from: "Aaron" });
+  expect(made.status, JSON.stringify(made.json)).toBe(201);
+  const code = codeOf(made);
+  const joined = await a.call("/account/invites/join", { method: "POST", body: { code } });
+  expect(joined.status).toBe(200);
+  const signin = joined.headers.get("x-parachute-dev-magic-code")!;
+  const ok = await a.call("/account/invites/accept", { method: "POST", body: { code, signin_code: signin }, origin: ISSUER });
+  expect(ok.status, JSON.stringify(ok.json)).toBe(200);
+  return { code, accepted: ok };
+}
+
+/** Parachute's own web app signing a person in to `scope` (the account ask first, as the app does), redeemed. */
+async function ownAppToken(userId: string, scope: string, clientId?: string) {
+  const client = clientId ?? (await seedApprovedClient({ redirectUris: [OWN], clientName: "Parachute in Chrome on Linux" })).clientId;
+  const session = await seedSession(userId);
+  const ask = async (s: string) => {
+    const { verifier, challenge } = await makePkce();
+    const q = { client_id: client, redirect_uri: OWN, response_type: "code", scope: s, code_challenge: challenge, code_challenge_method: "S256", state: "st" };
+    const res = await handleAuthorizeGet(db(), authorizeGetReq(q, session), deps());
+    const body = res.status === 200 ? await res.clone().text() : "";
+    const location = res.headers.get("location") ?? (body ? bridgeTarget(body) : null);
+    const code = location && location.startsWith(OWN) ? new URL(location).searchParams.get("code") : null;
+    return { code, verifier, location };
+  };
+  await ask("account:vaults");
+  const got = await ask(scope);
+  if (!got.code) return { status: 0, error: got.location ?? "page", client };
+  const res = await handleToken(db(), tokenReq({ grant_type: "authorization_code", code: got.code, client_id: client, redirect_uri: OWN, code_verifier: got.verifier }), deps());
+  const j: any = await res.json();
+  return { status: res.status, access: j.access_token as string, refresh: j.refresh_token as string, scope: j.scope as string, error: j.error, client };
+}
+const refresh = (client: string, token: string) =>
+  handleToken(db(), tokenReq({ grant_type: "refresh_token", refresh_token: token, client_id: client }), deps());
+const revokedList = async (a: ReturnType<typeof app>) => ((await a.call("/.well-known/parachute-revocation.json")).json.jtis ?? []) as string[];
+
+describe("sharing a vault by email", { timeout: 60_000 }, () => {
+  test("invite, look, join, accept with the mailed code: a member, signed in, listed by the name they were given", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const made = await inviteBy(a, aaron.auth, v, { email: bo.email.toUpperCase(), name: "Bo", can: "write", from: "Aaron" });
+    expect(made.status).toBe(201);
+    expect(made.json).toMatchObject({ name: "Bo", email: bo.email, can: "write", sent: true });
+    const code = codeOf(made);
+    // the invite shows, and nothing opens
+    const look = await a.call("/account/invites/look", { method: "POST", body: { code } });
+    expect(look.json).toMatchObject({ vault: v, from: "Aaron", name: "Bo", can: "read and write", email: bo.email });
+    expect((await a.call("/account/invites/accept", { method: "POST", body: { code }, origin: ISSUER })).status).toBe(401);
+    expect((await ownAppToken(bo.id, `vault:${v}:read`)).status).not.toBe(200);
+    // join mails the invited address a code; a wrong code opens nothing
+    const joined = await a.call("/account/invites/join", { method: "POST", body: { code } });
+    expect(joined.json).toEqual({ ok: true, email: bo.email });
+    const signin = joined.headers.get("x-parachute-dev-magic-code")!;
+    expect(signin).toMatch(/^\d{6}$/);
+    const wrong = signin === "000000" ? "111111" : "000000";
+    expect((await a.call("/account/invites/accept", { method: "POST", body: { code, signin_code: wrong }, origin: ISSUER })).status).toBe(401);
+    const ok = await a.call("/account/invites/accept", { method: "POST", body: { code, signin_code: signin }, origin: ISSUER });
+    expect(ok.status).toBe(200);
+    expect(ok.json).toMatchObject({ vault: v, name: "Bo", can: "write", from: "Aaron", signed_in: true });
+    expect(ok.headers.get("set-cookie")).toMatch(/^parachute_id_session=/);
+    // used once
+    expect((await a.call("/account/invites/look", { method: "POST", body: { code } })).status).toBe(404);
+
+    const people = await a.call(`/account/vaults/${v}/people`, { auth: aaron.auth });
+    expect(people.json.people).toEqual([expect.objectContaining({ id: bo.id, name: "Bo", email: bo.email, can: "write", signs_in: "email" })]);
+    expect(people.json.invites).toEqual([]);
+    // the one list: one person row, by self
+    const list = await a.call(`/account/vaults/${v}/statements`, { auth: aaron.auth });
+    expect(list.json.grants.filter((g: any) => g.kind === "person")).toEqual([
+      expect.objectContaining({ id: `person:${bo.id}`, by: "self", name: "Bo", grantee: bo.id, types: { "*": ["read", "create", "update", "delete"] } }),
+    ]);
+    // Bo's side: the vault shared with him, and in his account door's list beside his own
+    const shared = await a.call("/account/shared", { auth: bo.auth });
+    expect(shared.json.vaults).toEqual([expect.objectContaining({ name: v, level: "write", from: "Aaron", you_are: "Bo" })]);
+  });
+
+  test("a person who never had an account joins with the code alone and owns nothing", async () => {
+    const { a, aaron, v } = await scene();
+    const dee = `${uniq("dee")}@example.com`;
+    await letIn(a, aaron.auth, v, dee, "read", "Dee");
+    const row = await env.DB.prepare("SELECT id, email_verified FROM users WHERE email = ?").bind(dee).first<{ id: string; email_verified: number }>();
+    expect(row?.email_verified).toBe(1);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM vaults WHERE owner_user_id = ?").bind(row!.id).first<number>("n"))).toBe(0);
+  });
+
+  test("only the address invited accepts, and only on Parachute's own origin does a browser get a session", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const cy = await person("cy");
+    const made = await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo" });
+    const code = codeOf(made);
+    // another proven account, with its own credential: refused
+    expect((await a.call("/account/invites/accept", { method: "POST", auth: cy.auth, body: { code } })).json.error).toBe("wrong_account");
+    // the code from a page elsewhere: accepted (the code proves the address), but no session for that page
+    const joined = await a.call("/account/invites/join", { method: "POST", body: { code } });
+    const away = await a.call("/account/invites/accept", { method: "POST", body: { code, signin_code: joined.headers.get("x-parachute-dev-magic-code") }, origin: "https://elsewhere.example" });
+    expect(away.status).toBe(200);
+    expect(away.json.signed_in).toBe(false);
+    expect(away.headers.get("set-cookie")).toBeNull();
+  });
+
+  test("a person whose key is linked accepts with the account their key signs in as (an invite by email reaches it)", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const made = await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo" });
+    // what their own Parachute sees, signed in with their key (POST /account/token gives this same account token)
+    const mine = await a.call("/account/invites", { auth: bo.auth });
+    expect(mine.json.invites).toEqual([expect.objectContaining({ id: made.json.id, vault: v, name: "Bo", can: "write" })]);
+    const ok = await a.call("/account/invites/accept", { method: "POST", auth: bo.auth, body: { id: made.json.id } });
+    expect(ok.status).toBe(200);
+    expect((await a.call(`/account/vaults/${v}/people`, { auth: aaron.auth })).json.people.map((p: any) => p.id)).toEqual([bo.id]);
+  });
+
+  test("tokens: Parachute's own web app is minted one at the member's level; never admin, never another app", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await letIn(a, aaron.auth, v, bo.email, "write");
+    const t = await ownAppToken(bo.id, `vault:${v}:read vault:${v}:write`);
+    expect(t.status, String(t.error)).toBe(200);
+    expect(decodeJwtPayload(t.access)).toMatchObject({ sub: bo.id, aud: `vault.${v}` });
+    expect((await refresh(t.client, t.refresh)).status).toBe(200);
+    // admin: never
+    expect((await ownAppToken(bo.id, `vault:${v}:admin`)).status).not.toBe(200);
+    // another app (a stranger's return address): not in this slice
+    const other = await seedApprovedClient({ redirectUris: ["https://notes.example/cb"], clientName: "Notes" });
+    const { verifier, challenge } = await makePkce();
+    const q = { client_id: other.clientId, redirect_uri: "https://notes.example/cb", response_type: "code", scope: `vault:${v}:read`, code_challenge: challenge, code_challenge_method: "S256", state: "st" };
+    const res = await handleAuthorizeGet(db(), authorizeGetReq(q, await seedSession(bo.id)), deps());
+    expect(res.headers.get("location") ?? "").toContain("invalid_scope");
+    void verifier;
+    // a read-only member: read, and no write
+    const cy = await person("cy");
+    await letIn(a, aaron.auth, v, cy.email, "read", "Cy");
+    expect((await ownAppToken(cy.id, `vault:${v}:read`)).status).toBe(200);
+    expect((await ownAppToken(cy.id, `vault:${v}:read vault:${v}:write`)).status).not.toBe(200);
+  });
+
+  test("owner-only doors stay the owner's: a member can't mint the stateless token, make keys, invite or list people", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await letIn(a, aaron.auth, v, bo.email);
+    expect((await a.call(`/account/vaults/${v}/token`, { method: "POST", auth: bo.auth, body: {} })).status).toBe(403);
+    expect((await a.call("/account/keys", { method: "POST", auth: bo.auth, body: { name: "bo-key", vault: v, can: "read" } })).status).toBeGreaterThanOrEqual(400);
+    expect((await inviteBy(a, bo.auth, v, { email: "mallory@example.com", name: "Mallory" })).status).toBe(404);
+    expect((await inviteBy(a, await vaultBearer(bo.id, v, ["read", "write"]), v, { email: "mallory@example.com", name: "Mallory" })).status).toBe(401);
+    expect((await a.call(`/account/vaults/${v}/people`, { auth: bo.auth })).status).toBe(404);
+    // the owner's own Parachute (write on the vault) may; another app holding write may not
+    expect((await a.call(`/account/vaults/${v}/people`, { auth: await vaultBearer(aaron.id, v, ["read", "write"]) })).status).toBe(200);
+    expect((await a.call(`/account/vaults/${v}/people`, { auth: await vaultBearer(aaron.id, v, ["read", "write"], "some-dcr-client") })).status).toBe(401);
+  });
+
+  test("End: the member's tokens are revoked, their refresh refused, the vault told; their old edits keep their name", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await letIn(a, aaron.auth, v, bo.email);
+    const t = await ownAppToken(bo.id, `vault:${v}:read vault:${v}:write`);
+    const jti = String(decodeJwtPayload(t.access).jti);
+    expect((await a.call(`/account/vaults/${v}/names?by=${bo.id}&by=${aaron.id}`, { auth: `Bearer ${t.access}` })).json.names).toEqual({
+      [bo.id]: { name: "Bo", you: true },
+      [aaron.id]: { name: "Aaron", you: false },
+    });
+
+    const ended = await a.call(`/account/vaults/${v}/people/${bo.id}`, { method: "DELETE", auth: aaron.auth });
+    expect(ended.json).toMatchObject({ id: bo.id, ended: true, cut_now: true });
+    expect(a.cuts()).toEqual([expect.objectContaining({ subject: bo.id, barred: true })]);
+    expect(await revokedList(a)).toContain(jti);
+    expect((await refresh(t.client, t.refresh)).status).toBe(400);
+    expect((await ownAppToken(bo.id, `vault:${v}:read`)).status).not.toBe(200);
+    expect((await a.call(`/account/vaults/${v}/people/${bo.id}`, { method: "DELETE", auth: aaron.auth })).status).toBe(404);
+    // the owner still reads Bo's name on what he wrote
+    const names = await a.call(`/account/vaults/${v}/names?by=${bo.id}`, { auth: await vaultBearer(aaron.id, v, ["read"]) });
+    expect(names.json.names[bo.id]).toEqual({ name: "Bo", you: false });
+
+    // invited again: let in, the vault told, his old token still refused there
+    await letIn(a, aaron.auth, v, bo.email);
+    expect(a.cuts().at(-1)).toMatchObject({ subject: bo.id, barred: false });
+  });
+
+  test("End from the one list (person:<id>) is the same End", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await letIn(a, aaron.auth, v, bo.email);
+    const r = await a.call(`/account/vaults/${v}/statements/person:${bo.id}`, { method: "DELETE", auth: aaron.auth });
+    expect(r.json).toMatchObject({ id: `person:${bo.id}`, state: "revoked" });
+    expect((await a.call(`/account/vaults/${v}/people`, { auth: aaron.auth })).json.people).toEqual([]);
+    expect(a.cuts()).toEqual([expect.objectContaining({ subject: bo.id, barred: true })]);
+  });
+
+  test("Leave: a member ends their own membership with their own token; nobody else's", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const cy = await person("cy");
+    await letIn(a, aaron.auth, v, bo.email);
+    await letIn(a, aaron.auth, v, cy.email, "write", "Cy");
+    const t = await ownAppToken(bo.id, `vault:${v}:read vault:${v}:write`);
+    const left = await a.call(`/account/vaults/${v}/membership`, { method: "DELETE", auth: `Bearer ${t.access}` });
+    expect(left.json).toMatchObject({ vault: v, left: true });
+    expect(await revokedList(a)).toContain(String(decodeJwtPayload(t.access).jti));
+    expect((await a.call(`/account/vaults/${v}/people`, { auth: aaron.auth })).json.people.map((p: any) => p.id)).toEqual([cy.id]);
+    // the owner can't "leave" (and so be barred from) their own vault
+    expect((await a.call(`/account/vaults/${v}/membership`, { method: "DELETE", auth: aaron.auth })).status).toBe(404);
+  });
+
+  test("handover ends every member and takes back every open invite (a one-owner assumption)", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const fern = await person("fern");
+    await letIn(a, aaron.auth, v, bo.email);
+    const t = await ownAppToken(bo.id, `vault:${v}:read vault:${v}:write`);
+    const pending = codeOf(await inviteBy(a, aaron.auth, v, { email: "dee@example.com", name: "Dee" }));
+    const o = await a.call(`/account/vaults/${v}/handover`, { method: "POST", auth: aaron.auth, body: { to: fern.email } });
+    expect((await a.call(`/account/handovers/${o.json.id}/accept`, { method: "POST", auth: fern.auth })).status).toBe(200);
+
+    expect(await revokedList(a)).toContain(String(decodeJwtPayload(t.access).jti));
+    expect((await refresh(t.client, t.refresh)).status).toBe(400);
+    expect(a.cuts()).toEqual([expect.objectContaining({ subject: bo.id, barred: true })]);
+    expect((await a.call(`/account/vaults/${v}/people`, { auth: fern.auth })).json).toMatchObject({ people: [], invites: [] });
+    expect((await a.call("/account/invites/look", { method: "POST", body: { code: pending } })).status).toBe(404);
+    expect((await a.call("/account/shared", { auth: bo.auth })).json.vaults).toEqual([]);
+  });
+
+  test("a member's account delete ends their memberships; an owner's account delete stops every member's mint", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await letIn(a, aaron.auth, v, bo.email);
+    const t = await ownAppToken(bo.id, `vault:${v}:read vault:${v}:write`);
+    const del = await a.call("/account/delete", { method: "POST", auth: bo.auth, body: { confirm: bo.email } });
+    expect(del.status, JSON.stringify(del.json)).toBe(200);
+    expect(await revokedList(a)).toContain(String(decodeJwtPayload(t.access).jti));
+    expect(a.cuts()).toEqual([expect.objectContaining({ subject: bo.id, barred: true })]);
+    expect((await env.DB.prepare("SELECT ended_how FROM vault_members WHERE user_id = ?").bind(bo.id).first<string>("ended_how"))).toBe("account_deleted");
+
+    const s2 = await scene();
+    await letIn(s2.a, s2.aaron.auth, s2.v, s2.bo.email);
+    const t2 = await ownAppToken(s2.bo.id, `vault:${s2.v}:read`);
+    expect(t2.status).toBe(200);
+    await env.DB.prepare("UPDATE users SET deleted_at = ? WHERE id = ?").bind(new Date().toISOString(), s2.aaron.id).run();
+    expect((await refresh(t2.client, t2.refresh)).status).toBe(400);
+  });
+
+  test("a vault deleted and its name taken again is not the vault a member was let into", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await letIn(a, aaron.auth, v, bo.email);
+    // the name freed and taken by someone else (a new vault_id), as a delete and a new create would leave it
+    const eve = await person("eve");
+    await env.DB.prepare("UPDATE vaults SET owner_user_id = ?, vault_id = ? WHERE name = ?").bind(eve.id, crypto.randomUUID(), v).run();
+    expect((await ownAppToken(bo.id, `vault:${v}:read`)).status).not.toBe(200);
+    expect((await a.call("/account/shared", { auth: bo.auth })).json.vaults).toEqual([]);
+  });
+
+  test("limits: ten people a vault, with the open invites; an invite to the same address replaces the open one", async () => {
+    const { a, aaron, v } = await scene();
+    const first = codeOf(await inviteBy(a, aaron.auth, v, { email: "p0@example.com", name: "P0" }));
+    expect((await inviteBy(a, aaron.auth, v, { email: "p0@example.com", name: "P0" })).status).toBe(201);
+    expect((await a.call("/account/invites/look", { method: "POST", body: { code: first } })).status).toBe(404);
+    for (let i = 1; i < 10; i++) expect((await inviteBy(a, aaron.auth, v, { email: `p${i}@example.com`, name: `P${i}` })).status).toBe(201);
+    expect((await inviteBy(a, aaron.auth, v, { email: "p10@example.com", name: "P10" })).json.error).toBe("people_limit");
+    expect((await inviteBy(a, aaron.auth, v, { email: aaron.email, name: "Me" })).json.error).toBe("that_is_you");
+    expect((await inviteBy(a, aaron.auth, v, { email: "x@example.com", name: "You" })).json.error).toBe("invalid_name");
+    expect((await inviteBy(a, aaron.auth, v, { email: "x@example.com", name: "X\nBcc: y" })).json.error).toBe("invalid_name");
+  });
+
+  test("taken back before anyone accepts, an invite opens nothing", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const made = await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo" });
+    expect((await a.call(`/account/vaults/${v}/invites/${made.json.id}`, { method: "DELETE", auth: aaron.auth })).json).toEqual({ id: made.json.id, taken_back: true });
+    const code = codeOf(made);
+    expect((await a.call("/account/invites/look", { method: "POST", body: { code } })).status).toBe(404);
+    expect((await a.call("/account/invites/join", { method: "POST", body: { code } })).status).toBe(404);
+    expect((await a.call("/account/invites/accept", { method: "POST", auth: bo.auth, body: { code } })).status).toBe(404);
+  });
+});

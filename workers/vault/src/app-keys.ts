@@ -105,19 +105,30 @@ export class AppKeyLedger {
    */
   async handover(from: string, to: string, at: number): Promise<boolean> {
     const map = await this.cutsMap();
-    let changed = false;
-    const out = map[from];
-    if (!out || at > out.at) {
-      map[from] = { barred: true, at, cut: Math.floor(at / 1000) };
-      changed = true;
-    }
-    const into = map[to];
-    if (!into || at > into.at) {
-      map[to] = { barred: false, at, ...(into?.cut !== undefined ? { cut: into.cut } : {}) };
-      changed = true;
-    }
+    const changed = [this.markIn(map, from, true, at), this.markIn(map, to, false, at)].some(Boolean);
     if (changed) await this.storage.put(OWNER_CUTS_KEY, map);
     return changed;
+  }
+
+  /**
+   * A person on this vault (T-476, sharing by email): `barred` when their membership ends (End, Leave, a handover, an
+   * account delete), so every token of theirs is refused from the next request, whatever app holds it and whenever it
+   * was issued; unbarred when they are let in again, with their tokens from before still refused (the same marks as a
+   * handover, ordered by `at` the same way). True when the marks changed.
+   */
+  async member(subject: string, barred: boolean, at: number): Promise<boolean> {
+    const map = await this.cutsMap();
+    const changed = this.markIn(map, subject, barred, at);
+    if (changed) await this.storage.put(OWNER_CUTS_KEY, map);
+    return changed;
+  }
+
+  /** Set one subject's mark at `at` unless a newer one stands: barred (and cut at `at`), or unbarred keeping its cut. */
+  private markIn(map: Record<string, OwnerMark>, subject: string, barred: boolean, at: number): boolean {
+    const was = map[subject];
+    if (was && at <= was.at) return false;
+    map[subject] = barred ? { barred: true, at, cut: Math.floor(at / 1000) } : { barred: false, at, ...(was?.cut !== undefined ? { cut: was.cut } : {}) };
+    return true;
   }
 
   /** Whether this vault refuses a token: its key was revoked here, or a handover barred or cut its subject. */

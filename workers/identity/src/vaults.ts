@@ -327,6 +327,10 @@ export async function deleteVaultD1Rows(
     // The exact key vault-call.ts raises for this vault: a bare `:<name>`
     // suffix also matched unrelated alerts (`snapshot:failed`, `errors:5xx`).
     db.prepare("DELETE FROM ops_alerts WHERE key = ?").bind(`internal-config-caps-malformed:${vaultName}`),
+    // T-476 sharing: the people on it end with it (their rows stay, ended, for their names), and its open invites are
+    // taken back. Their tokens naming the vault are among those revoked above.
+    db.prepare("UPDATE vault_members SET ended_at = ?, ended_how = 'vault_deleted' WHERE vault_name = ? AND ended_at IS NULL").bind(now.toISOString(), vaultName),
+    db.prepare("UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_name = ? AND state = 'open'").bind(now.toISOString(), vaultName),
   );
 
   const results = await db.batch(statements);
@@ -498,4 +502,52 @@ export async function unownedNamedVaults(
     if (!(await userOwnsVault(db, userId, name))) unowned.push(name);
   }
   return unowned;
+}
+
+/**
+ * A person's level on a vault someone else owns (T-476, sharing by email; vault-members.ts): `"read"` or `"write"`
+ * while they are a member in force, else null. Read live on every mint, never trusted from a token: the member row in
+ * force, the vault still the very vault they were let into (same `vault_id`) AND still owned by the account that let
+ * them in (a handover ends every member; this is the second lock), not mid-import, and both accounts live with the
+ * member's address proven. Never admin: a member is never more than `write`.
+ */
+export async function memberLevel(db: D1Database, userId: string, name: string): Promise<"read" | "write" | null> {
+  const row = await db
+    .prepare(
+      `SELECT m.can AS can FROM vault_members m
+         JOIN vaults v ON v.vault_id = m.vault_id AND v.owner_user_id = m.owner_user_id
+         JOIN users o ON o.id = m.owner_user_id AND o.deleted_at IS NULL AND o.suspended_at IS NULL
+         JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL AND u.suspended_at IS NULL AND u.email_verified = 1
+        WHERE v.name = ? AND m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL AND m.user_id <> v.owner_user_id`,
+    )
+    .bind(name.toLowerCase(), userId)
+    .first<{ can: string }>();
+  return row?.can === "write" ? "write" : row?.can === "read" ? "read" : null;
+}
+
+const VERB_RANK: Record<string, number> = { read: 0, write: 1, admin: 2 };
+
+/**
+ * The named vaults in `scopes` this subject may NOT be minted a token for: neither owned, nor (when `members` is true)
+ * a vault they are a member of at a level that covers every verb asked for it. A member is never minted admin. The
+ * one chokepoint for both OAuth mint paths and the authorize gates; `members` is true only for Parachute's own web
+ * app (oauth-authorize.ts / oauth-token.ts decide), so no other app reaches a shared vault in this slice.
+ */
+export async function unreachableNamedVaults(
+  db: D1Database,
+  userId: string,
+  scopes: readonly string[],
+  opts: { members: boolean },
+): Promise<string[]> {
+  const out: string[] = [];
+  for (const name of namedVaultsInScopes(scopes)) {
+    if (await userOwnsVault(db, userId, name)) continue;
+    if (opts.members) {
+      const level = await memberLevel(db, userId, name);
+      const asked = scopes.filter((s) => vaultScopeName(s) === name).map((s) => s.split(":")[2]!);
+      if (level !== null && asked.every((v) => (VERB_RANK[v] ?? 9) <= VERB_RANK[level]!)) continue;
+    }
+    out.push(name);
+  }
+  return out;
 }

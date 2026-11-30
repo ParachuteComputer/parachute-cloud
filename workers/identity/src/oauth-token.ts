@@ -41,7 +41,7 @@ import {
 } from "./tokens.ts";
 import { type OAuthDeps, buildServicesCatalog, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
 import { getUserById } from "./users.ts";
-import { namedVaultsInScopes, unownedNamedVaults } from "./vaults.ts";
+import { namedVaultsInScopes, unreachableNamedVaults } from "./vaults.ts";
 import { APP_KEY_CLIENT_ID, APP_KEY_NAME_RE } from "./account-keys.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { CONSOLE_CLIENT_ID } from "./drip.ts";
@@ -100,8 +100,12 @@ async function denyUnownedVaultMint(
   db: D1Database,
   userId: string,
   scopes: readonly string[],
+  /** The minting client: Parachute's own web app may reach a vault shared with the subject (T-476), at its level. */
+  client: OAuthClient,
+  deps: OAuthDeps,
 ): Promise<Response | null> {
-  const unowned = await unownedNamedVaults(db, userId, scopes);
+  const members = redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps));
+  const unowned = await unreachableNamedVaults(db, userId, scopes, { members });
   if (unowned.length === 0) return null;
   return jsonResponse(
     { error: "invalid_scope", error_description: `subject does not own vault(s): ${unowned.join(", ")}` },
@@ -360,7 +364,7 @@ async function handleTokenAuthorizationCode(
   }
   const closedDenied = await denyClosedAccountMint(db, redeemed.userId);
   if (closedDenied) return closedDenied;
-  const ownershipDenied = await denyUnownedVaultMint(db, redeemed.userId, redeemed.scopes);
+  const ownershipDenied = await denyUnownedVaultMint(db, redeemed.userId, redeemed.scopes, client, deps);
   if (ownershipDenied) return ownershipDenied;
   const foreignAccountDenied = denyForeignAccountMint(redeemed.userId, redeemed.scopes);
   if (foreignAccountDenied) return foreignAccountDenied;
@@ -484,7 +488,7 @@ async function rotateAndRespond(
   const refreshUserId = row.userId ?? "";
   const closedDenied = await denyClosedAccountMint(db, refreshUserId);
   if (closedDenied) return closedDenied;
-  const ownershipDenied = await denyUnownedVaultMint(db, refreshUserId, row.scopes);
+  const ownershipDenied = await denyUnownedVaultMint(db, refreshUserId, row.scopes, client, deps);
   if (ownershipDenied) return ownershipDenied;
   const foreignAccountDenied = denyForeignAccountMint(refreshUserId, row.scopes);
   if (foreignAccountDenied) return foreignAccountDenied;
