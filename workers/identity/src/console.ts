@@ -331,14 +331,13 @@ export async function handleLogoutPost(db: D1Database, req: Request, deps: OAuth
  * — `my.parachute.computer` in prod, A3 URL coherence), not the machine
  * `vaultInstanceUrl` the services catalog and internal dispatch use.
  */
-function cardFor(name: string, deps: OAuthDeps, more = false): ConsoleVaultCard {
+function cardFor(name: string, deps: OAuthDeps): ConsoleVaultCard {
   const base = vaultAdvertisedUrl(name, deps);
   const app = deps.appOrigin;
-  // `more=1`: the account has other vaults too. The app takes a vault it is sent
-  // to as the person's only one unless told (its docs/HOSTING.md): a vault that
-  // holds no settings then starts them on Parachute Simplified, written there.
-  // One of several must not be marked that way on a guess.
-  const add = `${app}/?add=${encodeURIComponent(base)}${more ? "&more=1" : ""}`;
+  // The app chooses no bundle at a sign-in any more (T-476, 11-30: no choice means
+  // its own starting layout), so a door no longer says whether the account has
+  // other vaults (`more=1` went with the newcomer write it guarded).
+  const add = `${app}/?add=${encodeURIComponent(base)}`;
   return {
     name,
     notesUrl: add,
@@ -366,7 +365,7 @@ export async function renderConsoleFor(
   opts: { error?: string; notice?: string; firstRun?: FirstRunValues; deleteError?: string } = {},
 ): Promise<Response> {
   const vaults = await listVaultsForOwner(db, user.id);
-  const cards = vaults.map((v) => cardFor(v.name, deps, vaults.length > 1));
+  const cards = vaults.map((v) => cardFor(v.name, deps));
   // Latest recorded usage per vault (the daily rollup's `vault_usage` rows,
   // usage.ts). A vault without a row yet — created since the last rollup, or
   // its read failed — renders the "appears within a day" line instead; the
@@ -751,7 +750,7 @@ export async function handleCreateVaultPost(db: D1Database, req: Request, deps: 
     // JSON (a fetch can't follow that cross-origin redirect past CORS) — the JS
     // plays its brief "ready" beat then navigates via window.location. The
     // console stays reachable for plan/billing management either way.
-    const notesUrl = cardFor(vault.name, deps, had > 0).notesUrl;
+    const notesUrl = cardFor(vault.name, deps).notesUrl;
     return wantsJson ? jsonResponse({ redirect: notesUrl }) : appDeepLinkRedirect(notesUrl, deps, 303);
   } catch (err) {
     if (err instanceof VaultNameInvalidError) {
@@ -1190,7 +1189,7 @@ export async function handleChecklistPost(db: D1Database, req: Request, deps: OA
   // No vault yet → nothing for a door to open; don't record phantom progress.
   if (vaults.length === 0) return redirectResponse("/console");
   await markChecklistItem(db, user.id, item, deps.now?.() ?? new Date());
-  return appDeepLinkRedirect(checklistDestination(item, cardFor(vaults[0]!.name, deps, vaults.length > 1)), deps);
+  return appDeepLinkRedirect(checklistDestination(item, cardFor(vaults[0]!.name, deps)), deps);
 }
 
 /**
