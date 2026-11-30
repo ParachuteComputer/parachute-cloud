@@ -92,10 +92,10 @@ describe("GET /api/writers names an approved app's writes", () => {
     expect(await nameIn(c)).toEqual([null]);
   });
 
-  it("a type an AI made before it had a key (via mcp) can no longer be extended by its keyed token without admin", async () => {
-    // Records the one write rule the stamp moves (core type-write.ts: a write key may add fields to a type it made,
+  it("a type an AI made before it had a key (via mcp) can still be extended by the same person's keyed token", async () => {
+    // The one write rule the stamp would have moved (core type-write.ts: a write key may add fields to a type it made,
     // matched on created_by + created_via). Before this change Cloud's OAuth tokens had no key, so a type made over MCP
-    // is stamped `mcp`; the same app's token now writes as `key:<client>` and no longer matches it.
+    // is stamped `mcp`; core's bridge (madeBeforeKeysWereNamed) lets the same account's key extend it.
     const v = freshVault("writerstype");
     const call = async (token: string, args: Record<string, unknown>) => {
       const res = await SELF.fetch(`${base(v)}/mcp`, {
@@ -111,8 +111,7 @@ describe("GET /api/writers names an approved app's writes", () => {
     expect((await call(keyless, { action: "update", tag: "pantry", fields: { shelf: { type: "string" } } })).ok).toBe(true);
     const keyed = await appToken(v, client, "Claude");
     const more = await call(keyed, { action: "update", tag: "pantry", fields: { expires: { type: "string" } } });
-    expect(more.ok).toBe(false);
-    expect(more.text).toMatch(/admin/);
+    expect(more.ok, more.text).toBe(true);
     // A type the keyed token makes itself, it extends.
     expect((await call(keyed, { action: "update", tag: "larder", fields: { shelf: { type: "string" } } })).ok).toBe(true);
     expect((await call(keyed, { action: "update", tag: "larder", fields: { expires: { type: "string" } } })).ok).toBe(true);
