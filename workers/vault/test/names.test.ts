@@ -74,3 +74,13 @@ describe("name use per client", () => {
     expect(sum(n)).toBe(sum(before) + 600); // every use counted, none lost to the cap
   });
 });
+
+describe("an approved OAuth app is counted by its connector, not its key (T-476 picks)", () => {
+  it("a key named for the token's own client id counts by User-Agent; an app key counts by its name", async () => {
+    const { clientOf } = await import("../src/health.ts");
+    const req = new Request("https://vault.test/", { headers: { "user-agent": "Claude-User/1.0" } });
+    const client = "3f2a0c1e-0000-4000-8000-000000000000";
+    expect(clientOf(req, `key:${client}`, client)).toBe("ua:claude-user");
+    expect(clientOf(req, "key:fernhill-sync", "parachute-app-key")).toBe("key:fernhill-sync");
+  });
+});
