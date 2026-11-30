@@ -259,11 +259,14 @@ describe("the gate on a single-owner door", { timeout: 60_000 }, () => {
     const session = await createSession(env.DB_DOOR, guest!.id, new Date());
     const console_ = await worker.fetch(new Request(`${DOOR}/console`, { headers: { cookie: `${SESSION_COOKIE}=${session.id}` }, redirect: "manual" }), w.envs[DOOR] as never);
     expect(console_.status).toBe(302);
-    const reg = await w.door("/oauth/register", { body: { client_name: "An app", redirect_uris: ["https://consumer-app.example/cb"], token_endpoint_auth_method: "none", grant_types: ["authorization_code"], response_types: ["code"] } });
-    const q = new URLSearchParams({ client_id: reg.json.client_id, redirect_uri: "https://consumer-app.example/cb", response_type: "code", scope: `vault:${ada.v}:read`, state: "s", code_challenge: "a".repeat(43), code_challenge_method: "S256" });
+    // The consent page too. Parachute's own web app (a client whose return is the door's own /oauth/callback) is what
+    // a member's session would be given a token through (vault-members.ts): a guest's session gets no code there.
+    const back = `${DOOR}/oauth/callback`;
+    const reg = await w.door("/oauth/register", { body: { client_name: "Parachute", redirect_uris: [back], token_endpoint_auth_method: "none", grant_types: ["authorization_code"], response_types: ["code"] } });
+    const q = new URLSearchParams({ client_id: reg.json.client_id, redirect_uri: back, response_type: "code", scope: `vault:${ada.v}:read`, state: "s", code_challenge: "a".repeat(43), code_challenge_method: "S256" });
     const authorize = await worker.fetch(new Request(`${DOOR}/oauth/authorize?${q}`, { headers: { cookie: `${SESSION_COOKIE}=${session.id}` }, redirect: "manual" }), w.envs[DOOR] as never);
     const authorizePage = await authorize.text();
-    expect(authorize.headers.get("location") ?? "").not.toContain("code=");
+    expect(`${authorize.headers.get("location") ?? ""}${authorizePage}`).not.toContain("code=");
     expect(authorizePage).not.toMatch(/name="__action"\s+value="consent"/);
     // What a guest may use: their shared list, and their own member token; an app holding their scope gets neither.
     expect((await w.door("/account/shared", { auth: g })).json.vaults.map((x: any) => x.name)).toEqual([ada.v]);
@@ -290,6 +293,18 @@ describe("the gate on a single-owner door", { timeout: 60_000 }, () => {
     const guest = await env.DB_DOOR.prepare("SELECT user_id AS id FROM door_guests").first<string>("id");
     const s = await signAccessToken(env.DB_DOOR, { sub: guest!, scopes: [`account:${guest}:admin`], audience: "account", clientId: ACCOUNT_TOKEN_CLIENT_ID, issuer: DOOR, vaultScope: [], ttlSeconds: 600, emailVerified: true });
     expect((await w.door("/account/vaults", { auth: `Bearer ${s.token}` })).json.error).toBe("guest_account");
+  });
+
+  test("once OWNER_PUBKEY is linked to an account, an older account is not the owner too", async () => {
+    // A door whose first account isn't the owner's (an instance that had an account before it was given an owner).
+    const w = world({ trust: false });
+    const { createUser } = await import("../src/users.ts");
+    const older = await createUser(env.DB_DOOR, "older@example.com", "", new Date(Date.now() - 86_400_000), { emailVerified: true });
+    const owner = await createUser(env.DB_DOOR, "owner@example.com", "", new Date(), { emailVerified: true });
+    await env.DB_DOOR.prepare("INSERT INTO user_pubkeys (pubkey, user_id, label, created_at) VALUES (?, ?, 'owner', ?)").bind(w.owner.pubkey, owner.id, new Date().toISOString()).run();
+    const bearer = async (id: string) => `Bearer ${(await signAccessToken(env.DB_DOOR, { sub: id, scopes: [`account:${id}:admin`], audience: "account", clientId: ACCOUNT_TOKEN_CLIENT_ID, issuer: DOOR, vaultScope: [], ttlSeconds: 600, emailVerified: true })).token}`;
+    expect((await w.door("/account/vaults", { auth: await bearer(owner.id) })).status).toBe(200);
+    expect((await w.door("/account/vaults", { auth: await bearer(older.id) })).json.error).toBe("guest_account");
   });
 
   test("a guest is never the owner, even if OWNER_PUBKEY is set to the guest's own key; and once it names an account, only that one is", async () => {
