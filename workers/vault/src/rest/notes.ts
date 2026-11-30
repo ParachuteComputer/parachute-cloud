@@ -337,6 +337,8 @@ export async function handleNotes(
     }
     if (res.status >= 300 || !folded.types.length) return res;
     markTypes(store.db as any, folded.types);
+    // T-476 call 4 (core type-declare.ts): a new type takes the fields its records carry; not for a typed key.
+    if (tagScope.raw === null) await store.declareFieldsOfNewTypes(folded.types);
     // The body was built before the marking: read its notes' types again.
     if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
     const body = refreshTypes(store.db as any, await res.json());

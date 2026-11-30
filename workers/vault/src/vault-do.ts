@@ -12,6 +12,7 @@
  * fts) so the spike conformance suite (test/spike.test.ts) keeps passing — they
  * exercise the shim + the four DO SQLite unknowns and are cheap to keep.
  */
+import { writeMaySetVaultDescription } from "@openparachute/core/src/type-write.js";
 import { mcpHeaderRefusal, restWriteStamp } from "./rest/write-stamp.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
 import { DurableObject } from "cloudflare:workers";
@@ -1457,7 +1458,11 @@ export class VaultDO extends DurableObject {
         // The vault's search settings are vault-wide too (config.search, 0.9.3): admin, as on a box.
         (b: unknown) =>
           b !== null && typeof b === "object" && !Array.isArray(b) &&
-          ("description" in b || ((b as { config?: unknown }).config !== null && typeof (b as { config?: unknown }).config === "object" && "search" in ((b as { config: object }).config))),
+          ("description" in b || ((b as { config?: unknown }).config !== null && typeof (b as { config?: unknown }).config === "object" && "search" in ((b as { config: object }).config))) &&
+          // T-476 (11-30, core type-write.ts): write with no tag scope may set a description the vault lacks (or replace
+          // only its starter text), as on a box; any other description write stays admin.
+          !(!(b as { config?: { search?: unknown } }).config?.search && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
+            writeMaySetVaultDescription(this.config!.description, (b as { description?: unknown }).description)),
         () => false,
       );
     // T-476 (core #139, docs/contracts/write-defines-types.md "REST"): `PUT /api/types/:name`, the record door's, takes
