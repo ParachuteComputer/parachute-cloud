@@ -405,7 +405,9 @@ export async function routeVaultMembers(db: D1Database, req: Request, deps: OAut
     if (req.method !== "POST") return err(405, "method_not_allowed", "use POST");
     if (step === "look") return look(db, req, deps);
     if (step === "join") return join(db, req, deps, sender);
-    return accept(db, req, deps);
+    // every answer, refusals too, readable by Parachute's own pages that sent it with credentials
+    const answer = await accept(db, req, deps);
+    return bound ? withBoundCors(answer, req) : answer;
   }
 
   let vaultName: string;

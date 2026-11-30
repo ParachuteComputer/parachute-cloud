@@ -189,6 +189,11 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     expect(ok.headers.get("set-cookie")).toMatch(/^parachute_id_session=/);
     expect(ok.headers.get("access-control-allow-origin")).toBe(MY);
     expect(ok.headers.get("access-control-allow-credentials")).toBe("true");
+    // a refusal is readable there too (a mistyped code says so, not "no answer")
+    const bad = await go("/account/invites/accept", { method: "POST", headers: { "content-type": "application/json", origin: MY }, body: JSON.stringify({ code, signin_code: "000000" }) });
+    expect(bad.status).toBe(404);
+    expect(bad.headers.get("access-control-allow-origin")).toBe(MY);
+    expect(bad.headers.get("access-control-allow-credentials")).toBe("true");
     // another site is never reflected, and gets no session
     const pre2 = await go("/account/invites/accept", { method: "OPTIONS", headers: { origin: "https://evil.example", "access-control-request-method": "POST" } });
     expect(pre2.headers.get("access-control-allow-credentials")).toBeNull();
