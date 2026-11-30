@@ -375,6 +375,18 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     expect((await inviteBy(a, aaron.auth, v, { email: "x@example.com", name: "X\nBcc: y" })).json.error).toBe("invalid_name");
   });
 
+  test("a single-owner door invites nobody: its sign-up is closed only by having no mail (the gate is the next slice)", async () => {
+    const owner = await person("solo");
+    const v = uniq("solo");
+    await seedVault(v, owner.id);
+    const e = { ...env, OWNER_PUBKEY: "a".repeat(64) };
+    const res = await worker.fetch(new Request(`${ISSUER}/account/vaults/${v}/invites`, { method: "POST", headers: { authorization: owner.auth, "content-type": "application/json" }, body: JSON.stringify({ email: "x@example.com", name: "X" }) }), e as never);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as any).error).toBe("sharing_unavailable");
+    const join = await worker.fetch(new Request(`${ISSUER}/account/invites/join`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: "A".repeat(43) }) }), e as never);
+    expect(join.status).toBe(403);
+  });
+
   test("taken back before anyone accepts, an invite opens nothing", async () => {
     const { a, aaron, bo, v } = await scene();
     const made = await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo" });

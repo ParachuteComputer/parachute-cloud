@@ -364,6 +364,9 @@ export async function routeVaultMembers(db: D1Database, req: Request, deps: OAut
   const im = /^\/account\/invites(?:\/(look|join|accept))?$/.exec(path);
   if (!vm && !im && path !== "/account/shared") return null;
   if (req.method === "OPTIONS") return preflight();
+  // A single-owner door (OWNER_PUBKEY) has one account and no mail; it is closed to strangers only because it can't
+  // send a sign-in. Guests there wait for its gate (invited addresses only), the next slice: nothing here opens it.
+  if (deps.ownerPubkey) return err(403, "sharing_unavailable", "This Parachute has one owner and sends no mail, so it can't invite people by email yet.");
 
   if (path === "/account/shared") return req.method === "GET" ? sharedWithMe(db, req, deps) : err(405, "method_not_allowed", "use GET");
   if (im) {
