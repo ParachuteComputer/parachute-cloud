@@ -18,6 +18,7 @@ import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
 import { handleToken } from "../src/oauth-token.ts";
+import { issueAuthCode } from "../src/auth-codes.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { ISSUER, authorizeGetReq, bridgeTarget, db, decodeJwtPayload, deps, makePkce, seedApprovedClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
 
@@ -314,6 +315,24 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     expect((await a.call(`/account/vaults/${v}/people`, { auth: fern.auth })).json).toMatchObject({ people: [], invites: [] });
     expect((await a.call("/account/invites/look", { method: "POST", body: { code: pending } })).status).toBe(404);
     expect((await a.call("/account/shared", { auth: bo.auth })).json.vaults).toEqual([]);
+    expect(await env.DB.prepare("SELECT ended_how FROM vault_members WHERE user_id = ?").bind(bo.id).first<string>("ended_how")).toBe("handover");
+
+    // handed back to Aaron: Bo's old membership doesn't come back with it
+    const back = await a.call(`/account/vaults/${v}/handover`, { method: "POST", auth: fern.auth, body: { to: aaron.email } });
+    expect((await a.call(`/account/handovers/${back.json.id}/accept`, { method: "POST", auth: aaron.auth })).status).toBe(200);
+    expect((await ownAppToken(bo.id, `vault:${v}:read`)).status).not.toBe(200);
+    expect((await a.call("/account/invites/look", { method: "POST", body: { code: pending } })).status).toBe(404);
+  });
+
+  test("the token endpoint holds the same line: a code for a shared vault issued to another app is never redeemed", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await letIn(a, aaron.auth, v, bo.email);
+    const other = await seedApprovedClient({ redirectUris: ["https://notes.example/cb"], clientName: "Notes" });
+    const { verifier, challenge } = await makePkce();
+    const code = await issueAuthCode(env.DB, { clientId: other.clientId, userId: bo.id, redirectUri: "https://notes.example/cb", scopes: [`vault:${v}:read`], codeChallenge: challenge, codeChallengeMethod: "S256" });
+    const res = await handleToken(db(), tokenReq({ grant_type: "authorization_code", code: code.code, client_id: other.clientId, redirect_uri: "https://notes.example/cb", code_verifier: verifier }), deps());
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toBe("invalid_scope");
   });
 
   test("a member's account delete ends their memberships; an owner's account delete stops every member's mint", async () => {
