@@ -93,6 +93,15 @@ describe("PATCH /api/vault: the description is admin-only (L3-01)", () => {
     expect((await patchVault(v, await WRITE(v), { description: "Another." })).status).toBe(403);
   });
 
+  it("a write token's first description beside config.search is refused whole: search settings are admin's", async () => {
+    const v = freshVault("desc");
+    for (const search of [{ auto_hybrid: true }, null]) {
+      const res = await patchVault(v, await WRITE(v), { description: "A made-up reading list.", config: { search } });
+      expect(res.status).toBe(403);
+    }
+    expect(await instructions(v, await ADMIN(v))).not.toContain("A made-up reading list.");
+  });
+
   it("a write token can still set audio retention (the Notes app's setting)", async () => {
     const v = freshVault("desc");
     const res = await patchVault(v, await WRITE(v), { config: { audio_retention: "until_transcribed" } });

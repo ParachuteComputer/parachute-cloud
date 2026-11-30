@@ -1461,7 +1461,7 @@ export class VaultDO extends DurableObject {
           ("description" in b || ((b as { config?: unknown }).config !== null && typeof (b as { config?: unknown }).config === "object" && "search" in ((b as { config: object }).config))) &&
           // T-476 (11-30, core type-write.ts): write with no tag scope may set a description the vault lacks (or replace
           // only its starter text), as on a box; any other description write stays admin.
-          !(!(b as { config?: { search?: unknown } }).config?.search && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
+          !((b as { config?: { search?: unknown } }).config?.search === undefined && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
             writeMaySetVaultDescription(this.config!.description, (b as { description?: unknown }).description)),
         () => false,
       );
