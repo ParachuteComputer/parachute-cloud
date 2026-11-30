@@ -319,6 +319,13 @@ export async function deleteVaultD1Rows(
     statements.push(db.prepare("UPDATE clients SET scopes = ? WHERE client_id = ?").bind(kept.join(" "), row.client_id));
   }
 
+  statements.push(
+    // T-476 sharing: the people on it end with it (their rows stay, ended, for their names), and its open invites are
+    // taken back; by this vault's own id, read before its row goes below. Their tokens naming it are revoked above.
+    db.prepare("UPDATE vault_members SET ended_at = ?, ended_how = 'vault_deleted' WHERE vault_id = (SELECT vault_id FROM vaults WHERE name = ? AND owner_user_id = ?) AND ended_at IS NULL").bind(now.toISOString(), vaultName, ownerUserId),
+    db.prepare("UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_id = (SELECT vault_id FROM vaults WHERE name = ? AND owner_user_id = ?) AND state = 'open'").bind(now.toISOString(), vaultName, ownerUserId),
+  );
+
   const mirrorsAt = statements.length;
   statements.push(
     db.prepare("DELETE FROM vault_usage WHERE vault_name = ?").bind(vaultName),
@@ -327,10 +334,6 @@ export async function deleteVaultD1Rows(
     // The exact key vault-call.ts raises for this vault: a bare `:<name>`
     // suffix also matched unrelated alerts (`snapshot:failed`, `errors:5xx`).
     db.prepare("DELETE FROM ops_alerts WHERE key = ?").bind(`internal-config-caps-malformed:${vaultName}`),
-    // T-476 sharing: the people on it end with it (their rows stay, ended, for their names), and its open invites are
-    // taken back. Their tokens naming the vault are among those revoked above.
-    db.prepare("UPDATE vault_members SET ended_at = ?, ended_how = 'vault_deleted' WHERE vault_name = ? AND ended_at IS NULL").bind(now.toISOString(), vaultName),
-    db.prepare("UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_name = ? AND state = 'open'").bind(now.toISOString(), vaultName),
   );
 
   const results = await db.batch(statements);
@@ -486,23 +489,6 @@ export function namedVaultsInScopes(scopes: readonly string[]): string[] {
   return Array.from(names);
 }
 
-/**
- * The named vaults in `scopes` that `userId` does NOT own. Empty array → the
- * scope set is fully owned (or references no named vault). The enforcement
- * chokepoint for both mint paths.
- */
-export async function unownedNamedVaults(
-  db: D1Database,
-  userId: string,
-  scopes: readonly string[],
-): Promise<string[]> {
-  const names = namedVaultsInScopes(scopes);
-  const unowned: string[] = [];
-  for (const name of names) {
-    if (!(await userOwnsVault(db, userId, name))) unowned.push(name);
-  }
-  return unowned;
-}
 
 /**
  * A person's level on a vault someone else owns (T-476, sharing by email; vault-members.ts): `"read"` or `"write"`

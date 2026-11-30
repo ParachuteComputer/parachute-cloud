@@ -2,8 +2,8 @@
  * People on a vault, by email (T-476, sharing, first slice; the design: parachute-core T-476 collab DESIGN.md §2–§5,
  * Aaron's five calls of 11-30). Parachute Cloud's twin of a box's invite-to-vault, with an address in place of a key:
  *
- *   Owner (the account token, or the owner's own Parachute holding write on the vault: account-keys.ts
- *   vaultAdminCredential(…, "write"); never another app, never a member):
+ *   Owner (the account token, or a token the owner's own Parachute holds for the vault: {@link ownParachuteSubject};
+ *   never another app, never a member):
  *     GET    /account/vaults/<v>/people          → 200 {people: [...], invites: [...], limit}
  *     POST   /account/vaults/<v>/invites         {email, name, can?, from?} → 201 {id, name, email, can, expires_at, sent}
  *     DELETE /account/vaults/<v>/invites/<id>    → 200 {id, taken_back: true}
@@ -56,7 +56,8 @@ import { getUserByEmail, getUserById, type User } from "./users.ts";
 import { EMAIL_RE, normalizeEmail } from "./validation.ts";
 import { callVaultApi, CAP_PUSH_MAX_ATTEMPTS } from "./vault-call.ts";
 import { endOldOwnerReach } from "./vault-handover.ts";
-import { getVault, type Vault } from "./vaults.ts";
+import { isUniqueViolation } from "./nostr-auth.ts";
+import { getVault, memberLevel, type Vault } from "./vaults.ts";
 
 /** How long an invite stays open. */
 export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -113,9 +114,9 @@ const readableDate = (iso: string) =>
 // --- who may ---------------------------------------------------------------------------------------------------------
 
 /**
- * A token the person's own Parachute holds for this vault (any level): `aud=vault.<v>`, minted for one of Parachute's
- * own clients (account-keys.ts VAULT_ADMIN_CLIENTS: the account's own mint, the installed app's reserved client, the
- * console) or for Parachute's own web app (a client whose every return is Cloud's own `/oauth/callback`, clients.ts
+ * A token the person's own Parachute holds for this vault: `aud=vault.<v>`, minted for one of Parachute's own clients
+ * at write or admin (account-keys.ts VAULT_ADMIN_CLIENTS: the account's own mint, the installed app's reserved client,
+ * the console), or at any level for Parachute's own web app (a client whose every return is Cloud's own `/oauth/callback`, clients.ts
  * redirectsAreFirstParty: the rule that lets it skip the consent page), narrowed by nothing, not minted before the
  * address was proven. Its subject, or null. Never an app the person connected, never an app key.
  */
@@ -137,10 +138,15 @@ async function ownParachuteSubject(db: D1Database, req: Request, deps: OAuthDeps
   const perms = payload.permissions;
   if (perms !== undefined && perms !== null && (typeof perms !== "object" || Array.isArray(perms) || Object.keys(perms).some((k) => k !== "principal_pubkey"))) return null;
   const clientId = typeof payload.client_id === "string" ? payload.client_id : "";
-  if (!VAULT_ADMIN_CLIENTS.has(clientId)) {
-    const client = await getClient(db, clientId);
-    if (!client || !redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps))) return null;
+  if (VAULT_ADMIN_CLIENTS.has(clientId)) {
+    // the installed app's reserved client returns to a loopback port any program on the device can hold (cloud #425):
+    // only its write or admin counts here, as only its admin manages keys (vaultAdminCredential)
+    if (!scopes.some((s) => s === `vault:${vaultName}:write` || s === `vault:${vaultName}:admin`)) return null;
+    return payload.sub;
   }
+  // Parachute's own web app: its code lands only on Cloud's own page, so any level it holds is the person's own
+  const client = await getClient(db, clientId);
+  if (!client || !redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps))) return null;
   return payload.sub;
 }
 
@@ -319,9 +325,13 @@ export function handoverMemberStatements(db: D1Database, vaultId: string, nowIso
   ];
 }
 
-/** The members in force on a vault, by id (for the handover to end after its batch). */
-export async function activeMemberIds(db: D1Database, vaultId: string): Promise<string[]> {
-  const res = await db.prepare("SELECT user_id FROM vault_members WHERE vault_id = ? AND ended_at IS NULL").bind(vaultId).all<{ user_id: string }>();
+/** The members a handover's batch just ended (their rows, stamped with the batch's own time): whose reach to end next.
+ *  Read after the batch, so a member let in while the handover was under way is among them too. */
+export async function endedByHandover(db: D1Database, vaultId: string, at: string): Promise<string[]> {
+  const res = await db
+    .prepare("SELECT user_id FROM vault_members WHERE vault_id = ? AND ended_how = 'handover' AND ended_at = ?")
+    .bind(vaultId, at)
+    .all<{ user_id: string }>();
   return (res.results ?? []).map((r) => r.user_id);
 }
 
@@ -357,13 +367,33 @@ function preflight(): Response {
   });
 }
 
+/** The preflight for a credentialed accept from one of Cloud's own origins. */
+function credentialedPreflight(): Response {
+  return new Response(null, {
+    status: 204,
+    headers: { "access-control-allow-methods": "POST, OPTIONS", "access-control-allow-headers": "content-type, authorization", "access-control-max-age": "600" },
+  });
+}
+
+/** Reflect one of Cloud's own origins (the caller checked it is bound), with credentials: never another site's. */
+function withBoundCors(res: Response, req: Request): Response {
+  const headers = new Headers(res.headers);
+  headers.set("access-control-allow-origin", new URL(req.headers.get("origin") ?? req.headers.get("referer")!).origin);
+  headers.set("access-control-allow-credentials", "true");
+  headers.append("vary", "Origin");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 /** Route the sharing paths (any method); null for another path. */
 export async function routeVaultMembers(db: D1Database, req: Request, deps: OAuthDeps, sender: EmailSender): Promise<Response | null> {
   const path = new URL(req.url).pathname.replace(/\/$/, "");
   const vm = /^\/account\/vaults\/([^/]+)\/(people|invites|names|membership)(?:\/([^/]+))?$/.exec(path);
   const im = /^\/account\/invites(?:\/(look|join|accept))?$/.exec(path);
   if (!vm && !im && path !== "/account/shared") return null;
-  if (req.method === "OPTIONS") return preflight();
+  // Accept signs the browser in: from Parachute's own pages on another origin of Cloud's (the app on my. while sign-in
+  // and OAuth are on the issuer), with credentials. Same-site, and only for the origins Cloud serves itself.
+  const bound = isSameOriginRequest(req, resolveBoundOrigins(deps));
+  if (req.method === "OPTIONS") return im?.[1] === "accept" && bound ? withBoundCors(credentialedPreflight(), req) : preflight();
   // A single-owner door (OWNER_PUBKEY) has one account and no mail; it is closed to strangers only because it can't
   // send a sign-in. Guests there wait for its gate (invited addresses only), the next slice: nothing here opens it.
   if (deps.ownerPubkey) return err(403, "sharing_unavailable", "This Parachute has one owner and sends no mail, so it can't invite people by email yet.");
@@ -441,16 +471,6 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
     .bind(vault.vaultId, vault.ownerUserId, email)
     .first<{ n: number }>();
   if (already) return err(409, "already_member", `${email} is on ${vault.name} already.`);
-  // A new invite to the same address replaces the open one (its link stops working).
-  await db
-    .prepare("UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_id = ? AND to_email = ? AND state = 'open'")
-    .bind(nowIso, vault.vaultId, email)
-    .run();
-  const count =
-    (await membersOf(db, vault)).length + (await openInvites(db, vault, nowIso)).length;
-  if (count >= PEOPLE_MAX) {
-    return err(403, "people_limit", `${vault.name} has ${PEOPLE_MAX} people on it, with the open invites. End someone, or take an invite back, first.`);
-  }
   const sentToday =
     (await db
       .prepare("SELECT COUNT(*) AS n FROM vault_invites WHERE from_user_id = ? AND created_at > ?")
@@ -461,23 +481,39 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
   const id = randomBase64url(12);
   const code = randomBase64url(32);
   const expiresAt = new Date(now.getTime() + INVITE_TTL_MS).toISOString();
+  // Room on the vault, counted inside the write: members in force and open invites, an open invite to this same
+  // address not counted (the new one replaces it). The take-back and the insert both carry it, in one batch, so a
+  // refused invite leaves the open one working, and two invites at once can't pass the limit together.
+  const room = `((SELECT COUNT(*) FROM vault_members WHERE vault_id = ? AND owner_user_id = ? AND ended_at IS NULL)
+    + (SELECT COUNT(*) FROM vault_invites WHERE vault_id = ? AND from_user_id = ? AND state = 'open' AND expires_at > ? AND to_email <> ?)) < ${PEOPLE_MAX}`;
+  const roomBinds = [vault.vaultId, vault.ownerUserId, vault.vaultId, vault.ownerUserId, nowIso, email];
+  let res: D1Result[];
   try {
-    await db
-      .prepare(
-        `INSERT INTO vault_invites (id, vault_id, vault_name, from_user_id, from_name, to_email, name, can, code_hash, state, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
-      )
-      .bind(id, vault.vaultId, vault.name, owner.id, from, email, name, can, await sha256Hex(code), nowIso, expiresAt)
-      .run();
-  } catch {
+    res = await db.batch([
+      // a new invite to the same address replaces the open one (its link stops working)
+      db
+        .prepare(`UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_id = ? AND to_email = ? AND state = 'open' AND ${room}`)
+        .bind(nowIso, vault.vaultId, email, ...roomBinds),
+      db
+        .prepare(
+          `INSERT INTO vault_invites (id, vault_id, vault_name, from_user_id, from_name, to_email, name, can, code_hash, state, created_at, expires_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ? WHERE ${room}`,
+        )
+        .bind(id, vault.vaultId, vault.name, owner.id, from, email, name, can, await sha256Hex(code), nowIso, expiresAt, ...roomBinds),
+    ]);
+  } catch (e) {
     // a racing invite to the same address got the one open slot
-    return err(409, "invite_open", `An invite to ${email} is open already.`);
+    if (isUniqueViolation(e)) return err(409, "invite_open", `An invite to ${email} is open already.`);
+    throw e;
+  }
+  if ((res[1]?.meta.changes ?? 0) === 0) {
+    return err(403, "people_limit", `${vault.name} has ${PEOPLE_MAX} people on it, with the open invites. End someone, or take an invite back, first.`);
   }
   // The app's own page for an invite (its web build serves /invite on Cloud); the code rides the fragment, so it never
   // reaches a server log.
   const link = `${deps.appOrigin}/invite#${code}`;
   const sent = sender.sendInvite
-    ? await sender.sendInvite(email, { from: from ?? owner.email, vault: vault.name, can, link, until: readableDate(expiresAt) })
+    ? await sender.sendInvite(email, { from: from ? `${from} (${owner.email})` : owner.email, vault: vault.name, can, link, until: readableDate(expiresAt) })
     : { ok: false as const, error: "this sender has no invite mail" };
   if (!sent.ok) console.error(`event=invite_send_failed sender=${sender.kind} domain=${email.split("@")[1] ?? "unknown"}`);
   const extra: Record<string, string> = deps.exposeDevLinks ? { "x-parachute-dev-invite-link": link } : {};
@@ -495,6 +531,8 @@ async function look(db: D1Database, req: Request, deps: OAuthDeps): Promise<Resp
   return json(200, {
     vault: vault.name,
     from: i.from_name ?? owner?.email ?? null,
+    // the inviter's proven address beside the name they gave themself: a name alone could be anyone's
+    from_email: owner?.email ?? null,
     name: i.name,
     can: i.can === "write" ? "read and write" : "read",
     email: i.to_email,
@@ -539,12 +577,13 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
   const body = await readJsonBody(req);
   const now = nowOf(deps);
   const nowIso = now.toISOString();
-  let found: { invite: InviteRow; vault: Vault } | null = null;
-  if (typeof body.code === "string") found = await usableInvite(db, body.code, nowIso);
-  else if (typeof body.id === "string" && body.id.length <= 64) {
-    const row = await db.prepare("SELECT * FROM vault_invites WHERE id = ?").bind(body.id).first<InviteRow>();
-    found = row ? await stillUsable(db, row, nowIso) : null;
+  let raw: InviteRow | null = null;
+  if (typeof body.code === "string" && body.code.length >= 16 && body.code.length <= 128) {
+    raw = await db.prepare("SELECT * FROM vault_invites WHERE code_hash = ?").bind(await sha256Hex(body.code)).first<InviteRow>();
+  } else if (typeof body.id === "string" && body.id.length <= 64) {
+    raw = await db.prepare("SELECT * FROM vault_invites WHERE id = ?").bind(body.id).first<InviteRow>();
   }
+  const found = raw ? await stillUsable(db, raw, nowIso) : null;
   const sameOrigin = isSameOriginRequest(req, resolveBoundOrigins(deps));
 
   let user: User | null = null;
@@ -576,15 +615,23 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
     user = await sessionUser(db, req, deps);
     if (user && typeof body.code !== "string") user = null; // {id} needs the bearer: a cookie alone is ambient
   }
-  if (!found) return noInvite();
+  if (!found && !user) return noInvite();
   if (!user) return err(401, "unauthorized", "Join first: we mail a code to the address the invite is for.");
+  if (!found) {
+    // Accepted already, by this very account, and still a member: the vault is told again (a push that didn't land the
+    // first time lands now). Anyone else, or an ended membership: the one answer.
+    const v = raw?.state === "accepted" && raw.accepted_by === user.id ? await getVault(db, raw.vault_name) : null;
+    if (!v || v.vaultId !== raw!.vault_id || (await memberLevel(db, user.id, v.name)) === null) return noInvite();
+    const again = await pushMemberCut(db, deps, v, user.id, false, nowIso);
+    const answer = jsonResponse({ vault: v.name, name: raw!.name, can: raw!.can, already: true, cut_now: again }, 200, { "cache-control": "no-store" });
+    return sameOrigin ? withBoundCors(answer, req) : withAnyOrigin(answer);
+  }
   const { invite: i, vault } = found;
   if (!user.emailVerified || normalizeEmail(user.email) !== i.to_email) {
     return err(403, "wrong_account", "This invite is for another address. Sign in as that address, or ask for an invite to yours.");
   }
   if (user.id === vault.ownerUserId) return err(409, "that_is_you", `You own ${vault.name} already.`);
 
-  const prior = await db.prepare("SELECT ended_at FROM vault_members WHERE vault_id = ? AND user_id = ?").bind(vault.vaultId, user.id).first<{ ended_at: string | null }>();
   const res = await db.batch([
     db
       .prepare(
@@ -604,8 +651,11 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
       .bind(vault.vaultId, vault.name, user.id, i.from_user_id, i.name, i.can, i.id, nowIso, i.id, user.id, nowIso),
   ]);
   if ((res[0]?.meta.changes ?? 0) === 0) return noInvite();
-  // Let in again after an end: the vault takes their new tokens and still refuses the old ones.
-  const cutNow = prior?.ended_at ? await pushMemberCut(db, deps, vault, user.id, false, nowIso) : true;
+  // The vault takes their tokens from now on, whatever it was told of them before (an earlier end, or a handover that
+  // took this vault from them), and still refuses the ones from before that. Pushed on every accept: when it can't
+  // land, the answer says so (`cut_now: false`), and accepting the same invite again as the same account (above)
+  // pushes again.
+  const cutNow = await pushMemberCut(db, deps, vault, user.id, false, nowIso);
   const owner = await getUserById(db, i.from_user_id);
   const headers: Record<string, string> = setCookie ? { "set-cookie": setCookie } : {};
   const answer = jsonResponse(
@@ -613,13 +663,14 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
     200,
     { "cache-control": "no-store", ...headers },
   );
-  // A cookie is never set for another origin; a bearer answer any origin may read.
-  return setCookie ? answer : withAnyOrigin(answer);
+  // A cookie only for Parachute's own origins (and readable there, with credentials); a bearer answer any origin may read.
+  return sameOrigin ? withBoundCors(answer, req) : withAnyOrigin(answer);
 }
 
 async function invitesForMe(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   const auth = await requireAccount(db, req, deps, "read");
   if (!auth.ok) return withAnyOrigin(auth.response);
+  if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "the invites to a person are theirs to read in Parachute, not an app's");
   if (!auth.user.emailVerified) return json(200, { invites: [] });
   const nowIso = nowOf(deps).toISOString();
   const res = await db
@@ -640,6 +691,7 @@ async function invitesForMe(db: D1Database, req: Request, deps: OAuthDeps): Prom
 async function sharedWithMe(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   const auth = await requireAccount(db, req, deps, "read");
   if (!auth.ok) return withAnyOrigin(auth.response);
+  if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "who shared what with a person is theirs to read in Parachute, not an app's");
   return json(200, { vaults: await sharedVaultsFor(db, deps, auth.accountId) });
 }
 
@@ -695,13 +747,7 @@ async function names(db: D1Database, req: Request, deps: OAuthDeps, vaultName: s
   const vault = sub ? await getVault(db, vaultName) : null;
   const unauthorized = () => err(401, "unauthorized", "A token for this vault is needed.");
   if (!sub || !vault) return unauthorized();
-  if (sub !== vault.ownerUserId) {
-    const inForce = await db
-      .prepare("SELECT 1 AS n FROM vault_members WHERE vault_id = ? AND owner_user_id = ? AND user_id = ? AND ended_at IS NULL")
-      .bind(vault.vaultId, vault.ownerUserId, sub)
-      .first<{ n: number }>();
-    if (!inForce) return unauthorized();
-  }
+  if (sub !== vault.ownerUserId && (await memberLevel(db, sub, vaultName)) === null) return unauthorized();
   const stamps = [...new Set(new URL(req.url).searchParams.getAll("by"))].slice(0, 64).filter((b) => /^[A-Za-z0-9-]{1,64}$/.test(b));
   const out: Record<string, { name: string | null; you: boolean }> = {};
   const ownerName = await db

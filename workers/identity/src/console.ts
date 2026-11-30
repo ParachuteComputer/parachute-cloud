@@ -1266,7 +1266,7 @@ async function postVaultPackApply(
  * vault worker's POST /api/packs/:name through the shared mint seam
  * ({@link postVaultPackApply}). The user-facing trust boundary: session cookie
  * + CSRF + same-origin + ownership (`userOwnsVault` — the exact predicate
- * behind `unownedNamedVaults` on the OAuth mint paths) — identical to creating
+ * behind `unreachableNamedVaults` on the OAuth mint paths) — identical to creating
  * the vault itself.
  */
 export async function handleAddPackPost(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {

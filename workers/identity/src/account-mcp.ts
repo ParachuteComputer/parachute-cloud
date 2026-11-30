@@ -306,7 +306,8 @@ const listVaultsTool: AccountMcpTool = {
     });
     // T-476: the vaults shared with this account, apart from its own (vault-members.ts): reached by signing in to
     // each, never through this door's other tools, which act on the account's own vaults only.
-    const shared = await sharedVaultsFor(ctx.db, ctx.deps, ctx.accountId);
+    // Names and levels only: who shared each, and their address, are the person's to read in Parachute, not every app's.
+    const shared = (await sharedVaultsFor(ctx.db, ctx.deps, ctx.accountId)).map((v) => ({ name: v.name, url: v.url, level: v.level }));
     return { covered: coverage.covered, vaults, ...(shared.length ? { shared } : {}) };
   },
 };
