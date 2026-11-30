@@ -644,7 +644,7 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
   if (!user.emailVerified || normalizeEmail(user.email) !== i.to_email) {
     return err(403, "wrong_account", "This invite is for another address. Sign in as that address, or ask for an invite to yours.");
   }
-  return admitMember(db, deps, found, user, nowIso, { signedIn, setCookie });
+  return admitMember(db, deps, found, user, nowIso, { signedIn, setCookie, bound: sameOrigin ? req : null });
 }
 
 /**
@@ -659,10 +659,11 @@ export async function admitMember(
   found: { invite: InviteRow; vault: Vault },
   user: User,
   nowIso: string,
-  session: { signedIn: boolean; setCookie: string | null } = { signedIn: false, setCookie: null },
+  /** `bound`: the request, when it came from one of Parachute's own origins (the answer is then readable there). */
+  session: { signedIn: boolean; setCookie: string | null; bound: Request | null } = { signedIn: false, setCookie: null, bound: null },
 ): Promise<Response> {
   const { invite: i, vault } = found;
-  const { signedIn, setCookie } = session;
+  const { signedIn, setCookie, bound } = session;
   if (user.id === vault.ownerUserId) return err(409, "that_is_you", `You own ${vault.name} already.`);
 
   const res = await db.batch([
@@ -697,7 +698,7 @@ export async function admitMember(
     { "cache-control": "no-store", ...headers },
   );
   // A cookie only for Parachute's own origins (and readable there, with credentials); a bearer answer any origin may read.
-  return sameOrigin ? withBoundCors(answer, req) : withAnyOrigin(answer);
+  return bound ? withBoundCors(answer, bound) : withAnyOrigin(answer);
 }
 
 async function invitesForMe(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {

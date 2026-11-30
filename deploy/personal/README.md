@@ -175,7 +175,7 @@ Rolling back to #437 or #438 needs nothing: those refuse a typed key outright.
 
 You invite an address. The person becomes a **guest** of this door: they reach that one vault, read and write or read
 only, never admin. A guest can hold no vault here, mint no key, invite nobody, and the account door refuses them
-everything but leaving. Their edits carry the name you gave them. You end it in one call.
+everything but their own invites, what is shared with them, a token for it, and leaving. Their edits carry the name you gave them. You end it in one call.
 
 ```bash
 curl -K acct.curl https://<identity>/account/vaults/podcast/invites \
@@ -191,15 +191,22 @@ This door sends no mail, so the invite is yours to pass on. There are two ways t
 - **With their Parachute Cloud account** (set `TRUSTED_ISSUERS=https://cloud.parachute.computer` in the profile and
   deploy again: "Let people sign in with Parachute Cloud"). The door tells Parachute Cloud that an invite is open
   (a hash of the address, never the address; `passed_to` lists who was told). The person signs in to Parachute Cloud
-  with that address, finds the invite under Shared with you, and accepts. From then on the vault is in their vault
-  list there, and their AI reads and writes it through their own Parachute Cloud connection, as them. Nothing of yours
+  with that address, finds the invite with their shared vaults, and accepts. From then on the vault is listed there,
+  and an AI they connected to **all** their vaults reads and writes it through that same connection, as them (a
+  connection they narrowed to named vaults doesn't reach it). Nothing of yours
   is held at Parachute Cloud: each call asks this door for a 60-second token for that one person on that one vault,
   so End here is felt on their next call. What trusting an issuer means: it can say who an invited address is. It
   can't invite anyone, and it never reaches a vault its person wasn't invited to. Without `TRUSTED_ISSUERS` this door
-  takes no other door's word.
+  takes no other door's word. List production issuers only: a staging issuer shows its sign-in codes to whoever asks,
+  so its word proves no address.
 - **With the Parachute app and their own key.** Send them the `link` and, by another way, the 6-digit `code`. They
   accept by signing with their key (`POST /account/invites/accept {code, pass_code}`, NIP-98, as on a box). Five wrong
-  codes close the invite. The app's screen for this on a personal door is not built yet.
+  codes close the invite. Whoever holds both the link and the code gets in, whatever address the invite names; send
+  them apart. The app's screen for this on a personal door is not built yet.
+
+**Changing `OWNER_PUBKEY`**: link the new key first (`POST /account/pubkeys`), then change the profile and deploy.
+Taking an invite back here doesn't remove it from the person's list at Parachute Cloud until it runs out (7 days) or
+they try it; a new invite to the same address replaces the old one there.
 
 Parachute Cloud's side of this is on staging only until it is turned on in production (`CROSS_DOOR`).
 

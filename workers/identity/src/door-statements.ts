@@ -50,7 +50,7 @@ export class DoorStatementError extends Error {
 }
 
 /**
- * A door's address as an origin, or null when it isn't one we'd call: `https://host[:port]` with nothing else (no
+ * A door's address as an origin, or null when it isn't one we'd call: `https://host` with nothing else (no port,
  * path, query, fragment or sign-in), a name and not a number (no IP literal, no `localhost`). Where the door echoes
  * its mail for a run (dev, test, staging: `exposeDevLinks`), plain `http://localhost` and `http://127.0.0.1` pass too,
  * so two local doors can be walked.
@@ -68,7 +68,7 @@ export function doorOrigin(raw: unknown, deps: Pick<OAuthDeps, "exposeDevLinks">
   const host = u.hostname.toLowerCase();
   const local = host === "localhost" || host === "127.0.0.1";
   if (local) return deps.exposeDevLinks && (u.protocol === "http:" || u.protocol === "https:") ? u.origin : null;
-  if (u.protocol !== "https:") return null;
+  if (u.protocol !== "https:" || u.port !== "") return null;
   if (host.startsWith("[") || /^[0-9.]+$/.test(host) || !host.includes(".") || host.endsWith(".")) return null;
   return u.origin;
 }
@@ -81,6 +81,47 @@ export function doorFetch(deps: OAuthDeps): (input: RequestInfo | URL, init?: Re
 /** Call another door: never follows a redirect, gives up after five seconds. */
 export async function callDoor(deps: OAuthDeps, url: string, init: RequestInit = {}): Promise<Response> {
   return doorFetch(deps)(url, { ...init, redirect: "manual", signal: init.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+}
+
+/**
+ * Read another door's answer as JSON, up to `max` bytes: a declared length over the bound is refused unread, and the
+ * body is read in pieces and dropped the moment it passes the bound. Null for anything that isn't JSON within it.
+ * Nothing another door sends is read without a bound.
+ */
+export async function readDoorJson(res: Response, max: number): Promise<unknown> {
+  const declared = Number(res.headers.get("content-length") ?? "0");
+  if (!res.body || (Number.isFinite(declared) && declared > max)) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      parts.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const p of parts) {
+    all.set(p, at);
+    at += p.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(all)) as unknown;
+  } catch {
+    return null;
+  }
 }
 
 // --- signing ---------------------------------------------------------------------------------------------------------
@@ -105,9 +146,9 @@ async function signDoorJwt(
 }
 
 /**
- * This door's word for one of its own accounts, to one other door: the account's id, its proven address, and the keys
- * linked to it. The caller has already established who is asking (a live, verified account); an unverified address
- * is never stated.
+ * This door's word for one of its own accounts, to one other door: the account's id and its proven address, and
+ * nothing else about them. The caller has already established who is asking (a live, verified account); an unverified
+ * address is never stated.
  */
 export async function signSignInStatement(
   db: D1Database,
@@ -116,13 +157,12 @@ export async function signSignInStatement(
   audience: string,
 ): Promise<string> {
   if (!who.emailVerified) throw new Error("signSignInStatement: the address isn't proven");
-  const keys = await db.prepare("SELECT pubkey FROM user_pubkeys WHERE user_id = ? ORDER BY created_at").bind(who.id).all<{ pubkey: string }>();
   return signDoorJwt(db, deps, {
     typ: STATEMENT_TYP,
     audience,
     subject: who.id,
     ttlSeconds: STATEMENT_TTL_SECONDS,
-    claims: { email: who.email.trim().toLowerCase(), email_verified: true, pubkeys: (keys.results ?? []).map((k) => k.pubkey) },
+    claims: { email: who.email.trim().toLowerCase(), email_verified: true },
   });
 }
 
@@ -149,7 +189,16 @@ export function signInviteNotice(db: D1Database, deps: OAuthDeps, notice: Invite
 // --- checking --------------------------------------------------------------------------------------------------------
 
 type Jwk = { kid?: unknown; kty?: unknown; n?: unknown; e?: unknown; alg?: unknown; use?: unknown };
-const jwksCache = new Map<string, { keys: Jwk[]; at: number }>();
+/** At most {@link JWKS_CACHE_MAX} signers are remembered (the oldest goes first); a signer whose keys couldn't be
+ *  fetched is remembered as such for a minute, so one host is asked at most once a minute however often it is named. */
+const jwksCache = new Map<string, { keys: Jwk[] | null; at: number }>();
+const JWKS_CACHE_MAX = 64;
+const JWKS_FAILURE_TTL_MS = 60 * 1000;
+function remember(issuer: string, keys: Jwk[] | null, at: number): void {
+  jwksCache.delete(issuer);
+  jwksCache.set(issuer, { keys, at });
+  while (jwksCache.size > JWKS_CACHE_MAX) jwksCache.delete(jwksCache.keys().next().value as string);
+}
 
 /** For tests: forget every fetched key set. */
 export function clearDoorJwksCache(): void {
@@ -167,27 +216,29 @@ async function fetchJwks(deps: OAuthDeps, issuer: string): Promise<Jwk[]> {
     await res.body?.cancel().catch(() => {});
     throw new DoorStatementError("unreachable", "the signer's keys couldn't be fetched");
   }
-  const text = await res.text();
-  if (text.length > JWKS_MAX_BYTES) throw new DoorStatementError("unreachable", "the signer's key set is too large");
-  try {
-    const body = JSON.parse(text) as { keys?: unknown };
-    return Array.isArray(body.keys) ? (body.keys.filter((k) => k && typeof k === "object") as Jwk[]).slice(0, 16) : [];
-  } catch {
-    throw new DoorStatementError("unreachable", "the signer's keys aren't JSON");
-  }
+  const body = (await readDoorJson(res, JWKS_MAX_BYTES)) as { keys?: unknown } | null;
+  if (!body || typeof body !== "object") throw new DoorStatementError("unreachable", "the signer's keys aren't JSON, or are too large");
+  return Array.isArray(body.keys) ? (body.keys.filter((k) => k && typeof k === "object") as Jwk[]).slice(0, 16) : [];
 }
 
 /** The signer's published key named `kid`. Cached five minutes; an unknown kid fetches again, at most every 30 s. */
 async function signerKey(deps: OAuthDeps, issuer: string, kid: string, nowMs: number): Promise<Jwk> {
   const find = (keys: Jwk[]) => keys.find((k) => k.kid === kid && k.kty === "RSA" && typeof k.n === "string" && typeof k.e === "string");
   const cached = jwksCache.get(issuer);
-  if (cached && nowMs - cached.at < JWKS_TTL_MS) {
+  if (cached && cached.keys === null && nowMs - cached.at < JWKS_FAILURE_TTL_MS) throw new DoorStatementError("unreachable", "the signer's keys couldn't be fetched");
+  if (cached?.keys && nowMs - cached.at < JWKS_TTL_MS) {
     const hit = find(cached.keys);
     if (hit) return hit;
     if (nowMs - cached.at < JWKS_REFETCH_FLOOR_MS) throw new DoorStatementError("unknown_key", "the signer doesn't publish that key");
   }
-  const keys = await fetchJwks(deps, issuer);
-  jwksCache.set(issuer, { keys, at: nowMs });
+  let keys: Jwk[];
+  try {
+    keys = await fetchJwks(deps, issuer);
+  } catch (e) {
+    remember(issuer, null, nowMs);
+    throw e;
+  }
+  remember(issuer, keys, nowMs);
   const hit = find(keys);
   if (!hit) throw new DoorStatementError("unknown_key", "the signer doesn't publish that key");
   return hit;
@@ -264,7 +315,6 @@ export interface SignInStatement {
   issuer: string;
   subject: string;
   email: string;
-  pubkeys: string[];
 }
 
 /** A sign-in statement from an issuer this door trusts, checked and spent: who it says is signing in. */
@@ -276,6 +326,5 @@ export async function verifySignInStatement(db: D1Database, deps: OAuthDeps, tok
   if (typeof payload.sub !== "string" || !payload.sub || payload.sub.length > 128 || payload.email_verified !== true || !email || email.length > 254 || "scope" in payload) {
     throw new DoorStatementError("malformed", "the statement names nobody");
   }
-  const pubkeys = Array.isArray(payload.pubkeys) ? payload.pubkeys.filter((k): k is string => typeof k === "string" && /^[0-9a-f]{64}$/.test(k)).slice(0, 16) : [];
-  return { issuer, subject: payload.sub, email, pubkeys };
+  return { issuer, subject: payload.sub, email };
 }

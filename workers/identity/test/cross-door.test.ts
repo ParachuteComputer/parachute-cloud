@@ -50,9 +50,12 @@ type Hop = { url: string; method: string; claims: Record<string, any>; body: any
 /** Two doors and the wire between them. `trust: false` is a door that takes no other door's word. */
 function world(opts: { trust?: boolean; crossDoor?: boolean } = {}) {
   const owner = nostrKey();
+  const admin = nostrKey();
   const wire: Wire[] = [];
   const hops: Hop[] = [];
   const envs: Record<string, any> = {};
+  /** Something on the way that answers instead of the door (a firewall, an outage): set per test. */
+  const faults: { on?: (req: Request) => Response | null } = {};
   const between = (from: string) => ({
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = new Request(input, init);
@@ -62,6 +65,8 @@ function world(opts: { trust?: boolean; crossDoor?: boolean } = {}) {
         body = text ? JSON.parse(text) : null;
       } catch {}
       wire.push({ from, url: req.url, method: req.method, body, auth: req.headers.get("authorization") });
+      const fault = faults.on?.(req);
+      if (fault) return fault;
       const target = envs[new URL(req.url).origin];
       if (!target) return new Response("no such door", { status: 502 });
       return worker.fetch(req, target as never);
@@ -76,7 +81,8 @@ function world(opts: { trust?: boolean; crossDoor?: boolean } = {}) {
     VAULT_ORIGIN: "https://ada-parachute-vault.example",
     VAULT_PUBLIC_ORIGIN: DOOR,
     BOUND_ORIGINS: "",
-    ENVIRONMENT: "production",
+    ENVIRONMENT: "test", // the DOOR_FETCH seam is taken only under test (oauth-shared.ts)
+    ADMIN_PUBKEYS: admin.pubkey,
     BILLING_MODE: "open_beta",
     OWNER_PUBKEY: owner.pubkey,
     OWNER_PLAN: "power",
@@ -130,7 +136,7 @@ function world(opts: { trust?: boolean; crossDoor?: boolean } = {}) {
     if (r.json.result?.isError) return { ok: false as const, status: 200, message: String(r.json.result.structuredContent?.message), data: r.json.result.structuredContent };
     return { ok: true as const, value: JSON.parse(r.json.result.content[0].text) };
   };
-  return { owner, wire, hops, envs, door, cloud, ownerAuth, tool, cloudDeps: () => depsForEnv(envs[CLOUD]), doorDeps: () => depsForEnv(envs[DOOR]) };
+  return { owner, admin, wire, hops, envs, faults, door, cloud, ownerAuth, tool, cloudDeps: () => depsForEnv(envs[CLOUD]), doorDeps: () => depsForEnv(envs[DOOR]) };
 }
 type World = ReturnType<typeof world>;
 
@@ -177,22 +183,50 @@ async function share(w: World, ada: { auth: string; v: string }, who: { email: s
 beforeEach(() => clearDoorJwksCache());
 
 describe("the gate on a single-owner door", { timeout: 60_000 }, () => {
-  test("a sign-in link is never minted there, and a proven one makes no account", async () => {
+  /** A sign-in or sign-up form posted as the door's own page posts it (CSRF and origin in order). */
+  const askForLink = (w: World, origin: string, path: "/auth/magic" | "/signup", email: string) =>
+    worker.fetch(
+      new Request(`${origin}${path}`, {
+        method: "POST",
+        body: new URLSearchParams({ __csrf: "test-csrf-token", email, ...(path === "/signup" ? { password: "a-long-enough-password-1" } : {}) }),
+        headers: { "content-type": "application/x-www-form-urlencoded", origin, "cf-connecting-ip": "203.0.113.70", cookie: "parachute_id_csrf=test-csrf-token" },
+      }),
+      w.envs[origin] as never,
+    );
+  const links = async (db: D1Database) => (await db.prepare("SELECT COUNT(*) AS n FROM magic_links").first<number>("n")) ?? 0;
+
+  test("a sign-in link is never minted there, for a stranger or by sign-up; on Cloud the same form mints one", async () => {
     const w = world();
     await w.ownerAuth();
-    const before = (await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM magic_links").first<number>("n")) ?? 0;
-    const asked = await w.door("/auth/magic", { body: { email: "stranger@example.com" } });
-    expect(asked.status).toBeLessThan(500);
-    expect(await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM magic_links").first<number>("n")).toBe(before);
-    // The second lock: a link row from before the gate (or any other path) still makes nobody.
-    const { createMagicLink } = await import("../src/magic-links.ts");
-    const { rawToken, code } = await createMagicLink(env.DB_DOOR, "stranger@example.com", null, new Date(), "/", null);
-    await w.door(`/auth/verify?token=${encodeURIComponent(rawToken)}`);
-    await w.door("/auth/code", { body: { email: "stranger@example.com", code } });
-    expect(await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM users").first<number>("n")).toBe(1);
+    for (const path of ["/auth/magic", "/signup"] as const) expect((await askForLink(w, DOOR, path, "stranger@example.com")).status).toBe(200);
+    expect(await links(env.DB_DOOR)).toBe(0);
+    // The same request, well formed, on Cloud: one link. So the zero above is the gate, not a refused form.
+    expect((await askForLink(w, CLOUD, "/auth/magic", "stranger@example.com")).status).toBe(200);
+    expect(await links(env.DB)).toBe(1);
   });
 
-  test("a guest holds nothing: no vault, no key, no account door; only what they were invited to", async () => {
+  test("a proven link or code makes no account there (the second lock)", async () => {
+    const w = world();
+    await w.ownerAuth();
+    const { createMagicLink } = await import("../src/magic-links.ts");
+    const byLink = await createMagicLink(env.DB_DOOR, "stranger@example.com", null, new Date(), "/", null);
+    await w.door(`/auth/verify?token=${encodeURIComponent(byLink.rawToken)}`);
+    const byCode = await createMagicLink(env.DB_DOOR, "other@example.com", null, new Date(), "/", null);
+    await worker.fetch(
+      new Request(`${DOOR}/auth/code`, {
+        method: "POST",
+        body: new URLSearchParams({ __csrf: "test-csrf-token", email: "other@example.com", code: byCode.code }),
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: DOOR, cookie: "parachute_id_csrf=test-csrf-token" },
+      }),
+      w.envs[DOOR] as never,
+    );
+    // both rows were really spent, and nobody was made
+    expect(await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM magic_links WHERE consumed_at IS NOT NULL").first<number>("n")).toBe(2);
+    expect(await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM users").first<number>("n")).toBe(1);
+    expect(await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM sessions").first<number>("n")).toBe(0);
+  });
+
+  test("a guest holds nothing: every owner route says guest_account; only their own few routes answer", async () => {
     const w = world();
     const ada = await doorWithVault(w);
     const bo = await cloudPerson("bo");
@@ -202,25 +236,54 @@ describe("the gate on a single-owner door", { timeout: 60_000 }, () => {
     // Even holding their own account token on the door (a keyed guest gets one), the owner's routes refuse them.
     const s = await signAccessToken(env.DB_DOOR, { sub: guest!.id, scopes: [`account:${guest!.id}:admin`], audience: "account", clientId: ACCOUNT_TOKEN_CLIENT_ID, issuer: DOOR, vaultScope: [], ttlSeconds: 600, emailVerified: true });
     const g = `Bearer ${s.token}`;
-    for (const [path, body] of [
-      ["/account/vaults", { name: uniq("mine") }],
-      ["/account/keys", { name: "k", vault: ada.v, can: "read" }],
-      [`/account/vaults/${ada.v}/invites`, { email: "cy@example.com", name: "Cy" }],
-      [`/account/vaults/${ada.v}/token`, {}],
-      ["/account/session-link", {}],
+    for (const [method, path, body] of [
+      ["GET", "/account/vaults", undefined],
+      ["POST", "/account/vaults", { name: uniq("mine") }],
+      ["POST", "/account/keys", { name: "k", vault: ada.v, can: "read" }],
+      ["GET", "/account/keys", undefined],
+      ["POST", `/account/vaults/${ada.v}/token`, {}],
+      ["POST", "/account/session-link", {}],
+      ["GET", "/account/pubkeys", undefined],
+      ["GET", "/account/summary", undefined],
     ] as const) {
-      const r = await w.door(path, { auth: g, body });
-      expect([403, 404], `${path} → ${r.status} ${r.text}`).toContain(r.status);
-      expect(r.status === 403 ? r.json.error : "x", path).not.toBe(undefined);
+      const r = await w.door(path, { method, auth: g, ...(body ? { body } : {}) });
+      expect(`${path} ${r.status} ${r.json?.error}`).toBe(`${path} 403 guest_account`);
     }
-    expect((await w.door("/account/vaults", { auth: g })).json.error).toBe("guest_account");
+    // inviting is the owner's (their token is not the owner's own Parachute's, and they own no vault)
+    expect((await w.door(`/account/vaults/${ada.v}/invites`, { auth: g, body: { email: "cy@example.com", name: "Cy" } })).status).toBe(403);
+    expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: g })).status).toBe(403);
     const mcpToken = await signAccessToken(env.DB_DOOR, { sub: guest!.id, scopes: [`account:${guest!.id}:vaults:*:write`], audience: "account", clientId: "an-ai-app", issuer: DOOR, vaultScope: [], ttlSeconds: 600, emailVerified: true });
     expect((await w.door("/account/mcp", { auth: `Bearer ${mcpToken.token}`, body: { jsonrpc: "2.0", id: 1, method: "tools/list" } })).status).toBe(403);
-    // What a guest may use: their shared list, and their own member token.
+    // A browser session, if a guest ever had one, opens nothing (none is ever made for one).
+    const { createSession, SESSION_COOKIE } = await import("../src/sessions.ts");
+    const session = await createSession(env.DB_DOOR, guest!.id, new Date());
+    const console_ = await worker.fetch(new Request(`${DOOR}/console`, { headers: { cookie: `${SESSION_COOKIE}=${session.id}` }, redirect: "manual" }), w.envs[DOOR] as never);
+    expect(console_.status).toBe(302);
+    // What a guest may use: their shared list, and their own member token; an app holding their scope gets neither.
     expect((await w.door("/account/shared", { auth: g })).json.vaults.map((x: any) => x.name)).toEqual([ada.v]);
     expect((await w.door("/account/member-token", { auth: g, body: { vault: ada.v } })).status).toBe(200);
-    // The owner is untouched by the gate.
+    const app = await signAccessToken(env.DB_DOOR, { sub: guest!.id, scopes: [`account:${guest!.id}:admin`], audience: "account", clientId: "an-ai-app", issuer: DOOR, vaultScope: [], ttlSeconds: 600, emailVerified: true });
+    expect((await w.door("/account/member-token", { auth: `Bearer ${app.token}`, body: { vault: ada.v } })).status).toBe(403);
+  });
+
+  test("the owner and an admin key are untouched by the gate, and the owner keeps the door after OWNER_PUBKEY changes", async () => {
+    const w = world();
+    const ada = await doorWithVault(w);
+    await share(w, ada, await cloudPerson("bo"));
     expect((await w.door("/account/vaults", { auth: ada.auth })).status).toBe(200);
+    expect((await w.door("/account/session-link", { auth: ada.auth, body: {} })).status).toBe(200);
+    const admin = await w.ownerAuth(w.admin);
+    expect((await w.door("/account/vaults", { auth: admin })).status).toBe(200);
+    expect((await w.door("/account/keys", { auth: admin, body: { name: "uni-k", vault: ada.v, can: "read" } })).status).toBe(201);
+    // The profile's OWNER_PUBKEY was changed before the new key was linked: the owner still signs in with the key
+    // that is linked, and is still the owner (so they can link the new one). The guest is still a guest.
+    w.envs[DOOR] = { ...w.envs[DOOR], OWNER_PUBKEY: nostrKey().pubkey, ADMIN_PUBKEYS: "" };
+    const after = await w.ownerAuth(w.owner);
+    expect((await w.door("/account/vaults", { auth: after })).status).toBe(200);
+    expect((await w.door("/account/pubkeys", { auth: after })).status).toBe(200);
+    const guest = await env.DB_DOOR.prepare("SELECT user_id AS id FROM door_guests").first<string>("id");
+    const s = await signAccessToken(env.DB_DOOR, { sub: guest!, scopes: [`account:${guest}:admin`], audience: "account", clientId: ACCOUNT_TOKEN_CLIENT_ID, issuer: DOOR, vaultScope: [], ttlSeconds: 600, emailVerified: true });
+    expect((await w.door("/account/vaults", { auth: `Bearer ${s.token}` })).json.error).toBe("guest_account");
   });
 });
 
@@ -315,9 +378,9 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     w.hops.length = 0;
     expect((await w.tool(cy.ai, "query-records", { vault: ref })).ok).toBe(true);
     expect(w.hops[0]!.claims.scope).toBe(`vault:${ada.v}:read`);
-    const refused = await w.tool(cy.ai, "create-record", { vault: ref, content: "x" });
-    expect(refused.ok).toBe(false);
-    expect(refused.data.error_type).toBe("vault_read_only");
+    const readOnly = await w.tool(cy.ai, "create-record", { vault: ref, content: "x" });
+    expect(readOnly.ok).toBe(false);
+    expect(readOnly.data.error_type).toBe("vault_read_only");
     expect(w.hops).toHaveLength(1);
 
     const r2 = (await share(w, ada, bo, "write", "Bo")).ref;
@@ -329,8 +392,16 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     const ro = await w.tool(bo.aiReadOnly, "list-vaults", {});
     expect(ro.ok && ro.value.shared[0].level).toBe("read");
     expect(w.hops).toHaveLength(0);
-    // Another account naming Bo's shared vault reaches nothing.
-    expect((await w.tool(cy.ai, "query-records", { vault: `${ada.v}x@${new URL(DOOR).host}` })).ok).toBe(false);
+    // An account the vault was never shared with, naming the very same vault, reaches nothing and sends nothing.
+    const eve = await cloudPerson("eve");
+    w.hops.length = 0;
+    const wireBefore = w.wire.length;
+    const refused = await w.tool(eve.ai, "query-records", { vault: r2 });
+    expect(refused.ok).toBe(false);
+    expect(refused.data.error_type).toBe("vault_not_covered");
+    expect((await w.tool(eve.ai, "create-record", { vault: r2, content: "x" })).ok).toBe(false);
+    expect(w.hops).toHaveLength(0);
+    expect(w.wire.length).toBe(wireBefore);
   });
 
   test("leave from the Cloud account ends the membership at the door", async () => {
@@ -344,6 +415,72 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     expect((await w.tool(bo.ai, "query-records", { vault: ref })).ok).toBe(false);
   });
 
+  test("a refusal on the way that isn't the door's own word ends nothing; an unreachable door is said plainly", async () => {
+    const w = world();
+    const ada = await doorWithVault(w);
+    const bo = await cloudPerson("bo");
+    const { ref } = await share(w, ada, bo);
+    // a firewall's 403 in front of the door
+    w.faults.on = (req) => (new URL(req.url).pathname === "/account/member-token" ? new Response("<html>blocked</html>", { status: 403 }) : null);
+    const blocked = await w.tool(bo.ai, "query-records", { vault: ref });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.data.error_type).toBe("vault_unavailable");
+    // an outage
+    w.faults.on = () => {
+      throw new Error("connect failed");
+    };
+    const down = await w.tool(bo.ai, "create-record", { vault: ref, content: "x" });
+    expect(down.ok).toBe(false);
+    expect(down.data.error_type).toBe("vault_unavailable");
+    // an answer far past the bound is dropped, not read
+    w.faults.on = (req) => (new URL(req.url).pathname.endsWith("/api/records") ? new Response("[" + "0,".repeat(1_500_000) + "0]", { status: 200 }) : null);
+    const huge = await w.tool(bo.ai, "query-records", { vault: ref });
+    expect(huge.ok && huge.value.results[0].error).toBeTruthy();
+    // none of that ended the membership: with the way clear it works again
+    w.faults.on = undefined;
+    expect((await w.cloud("/account/shared", { auth: bo.auth })).json.vaults).toHaveLength(1);
+    expect((await w.tool(bo.ai, "query-records", { vault: ref })).ok).toBe(true);
+  });
+
+  test("a new invite to the same address replaces the old one in the Cloud account too", async () => {
+    const w = world();
+    const ada = await doorWithVault(w);
+    const bo = await cloudPerson("bo");
+    await w.door(`/account/vaults/${ada.v}/invites`, { auth: ada.auth, body: { email: bo.email, name: "Bo" } });
+    const second = await w.door(`/account/vaults/${ada.v}/invites`, { auth: ada.auth, body: { email: bo.email, name: "Bo", can: "read" } });
+    expect(second.status).toBe(201);
+    const mine = (await w.cloud("/account/invites", { auth: bo.auth })).json.invites;
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ can: "read" });
+    expect((await w.cloud("/account/invites/accept", { auth: bo.auth, body: { id: mine[0].id } })).status).toBe(200);
+  });
+
+  test("an account asking to be deleted leaves every vault on another door; its purge removes its rows", async () => {
+    const w = world();
+    const ada = await doorWithVault(w);
+    const bo = await cloudPerson("bo");
+    await share(w, ada, bo);
+    const { requestAccountDeletion } = await import("../src/account-delete.ts");
+    const { purgeDoorRows } = await import("../src/door-shares.ts");
+    const { getUserById } = await import("../src/users.ts");
+    const asked = await requestAccountDeletion(w.envs[CLOUD], w.cloudDeps(), (await getUserById(env.DB, bo.id))!, { actor: "self", notifyHolder: false });
+    expect(asked.ok).toBe(true);
+    // the door was told, as the member, and Ada's list is empty
+    expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toEqual([]);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM door_memberships WHERE user_id = ? AND ended_at IS NULL").bind(bo.id).first<number>("n")).toBe(0);
+    await env.DB.batch(purgeDoorRows(env.DB, bo.id));
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM door_memberships WHERE user_id = ?").bind(bo.id).first<number>("n")).toBe(0);
+  });
+
+  test("a malformed path is a 404 or 400, never a 500", async () => {
+    const w = world();
+    const bo = await cloudPerson("bo");
+    for (const path of ["/account/shared/%25zz", "/account/shared/%zz", "/account/shared/a@b"]) {
+      const r = await w.cloud(path, { method: "DELETE", auth: bo.auth });
+      expect(r.status, path).toBeLessThan(500);
+    }
+  });
+
   test("with cross-door off, Cloud takes no notice, lists nothing from other doors and forwards nothing", async () => {
     const w = world({ crossDoor: false });
     const ada = await doorWithVault(w);
@@ -353,7 +490,10 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     expect((await w.cloud("/account/door-invites", { body: { notice: "x" } })).status).toBe(404);
     expect((await w.cloud("/account/member-token", { body: {} })).status).toBe(404);
     expect((await w.cloud("/account/invites", { auth: bo.auth })).json.invites).toEqual([]);
-    expect((await w.tool(bo.ai, "query-records", { vault: `${ada.v}@${new URL(DOOR).host}` })).ok).toBe(false);
+    const off = await w.tool(bo.ai, "query-records", { vault: `${ada.v}@${new URL(DOOR).host}` });
+    expect(off.ok).toBe(false);
+    // the refusal's words are the ones this door has always used for a vault it doesn't cover (door parity)
+    expect(off.message).toContain("is not among your granted, currently-owned vaults");
   });
 });
 
@@ -430,6 +570,68 @@ describe("a door's statement", { timeout: 60_000 }, () => {
     expect(await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM users").first<number>("n")).toBe(1);
   });
 
+  test("a crafted one is refused: another key, a changed body, two audiences, a long life, a scope, an unproven address", async () => {
+    const { w, ada, bo, present } = await setup();
+    const { SignJWT, importPKCS8 } = await import("jose");
+    const { getActiveSigningKey } = await import("../src/signing-keys.ts");
+    const craft = async (db: D1Database, over: { claims?: Record<string, unknown>; aud?: string | string[]; iat?: number; exp?: number; typ?: string; alg?: string } = {}) => {
+      const key = await getActiveSigningKey(db);
+      const now = Math.floor(Date.now() / 1000);
+      return new SignJWT({ email: bo.email, email_verified: true, ...(over.claims ?? {}) })
+        .setProtectedHeader({ alg: "RS256", kid: key.kid, typ: over.typ ?? "door-statement+jwt" })
+        .setIssuer(CLOUD).setAudience(over.aud ?? DOOR).setSubject(bo.id).setIssuedAt(over.iat ?? now).setExpirationTime(over.exp ?? now + 120).setJti(crypto.randomUUID())
+        .sign(await importPKCS8(key.privateKeyPem, "RS256"));
+    };
+    // the control: a well-formed crafted statement is exactly what the door takes (so each refusal below is its own)
+    const good = await craft(env.DB);
+    // signed with the door's own key, naming Cloud: Cloud publishes no such key
+    expect((await present(await craft(env.DB_DOOR))).status).toBe(401);
+    // a good signature over a body changed afterwards
+    const [h, p, sig] = good.split(".") as [string, string, string];
+    const changed = btoa(JSON.stringify({ ...decodeJwtPayload(good), email: "eve@example.com" })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    expect((await present(`${h}.${changed}.${sig}`)).status).toBe(401);
+    expect(p.length).toBeGreaterThan(0);
+    // unsigned
+    const none = btoa(JSON.stringify({ alg: "none", typ: "door-statement+jwt", kid: "x" })).replace(/=+$/, "");
+    expect((await present(`${none}.${p}.`)).status).toBe(401);
+    expect((await present(await craft(env.DB, { aud: [DOOR, OTHER_DOOR] }))).status).toBe(401);
+    const now = Math.floor(Date.now() / 1000);
+    expect((await present(await craft(env.DB, { iat: now - 600, exp: now + 600 }))).status).toBe(401);
+    expect((await present(await craft(env.DB, { iat: now + 600, exp: now + 900 }))).status).toBe(401);
+    expect((await present(await craft(env.DB, { claims: { scope: "account:x:admin" } }))).status).toBe(401);
+    expect((await present(await craft(env.DB, { claims: { email_verified: false } }))).status).toBe(401);
+    expect((await present(await craft(env.DB, { claims: { email: undefined } }))).status).toBe(401);
+    expect((await present(await craft(env.DB, { typ: "door-invite+jwt" }))).status).toBe(401);
+    expect((await present(await craft(env.DB, { typ: "JWT" }))).status).toBe(401);
+    expect(await members(ada.v)).toBe(0);
+    expect((await present(good)).status).toBe(200);
+    expect(w.hops.length).toBeGreaterThan(0);
+  });
+
+  test("what counts as a door's address, and which issuers a profile can trust", async () => {
+    const { doorOrigin } = await import("../src/door-statements.ts");
+    const { parseTrustedIssuers } = await import("../src/oauth-shared.ts");
+    const prod = { exposeDevLinks: false };
+    expect(doorOrigin("https://cloud.parachute.computer", prod)).toBe("https://cloud.parachute.computer");
+    expect(doorOrigin("https://cloud.parachute.computer/", prod)).toBe("https://cloud.parachute.computer");
+    for (const bad of [
+      "http://cloud.parachute.computer", "https://cloud.parachute.computer//", "https://cloud.parachute.computer/x", "https://cloud.parachute.computer?x=1",
+      "https://user:pw@cloud.parachute.computer", "https://cloud.parachute.computer:8443", "https://10.0.0.1", "https://[::1]", "https://localhost",
+      "http://localhost:8787", "https://CLOUD.parachute.computer", "https://cloud.parachute.computer.", "https://intranet", "ftp://a.example", "", 7, null,
+    ]) expect(doorOrigin(bad, prod), String(bad)).toBeNull();
+    // two local doors can be walked where the door echoes its mail for a run, and only there
+    expect(doorOrigin("http://localhost:8787", { exposeDevLinks: true })).toBe("http://localhost:8787");
+    expect(parseTrustedIssuers("https://cloud.parachute.computer, https://me.example https://bad.example/x http://nope.example", false, "https://me.example")).toEqual(["https://cloud.parachute.computer"]);
+    expect(parseTrustedIssuers(undefined, false, "https://me.example")).toEqual([]);
+    // TRUSTED_ISSUERS does nothing on Cloud, CROSS_DOOR nothing on a single-owner door, the seam nothing outside tests
+    const w = world();
+    expect(depsForEnv({ ...w.envs[CLOUD], TRUSTED_ISSUERS: DOOR }).trustedIssuers).toBeUndefined();
+    expect(depsForEnv({ ...w.envs[DOOR], CROSS_DOOR: "on" }).crossDoor).toBeUndefined();
+    expect(depsForEnv({ ...w.envs[CLOUD], CROSS_DOOR: "true" }).crossDoor).toBeUndefined();
+    expect(depsForEnv({ ...w.envs[CLOUD], ENVIRONMENT: "production" }).doorFetch).toBeUndefined();
+    expect(depsForEnv({ ...w.envs[CLOUD], ENVIRONMENT: "staging" }).doorFetch).toBeUndefined();
+  });
+
   test("an unproven address is never stated", async () => {
     const { w, who } = await setup();
     await expect(signSignInStatement(env.DB, w.cloudDeps(), { ...who, emailVerified: false }, DOOR)).rejects.toThrow();
@@ -458,28 +660,66 @@ describe("a door's statement", { timeout: 60_000 }, () => {
 });
 
 describe("a door's invite notice at Cloud", { timeout: 60_000 }, () => {
-  test("only a notice the naming door signed is kept; it sends no mail; a door and an address are capped", async () => {
+  async function setup() {
     const w = world();
     const ada = await doorWithVault(w);
     const bo = await cloudPerson("bo");
-    const notice = async (signer: ReturnType<World["doorDeps"]>, db: D1Database, n: number, email = bo.email) =>
-      signInviteNotice(db, signer, { invite_id: `invite-${n}-${uniq("x")}`, email_hash: await inviteEmailHash(email), vault: ada.v, from: "Ada", name: "Bo", can: "write", expires_at: new Date(Date.now() + 86400000).toISOString() }, CLOUD);
-    // Signed by Cloud's own key but naming the door as its signer: refused.
-    const forged = await notice({ ...w.cloudDeps(), issuer: DOOR }, env.DB, 0);
-    expect((await w.cloud("/account/door-invites", { body: { notice: forged } })).status).toBe(401);
-    // A sign-in statement is not a notice.
-    const st = await signSignInStatement(env.DB_DOOR, w.doorDeps(), { id: "x", email: bo.email, emailVerified: true }, CLOUD);
-    expect((await w.cloud("/account/door-invites", { body: { notice: st } })).status).toBe(401);
-    expect((await w.cloud("/account/invites", { auth: bo.auth })).json.invites).toEqual([]);
+    let n = 0;
+    /** A notice signed by `signer` (whose keys are in `db`), for `email`, to a vault named by `vault`. */
+    const notice = async (signer: ReturnType<World["doorDeps"]>, db: D1Database, o: { email?: string; vault?: string; expires?: number } = {}) =>
+      signInviteNotice(db, signer, { invite_id: `invite-${n++}-${uniq("x")}`, email_hash: await inviteEmailHash(o.email ?? bo.email), vault: o.vault ?? `v${n}`, from: "Ada", name: "Bo", can: "write", expires_at: new Date(Date.now() + (o.expires ?? 86400000)).toISOString() }, CLOUD);
+    const send = (jwt: string, ip = "198.51.100.1") => w.cloud("/account/door-invites", { body: { notice: jwt }, ip });
+    const shown = async () => (await w.cloud("/account/invites", { auth: bo.auth })).json.invites as any[];
+    return { w, ada, bo, notice, send, shown };
+  }
 
+  test("only a notice the naming door signed is kept, and it sends no mail", async () => {
+    const { w, bo, notice, send, shown } = await setup();
+    // Signed by Cloud's own key but naming the door as its signer: refused.
+    expect((await send(await notice({ ...w.cloudDeps(), issuer: DOOR }, env.DB))).status).toBe(401);
+    // A sign-in statement is not a notice.
+    expect((await send(await signSignInStatement(env.DB_DOOR, w.doorDeps(), { id: "x", email: bo.email, emailVerified: true }, CLOUD))).status).toBe(401);
+    // One that has run out, or runs for years, describes no open invite.
+    expect((await send(await notice(w.doorDeps(), env.DB_DOOR, { expires: -1000 }))).status).toBe(400);
+    expect((await send(await notice(w.doorDeps(), env.DB_DOOR, { expires: 400 * 86400000 }))).status).toBe(400);
+    expect(await shown()).toEqual([]);
     const mails = (await env.DB.prepare("SELECT COUNT(*) AS n FROM magic_links").first<number>("n")) ?? 0;
-    for (let n = 0; n < 22; n++) expect((await w.cloud("/account/door-invites", { body: { notice: await notice(w.doorDeps(), env.DB_DOOR, n) } })).status).toBe(202);
-    expect((await w.cloud("/account/invites", { auth: bo.auth })).json.invites).toHaveLength(20);
+    expect((await send(await notice(w.doorDeps(), env.DB_DOOR))).status).toBe(202);
+    expect(await shown()).toHaveLength(1);
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM magic_links").first<number>("n")).toBe(mails);
     // the same answer for an address nobody has here
-    expect((await w.cloud("/account/door-invites", { body: { notice: await notice(w.doorDeps(), env.DB_DOOR, 99, "nobody@example.com") } })).status).toBe(202);
-    for (let n = 0; n < 30; n++) await w.cloud("/account/door-invites", { body: { notice: await notice(w.doorDeps(), env.DB_DOOR, 100 + n, `p${n}@example.com`) } });
+    expect((await send(await notice(w.doorDeps(), env.DB_DOOR, { email: "nobody@example.com" }))).status).toBe(202);
+  });
+
+  test("one door holds at most 3 open for an address and 50 a day; an address at most 20 from all doors", async () => {
+    const { w, notice, send, shown } = await setup();
+    for (let i = 0; i < 5; i++) expect((await send(await notice(w.doorDeps(), env.DB_DOOR), `198.51.100.${i}`)).status).toBe(202);
+    expect(await shown()).toHaveLength(3);
+    // seven more doors (each really publishing the key it signs with), three each: 24 sent, 20 shown
+    for (let d = 0; d < 7; d++) {
+      const origin = `https://door-${d}.example`;
+      w.envs[origin] = { ...w.envs[DOOR], ISSUER: origin };
+      for (let i = 0; i < 3; i++) await send(await notice({ ...w.doorDeps(), issuer: origin }, env.DB_DOOR), `198.51.100.${10 + d}`);
+    }
+    expect(await shown()).toHaveLength(20);
+    // one door, many addresses: 50 rows in a day, then dropped with the same answer
+    for (let i = 0; i < 52; i++) expect((await send(await notice(w.doorDeps(), env.DB_DOOR, { email: `p${i}@example.com` }), `198.51.100.${100 + (i % 50)}`)).status).toBe(202);
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM door_invites WHERE door = ?").bind(DOOR).first<number>("n")).toBe(50);
+  });
+
+  test("notices from one address are fenced before anything is fetched, and a door that can't be reached is asked once a minute", async () => {
+    const { w, notice, send } = await setup();
+    const one = await notice(w.doorDeps(), env.DB_DOOR);
+    const statuses: number[] = [];
+    for (let i = 0; i < 32; i++) statuses.push((await send(one, "203.0.113.9")).status);
+    expect(statuses.filter((x) => x === 429)).toHaveLength(2);
+    expect(statuses.slice(0, 30).every((x) => x !== 429)).toBe(true);
+    // a door whose keys can't be fetched: asked once, then remembered as unreachable
+    const ghost = "https://ghost-door.example";
+    const from = await notice({ ...w.doorDeps(), issuer: ghost }, env.DB_DOOR);
+    w.wire.length = 0;
+    for (let i = 0; i < 4; i++) expect((await send(from, "203.0.113.10")).status).toBe(502);
+    expect(w.wire.filter((x) => x.url.startsWith(ghost))).toHaveLength(1);
   });
 });
 
@@ -503,8 +743,10 @@ describe("a door that can't mail: a link and a code, accepted with a key", { tim
     expect((await w.door("/account/invites/accept", { body: { code } })).status).toBe(401);
     expect((await accept(dee, { code })).status).toBe(401);
     expect((await accept(dee, { code, pass_code: made.json.code === "000000" ? "000001" : "000000" })).json.error).toBe("bad_code");
-    // the owner's own key is not a guest
+    // the owner's own key is not a guest, nor is an admin's (it signs in as the owner)
     expect((await accept(w.owner, { code, pass_code: made.json.code })).status).toBe(409);
+    expect((await accept(w.admin, { code, pass_code: made.json.code })).status).toBe(409);
+    expect(await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM users").first<number>("n")).toBe(1);
     const ok = await accept(dee, { code, pass_code: made.json.code });
     expect(ok.status, ok.text).toBe(200);
     expect(ok.json).toMatchObject({ vault: ada.v, name: "Dee", can: "write" });
@@ -528,6 +770,7 @@ describe("a door that can't mail: a link and a code, accepted with a key", { tim
     expect(page.status).toBe(200);
     expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
     expect(page.text).toContain("With your Parachute Cloud account");
+    expect(page.text).toContain("With your own Parachute key");
     expect(page.text).toContain(new URL(CLOUD).host);
     expect(page.text).not.toContain("innerHTML");
     expect((await w.cloud("/account/invite")).status).toBe(404);
@@ -548,6 +791,17 @@ describe("a door that can't mail: a link and a code, accepted with a key", { tim
       statuses.push((await w.door("/account/invites/accept", { raw, auth: await nip98(eve, `${DOOR}/account/invites/accept`, "POST", raw) })).status);
     }
     expect(statuses).toEqual([401, 401, 401, 401, 404]);
+    // tries made at the same moment each count: twenty at once compare no more than five codes
+    const again = await w.door(`/account/vaults/${ada.v}/invites`, { auth: ada.auth, body: { email: "dee@example.com", name: "Dee" } });
+    const code2 = (again.json.link as string).split("#")[1]!;
+    const burst = await Promise.all(
+      Array.from({ length: 20 }, async (_, n) => {
+        const raw = JSON.stringify({ code: code2, pass_code: String(100000 + n) === again.json.code ? "999999" : String(100000 + n) });
+        return (await w.door("/account/invites/accept", { raw, auth: await nip98(nostrKey(), `${DOOR}/account/invites/accept`, "POST", raw), ip: `203.0.113.${n}` })).status;
+      }),
+    );
+    expect(burst.filter((x) => x === 401).length).toBeLessThanOrEqual(4);
+    expect(await env.DB_DOOR.prepare("SELECT tries FROM door_invite_passes WHERE invite_id = ?").bind(again.json.id).first<number>("tries")).toBe(5);
     const raw = JSON.stringify({ code, pass_code: made.json.code });
     expect((await w.door("/account/invites/accept", { raw, auth: await nip98(eve, `${DOOR}/account/invites/accept`, "POST", raw) })).status).toBe(404);
     expect((await w.door("/account/invites/look", { body: { code } })).status).toBe(404);

@@ -108,6 +108,23 @@ export async function checkAndBumpNostrSignin(
   }
 }
 
+// --- another door's invite notice (T-476, door-shares.ts) ---------------------
+
+export const DOOR_NOTICE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+// A notice costs a signature check and, for a door not seen in the last minutes, one fetch of its keys. A door's own
+// worker sends a handful a day from one address; a flood naming made-up doors is fenced per address before any of it.
+export const DOOR_NOTICE_MAX_PER_WINDOW = 30;
+
+/** Reserve one invite notice for `ip`. FAIL CLOSED: a notice is only a convenience (the invite works by its link). */
+export async function checkAndBumpDoorNotice(limiter: RateLimiterNamespace, ip: string, now: Date = new Date()): Promise<BumpOutcome> {
+  try {
+    return await stubFor(limiter, `door-notice:${ip}`).checkAndBump(DOOR_NOTICE_WINDOW_MS, DOOR_NOTICE_MAX_PER_WINDOW, now.getTime());
+  } catch (err) {
+    limiterDown("door_notice", err);
+    return { allowed: false, retryAfterSeconds: LIMITER_DOWN_RETRY_SECONDS };
+  }
+}
+
 // --- session-link fence (T-442) ---------------------------------------------
 
 export const SESSION_LINK_WINDOW_MS = 15 * 60 * 1000; // 15 minutes

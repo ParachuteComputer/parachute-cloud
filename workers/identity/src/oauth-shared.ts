@@ -274,7 +274,8 @@ export function depsForEnv(env: Env): OAuthDeps {
       ? { trustedIssuers: parseTrustedIssuers(env.TRUSTED_ISSUERS, isDevExposureEnv(env.ENVIRONMENT), issuer) }
       : {}),
     ...(!parseOwnerPubkey(env.OWNER_PUBKEY) && env.CROSS_DOOR === "on" ? { crossDoor: true } : {}),
-    ...(env.DOOR_FETCH ? { doorFetch: env.DOOR_FETCH.fetch.bind(env.DOOR_FETCH) } : {}),
+    // Double-gated like TEST_JWKS: only the test environment takes the seam, whatever is bound.
+    ...(env.DOOR_FETCH && env.ENVIRONMENT === "test" ? { doorFetch: env.DOOR_FETCH.fetch.bind(env.DOOR_FETCH) } : {}),
   };
 }
 

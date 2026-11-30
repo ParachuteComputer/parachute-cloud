@@ -25,10 +25,14 @@
  *   - a statement is made only for a door this account holds an invite or a membership at, only for a verified
  *     account, and names that door as its one audience;
  *   - a notice shows only to the account whose address it hashes; a door can't make this door send mail, and can
- *     hold at most {@link NOTICES_PER_DOOR_PER_DAY} notices a day and {@link OPEN_INVITES_PER_ADDRESS} open per address;
+ *     hold at most {@link NOTICES_PER_DOOR_PER_DAY} notices a day, {@link OPEN_INVITES_PER_DOOR_AND_ADDRESS} open for
+ *     one address, and an address at most {@link OPEN_INVITES_PER_ADDRESS} open from all doors; notices are fenced
+ *     per sending address before anything is fetched;
  *   - a connection reaches another door's vault only when its grant covers every vault of the account, at no more
  *     than the lower of its own level and the member's; a narrowed connection (named vaults) never does;
- *   - the other door's answer is data: nothing in it is followed, and nothing but the member's token is sent to it.
+ *   - the other door's answer is data, read up to a bound: nothing in it is followed, and nothing but the member's
+ *     own token (which that door minted) is sent to it;
+ *   - a membership ends here only on that door's own word (`not_a_member`), never on some other refusal on the way.
  */
 import { requireAccount } from "./account-api.ts";
 import { withAnyOrigin } from "./account-keys.ts";
@@ -40,14 +44,21 @@ import {
   callDoor,
   doorOrigin,
   inviteEmailHash,
+  readDoorJson,
   signSignInStatement,
   verifyDoorJwt,
 } from "./door-statements.ts";
 import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
+import { checkAndBumpDoorNotice, clientIp } from "./rate-limit.ts";
 import type { User } from "./users.ts";
 
 export const NOTICES_PER_DOOR_PER_DAY = 50;
 export const OPEN_INVITES_PER_ADDRESS = 20;
+/** Open invites one door may hold for one address: no single door can fill an address's list. */
+export const OPEN_INVITES_PER_DOOR_AND_ADDRESS = 3;
+/** The most this door reads of another door's answer to a forwarded call. */
+export const DOOR_ANSWER_MAX_BYTES = 2 * 1024 * 1024;
+const SMALL_ANSWER_MAX_BYTES = 64 * 1024;
 /** The id prefix of another door's invite in this account's invite list. */
 export const DOOR_INVITE_PREFIX = "door:";
 const HOP_TIMEOUT_MS = 10_000;
@@ -96,6 +107,8 @@ const shown = (raw: unknown, max: number): string | null => {
 /** `POST /account/door-invites {notice}`. */
 export async function handleDoorInviteNotice(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   if (!deps.crossDoor) return err(404, "not_found", "no such route");
+  const fence = await checkAndBumpDoorNotice(deps.rateLimiter, clientIp(req), nowOf(deps));
+  if (!fence.allowed) return err(429, "rate_limited", "too many notices; try again later");
   let body: { notice?: unknown };
   try {
     const text = await req.text();
@@ -128,11 +141,23 @@ export async function handleDoorInviteNotice(db: D1Database, req: Request, deps:
   }
   // What one door may put here, and what one address may be shown: past either, the notice is dropped with the same
   // answer (the invite still works by its link at that door).
+  // Rows long closed or run out go first, so the table holds what is open and a month of what was.
+  await db.prepare("DELETE FROM door_invites WHERE expires_at < ?").bind(new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString()).run();
+  // A new invite to the same address for the same vault replaces the open one, as it does at the door.
+  await db
+    .prepare("UPDATE door_invites SET state = 'closed', closed_at = ? WHERE door = ? AND email_hash = ? AND vault = ? AND state = 'open' AND invite_id <> ?")
+    .bind(nowIso, door, emailHash, vault, inviteId)
+    .run();
   const today = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
   const fromDoor = (await db.prepare("SELECT COUNT(*) AS n FROM door_invites WHERE door = ? AND created_at > ?").bind(door, today).first<number>("n")) ?? 0;
   const toAddress =
     (await db.prepare("SELECT COUNT(*) AS n FROM door_invites WHERE email_hash = ? AND state = 'open' AND expires_at > ?").bind(emailHash, nowIso).first<number>("n")) ?? 0;
-  if (fromDoor < NOTICES_PER_DOOR_PER_DAY && toAddress < OPEN_INVITES_PER_ADDRESS) {
+  const fromDoorToAddress =
+    (await db
+      .prepare("SELECT COUNT(*) AS n FROM door_invites WHERE door = ? AND email_hash = ? AND state = 'open' AND expires_at > ?")
+      .bind(door, emailHash, nowIso)
+      .first<number>("n")) ?? 0;
+  if (fromDoor < NOTICES_PER_DOOR_PER_DAY && toAddress < OPEN_INVITES_PER_ADDRESS && fromDoorToAddress < OPEN_INVITES_PER_DOOR_AND_ADDRESS) {
     await db
       .prepare(
         `INSERT INTO door_invites (id, door, invite_id, email_hash, vault, from_name, name, can, state, created_at, expires_at)
@@ -231,12 +256,12 @@ export async function acceptDoorInvite(db: D1Database, deps: OAuthDeps, user: Us
   } catch {
     return err(502, "door_unreachable", `${hostOf(row.door)} couldn't be reached. Try again.`);
   }
-  const answer = (await res.json().catch(() => null)) as { vault?: unknown; name?: unknown; can?: unknown; from?: unknown } | null;
+  const answer = (await readDoorJson(res, SMALL_ANSWER_MAX_BYTES)) as { vault?: unknown; name?: unknown; can?: unknown; from?: unknown } | null;
   if (res.status === 404) {
     await db.prepare("UPDATE door_invites SET state = 'closed', closed_at = ? WHERE id = ? AND state = 'open'").bind(nowIso, row.id).run();
     return gone();
   }
-  // Only what the notice already said is kept: the other door's answer confirms, it doesn't rename or widen.
+  // The names kept are the notice's; the level is that door's answer (it is the one that enforces it, at every call).
   if (res.status !== 200 || answer?.vault !== row.vault || (answer.can !== "read" && answer.can !== "write")) {
     return err(502, "door_refused", `${hostOf(row.door)} didn't accept that. Ask its owner for a new invite.`);
   }
@@ -283,8 +308,10 @@ async function memberToken(db: D1Database, deps: OAuthDeps, user: User, m: DoorM
   } catch {
     throw new DoorHopError("door_unreachable", `${hostOf(m.door)} couldn't be reached; nothing was read or written.`);
   }
-  const answer = (await res.json().catch(() => null)) as { token?: unknown; level?: unknown } | null;
-  if (res.status === 403) {
+  const answer = (await readDoorJson(res, SMALL_ANSWER_MAX_BYTES)) as { token?: unknown; level?: unknown; error?: unknown } | null;
+  // Only that door's own "not a member" ends the row here. Any other refusal on the way (a firewall, a challenge page,
+  // a door mid-deploy) is the door being unreachable: the membership stands and the next call tries again.
+  if (res.status === 403 && answer?.error === "not_a_member") {
     await db
       .prepare("UPDATE door_memberships SET ended_at = ? WHERE user_id = ? AND door = ? AND vault = ? AND ended_at IS NULL")
       .bind(nowOf(deps).toISOString(), user.id, m.door, m.vault)
@@ -353,6 +380,16 @@ export async function handleDoorShareLeave(db: D1Database, req: Request, deps: O
   if (!m) return err(404, "not_a_member", `you aren't on ${ref}`);
   const told = await leaveOne(db, deps, auth.user, m);
   return json(200, { vault: doorVaultRef(m), left: true, told_door: told });
+}
+
+/** An account's purge (account-delete.ts): what this door kept about it on either side of a share. The invite rows
+ *  hold no account id (a hash of an address) and go by their date. */
+export function purgeDoorRows(db: D1Database, userId: string): D1PreparedStatement[] {
+  return [
+    db.prepare("DELETE FROM door_memberships WHERE user_id = ?").bind(userId),
+    db.prepare("DELETE FROM door_identities WHERE user_id = ?").bind(userId),
+    db.prepare("DELETE FROM door_guests WHERE user_id = ?").bind(userId),
+  ];
 }
 
 /** An account asked to be deleted: it leaves every vault on another door (each door told, best effort). */

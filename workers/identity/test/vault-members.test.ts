@@ -433,6 +433,7 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
   });
 
   test("on a single-owner door only its owner invites, and no code is mailed (the door's own way in: cross-door.test.ts)", async () => {
+    await person("first"); // the door's first account is its owner's (door-gate.ts); the next one is anyone else
     const other = await person("solo");
     const v = uniq("solo");
     await seedVault(v, other.id);

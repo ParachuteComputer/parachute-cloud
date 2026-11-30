@@ -86,6 +86,8 @@ export async function passOnInvite(
   i: { id: string; email: string; vault: string; from: string | null; name: string; can: "read" | "write"; expiresAt: string; link: string },
 ): Promise<{ link: string; code: string; passed_to: string[] }> {
   const code = randomNumericCode(6);
+  // The codes of invites no longer open go first.
+  await db.prepare("DELETE FROM door_invite_passes WHERE invite_id NOT IN (SELECT id FROM vault_invites WHERE state = 'open')").run();
   await db
     .prepare("INSERT INTO door_invite_passes (invite_id, pass_hash, tries) VALUES (?, ?, 0)")
     .bind(i.id, await sha256Hex(`${i.id}:${code}`))
@@ -137,12 +139,14 @@ async function guestForStatement(db: D1Database, deps: OAuthDeps, st: SignInStat
   try {
     user = await createUser(db, st.email, "", now, { emailVerified: true, billingMode: billingModeOf(deps) });
   } catch {
-    return null; // a racing accept made the address's account first; the person asks again
+    // A racing accept by the same person made the account first: it is theirs if it is bound to them by now.
+    const winner = await guestOfStatement(db, st);
+    return live(winner) ? winner : null;
   }
   try {
     await db.batch([
       db.prepare("INSERT INTO door_identities (issuer, subject, user_id, created_at) VALUES (?, ?, ?, ?)").bind(st.issuer, st.subject, user.id, now.toISOString()),
-      db.prepare("UPDATE users SET vault_limit_override = 0 WHERE id = ?").bind(user.id),
+      ...markGuest(db, user.id, now),
     ]);
   } catch {
     await db.prepare("DELETE FROM users WHERE id = ?").bind(user.id).run();
@@ -152,30 +156,42 @@ async function guestForStatement(db: D1Database, deps: OAuthDeps, st: SignInStat
   return (await getUserById(db, user.id)) ?? null;
 }
 
+/** What makes an account a guest, in the batch that binds it: marked (never the owner, door-gate.ts), and able to
+ *  hold no vault (the operator's own lever, migration 0033, set to none). */
+function markGuest(db: D1Database, userId: string, now: Date): D1PreparedStatement[] {
+  return [
+    db.prepare("INSERT INTO door_guests (user_id, created_at) VALUES (?, ?)").bind(userId, now.toISOString()),
+    db.prepare("UPDATE users SET vault_limit_override = 0 WHERE id = ?").bind(userId),
+  ];
+}
+
+/** A key's account, when it is a guest's: never the owner's, whichever way it was found. */
+async function guestByKey(db: D1Database, deps: OAuthDeps, pubkey: string): Promise<User | null> {
+  const linked = await findPubkeyUser(db, pubkey);
+  return live(linked) && !(await isDoorOwner(db, deps, linked)) ? linked : null;
+}
+
 /**
  * The guest account a key signs in as, made on its first accepted invite: key-only, like the owner's (a placeholder
  * address no mail reaches), with the key linked. Null for the owner's key or an admin's (they are the owner).
  */
 async function guestForKey(db: D1Database, deps: OAuthDeps, pubkey: string, now: Date): Promise<User | null> {
   if (pubkey === deps.ownerPubkey || deps.adminPubkeys?.includes(pubkey)) return null;
-  const linked = await findPubkeyUser(db, pubkey);
-  if (linked) return live(linked) && !(await isDoorOwner(db, deps, linked)) ? linked : null;
+  if (await findPubkeyUser(db, pubkey)) return guestByKey(db, deps, pubkey);
   let user: User;
   try {
     user = await createUser(db, placeholderAddress(pubkey), "", now, { emailVerified: true, billingMode: billingModeOf(deps) });
   } catch {
-    const winner = await findPubkeyUser(db, pubkey);
-    return live(winner) ? winner : null;
+    return guestByKey(db, deps, pubkey);
   }
   try {
     await db.batch([
       db.prepare("INSERT INTO user_pubkeys (pubkey, user_id, label, created_at) VALUES (?, ?, 'guest', ?)").bind(pubkey, user.id, now.toISOString()),
-      db.prepare("UPDATE users SET vault_limit_override = 0 WHERE id = ?").bind(user.id),
+      ...markGuest(db, user.id, now),
     ]);
   } catch {
     await db.prepare("DELETE FROM users WHERE id = ?").bind(user.id).run();
-    const winner = await findPubkeyUser(db, pubkey);
-    return live(winner) ? winner : null;
+    return guestByKey(db, deps, pubkey);
   }
   return (await getUserById(db, user.id)) ?? null;
 }
@@ -233,7 +249,7 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
     // One answer whether the invite is gone or is for another address: the statement's holder learns nothing of it.
     if (!found || found.invite.to_email !== st.email) return noInvite();
     const user = await guestForStatement(db, deps, st, now);
-    if (!user) return err(403, "wrong_account", "This invite can't be accepted as that account. Ask for a new one.");
+    if (!user) return err(403, "wrong_account", "This invite can't be accepted as that account. Try once more; if it still can't, ask its owner.");
     return admitMember(db, deps, found, user, nowIso);
   }
 
@@ -251,15 +267,16 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
   }
   const found = await usableInvite(db, body.code, nowIso);
   if (!found) return noInvite();
-  const pass = await db.prepare("SELECT pass_hash, tries FROM door_invite_passes WHERE invite_id = ?").bind(found.invite.id).first<{ pass_hash: string; tries: number }>();
-  if (!pass || pass.tries >= PASS_CODE_MAX_TRIES) return noInvite();
+  // A try is taken before the code is looked at, in one statement, so tries made at the same moment each count: no
+  // more than {@link PASS_CODE_MAX_TRIES} codes are ever compared for one invite. A right code gives its try back.
+  const pass = await db
+    .prepare("UPDATE door_invite_passes SET tries = tries + 1 WHERE invite_id = ? AND tries < ? RETURNING pass_hash, tries")
+    .bind(found.invite.id, PASS_CODE_MAX_TRIES)
+    .first<{ pass_hash: string; tries: number }>();
+  if (!pass) return noInvite();
   const given = typeof body.pass_code === "string" ? body.pass_code.trim() : "";
   if (!/^\d{6}$/.test(given) || !timingSafeEqualString(await sha256Hex(`${found.invite.id}:${given}`), pass.pass_hash)) {
-    const bumped = await db
-      .prepare("UPDATE door_invite_passes SET tries = tries + 1 WHERE invite_id = ? RETURNING tries")
-      .bind(found.invite.id)
-      .first<{ tries: number }>();
-    if ((bumped?.tries ?? PASS_CODE_MAX_TRIES) >= PASS_CODE_MAX_TRIES) {
+    if (pass.tries >= PASS_CODE_MAX_TRIES) {
       await db.prepare("UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE id = ? AND state = 'open'").bind(nowIso, found.invite.id).run();
       return noInvite();
     }
@@ -267,7 +284,10 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
   }
   const user = await guestForKey(db, deps, pubkey, now);
   if (!user) return err(409, "that_is_you", "This key is the owner's here already.");
-  return admitMember(db, deps, found, user, nowIso);
+  const admitted = await admitMember(db, deps, found, user, nowIso);
+  // The code was right: its try comes back (so an invite that wasn't taken, a 409, isn't closed by right codes).
+  await db.prepare("UPDATE door_invite_passes SET tries = MAX(tries - 1, 0) WHERE invite_id = ?").bind(found.invite.id).run();
+  return admitted;
 }
 
 // --- a member's token ----------------------------------------------------------------------------------------------------

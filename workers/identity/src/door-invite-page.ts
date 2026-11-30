@@ -1,6 +1,6 @@
 /**
  * The page an invite link opens on a single-owner door (T-476; `<door>/account/invite#<code>`, door-guests.ts). Such a door
- * serves no Parachute web app, so this is all a person sees there: who invited them, to what, and the two ways in.
+ * serves no Parachute web app, so this is all a person sees there: who invited them, to what, and the ways in.
  * The code rides the fragment and never reaches a server log; the page reads it and asks `POST /account/invites/look`
  * (which uses nothing up). Opening the page changes nothing. Every value from the invite is set as text, never markup.
  */
@@ -10,18 +10,15 @@ import { esc, page } from "./ui.ts";
 export function doorInvitePage(deps: OAuthDeps): Response {
   const doors = deps.trustedIssuers ?? [];
   const withCloud = doors.length
-    ? `<li><strong>With your Parachute Cloud account.</strong> Sign in to Parachute with the address this invite was sent to. The invite is waiting there, under Shared with you. Accept it, and your Parachute and your AI can use this notebook.<br><span class="muted">${doors.map((d) => esc(new URL(d).host)).join(", ")}</span></li>`
+    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in to Parachute with the address this invite is for. The invite is waiting there, with your shared notebooks. Accept it, and an AI you have connected to all your notebooks can read and write this one.<br><span class="muted">${doors.map((d) => esc(new URL(d).host)).join(", ")}</span></p>`
     : "";
   const inner = `
 <main class="card">
   <h1 id="t">An invite</h1>
   <p id="who" class="muted">Reading the invite…</p>
   <div id="ways" hidden>
-    <p>Two ways in:</p>
-    <ol>
-      ${withCloud}
-      <li><strong>With the Parachute app and your own key.</strong> In the app: Settings, Accept an invite, paste this page's link, then type the 6-digit code you were given with it.</li>
-    </ol>
+    ${withCloud}
+    <p><strong>With your own Parachute key.</strong> Accepting is signed with your key, together with the 6-digit code you were given with this link. The Parachute app has no screen for this yet; the person who invited you can tell you how.</p>
     <p class="muted">Opening this page lets nobody in. This Parachute sends no mail and never asks for a password.</p>
   </div>
 </main>

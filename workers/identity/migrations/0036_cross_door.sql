@@ -1,4 +1,4 @@
--- 0036: one person, two doors (T-476, sharing, second slice). Five additive tables; nothing existing changes.
+-- 0036: one person, two doors (T-476, sharing, second slice). Six additive tables; nothing existing changes.
 --
 -- A door that trusts another door's issuer (a single-owner door set to "Let people sign in with Parachute Cloud",
 -- TRUSTED_ISSUERS) lets an invited member in on that issuer's signed statement (door-statements.ts):
@@ -6,6 +6,8 @@
 -- door_identities       Who a guest account here is at the door that vouched for them: (issuer, subject) is their
 --                       account there. Written once, when their first invite is accepted; every later statement is
 --                       matched on it, never on the address alone (an address can change hands at the other door).
+-- door_guests          The accounts that are guests of this door: made by an accepted invite, never the owner. An
+--                       account listed here is never taken for the owner, whatever else is true of it (door-gate.ts).
 -- door_statements_seen  A statement is spent once: sha256(issuer + " " + jti), kept past its expiry, then swept.
 -- door_invite_passes    The 6-digit code the owner passes on beside the link where the door can't mail (only its hash),
 --                       and how many wrong tries it has had. An invite accepted with a key needs it; five wrong tries
@@ -16,6 +18,11 @@ CREATE TABLE door_identities (
   user_id    TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL,
   PRIMARY KEY (issuer, subject)
+);
+
+CREATE TABLE door_guests (
+  user_id    TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE door_statements_seen (
@@ -33,7 +40,8 @@ CREATE TABLE door_invite_passes (
 -- with them (door-shares.ts):
 --
 -- door_invites      An invite at another door, told to this one by that door's signed notice. The address is kept only
---                   as a salted hash, so this door never learns the address of someone who has no account here.
+--                   as a hash with a fixed prefix: this door stores no address of someone with no account here. (It
+--                   is not secret from this door: whoever holds a list of addresses can test them against the hash.)
 --   door            the other door's issuer origin (who signed the notice)
 --   invite_id       the invite's id at that door
 --   email_hash      sha256("parachute-door-invite:" + the invited address, lowercased)

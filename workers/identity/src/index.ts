@@ -414,7 +414,7 @@ app.on(["DELETE", "OPTIONS"], "/account/shared/:ref", (c) =>
     ? c.notFound()
     : c.req.method === "OPTIONS"
       ? anyOriginPreflight()
-      : handleDoorShareLeave(c.env.DB, c.req.raw, depsFor(c.env), decodeURIComponent(c.req.param("ref"))),
+      : handleDoorShareLeave(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("ref")),
 );
 // T-442: a one-time browser sign-in link for a single-owner door's key-only owner (account-session-link.ts). Only
 // there: without OWNER_PUBKEY (Parachute Cloud) this is the router's own 404, the same as an unknown route.

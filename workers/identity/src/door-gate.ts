@@ -18,13 +18,21 @@ import type { OAuthDeps } from "./oauth-shared.ts";
 
 /**
  * Whether `user` is this single-owner door's owner: the key-only account OWNER_PUBKEY's first sign-in made (known by
- * the address it was given, which no other account can hold), or the account OWNER_PUBKEY is linked to now. The same
- * two tests as the browser sign-in link (account-session-link.ts). False on a door with no owner key.
+ * the address it was given, which no other account can hold), the account OWNER_PUBKEY is linked to now, or the
+ * door's first account (the owner after an OWNER_PUBKEY change), and never an account marked as a guest. False on a
+ * door with no owner key.
  */
 export async function isDoorOwner(db: D1Database, deps: Pick<OAuthDeps, "ownerPubkey">, user: { id: string; email: string }): Promise<boolean> {
   if (!deps.ownerPubkey) return false;
+  // A guest is marked when it is made (door-guests.ts), and a marked account is never the owner.
+  if (await db.prepare("SELECT 1 AS x FROM door_guests WHERE user_id = ?").bind(user.id).first<number>("x")) return false;
   if (user.email === placeholderAddress(deps.ownerPubkey)) return true;
-  return (await findPubkeyUser(db, deps.ownerPubkey))?.id === user.id;
+  if ((await findPubkeyUser(db, deps.ownerPubkey))?.id === user.id) return true;
+  // The owner whose OWNER_PUBKEY setting was changed before the new key was linked: still the door's first account
+  // (the bootstrap makes it on an empty instance, nostr-auth.ts), signing in with the key that is linked. They keep
+  // the account door, so they can link the new key.
+  const first = await db.prepare("SELECT id FROM users ORDER BY created_at, rowid LIMIT 1").first<string>("id");
+  return first === user.id;
 }
 
 /** Whether `user` is a guest of a single-owner door: any account there but the owner's. Always false on Cloud. */

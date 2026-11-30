@@ -36,7 +36,8 @@
  * the owner can already mint through public OAuth, and no more.
  */
 import { sharedVaultsFor } from "./vault-members.ts";
-import { DoorHopError, callDoorVault, doorMembershipByRef, doorSharedFor, doorVaultRef, type DoorMembership } from "./door-shares.ts";
+import { DOOR_ANSWER_MAX_BYTES, DoorHopError, callDoorVault, doorMembershipByRef, doorSharedFor, doorVaultRef, type DoorMembership } from "./door-shares.ts";
+import { readDoorJson } from "./door-statements.ts";
 import {
   type ComposedVaultVerb,
   COMPOSED_VERB_RANK,
@@ -623,7 +624,7 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
   const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
   let targets = coverage.names;
   // A vault on another door is queried only when named: the fan-out stays among the account's own vaults.
-  if (typeof args.vault === "string" && args.vault.includes("@")) {
+  if (ctx.deps.crossDoor && typeof args.vault === "string" && args.vault.includes("@")) {
     const there = await doorTarget(ctx, args.vault.toLowerCase());
     if (!there) throw new AccountToolError("vault_not_covered", `Vault "${args.vault}" is not among the vaults this connection reaches.`);
     const ref = doorVaultRef(there.m);
@@ -631,7 +632,7 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
     let entry: VaultQueryEntry;
     try {
       const res = await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, { method: "GET", path: qs ? `/api/${door}?${qs}` : `/api/${door}`, need: "read", timeoutMs: FANOUT_TIMEOUT_MS });
-      const answer = (await res.json().catch(() => null)) as Record<string, unknown> | unknown[] | null;
+      const answer = (await readDoorJson(res, DOOR_ANSWER_MAX_BYTES)) as Record<string, unknown> | unknown[] | null;
       if (!res.ok || answer === null) {
         const b = (answer ?? {}) as Record<string, unknown>;
         entry = { vault: ref, error: typeof b.error === "string" ? b.error : `vault responded ${res.status}`, ...(typeof b.error_type === "string" ? { error_type: b.error_type } : {}) };
@@ -678,7 +679,7 @@ async function writableVault(tool: string, args: Record<string, unknown>, ctx: A
       { vaults: Object.fromEntries(coverage.names.map((n) => [n, keyLevelOnVault(ctx.grant, n)])) },
     );
   }
-  if (named.includes("@")) {
+  if (ctx.deps.crossDoor && named.includes("@")) {
     const there = await doorTarget(ctx, named);
     if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`);
     if (there.level !== "write") throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.`);
@@ -728,8 +729,8 @@ function writeTool(name: string, description: string): AccountMcpTool {
       const attribution = principalAttributionClaims(ctx.principal);
       const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: rest } };
       // A vault on another door: the same call, sent there with the member's own token (never this account's).
-      const there = vault.includes("@") ? await doorTarget(ctx, vault) : null;
-      if (vault.includes("@") && !there) throw new AccountToolError("vault_not_covered", `Vault "${vault}" is not among the vaults this connection reaches.`);
+      const there = ctx.deps.crossDoor && vault.includes("@") ? await doorTarget(ctx, vault) : null;
+      if (ctx.deps.crossDoor && vault.includes("@") && !there) throw new AccountToolError("vault_not_covered", `Vault "${vault}" is not among the vaults this connection reaches.`);
       const res = there
         ? await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, {
             method: "POST",
@@ -760,7 +761,8 @@ function writeTool(name: string, description: string): AccountMcpTool {
       };
       let body: RpcAnswer | null = null;
       try {
-        body = (await res.json()) as RpcAnswer;
+        // Another door's answer is read up to a bound (door-statements.ts readDoorJson); a vault of this door's as before.
+        body = (there ? await readDoorJson(res, DOOR_ANSWER_MAX_BYTES) : await res.json()) as RpcAnswer;
       } catch {
         // Not JSON-RPC: refused below.
       }

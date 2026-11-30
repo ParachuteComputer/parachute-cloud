@@ -291,7 +291,8 @@ export interface Env {
   CROSS_DOOR?: string;
   /**
    * TEST SEAM: how this worker reaches another door (door-statements.ts doorFetch). Unbound everywhere deployed, where
-   * it is the network; the workerd tests bind the other door's own router here so two doors run in one process.
+   * it is the network, and ignored unless ENVIRONMENT = "test" (as TEST_JWKS); the workerd tests bind the other
+   * door's own router here so two doors run in one process.
    */
   DOOR_FETCH?: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
 }
