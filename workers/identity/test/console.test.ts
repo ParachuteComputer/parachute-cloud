@@ -780,7 +780,7 @@ describe("console — Surface Starter pack button (POST /console/packs)", () => 
     expect(await crafted.text()).not.toContain("Surface Starter added");
   });
 
-  test("the vault card carries the button form", async () => {
+  test("the vault card no longer offers it, and the page says your account, not console (T-476 picks)", async () => {
     const { id: userId } = await seedUser("packs-card@example.com");
     const sessionId = await seedSession(userId);
     await seedVault("cardvault", userId);
@@ -789,11 +789,14 @@ describe("console — Surface Starter pack button (POST /console/packs)", () => 
       env,
     );
     const html = await res.text();
-    expect(html).toContain("Building a surface?");
-    expect(html).toContain("Add the Surface Starter guide");
-    expect(html).toContain('action="/console/packs"');
+    // "Surface" is a word a person doesn't use; the guide is no longer offered on the card (the route still answers).
+    expect(html).not.toContain("Building a surface?");
+    expect(html).not.toMatch(/surface/i);
+    expect(html).not.toContain('action="/console/packs"');
     expect(html).toContain('name="vault" value="cardvault"');
-    expect(html).toContain('name="pack" value="surface-starter"');
+    expect(html).toContain("<title>Your account — Parachute</title>");
+    expect(html).toContain('aria-label="Account sections"');
+    expect(html).not.toMatch(/>[^<]*\bconsole\b[^<]*</i);
   });
 
   test("an unowned vault is refused BEFORE any mint or outbound call", async () => {

@@ -356,9 +356,13 @@ export class NameCounts extends HealthSink {
   }
 }
 
-/** The client a request's names are counted under (see {@link NameCounts}). */
-export function clientOf(req: Request, via: string | null | undefined): string {
-  if (typeof via === "string" && via.startsWith("key:")) return clean(via, 32);
+/**
+ * The client a request's names are counted under (see {@link NameCounts}): an app key's name, else the User-Agent's
+ * product. An approved OAuth app's key is named for its client id (T-476 picks), so it is counted by its User-Agent,
+ * as before it had a key: one row per connector, not one per registration.
+ */
+export function clientOf(req: Request, via: string | null | undefined, clientId?: string | null): string {
+  if (typeof via === "string" && via.startsWith("key:") && !(clientId && via === `key:${clientId}`)) return clean(via, 32);
   const product = (req.headers.get("user-agent") ?? "").trim().split(/[\s/;(]/)[0] ?? "";
   return product ? clean(`ua:${product}`, 32) : "unknown";
 }

@@ -29,6 +29,8 @@
  * points at THIS resource's PRM, so a bare 401 walks a spec-following client to
  * discovery.
  */
+import { APP_KEY_CLIENT_ID } from "./account-keys.ts";
+import { parseKeyLabel } from "@openparachute/core/src/write-stamp.js";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "@openparachute/core/src/mcp-refusal.js";
 import { withRefusalDocs } from "@openparachute/core/src/docs-tool.js";
@@ -193,7 +195,7 @@ function bearerToken(req: Request): string | null {
 }
 
 type AuthResult =
-  | { ok: true; accountId: string; grant: AccountConnectionGrant; user: User; key?: AccountToolContext["key"]; clientId?: string | null }
+  | { ok: true; accountId: string; grant: AccountConnectionGrant; user: User; key?: AccountToolContext["key"]; keyLabel?: string; clientId?: string | null }
   | { ok: false; status: 401 | 403; error: string; message: string };
 
 /**
@@ -250,11 +252,15 @@ async function authenticate(db: D1Database, req: Request, deps: OAuthDeps): Prom
 }
 
 const KEY_KINDS = new Set(["person", "agent", "app", "service"]);
-/** The signed `key` claim of a multi-vault key (account-keys.ts), if the token carries a well-formed one. */
-function keyClaimOf(payload: Record<string, unknown>): { key?: AccountToolContext["key"] } {
+/**
+ * The signed `key` claim, if the token carries a well-formed one: a multi-vault key's (account-keys.ts), or an approved
+ * OAuth app's (oauth-token.ts oauthAppKey), with its plain name (`key_label`) when it has one. The hop carries both.
+ */
+function keyClaimOf(payload: Record<string, unknown>): { key?: AccountToolContext["key"]; keyLabel?: string } {
   const k = payload.key as { name?: unknown; kind?: unknown } | undefined;
   if (!k || typeof k !== "object" || typeof k.name !== "string" || typeof k.kind !== "string" || !KEY_KINDS.has(k.kind)) return {};
-  return { key: { name: k.name, kind: k.kind as NonNullable<AccountToolContext["key"]>["kind"] } };
+  const label = parseKeyLabel(payload);
+  return { key: { name: k.name, kind: k.kind as NonNullable<AccountToolContext["key"]>["kind"] }, ...(label ? { keyLabel: label } : {}) };
 }
 
 /** An auth-failure Response: `{error, error_description}` JSON + the RFC 9728
@@ -509,7 +515,9 @@ async function handleModern(m: JsonRpcMessage, ctx: AccountToolContext): Promise
 function nameCounter(counting: AccountMcpCounting, db: D1Database, auth: { key?: AccountToolContext["key"]; clientId?: string | null }): (tool: string, kind: "old" | "new") => void {
   let client: Promise<string> | null = null;
   const clientOf = async (): Promise<string> => {
-    if (auth.key) return `key:${auth.key.kind}`;
+    // Only a key minted at /account/keys counts as a key; an approved OAuth app (which now carries a key too) is
+    // counted by its connector class, as before it had one.
+    if (auth.key && (auth.clientId === APP_KEY_CLIENT_ID || !auth.clientId)) return `key:${auth.key.kind}`;
     if (!auth.clientId) return "unknown";
     try {
       return connectorClass(auth.clientId, (await getClient(db, auth.clientId))?.redirectUris ?? null);
@@ -624,7 +632,7 @@ export async function handleAccountMcp(db: D1Database, req: Request, deps: OAuth
     // "nostr" and the verified event pubkey here; until then hop tokens
     // carry no permissions.principal_pubkey (cloud#278).
     principal: { authKind: "bearer" },
-    ...(auth.key ? { key: auth.key } : {}),
+    ...(auth.key ? { key: auth.key, ...(auth.keyLabel ? { keyLabel: auth.keyLabel } : {}) } : {}),
     ...(counting ? { countName: nameCounter(counting, db, auth) } : {}),
   };
   if (modern) return handleModern(messages[0]!, ctx);

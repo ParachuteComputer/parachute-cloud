@@ -327,7 +327,7 @@ app.post("/console/delete", (c) => handleConsoleDeletePost(c.env, c.req.raw, dep
 // uploaded tar is forwarded to the new vault's DO via the internal-import mint
 // seam. A failed forward rolls the vault row back. Multipart form upload.
 app.post("/console/vaults/import", (c) => handleImportPost(c.env.DB, c.req.raw, depsFor(c.env)));
-// Seed-pack apply (the "Add the Surface Starter guide" button): session + CSRF
+// Seed-pack apply (its button left the account page, T-476 picks; the route still answers): session + CSRF
 // + ownership, then a server-side call to the vault worker with an internally
 // minted 60s vault:<name>:write token (the mint seam — see handleAddPackPost).
 app.post("/console/packs", (c) => handleAddPackPost(c.env.DB, c.req.raw, depsFor(c.env)));

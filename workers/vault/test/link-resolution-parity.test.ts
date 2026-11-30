@@ -404,7 +404,10 @@ describe("B9 D.8 link queue and warnings", () => {
         target,
         relationship,
       }));
-    expect(project(a)).toEqual(project(b));
+    // The engine's MCP create also says when a record has no path (core shape-hints.ts, T-476 structsims, merged from
+    // next): an MCP-only hint on the box as well (core mcp.ts attachShapeHints; its REST routes don't add it).
+    expect(project(b).map((w: any) => w.code)).toContain("no_path");
+    expect(project(a)).toEqual(project(b).filter((w: any) => w.code !== "no_path"));
   });
   it("P25 body not header", async () => {
     const v = freshVault("b9header"),

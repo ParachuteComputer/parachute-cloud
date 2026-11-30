@@ -40,6 +40,8 @@ export async function mintToken(opts: {
   permissions?: unknown;
   /** Raw top-level `key` claim (the write stamp's `{name, kind}`, Parachute 0.9.1). */
   key?: unknown;
+  /** Raw top-level `key_label` claim (the key's plain name, T-476 picks; identity signs an OAuth app's name). */
+  keyLabel?: unknown;
 }): Promise<string> {
   const key = await importJWK(TEST_PRIVATE_JWK as any, "RS256");
   return new SignJWT({
@@ -48,6 +50,7 @@ export async function mintToken(opts: {
     ...(opts.clientId ? { client_id: opts.clientId } : {}),
     ...(opts.permissions !== undefined ? { permissions: opts.permissions } : {}),
     ...(opts.key !== undefined ? { key: opts.key } : {}),
+    ...(opts.keyLabel !== undefined ? { key_label: opts.keyLabel } : {}),
   })
     .setProtectedHeader({ alg: "RS256", kid: opts.kid ?? TEST_KID })
     .setIssuer(opts.iss ?? ISSUER)

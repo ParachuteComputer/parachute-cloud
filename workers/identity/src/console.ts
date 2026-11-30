@@ -1210,13 +1210,13 @@ export async function handleChecklistRestorePost(db: D1Database, req: Request, d
   return redirectResponse("/console");
 }
 
-// --- seed packs (the "Building a surface?" button) --------------------------
+// --- seed packs (POST /console/packs; the account page no longer shows its button, T-476 picks) ---
 
 /**
  * Packs the console offers. Only `surface-starter` today (ratified 2026-07-02:
  * it's out of the default seed, added on demand). The vault worker's
- * POST /api/packs/:name is the general seam; this allowlist is just what the
- * console UI puts a button on.
+ * POST /api/packs/:name is the general seam; this allowlist is what POST /console/packs
+ * accepts (the account page no longer shows its button, T-476 picks).
  */
 const CONSOLE_PACKS = new Set(["surface-starter"]);
 
@@ -1227,8 +1227,7 @@ const CONSOLE_PACKS = new Set(["surface-starter"]);
  * and POST /api/packs/:name now requires `vault:admin` (cloud#134 A.1 review
  * follow-up — applySeedPack upserts tag schemas, the same operation
  * PUT /tags/:name is admin-gated for). Was `verb: "write"` before that fix;
- * left at write here the console's own "Add the Surface Starter guide" button
- * would start 403ing itself.
+ * left at write here, POST /console/packs would start 403ing itself.
  *
  * NOT first-party ({@link FIRST_PARTY_CLIENT_ID}) — stamped with
  * {@link PACK_APPLY_CLIENT_ID} instead (cloud#134 A.1 review, hardening
