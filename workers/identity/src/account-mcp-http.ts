@@ -30,6 +30,7 @@
  * discovery.
  */
 import { APP_KEY_CLIENT_ID } from "./account-keys.ts";
+import { parseKeyLabel } from "@openparachute/core/src/write-stamp.js";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "@openparachute/core/src/mcp-refusal.js";
 import { withRefusalDocs } from "@openparachute/core/src/docs-tool.js";
@@ -258,7 +259,7 @@ const KEY_KINDS = new Set(["person", "agent", "app", "service"]);
 function keyClaimOf(payload: Record<string, unknown>): { key?: AccountToolContext["key"]; keyLabel?: string } {
   const k = payload.key as { name?: unknown; kind?: unknown } | undefined;
   if (!k || typeof k !== "object" || typeof k.name !== "string" || typeof k.kind !== "string" || !KEY_KINDS.has(k.kind)) return {};
-  const label = typeof payload.key_label === "string" && payload.key_label ? payload.key_label : null;
+  const label = parseKeyLabel(payload);
   return { key: { name: k.name, kind: k.kind as NonNullable<AccountToolContext["key"]>["kind"] }, ...(label ? { keyLabel: label } : {}) };
 }
 
@@ -516,7 +517,7 @@ function nameCounter(counting: AccountMcpCounting, db: D1Database, auth: { key?:
   const clientOf = async (): Promise<string> => {
     // Only a key minted at /account/keys counts as a key; an approved OAuth app (which now carries a key too) is
     // counted by its connector class, as before it had one.
-    if (auth.key && auth.clientId === APP_KEY_CLIENT_ID) return `key:${auth.key.kind}`;
+    if (auth.key && (auth.clientId === APP_KEY_CLIENT_ID || !auth.clientId)) return `key:${auth.key.kind}`;
     if (!auth.clientId) return "unknown";
     try {
       return connectorClass(auth.clientId, (await getClient(db, auth.clientId))?.redirectUris ?? null);

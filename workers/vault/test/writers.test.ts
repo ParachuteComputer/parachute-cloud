@@ -106,9 +106,9 @@ describe("GET /api/writers names an approved app's writes", () => {
       const msg = (await res.json()) as any;
       return { ok: !msg.error && !msg.result?.isError, text: JSON.stringify(msg.result?.structuredContent ?? msg.error ?? null) };
     };
-    const keyless = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write`, clientId: crypto.randomUUID() });
-    expect((await call(keyless, { action: "update", tag: "pantry", fields: { shelf: { type: "string" } } })).ok).toBe(true);
     const client = crypto.randomUUID();
+    const keyless = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write`, clientId: client });
+    expect((await call(keyless, { action: "update", tag: "pantry", fields: { shelf: { type: "string" } } })).ok).toBe(true);
     const keyed = await appToken(v, client, "Claude");
     const more = await call(keyed, { action: "update", tag: "pantry", fields: { expires: { type: "string" } } });
     expect(more.ok).toBe(false);
