@@ -30,7 +30,7 @@ import {
   retireSupersededConnections,
 } from "./oauth-connections.ts";
 import { findGrant, GrantWriteConflictError, isCoveredByGrant, recordGrant } from "./grants.ts";
-import { listVaultsForOwner, unreachableNamedVaults, userOwnsVault } from "./vaults.ts";
+import { listVaultsForOwner, namedVaultsInScopes, unreachableNamedVaults, userOwnsVault } from "./vaults.ts";
 import {
   SESSION_COOKIE,
   buildSessionCookie,
@@ -530,7 +530,10 @@ async function authorizeCore(
   // page with its box for other connections left unticked (no other device's Parachute is replaced), without the page.
   if (ownWebApp && !hasUnnamedVault && requestedScopes.length > 0 && requestedScopes.every((s) => OWN_VAULT_ASK.test(s))) {
     const prior = await findGrant(db, session.userId, client.clientId);
-    if (prior?.scopes.includes(composedWildcardVaultsScope(session.userId, "write"))) {
+    // T-476: or only vaults shared with the person, at their level (checked just above): the same app, the same page
+    // it would show, for vaults they were let into by their owner.
+    const sharedOnly = (await Promise.all(namedVaultsInScopes(requestedScopes).map((n) => userOwnsVault(db, session.userId, n)))).every((owned) => !owned);
+    if (prior?.scopes.includes(composedWildcardVaultsScope(session.userId, "write")) || sharedOnly) {
       return recordGrantAndRedirect(db, params, requestedScopes, session.userId, client, session.id, deps, false);
     }
   }

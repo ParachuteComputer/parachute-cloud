@@ -583,7 +583,7 @@ export async function callGrant(
 /** The clients whose vault admin credential may manage that vault's keys: Parachute's own (the account door's hop
  *  the owner mints, the app, the console), never an app that was granted admin over OAuth (it must not mint keys that
  *  outlive its own grant, the same rule `ownerGate` holds for the account). */
-const VAULT_ADMIN_CLIENTS = new Set([ACCOUNT_TOKEN_CLIENT_ID, "parachute-app", "parachute-console"]);
+export const VAULT_ADMIN_CLIENTS = new Set([ACCOUNT_TOKEN_CLIENT_ID, "parachute-app", "parachute-console"]);
 
 /**
  * A vault's own admin credential (T-476, core vault-grants.ts ownerOrVaultAdmin): a token for one vault
@@ -591,13 +591,7 @@ const VAULT_ADMIN_CLIENTS = new Set([ACCOUNT_TOKEN_CLIENT_ID, "parachute-app", "
  * account still owns the vault. It manages that vault's keys: makes them (for that vault), lists who reaches it, and
  * ends what reaches it alone. Null for anything else (the caller then tries the owner's gate).
  */
-export async function vaultAdminCredential(
-  db: D1Database,
-  req: Request,
-  deps: OAuthDeps,
-  /** `"write"` (T-476, sharing): the owner's own Parachute holding write on the vault is enough to manage its people. */
-  least: "admin" | "write" = "admin",
-): Promise<{ accountId: string; vault: string } | null> {
+export async function vaultAdminCredential(db: D1Database, req: Request, deps: OAuthDeps): Promise<{ accountId: string; vault: string } | null> {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
   if (!m) return null;
   let payload: Record<string, unknown>;
@@ -610,7 +604,7 @@ export async function vaultAdminCredential(
   if (typeof aud !== "string" || !aud.startsWith("vault.")) return null;
   const vault = aud.slice("vault.".length);
   const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/) : [];
-  if (!scopes.includes(`vault:${vault}:admin`) && !(least === "write" && scopes.includes(`vault:${vault}:write`))) return null;
+  if (!scopes.includes(`vault:${vault}:admin`)) return null;
   if (typeof payload.client_id !== "string" || !VAULT_ADMIN_CLIENTS.has(payload.client_id)) return null;
   // narrowed by nothing: any permission but the signer's pubkey (which only names who signed) counts as a narrowing
   const perms = payload.permissions;

@@ -110,7 +110,7 @@ async function letIn(a: ReturnType<typeof app>, ownerAuth: string, v: string, em
 }
 
 /** Parachute's own web app signing a person in to `scope` (the account ask first, as the app does), redeemed. */
-async function ownAppToken(userId: string, scope: string, clientId?: string) {
+async function ownAppToken(userId: string, scope: string, clientId?: string, opts: { fresh?: boolean } = {}) {
   const client = clientId ?? (await seedApprovedClient({ redirectUris: [OWN], clientName: "Parachute in Chrome on Linux" })).clientId;
   const session = await seedSession(userId);
   const ask = async (s: string) => {
@@ -122,9 +122,9 @@ async function ownAppToken(userId: string, scope: string, clientId?: string) {
     const code = location && location.startsWith(OWN) ? new URL(location).searchParams.get("code") : null;
     return { code, verifier, location };
   };
-  await ask("account:vaults");
+  if (!opts.fresh) await ask("account:vaults");
   const got = await ask(scope);
-  if (!got.code) return { status: 0, error: got.location ?? "page", client };
+  if (!got.code) return { status: 0, error: got.location ?? "page", client, access: "", refresh: "", scope: "" };
   const res = await handleToken(db(), tokenReq({ grant_type: "authorization_code", code: got.code, client_id: client, redirect_uri: OWN, code_verifier: got.verifier }), deps());
   const j: any = await res.json();
   return { status: res.status, access: j.access_token as string, refresh: j.refresh_token as string, scope: j.scope as string, error: j.error, client };
@@ -212,6 +212,8 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     await letIn(a, aaron.auth, v, bo.email, "write");
     const t = await ownAppToken(bo.id, `vault:${v}:read vault:${v}:write`);
     expect(t.status, String(t.error)).toBe(200);
+    // a guest's first sign-in, straight from the invite (no account sign-in before it): no consent page either
+    expect((await ownAppToken(bo.id, `vault:${v}:read`, undefined, { fresh: true })).status).toBe(200);
     expect(decodeJwtPayload(t.access)).toMatchObject({ sub: bo.id, aud: `vault.${v}` });
     expect((await refresh(t.client, t.refresh)).status).toBe(200);
     // admin: never
@@ -236,9 +238,14 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     expect((await a.call(`/account/vaults/${v}/token`, { method: "POST", auth: bo.auth, body: {} })).status).toBe(403);
     expect((await a.call("/account/keys", { method: "POST", auth: bo.auth, body: { name: "bo-key", vault: v, can: "read" } })).status).toBeGreaterThanOrEqual(400);
     expect((await inviteBy(a, bo.auth, v, { email: "mallory@example.com", name: "Mallory" })).status).toBe(404);
-    expect((await inviteBy(a, await vaultBearer(bo.id, v, ["read", "write"]), v, { email: "mallory@example.com", name: "Mallory" })).status).toBe(401);
+    // even with his own Parachute's token for the vault
+    expect((await inviteBy(a, await vaultBearer(bo.id, v, ["read", "write"]), v, { email: "mallory@example.com", name: "Mallory" })).status).toBe(404);
     expect((await a.call(`/account/vaults/${v}/people`, { auth: bo.auth })).status).toBe(404);
-    // the owner's own Parachute (write on the vault) may; another app holding write may not
+    // the owner's own Parachute may: the web app's token (a first-party return), or the installed app's reserved client
+    const own = await ownAppToken(aaron.id, `vault:${v}:read`);
+    expect(own.status).toBe(200);
+    expect((await a.call(`/account/vaults/${v}/people`, { auth: `Bearer ${own.access}` })).status).toBe(200);
+    // ... another app holding write may not
     expect((await a.call(`/account/vaults/${v}/people`, { auth: await vaultBearer(aaron.id, v, ["read", "write"]) })).status).toBe(200);
     expect((await a.call(`/account/vaults/${v}/people`, { auth: await vaultBearer(aaron.id, v, ["read", "write"], "some-dcr-client") })).status).toBe(401);
   });

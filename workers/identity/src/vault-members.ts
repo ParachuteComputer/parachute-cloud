@@ -40,7 +40,8 @@
  */
 import { requireAccount, readJsonBody } from "./account-api.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
-import { vaultAdminCredential, withAnyOrigin } from "./account-keys.ts";
+import { VAULT_ADMIN_CLIENTS, withAnyOrigin } from "./account-keys.ts";
+import { getClient, redirectsAreFirstParty } from "./clients.ts";
 import { resolveVerifiedUser } from "./auth-handlers.ts";
 import { randomBase64url, sha256Hex } from "./crypto.ts";
 import type { EmailSender } from "./email.ts";
@@ -112,17 +113,43 @@ const readableDate = (iso: string) =>
 // --- who may ---------------------------------------------------------------------------------------------------------
 
 /**
- * The vault's owner, for `vault`: their own account token (first-party), or their own Parachute's token for this
- * vault at write or more (vaultAdminCredential: Parachute's own clients, narrowed by nothing, the account still the
- * owner). Never another app, never a member (a member's token's subject doesn't own the vault).
+ * A token the person's own Parachute holds for this vault (any level): `aud=vault.<v>`, minted for one of Parachute's
+ * own clients (account-keys.ts VAULT_ADMIN_CLIENTS: the account's own mint, the installed app's reserved client, the
+ * console) or for Parachute's own web app (a client whose every return is Cloud's own `/oauth/callback`, clients.ts
+ * redirectsAreFirstParty: the rule that lets it skip the consent page), narrowed by nothing, minted after the address
+ * was proven. Its subject, or null. Never an app the person connected, never an app key.
+ */
+async function ownParachuteSubject(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<string | null> {
+  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
+  if (!m) return null;
+  let payload: Record<string, unknown>;
+  try {
+    payload = (await validateAccessToken(db, m[1]!, deps.issuer)).payload as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const aud = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud;
+  if (aud !== `vault.${vaultName}` || typeof payload.sub !== "string" || !payload.sub || payload.email_verified !== true) return null;
+  const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/) : [];
+  if (!scopes.some((s) => s.startsWith(`vault:${vaultName}:`))) return null;
+  const perms = payload.permissions;
+  if (perms !== undefined && perms !== null && (typeof perms !== "object" || Array.isArray(perms) || Object.keys(perms).some((k) => k !== "principal_pubkey"))) return null;
+  const clientId = typeof payload.client_id === "string" ? payload.client_id : "";
+  if (!VAULT_ADMIN_CLIENTS.has(clientId)) {
+    const client = await getClient(db, clientId);
+    if (!client || !redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps))) return null;
+  }
+  return payload.sub;
+}
+
+/**
+ * The vault's owner, for `vault`: their own account token (first-party), or a token their own Parachute holds for this
+ * vault ({@link ownParachuteSubject}), whose subject owns it. Never another app, never a member (a member's token's
+ * subject doesn't own the vault).
  */
 async function ownerGate(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<{ owner: User; vault: Vault } | Response> {
-  let ownerId: string | null = null;
-  const held = await vaultAdminCredential(db, req, deps, "write");
-  if (held) {
-    if (held.vault !== vaultName) return err(403, "insufficient_scope", `this credential is for ${held.vault}: another vault's people are its owner's`);
-    ownerId = held.accountId;
-  } else {
+  let ownerId = await ownParachuteSubject(db, req, deps, vaultName);
+  if (!ownerId) {
     const auth = await requireAccount(db, req, deps, "admin");
     if (!auth.ok) return withAnyOrigin(auth.response);
     if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "who a vault is shared with is managed from Parachute, not by an app");
@@ -130,7 +157,7 @@ async function ownerGate(db: D1Database, req: Request, deps: OAuthDeps, vaultNam
   }
   const vault = await getVault(db, vaultName);
   const owner = await getUserById(db, ownerId);
-  if (!vault || vault.ownerUserId !== ownerId || !owner) return err(404, "vault_not_found", `you have no vault named "${vaultName}"`);
+  if (!vault || vault.ownerUserId !== ownerId || !owner || owner.deletedAt !== null || owner.suspendedAt !== null) return err(404, "vault_not_found", `you have no vault named "${vaultName}"`);
   if (!owner.emailVerified) return err(403, "unverified_account", "prove your account's address before you invite anyone");
   return { owner, vault };
 }
