@@ -381,6 +381,10 @@ async function issueAuthCodeRedirect(
   const u = new URL(params.redirectUri);
   u.searchParams.set("code", code.code);
   if (params.state) u.searchParams.set("state", params.state);
+  // RFC 9207: which issuer answered, so a client that started a sign-in with another hub refuses this code instead of
+  // posting it to that hub (an authorization-server mix-up; T-476 Fable review: with the account page skipped for
+  // Parachute's own web app, a stranger's hub could otherwise relay a sign-in here and take the code with no tap).
+  u.searchParams.set("iss", deps.issuer);
   return redirectResponse(u.toString());
 }
 
@@ -471,7 +475,8 @@ async function authorizeCore(
     if (ownWebApp) {
       const defaults = [composedWildcardVaultsScope(session.userId, "write"), composedVaultCreateScope(session.userId)];
       const prior = await findGrant(db, session.userId, client.clientId);
-      if (!prior || sameScopes(prior.scopes, defaults)) {
+      // Only the account family counts: the vault scopes a later sign-in added beside it (below) narrow nothing.
+      if (!prior || sameScopes(prior.scopes.filter((s) => s.startsWith(`account:${session.userId}:`)), defaults)) {
         return recordGrantAndRedirect(db, params, defaults, session.userId, client, session.id, deps, false);
       }
     }

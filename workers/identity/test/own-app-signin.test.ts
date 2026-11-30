@@ -76,6 +76,8 @@ describe("Parachute's own web app signs in without a page", () => {
     const p = await person();
     const { clientId } = await ownApp();
     await redeem(await ask(p.sessionId, clientId, "account:vaults"));
+    // after a full sign-in, the grant holds the vault too: still no page
+    await redeem(await ask(p.sessionId, clientId, `vault:${p.v}:read vault:${p.v}:write`));
     const again = await ask(p.sessionId, clientId, "account:vaults");
     expect(again.page).toBe(false);
     expect(again.code).toBeTruthy();
@@ -155,5 +157,18 @@ describe("the app's own writes say they are the person's (kind person, only for 
     const tok = await handleToken(db(), tokenReq({ grant_type: "authorization_code", code, client_id: other.clientId, redirect_uri: REDIRECT_URI, code_verifier: verifier }), deps());
     const t2 = (await tok.json()) as { access_token: string };
     expect(claims(t2.access_token).key).toEqual({ name: other.clientId, kind: "app" });
+  });
+});
+
+describe("every code says which issuer gave it (RFC 9207)", () => {
+  test("a skipped page's code carries iss, so a sign-in started with another hub refuses it", async () => {
+    const p = await person();
+    const { clientId } = await ownApp();
+    const { verifier, challenge } = await makePkce();
+    void verifier;
+    const q = { client_id: clientId, redirect_uri: OWN, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "st" };
+    const res = await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps());
+    const loc = res.headers.get("location") ?? bridgeTarget(await res.clone().text());
+    expect(new URL(loc!).searchParams.get("iss")).toBe(deps().issuer);
   });
 });
