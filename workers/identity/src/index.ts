@@ -130,6 +130,7 @@ import { anyOriginPreflight, routeVaultGrants } from "./vault-grants.ts";
 import { routeVaultMembers } from "./vault-members.ts";
 import { handleMemberToken } from "./door-guests.ts";
 import { doorInvitePage } from "./door-invite-page.ts";
+import { handleDoorJoinGet, handleDoorJoinPost } from "./door-join-page.ts";
 import { handleDoorInviteNotice, handleDoorShare } from "./door-shares.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
 
@@ -408,6 +409,11 @@ app.get("/account/invite", (c) => (depsFor(c.env).ownerPubkey ? doorInvitePage(d
 app.on(["POST", "OPTIONS"], "/account/member-token", (c) =>
   c.req.method === "OPTIONS" ? anyOriginPreflight() : depsFor(c.env).ownerPubkey ? handleMemberToken(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound(),
 );
+// The page another door's invite link hands a person to: "Join with Parachute Cloud" (door-join-page.ts).
+app.get("/account/door-join", (c) =>
+  depsFor(c.env).crossDoor ? (cloudFrontDoorRedirect(c.env, c.req.raw) ?? handleDoorJoinGet(c.env.DB, c.req.raw, depsFor(c.env))) : c.notFound(),
+);
+app.post("/account/door-join", (c) => (depsFor(c.env).crossDoor ? handleDoorJoinPost(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound()));
 app.post("/account/door-invites", (c) => (depsFor(c.env).crossDoor ? handleDoorInviteNotice(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound()));
 app.on(["DELETE", "PUT", "OPTIONS"], "/account/shared/:ref", (c) =>
   !depsFor(c.env).crossDoor

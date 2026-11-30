@@ -195,7 +195,7 @@ async function openDoorInvites(db: D1Database, user: User, nowIso: string): Prom
 
 /** Other doors' open invites to this account's proven address, in the shape of the account's own invite list, each
  *  with `door` (where it lives). Empty when cross-door is off. */
-export async function doorInvitesFor(db: D1Database, deps: OAuthDeps, user: User) {
+export async function doorInvitesFor(db: D1Database, deps: OAuthDeps, user: User, opts: { withInviteIds?: boolean } = {}) {
   if (!deps.crossDoor) return [];
   return (await openDoorInvites(db, user, nowOf(deps).toISOString())).map((r) => ({
     id: `${DOOR_INVITE_PREFIX}${r.id}`,
@@ -205,7 +205,9 @@ export async function doorInvitesFor(db: D1Database, deps: OAuthDeps, user: User
     can: r.can,
     expires_at: r.expires_at,
     door: r.door,
-  }));
+    // The invite's own id at that door: for this door's join page (door-join-page.ts), not for the lists.
+    ...(opts.withInviteIds ? { invite_id: r.invite_id } : {}),
+  })) as { id: string; vault: string; from: string | null; name: string; can: Can; expires_at: string; door: string; invite_id: string }[];
 }
 
 /** This account's memberships on other doors, in force as far as this door knows. */

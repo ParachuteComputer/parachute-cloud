@@ -21,7 +21,7 @@ import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { clearDoorJwksCache, inviteEmailHash, signInviteNotice, signSignInStatement } from "../src/door-statements.ts";
 import { depsForEnv } from "../src/oauth-shared.ts";
 import { signAccessToken } from "../src/tokens.ts";
-import { ISSUER, decodeJwtPayload, seedUser, seedVault } from "./helpers.ts";
+import { ISSUER, decodeJwtPayload, seedSession, seedUser, seedVault } from "./helpers.ts";
 
 const CLOUD = ISSUER.replace(/\/$/, "");
 const DOOR = "https://ada-parachute.example";
@@ -979,5 +979,153 @@ describe("a door that can't mail: a link and a code, accepted with a key", { tim
     const raw = JSON.stringify({ code, pass_code: made.json.code });
     expect((await w.door("/account/invites/accept", { raw, auth: await nip98(eve, `${DOOR}/account/invites/accept`, "POST", raw) })).status).toBe(404);
     expect((await w.door("/account/invites/look", { body: { code } })).status).toBe(404);
+  });
+});
+
+describe("join with Parachute Cloud: the page another door's invite link hands a person to", { timeout: 60_000 }, () => {
+  const CSRF = "test-csrf-token";
+  /** A browser at Cloud: signed in as `userId` (or signed out), on Cloud's own origin unless told otherwise. */
+  const browser = (w: World, userId: string | null) => async (path: string, init: { form?: Record<string, string>; origin?: string; csrf?: string | null } = {}) => {
+    const session = userId ? await seedSession(userId) : null;
+    const cookies = [session ? `parachute_id_session=${session}` : "", init.csrf === null ? "" : `parachute_id_csrf=${CSRF}`].filter(Boolean).join("; ");
+    const res = await worker.fetch(
+      new Request(`${CLOUD}${path}`, {
+        method: init.form ? "POST" : "GET",
+        headers: { ...(cookies ? { cookie: cookies } : {}), ...(init.form ? { "content-type": "application/x-www-form-urlencoded", origin: init.origin ?? CLOUD } : {}) },
+        body: init.form ? new URLSearchParams(init.form) : undefined,
+        redirect: "manual",
+      }),
+      w.envs[CLOUD] as never,
+    );
+    return { status: res.status, text: await res.text(), headers: res.headers };
+  };
+  async function invited() {
+    const w = world();
+    const ada = await doorWithVault(w);
+    const bo = await cloudPerson("bo");
+    const made = await w.door(`/account/vaults/${ada.v}/invites`, { auth: ada.auth, body: { email: bo.email, name: "Bo", can: "write", from: "Ada" } });
+    const code = (made.json.link as string).split("#")[1]!;
+    const look = await w.door("/account/invites/look", { body: { code } });
+    const link = `/account/door-join?door=${encodeURIComponent(DOOR)}&invite=${encodeURIComponent(look.json.id)}`;
+    return { w, ada, bo, made, look, link, id: look.json.id as string };
+  }
+  const statementsSent = (w: World) => w.wire.filter((x) => typeof x.body?.statement === "string").length;
+
+  test("the door's page hands over its own address and the invite's id, never the code", async () => {
+    const { w, made, look } = await invited();
+    expect(look.json.id).toBe(made.json.id);
+    const page = await w.door("/account/invite");
+    expect(page.text).toContain(`data-join="${CLOUD}"`);
+    expect(page.text).toContain("/account/door-join?door=");
+    expect(page.text).toContain(JSON.stringify(DOOR));
+    expect(page.text).not.toContain((made.json.link as string).split("#")[1]!);
+  });
+
+  test("signed in as the invited address: the page says who, what and where; Join makes them a member; the AI reaches it", async () => {
+    const { w, ada, bo, link, id } = await invited();
+    const go = browser(w, bo.id);
+    const page = await go(link);
+    expect(page.status).toBe(200);
+    for (const words of ["Ada invites you to", ada.v, new URL(DOOR).host, "<strong>Bo</strong>", bo.email, "read and change it", `${ada.v}@${new URL(DOOR).host}`]) expect(page.text, words).toContain(words);
+    expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    // looking joined nobody and sent nothing
+    expect(statementsSent(w)).toBe(0);
+    expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toEqual([]);
+    const joined = await go("/account/door-join", { form: { __csrf: CSRF, door: DOOR, invite: id } });
+    expect(joined.status, joined.text.slice(0, 300)).toBe(200);
+    expect(joined.text).toContain(`You're in ${ada.v}`);
+    expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toEqual([expect.objectContaining({ name: "Bo", email: bo.email })]);
+    expect((await w.tool(bo.ai, "query-records", { vault: `${ada.v}@${new URL(DOOR).host}` })).ok).toBe(true);
+    // used once: the same page again has nothing
+    expect((await go(link)).status).toBe(404);
+  });
+
+  test("signed out: a sign-in form that comes back here, and nothing about the invite", async () => {
+    const { w, ada, link } = await invited();
+    const page = await browser(w, null)(link);
+    expect(page.status).toBe(200);
+    expect(page.text).toContain('action="/auth/magic"');
+    expect(page.text).toContain(`name="next" value="${link.replace(/&/g, "&amp;")}"`);
+    expect(page.text).not.toContain(ada.v);
+    expect(page.text).not.toContain("Ada");
+    expect(statementsSent(w)).toBe(0);
+  });
+
+  test("signed out, the sign-in link really comes back to this page, signed in", async () => {
+    const { w, ada, bo, link } = await invited();
+    const asked = await worker.fetch(
+      new Request(`${CLOUD}/auth/magic`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: CLOUD, cookie: `parachute_id_csrf=${CSRF}`, "cf-connecting-ip": "203.0.113.50" },
+        body: new URLSearchParams({ __csrf: CSRF, email: bo.email, next: link }),
+      }),
+      w.envs[CLOUD] as never,
+    );
+    const mailed = asked.headers.get("x-parachute-dev-magic-link")!;
+    expect(mailed).toBeTruthy();
+    const opened = await worker.fetch(new Request(mailed, { redirect: "manual" }), w.envs[CLOUD] as never);
+    expect(opened.status).toBe(302);
+    expect(opened.headers.get("location")).toBe(link);
+    const session = /parachute_id_session=([^;]+)/.exec(opened.headers.get("set-cookie") ?? "")![1]!;
+    const page = await worker.fetch(new Request(`${CLOUD}${link}`, { headers: { cookie: `parachute_id_session=${session}` } }), w.envs[CLOUD] as never);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain(`Ada invites you to ${ada.v}`);
+    // a link that would leave Cloud is never the way back
+    const away = await worker.fetch(
+      new Request(`${CLOUD}/auth/magic`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: CLOUD, cookie: `parachute_id_csrf=${CSRF}`, "cf-connecting-ip": "203.0.113.51" },
+        body: new URLSearchParams({ __csrf: CSRF, email: bo.email, next: `${DOOR}/account/door-join` }),
+      }),
+      w.envs[CLOUD] as never,
+    );
+    const awayOpened = await worker.fetch(new Request(away.headers.get("x-parachute-dev-magic-link")!, { redirect: "manual" }), w.envs[CLOUD] as never);
+    expect(awayOpened.headers.get("location") ?? "").not.toContain(new URL(DOOR).host);
+  });
+
+  test("another account, a door that sent no notice, a made-up invite: nothing is shown, and Cloud vouches for nobody", async () => {
+    const { w, ada, bo, link, id } = await invited();
+    const cy = await cloudPerson("cy");
+    const asCy = browser(w, cy.id);
+    const seen = await asCy(link);
+    expect(seen.status).toBe(404);
+    expect(seen.text).not.toContain(ada.v);
+    expect((await asCy("/account/door-join", { form: { __csrf: CSRF, door: DOOR, invite: id } })).status).toBe(404);
+    const asBo = browser(w, bo.id);
+    // a door that never told Cloud of an invite for Bo (it may be anyone's), and an invite id that isn't his
+    w.envs[OTHER_DOOR] = { ...w.envs[DOOR], ISSUER: OTHER_DOOR };
+    expect((await asBo(`/account/door-join?door=${encodeURIComponent(OTHER_DOOR)}&invite=${id}`)).status).toBe(404);
+    expect((await asBo("/account/door-join", { form: { __csrf: CSRF, door: OTHER_DOOR, invite: id } })).status).toBe(404);
+    expect((await asBo("/account/door-join", { form: { __csrf: CSRF, door: DOOR, invite: "another-invite-id" } })).status).toBe(404);
+    for (const bad of ["http://ada-parachute.example", "https://ada-parachute.example/x", "javascript:alert(1)", "https://10.0.0.1"]) {
+      expect((await asBo(`/account/door-join?door=${encodeURIComponent(bad)}&invite=${id}`)).status, bad).toBe(404);
+    }
+    expect(statementsSent(w)).toBe(0);
+    expect(w.wire.some((x) => x.url.startsWith(OTHER_DOOR))).toBe(false);
+    expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toEqual([]);
+  });
+
+  test("Join is refused without the page's token, from another origin, or with no session; and none of those joins", async () => {
+    const { w, ada, bo, id } = await invited();
+    const go = browser(w, bo.id);
+    const form = { door: DOOR, invite: id };
+    expect((await go("/account/door-join", { form })).status).toBe(403);
+    expect((await go("/account/door-join", { form: { ...form, __csrf: "wrong" } })).status).toBe(403);
+    expect((await go("/account/door-join", { form: { ...form, __csrf: CSRF }, csrf: null })).status).toBe(403);
+    expect((await go("/account/door-join", { form: { ...form, __csrf: CSRF }, origin: "https://evil.example" })).status).toBe(403);
+    expect((await browser(w, null)("/account/door-join", { form: { ...form, __csrf: CSRF } })).status).toBe(403);
+    expect(statementsSent(w)).toBe(0);
+    expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toEqual([]);
+  });
+
+  test("an invite taken back at the door says so; with cross-door off the page doesn't exist", async () => {
+    const { w, ada, bo, link, id, made } = await invited();
+    await w.door(`/account/vaults/${ada.v}/invites/${made.json.id}`, { method: "DELETE", auth: ada.auth });
+    const gone = await browser(w, bo.id)("/account/door-join", { form: { __csrf: CSRF, door: DOOR, invite: id } });
+    expect(gone.status).toBe(404);
+    expect(gone.text).toContain("no longer open");
+    const off = world({ crossDoor: false });
+    expect((await browser(off, bo.id)(link)).status).toBe(404);
+    expect((await browser(off, bo.id)("/account/door-join", { form: { __csrf: CSRF, door: DOOR, invite: id } })).status).toBe(404);
   });
 });
