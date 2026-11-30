@@ -669,9 +669,18 @@ describe("a door's statement", { timeout: 60_000 }, () => {
     expect(refused.code).toBe("unknown_key");
     // and a real member's next statement, under the key already held, still verifies: nobody was locked out
     expect((await check(await sign(env.DB, 41_000), 41_000)).subject).toBe(who.id);
+    // the failing signer is asked again at most every 30 s, however many such statements arrive
+    const asks = () => w.wire.filter((x) => x.url.endsWith("/.well-known/jwks.json")).length;
+    const asked = asks();
+    for (const ms of [41_500, 42_000, 50_000, 69_000]) expect((await check(await sign(env.DB_DOOR, ms), ms).catch((e) => e)).code).toBe("unknown_key");
+    expect(asks()).toBe(asked);
+    await check(await sign(env.DB_DOOR, 71_000), 71_000).catch(() => {});
+    expect(asks()).toBe(asked + 1);
+    // and the keys held get no newer for it: past their five minutes they are gone
+    expect((await check(await sign(env.DB, 301_000), 301_000).catch((e) => e)).code).toBe("unreachable");
     // a signer never reached at all is remembered as unreachable instead
     clearDoorJwksCache();
-    const down = await check(await sign(env.DB, 42_000), 42_000).catch((e) => e);
+    const down = await check(await sign(env.DB, 302_000), 302_000).catch((e) => e);
     expect(down.code).toBe("unreachable");
   });
 

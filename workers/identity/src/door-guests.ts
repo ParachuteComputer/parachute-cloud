@@ -26,7 +26,7 @@
  * A guest account holds nothing: no vault (limit 0), no key but their own, and the account door refuses it everything
  * but the invite and shared lists, leave, and this file's routes (door-gate.ts).
  */
-import { readJsonBody, requireAccount } from "./account-api.ts";
+import { requireAccount } from "./account-api.ts";
 import { withAnyOrigin } from "./account-keys.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { randomNumericCode, sha256Hex, timingSafeEqualString } from "./crypto.ts";
@@ -36,6 +36,7 @@ import {
   callDoor,
   inviteEmailHash,
   readCapped,
+  readDoorJson,
   signInviteNotice,
   verifySignInStatement,
   type SignInStatement,
@@ -309,7 +310,7 @@ export async function handleMemberToken(db: D1Database, req: Request, deps: OAut
     if (!auth.ok) return withAnyOrigin(auth.response);
     if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "a member's token is asked for by the person, not an app");
     user = auth.user;
-    body = await readJsonBody(req);
+    body = ((await readDoorJson(req, MAX_BODY_BYTES)) ?? {}) as Record<string, unknown>;
   } else {
     const read = await readBody(req);
     if (!read || typeof read.body.statement !== "string") return err(401, "unauthorized", "Send your Parachute Cloud sign-in, or your own account token.");

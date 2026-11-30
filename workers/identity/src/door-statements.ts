@@ -198,12 +198,12 @@ export function signInviteNotice(db: D1Database, deps: OAuthDeps, notice: Invite
 type Jwk = { kid?: unknown; kty?: unknown; n?: unknown; e?: unknown; alg?: unknown; use?: unknown };
 /** At most {@link JWKS_CACHE_MAX} signers are remembered (the oldest goes first); a signer whose keys couldn't be
  *  fetched is remembered as such for a minute, so one host is asked at most once a minute however often it is named. */
-const jwksCache = new Map<string, { keys: Jwk[] | null; at: number }>();
+const jwksCache = new Map<string, { keys: Jwk[] | null; at: number; triedAt: number }>();
 const JWKS_CACHE_MAX = 64;
 const JWKS_FAILURE_TTL_MS = 60 * 1000;
-function remember(issuer: string, keys: Jwk[] | null, at: number): void {
+function remember(issuer: string, keys: Jwk[] | null, at: number, triedAt = at): void {
   jwksCache.delete(issuer);
-  jwksCache.set(issuer, { keys, at });
+  jwksCache.set(issuer, { keys, at, triedAt });
   while (jwksCache.size > JWKS_CACHE_MAX) jwksCache.delete(jwksCache.keys().next().value as string);
 }
 
@@ -236,15 +236,20 @@ async function signerKey(deps: OAuthDeps, issuer: string, kid: string, nowMs: nu
   if (cached?.keys && nowMs - cached.at < JWKS_TTL_MS) {
     const hit = find(cached.keys);
     if (hit) return hit;
-    if (nowMs - cached.at < JWKS_REFETCH_FLOOR_MS) throw new DoorStatementError("unknown_key", "the signer doesn't publish that key");
+    // Asked again at most every 30 s, counted from the last try whether or not it worked.
+    if (nowMs - cached.triedAt < JWKS_REFETCH_FLOOR_MS) throw new DoorStatementError("unknown_key", "the signer doesn't publish that key");
   }
   let keys: Jwk[];
   try {
     keys = await fetchJwks(deps, issuer);
   } catch (e) {
     // Keys already held stay good for their five minutes (a failed look for a key they don't hold takes nothing
-    // away); only a signer with none is remembered as unreachable, for a minute.
-    if (cached?.keys && nowMs - cached.at < JWKS_TTL_MS) throw new DoorStatementError("unknown_key", "the signer doesn't publish that key");
+    // away, and doesn't make them any newer: only the time of the try moves); only a signer with none is remembered
+    // as unreachable, for a minute.
+    if (cached?.keys && nowMs - cached.at < JWKS_TTL_MS) {
+      remember(issuer, cached.keys, cached.at, nowMs);
+      throw new DoorStatementError("unknown_key", "the signer doesn't publish that key");
+    }
     remember(issuer, null, nowMs);
     throw e;
   }
