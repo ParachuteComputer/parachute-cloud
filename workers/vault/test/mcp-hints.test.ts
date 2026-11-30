@@ -19,7 +19,7 @@ const rpc = async (v: string, token: string, method: string, params?: unknown) =
 type Tool = { name: string; annotations?: Record<string, boolean> };
 
 describe("tool hints and ChatGPT's note read (T-456)", () => {
-  it("every tool carries the four hints; a reader's are all read-only; vault-info is a change for an admin only", async () => {
+  it("every tool carries the four hints; a reader's are all read-only; vault-info is a change for an admin, and for a writer while the vault has no description", async () => {
     const v = freshVault("hints");
     const read = await mintToken({ vault: v, scopes: `vault:${v}:read` });
     const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
@@ -33,10 +33,14 @@ describe("tool hints and ChatGPT's note read (T-456)", () => {
     expect(byName.get("vault-info")!.readOnlyHint).toBe(false);
     expect(byName.get("query-records")!.readOnlyHint).toBe(true);
     expect(byName.get("delete-record")).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    // A writer can upload with attachment-url but can't set the description with vault-info.
+    // A writer can upload with attachment-url. With vault-info it may set the description only while the vault has none
+    // or only its starter text (T-476, core type-write.ts): a change on a new vault, a read once one is set.
     const write = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
-    const writeHints = new Map(((await rpc(v, write, "tools/list")).result.tools as Tool[]).map((t) => [t.name, t.annotations!]));
-    expect({ attachmentUrl: writeHints.get("attachment-url")?.readOnlyHint, vaultInfo: writeHints.get("vault-info")?.readOnlyHint }).toEqual({ attachmentUrl: false, vaultInfo: true });
+    const hintsFor = async (token: string) => new Map(((await rpc(v, token, "tools/list")).result.tools as Tool[]).map((t) => [t.name, t.annotations!]));
+    const writeHints = await hintsFor(write);
+    expect({ attachmentUrl: writeHints.get("attachment-url")?.readOnlyHint, vaultInfo: writeHints.get("vault-info")?.readOnlyHint }).toEqual({ attachmentUrl: false, vaultInfo: false });
+    await rpc(v, admin, "tools/call", { name: "vault-info", arguments: { description: "A made-up vault." } });
+    expect((await hintsFor(write)).get("vault-info")?.readOnlyHint).toBe(true);
     expect({ attachmentUrl: byName.get("attachment-url")?.readOnlyHint, read: readTools.find((t) => t.name === "attachment-url")?.annotations?.readOnlyHint }).toEqual({ attachmentUrl: false, read: true });
   });
 

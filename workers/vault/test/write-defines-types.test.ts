@@ -62,13 +62,15 @@ describe("a write key defines a type over REST (PUT /api/types/:name)", () => {
     });
   });
 
-  it("may not change what it didn't make, nor a field, parents or relationships, nor _default; read may not at all", async () => {
+  it("may grow what it didn't make but not bind it, nor change a field, parents or relationships, nor _default; read may not at all", async () => {
     const v = freshVault("wtrestno");
     const a = await keyFor(v, "studio-a");
     const b = await keyFor(v, "studio-b");
     expect((await put(v, a, "types/recipe", { fields: { servings: { type: "integer" } } })).status).toBe(200);
-    // another key's type: 403, naming admin
-    const other = await put(v, b, "types/recipe", { fields: { cuisine: { type: "string" } } });
+    // another key's type (T-476, 11-30): it may add a plain field; one that binds (required, strict, a default, an
+    // index) is 403, naming admin
+    expect((await put(v, b, "types/recipe", { fields: { cuisine: { type: "string" } } })).status).toBe(200);
+    const other = await put(v, b, "types/recipe", { fields: { diet: { type: "string", required: true } } });
     expect(other.status).toBe(403);
     expect(((await other.json()) as any).required_scope).toBe("vault:admin");
     // its own type, but changing a field it already has
@@ -77,14 +79,14 @@ describe("a write key defines a type over REST (PUT /api/types/:name)", () => {
     expect((await put(v, a, "types/dish", { relationships: { serves: { target: "recipe" } } })).status).toBe(403);
     expect((await put(v, a, "types/_default", { fields: { x: { type: "string" } } })).status).toBe(403);
     // the rest of what only admin may do to a type, on its own type too
-    expect((await put(v, a, "types/recipe", { fields: { cuisine: { type: "string" } }, replace_fields: true })).status).toBe(403);
+    expect((await put(v, a, "types/recipe", { fields: { servings: { type: "integer" } }, replace_fields: true })).status).toBe(403);
     expect((await put(v, a, "types/recipe", { kind: "tag" })).status).toBe(403);
     expect((await put(v, a, "types/recipe", { fields: null })).status).toBe(403);
     expect((await put(v, a, "types/recipe", { fields: ["not", "a", "map"] })).status).toBe(400);
-    // a plain label isn't a type nobody defined; nor is a name another type lists as its parent
+    // a plain label isn't a type nobody defined; a name another type lists as its parent takes nothing that binds
     const admin0 = await keyFor(v, "owner-setup", "admin");
     expect((await put(v, admin0, "types/meal", { parent_names: ["food"] })).status).toBe(200);
-    expect((await put(v, a, "types/food", { fields: { x: { type: "string" } } })).status).toBe(403);
+    expect((await put(v, a, "types/food", { fields: { x: { type: "string", strict: true } } })).status).toBe(403);
     expect((await SELF.fetch(`${base(v)}/api/records`, { method: "POST", headers: { Authorization: `Bearer ${a}`, "Content-Type": "application/json" }, body: JSON.stringify({ body: "x", tags: ["pinned"] }) })).status).toBe(201);
     expect((await put(v, a, "types/pinned", { fields: { x: { type: "string" } } })).status).toBe(403);
     // deleting, renaming or merging types stays admin
@@ -96,12 +98,12 @@ describe("a write key defines a type over REST (PUT /api/types/:name)", () => {
     expect((await put(v, r, "types/note-kind", { fields: { x: { type: "string" } } })).status).toBe(403);
     // admin still may do all of it
     const admin = await keyFor(v, "owner-app", "admin");
-    expect((await put(v, admin, "types/recipe", { fields: { cuisine: { type: "string" } } })).status).toBe(200);
+    expect((await put(v, admin, "types/recipe", { fields: { diet: { type: "string", required: true } } })).status).toBe(200);
   });
 });
 
 describe("a write session defines a type over MCP (manage-types)", () => {
-  it("lists manage-types, makes a type and extends it; another key may not change it", async () => {
+  it("lists manage-types, makes a type and extends it; another key may grow it but not bind it", async () => {
     const v = freshVault("wtmcp");
     const a = await keyFor(v, "claude-a");
     const b = await keyFor(v, "claude-b");
@@ -111,7 +113,8 @@ describe("a write session defines a type over MCP (manage-types)", () => {
     expect(made.ok, made.text).toBe(true);
     const more = await manageTypes(v, a, { action: "update", tag: "book", fields: { year: { type: "integer" } } });
     expect(more.ok, more.text).toBe(true);
-    const theirs = await manageTypes(v, b, { action: "update", tag: "book", fields: { isbn: { type: "string" } } });
+    expect((await manageTypes(v, b, { action: "update", tag: "book", fields: { isbn: { type: "string" } } })).ok).toBe(true);
+    const theirs = await manageTypes(v, b, { action: "update", tag: "book", fields: { shelf: { type: "string", default: "x" } } });
     expect(theirs.ok).toBe(false);
     expect(theirs.text).toMatch(/admin/);
     // a REST write by the same key extends the type it made over MCP (one write stamp on both doors)
