@@ -116,8 +116,8 @@ const readableDate = (iso: string) =>
  * A token the person's own Parachute holds for this vault (any level): `aud=vault.<v>`, minted for one of Parachute's
  * own clients (account-keys.ts VAULT_ADMIN_CLIENTS: the account's own mint, the installed app's reserved client, the
  * console) or for Parachute's own web app (a client whose every return is Cloud's own `/oauth/callback`, clients.ts
- * redirectsAreFirstParty: the rule that lets it skip the consent page), narrowed by nothing, minted after the address
- * was proven. Its subject, or null. Never an app the person connected, never an app key.
+ * redirectsAreFirstParty: the rule that lets it skip the consent page), narrowed by nothing, not minted before the
+ * address was proven. Its subject, or null. Never an app the person connected, never an app key.
  */
 async function ownParachuteSubject(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<string | null> {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
@@ -129,7 +129,9 @@ async function ownParachuteSubject(db: D1Database, req: Request, deps: OAuthDeps
     return null;
   }
   const aud = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud;
-  if (aud !== `vault.${vaultName}` || typeof payload.sub !== "string" || !payload.sub || payload.email_verified !== true) return null;
+  // A stateless token says whether the address was proven when it was minted; one minted before an unverified account
+  // was claimed is the previous holder's (an OAuth token's registry row is revoked at that claim instead).
+  if (aud !== `vault.${vaultName}` || typeof payload.sub !== "string" || !payload.sub || payload.email_verified === false) return null;
   const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/) : [];
   if (!scopes.some((s) => s.startsWith(`vault:${vaultName}:`))) return null;
   const perms = payload.permissions;
