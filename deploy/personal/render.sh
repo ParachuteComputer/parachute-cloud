@@ -29,7 +29,7 @@ if [ -n "$PD" ]; then
 fi
 # Let people sign in with Parachute Cloud (optional, T-476): TRUSTED_ISSUERS, the doors whose word this one takes for
 # who an invited address is (workers/identity door-statements.ts). Each is a plain https origin; never this door itself.
-TRUSTED='# no TRUSTED_ISSUERS: this door takes no other door's word; an invite is passed on as a link and a code'
+TRUSTED='# no TRUSTED_ISSUERS: this door takes the word of no other door; an invite is passed on as a link and a code'
 if [ -n "${TRUSTED_ISSUERS:-}" ]; then
   for t in ${TRUSTED_ISSUERS//,/ }; do
     [[ "$t" =~ ^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo "refused: a TRUSTED_ISSUERS entry is not a plain https origin (https://cloud.parachute.computer)" >&2; exit 2; }
