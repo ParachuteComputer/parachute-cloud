@@ -6,6 +6,7 @@
  * session (single-consent); prior grants skip consent; resource/`vault=` bind the
  * consent + minted scopes to a named vault.
  */
+import { isGuestSession } from "./door-gate.ts";
 import {
   ACCOUNT_VAULTS_UNNARROWED,
   composedVaultCreateScope,
@@ -435,7 +436,9 @@ async function authorizeCore(
   }
 
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
-  const session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
+  let session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
+  // A single-owner door's guest has no browser session (door-gate.ts); if one existed, it approves nothing here.
+  if (session && (await isGuestSession(db, deps, session.userId))) session = null;
 
   // Pending client: single-consent — a session auto-approves it, else login.
   if (client.status !== "approved") {
@@ -839,7 +842,9 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
     return htmlError("Invalid request", "Cross-origin consent submission rejected.", 403);
   }
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
-  const session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
+  let session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
+  // A single-owner door's guest has no browser session (door-gate.ts); if one existed, it approves nothing here.
+  if (session && (await isGuestSession(db, deps, session.userId))) session = null;
   if (!session) {
     return htmlError(
       "Signed out",

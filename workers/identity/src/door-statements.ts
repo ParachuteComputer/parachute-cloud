@@ -88,7 +88,18 @@ export async function callDoor(deps: OAuthDeps, url: string, init: RequestInit =
  * body is read in pieces and dropped the moment it passes the bound. Null for anything that isn't JSON within it.
  * Nothing another door sends is read without a bound.
  */
-export async function readDoorJson(res: Response, max: number): Promise<unknown> {
+export async function readDoorJson(res: Response | Request, max: number): Promise<unknown> {
+  const bytes = await readCapped(res, max);
+  if (!bytes) return null;
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** A body's bytes, up to `max`; null when it has none or is longer (it is then dropped unread, or mid-read). */
+export async function readCapped(res: Response | Request, max: number): Promise<Uint8Array | null> {
   const declared = Number(res.headers.get("content-length") ?? "0");
   if (!res.body || (Number.isFinite(declared) && declared > max)) {
     await res.body?.cancel().catch(() => {});
@@ -117,11 +128,7 @@ export async function readDoorJson(res: Response, max: number): Promise<unknown>
     all.set(p, at);
     at += p.byteLength;
   }
-  try {
-    return JSON.parse(new TextDecoder().decode(all)) as unknown;
-  } catch {
-    return null;
-  }
+  return all;
 }
 
 // --- signing ---------------------------------------------------------------------------------------------------------
@@ -235,6 +242,9 @@ async function signerKey(deps: OAuthDeps, issuer: string, kid: string, nowMs: nu
   try {
     keys = await fetchJwks(deps, issuer);
   } catch (e) {
+    // Keys already held stay good for their five minutes (a failed look for a key they don't hold takes nothing
+    // away); only a signer with none is remembered as unreachable, for a minute.
+    if (cached?.keys && nowMs - cached.at < JWKS_TTL_MS) throw new DoorStatementError("unknown_key", "the signer doesn't publish that key");
     remember(issuer, null, nowMs);
     throw e;
   }

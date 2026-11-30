@@ -35,6 +35,7 @@ import {
   DoorStatementError,
   callDoor,
   inviteEmailHash,
+  readCapped,
   signInviteNotice,
   verifySignInStatement,
   type SignInStatement,
@@ -210,8 +211,8 @@ export async function routeDoorGuests(db: D1Database, req: Request, deps: OAuthD
 }
 
 async function readBody(req: Request): Promise<{ bytes: Uint8Array; body: Record<string, unknown> } | null> {
-  const bytes = new Uint8Array(await req.arrayBuffer());
-  if (bytes.byteLength > MAX_BODY_BYTES) return null;
+  const bytes = (await readCapped(req, MAX_BODY_BYTES)) ?? (req.body ? null : new Uint8Array());
+  if (!bytes) return null;
   try {
     const body = bytes.byteLength ? (JSON.parse(new TextDecoder().decode(bytes)) as unknown) : {};
     return body && typeof body === "object" && !Array.isArray(body) ? { bytes, body: body as Record<string, unknown> } : null;
@@ -282,12 +283,12 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
     }
     return err(401, "bad_code", "That code isn't right. It is the 6-digit code you were given with the link.");
   }
+  // The code was right: its try comes back at once, whatever follows (the owner trying their own invite with the
+  // right code takes nothing from the person it is for).
+  await db.prepare("UPDATE door_invite_passes SET tries = MAX(tries - 1, 0) WHERE invite_id = ?").bind(found.invite.id).run();
   const user = await guestForKey(db, deps, pubkey, now);
   if (!user) return err(409, "that_is_you", "This key is the owner's here already.");
-  const admitted = await admitMember(db, deps, found, user, nowIso);
-  // The code was right: its try comes back (so an invite that wasn't taken, a 409, isn't closed by right codes).
-  await db.prepare("UPDATE door_invite_passes SET tries = MAX(tries - 1, 0) WHERE invite_id = ?").bind(found.invite.id).run();
-  return admitted;
+  return admitMember(db, deps, found, user, nowIso);
 }
 
 // --- a member's token ----------------------------------------------------------------------------------------------------

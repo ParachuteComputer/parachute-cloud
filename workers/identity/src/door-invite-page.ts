@@ -10,7 +10,7 @@ import { esc, page } from "./ui.ts";
 export function doorInvitePage(deps: OAuthDeps): Response {
   const doors = deps.trustedIssuers ?? [];
   const withCloud = doors.length
-    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in to Parachute with the address this invite is for. The invite is waiting there, with your shared notebooks. Accept it, and an AI you have connected to all your notebooks can read and write this one.<br><span class="muted">${doors.map((d) => esc(new URL(d).host)).join(", ")}</span></p>`
+    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in to Parachute with the address this invite is for. The invite is waiting there, with your shared notebooks. Accept it, and an AI you have connected to all your notebooks can use this one too, as far as the invite allows.<br><span class="muted">${doors.map((d) => esc(new URL(d).host)).join(", ")}</span></p>`
     : "";
   const inner = `
 <main class="card">

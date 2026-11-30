@@ -27,7 +27,7 @@
  *   - a notice shows only to the account whose address it hashes; a door can't make this door send mail, and can
  *     hold at most {@link NOTICES_PER_DOOR_PER_DAY} notices a day, {@link OPEN_INVITES_PER_DOOR_AND_ADDRESS} open for
  *     one address, and an address at most {@link OPEN_INVITES_PER_ADDRESS} open from all doors; notices are fenced
- *     per sending address before anything is fetched;
+ *     per sender (a Worker's own zone, else the address: rate-limit.ts doorNoticeSender) before anything is fetched;
  *   - a connection reaches another door's vault only when its grant covers every vault of the account, at no more
  *     than the lower of its own level and the member's; a narrowed connection (named vaults) never does;
  *   - the other door's answer is data, read up to a bound: nothing in it is followed, and nothing but the member's
@@ -49,7 +49,7 @@ import {
   verifyDoorJwt,
 } from "./door-statements.ts";
 import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
-import { checkAndBumpDoorNotice, clientIp } from "./rate-limit.ts";
+import { checkAndBumpDoorNotice, doorNoticeSender } from "./rate-limit.ts";
 import type { User } from "./users.ts";
 
 export const NOTICES_PER_DOOR_PER_DAY = 50;
@@ -107,16 +107,10 @@ const shown = (raw: unknown, max: number): string | null => {
 /** `POST /account/door-invites {notice}`. */
 export async function handleDoorInviteNotice(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   if (!deps.crossDoor) return err(404, "not_found", "no such route");
-  const fence = await checkAndBumpDoorNotice(deps.rateLimiter, clientIp(req), nowOf(deps));
+  const fence = await checkAndBumpDoorNotice(deps.rateLimiter, doorNoticeSender(req), nowOf(deps));
   if (!fence.allowed) return err(429, "rate_limited", "too many notices; try again later");
-  let body: { notice?: unknown };
-  try {
-    const text = await req.text();
-    if (text.length > 16 * 1024) throw new Error("too large");
-    body = JSON.parse(text) as { notice?: unknown };
-  } catch {
-    return err(400, "invalid_request", "send {notice}");
-  }
+  const body = (await readDoorJson(req, 16 * 1024)) as { notice?: unknown } | null;
+  if (!body || typeof body !== "object") return err(400, "invalid_request", "send {notice}");
   let door: string;
   let invite: Record<string, unknown>;
   try {
@@ -167,7 +161,9 @@ export async function handleDoorInviteNotice(db: D1Database, req: Request, deps:
       .bind(randomBase64url(12), door, inviteId, emailHash, vault, from, name, can, nowIso, expires.toISOString())
       .run();
   } else {
-    console.warn(`event=door_invite_notice_dropped door_over=${fromDoor >= NOTICES_PER_DOOR_PER_DAY} address_over=${toAddress >= OPEN_INVITES_PER_ADDRESS}`);
+    console.warn(
+      `event=door_invite_notice_dropped door_over=${fromDoor >= NOTICES_PER_DOOR_PER_DAY} address_over=${toAddress >= OPEN_INVITES_PER_ADDRESS} door_address_over=${fromDoorToAddress >= OPEN_INVITES_PER_DOOR_AND_ADDRESS}`,
+    );
   }
   return json(202, { ok: true });
 }
