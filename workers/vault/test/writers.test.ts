@@ -92,6 +92,32 @@ describe("GET /api/writers names an approved app's writes", () => {
     expect(await nameIn(c)).toEqual([null]);
   });
 
+  it("a type an AI made before it had a key (via mcp) can no longer be extended by its keyed token without admin", async () => {
+    // Records the one write rule the stamp moves (core type-write.ts: a write key may add fields to a type it made,
+    // matched on created_by + created_via). Before this change Cloud's OAuth tokens had no key, so a type made over MCP
+    // is stamped `mcp`; the same app's token now writes as `key:<client>` and no longer matches it.
+    const v = freshVault("writerstype");
+    const call = async (token: string, args: Record<string, unknown>) => {
+      const res = await SELF.fetch(`${base(v)}/mcp`, {
+        method: "POST",
+        headers: { Accept: BOTH_ACCEPT, "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "manage-types", arguments: args } }),
+      });
+      const msg = (await res.json()) as any;
+      return { ok: !msg.error && !msg.result?.isError, text: JSON.stringify(msg.result?.structuredContent ?? msg.error ?? null) };
+    };
+    const keyless = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write`, clientId: crypto.randomUUID() });
+    expect((await call(keyless, { action: "update", tag: "pantry", fields: { shelf: { type: "string" } } })).ok).toBe(true);
+    const client = crypto.randomUUID();
+    const keyed = await appToken(v, client, "Claude");
+    const more = await call(keyed, { action: "update", tag: "pantry", fields: { expires: { type: "string" } } });
+    expect(more.ok).toBe(false);
+    expect(more.text).toMatch(/admin/);
+    // A type the keyed token makes itself, it extends.
+    expect((await call(keyed, { action: "update", tag: "larder", fields: { shelf: { type: "string" } } })).ok).toBe(true);
+    expect((await call(keyed, { action: "update", tag: "larder", fields: { expires: { type: "string" } } })).ok).toBe(true);
+  });
+
   it("a typed key gets an empty list, as on the box", async () => {
     const v = freshVault("writers");
     const client = crypto.randomUUID();
