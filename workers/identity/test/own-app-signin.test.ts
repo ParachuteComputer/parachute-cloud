@@ -134,3 +134,26 @@ describe("everything else still shows the page", () => {
     expect(await grantOf(p.id, clientId)).toBeNull();
   });
 });
+
+describe("the app's own writes say they are the person's (kind person, only for it)", () => {
+  const claims = (jwt: string) => JSON.parse(atob(jwt.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/")));
+  test("the own web app's token is a key of kind person; another app's is kind app", async () => {
+    const p = await person();
+    const own = await ownApp();
+    const t1 = (await redeem(await ask(p.sessionId, own.clientId, "account:vaults"))) as unknown as { access_token: string };
+    expect(claims(t1.access_token).key).toEqual({ name: own.clientId, kind: "person" });
+    const other = await seedApprovedClient({ redirectUris: [REDIRECT_URI], clientName: "Claude" });
+    // another app gets its page; allow it as the page would
+    const { consentReq } = await import("./helpers.ts");
+    const { handleAuthorizePost } = await import("../src/oauth-authorize.ts");
+    const { verifier, challenge } = await makePkce();
+    const q = { client_id: other.clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: `vault:${p.v}:read vault:${p.v}:write`, code_challenge: challenge, code_challenge_method: "S256", state: "s" };
+    await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps());
+    const res = await handleAuthorizePost(db(), consentReq(q, { sessionId: p.sessionId }), deps());
+    const loc = res.headers.get("location") ?? bridgeTarget(await res.clone().text());
+    const code = new URL(loc!).searchParams.get("code")!;
+    const tok = await handleToken(db(), tokenReq({ grant_type: "authorization_code", code, client_id: other.clientId, redirect_uri: REDIRECT_URI, code_verifier: verifier }), deps());
+    const t2 = (await tok.json()) as { access_token: string };
+    expect(claims(t2.access_token).key).toEqual({ name: other.clientId, kind: "app" });
+  });
+});
