@@ -432,16 +432,18 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     expect((await inviteBy(a, aaron.auth, v, { email: "x@example.com", name: "X\nBcc: y" })).json.error).toBe("invalid_name");
   });
 
-  test("a single-owner door invites nobody: its sign-up is closed only by having no mail (the gate is the next slice)", async () => {
-    const owner = await person("solo");
+  test("on a single-owner door only its owner invites, and no code is mailed (the door's own way in: cross-door.test.ts)", async () => {
+    const other = await person("solo");
     const v = uniq("solo");
-    await seedVault(v, owner.id);
+    await seedVault(v, other.id);
     const e = { ...env, OWNER_PUBKEY: "a".repeat(64) };
-    const res = await worker.fetch(new Request(`${ISSUER}/account/vaults/${v}/invites`, { method: "POST", headers: { authorization: owner.auth, "content-type": "application/json" }, body: JSON.stringify({ email: "x@example.com", name: "X" }) }), e as never);
+    // An account that isn't the door's owner is a guest there: it invites nobody, even to a vault it holds.
+    const res = await worker.fetch(new Request(`${ISSUER}/account/vaults/${v}/invites`, { method: "POST", headers: { authorization: other.auth, "content-type": "application/json" }, body: JSON.stringify({ email: "x@example.com", name: "X" }) }), e as never);
     expect(res.status).toBe(403);
-    expect(((await res.json()) as any).error).toBe("sharing_unavailable");
+    expect(((await res.json()) as any).error).toBe("guest_account");
     const join = await worker.fetch(new Request(`${ISSUER}/account/invites/join`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: "A".repeat(43) }) }), e as never);
-    expect(join.status).toBe(403);
+    expect(join.status).toBe(409);
+    expect(((await join.json()) as any).error).toBe("no_mail");
   });
 
   test("taken back before anyone accepts, an invite opens nothing", async () => {

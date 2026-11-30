@@ -58,6 +58,8 @@ import { callVaultApi, CAP_PUSH_MAX_ATTEMPTS } from "./vault-call.ts";
 import { endOldOwnerReach } from "./vault-handover.ts";
 import { isUniqueViolation } from "./nostr-auth.ts";
 import { getVault, memberLevel, type Vault } from "./vaults.ts";
+import { doorJoinWays, passOnInvite, routeDoorGuests } from "./door-guests.ts";
+import { DOOR_INVITE_PREFIX, acceptDoorInvite, doorInvitesFor, doorSharedFor } from "./door-shares.ts";
 
 /** How long an invite stays open. */
 export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -70,7 +72,7 @@ const PUSH_TIMEOUT_MS = 3000;
 type Can = "read" | "write";
 type EndedHow = "ended" | "left" | "handover" | "account_deleted" | "vault_deleted";
 
-interface InviteRow {
+export interface InviteRow {
   id: string;
   vault_id: string;
   vault_name: string;
@@ -90,7 +92,7 @@ interface InviteRow {
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   withAnyOrigin(jsonResponse(body, status, { "cache-control": "no-store", ...headers }));
 const err = (status: number, error: string, message: string) => json(status, { error, message });
-const noInvite = () => err(404, "no_invite", "This invite isn't open: it was used, taken back, or has run out. Ask for a new one.");
+export const noInvite = () => err(404, "no_invite", "This invite isn't open: it was used, taken back, or has run out. Ask for a new one.");
 const nowOf = (deps: OAuthDeps) => deps.now?.() ?? new Date();
 
 /**
@@ -231,13 +233,13 @@ const inviteView = (i: InviteRow) => ({ id: i.id, name: i.name, email: i.to_emai
 
 /** An invite by its link's code, while it can still be used: open, unexpired, and its vault still the very vault, still
  *  owned by the account that invited, which is live. Null otherwise (one answer for every reason). */
-async function usableInvite(db: D1Database, code: unknown, nowIso: string): Promise<{ invite: InviteRow; vault: Vault } | null> {
+export async function usableInvite(db: D1Database, code: unknown, nowIso: string): Promise<{ invite: InviteRow; vault: Vault } | null> {
   if (typeof code !== "string" || code.length < 16 || code.length > 128) return null;
   const invite = await db.prepare("SELECT * FROM vault_invites WHERE code_hash = ?").bind(await sha256Hex(code)).first<InviteRow>();
   return invite ? stillUsable(db, invite, nowIso) : null;
 }
 
-async function stillUsable(db: D1Database, invite: InviteRow, nowIso: string): Promise<{ invite: InviteRow; vault: Vault } | null> {
+export async function stillUsable(db: D1Database, invite: InviteRow, nowIso: string): Promise<{ invite: InviteRow; vault: Vault } | null> {
   if (invite.state !== "open" || invite.expires_at <= nowIso) return null;
   const vault = await getVault(db, invite.vault_name);
   if (!vault || vault.vaultId !== invite.vault_id || vault.ownerUserId !== invite.from_user_id || vault.importPendingAt !== null) return null;
@@ -394,9 +396,13 @@ export async function routeVaultMembers(db: D1Database, req: Request, deps: OAut
   // and OAuth are on the issuer), with credentials. Same-site, and only for the origins Cloud serves itself.
   const bound = isSameOriginRequest(req, resolveBoundOrigins(deps));
   if (req.method === "OPTIONS") return im?.[1] === "accept" && bound ? withBoundCors(credentialedPreflight(), req) : preflight();
-  // A single-owner door (OWNER_PUBKEY) has one account and no mail; it is closed to strangers only because it can't
-  // send a sign-in. Guests there wait for its gate (invited addresses only), the next slice: nothing here opens it.
-  if (deps.ownerPubkey) return err(403, "sharing_unavailable", "This Parachute has one owner and sends no mail, so it can't invite people by email yet.");
+  // A single-owner door (OWNER_PUBKEY) sends no mail and has its own way in (door-guests.ts, behind the gate of
+  // door-gate.ts): an invite is passed on as a link and a code, and accepted with a trusted door's statement or a key.
+  // Everything else here (the owner's side, look, the lists, leave, names) is the same on every door.
+  if (deps.ownerPubkey) {
+    const mine = await routeDoorGuests(db, req, deps, path);
+    if (mine) return mine;
+  }
 
   if (path === "/account/shared") return req.method === "GET" ? sharedWithMe(db, req, deps) : err(405, "method_not_allowed", "use GET");
   if (im) {
@@ -513,7 +519,11 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
   }
   // The app's own page for an invite (its web build serves /invite on Cloud); the code rides the fragment, so it never
   // reaches a server log.
-  const link = `${deps.appOrigin}/invite#${code}`;
+  const link = deps.ownerPubkey ? `${deps.issuer}/invite#${code}` : `${deps.appOrigin}/invite#${code}`;
+  if (deps.ownerPubkey) {
+    const passed = await passOnInvite(db, deps, { id, email, vault: vault.name, from, name, can, expiresAt, link });
+    return json(201, { id, name, email, can, expires_at: expiresAt, sent: false, ...passed });
+  }
   const sent = sender.sendInvite
     ? await sender.sendInvite(email, { from: from ? `${from} (${owner.email})` : owner.email, vault: vault.name, can, link, until: readableDate(expiresAt) })
     : { ok: false as const, error: "this sender has no invite mail" };
@@ -539,7 +549,7 @@ async function look(db: D1Database, req: Request, deps: OAuthDeps): Promise<Resp
     can: i.can === "write" ? "read and write" : "read",
     email: i.to_email,
     expires_at: i.expires_at,
-    join: "email",
+    ...(deps.ownerPubkey ? doorJoinWays(deps) : { join: "email" }),
   });
 }
 
@@ -612,6 +622,8 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
     const auth = await requireAccount(db, req, deps, "admin");
     if (!auth.ok) return withAnyOrigin(auth.response);
     if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "an invite is accepted by the person, not an app");
+    // An invite at another door (door-shares.ts): accepted there, as this account, on this door's signed word.
+    if (typeof body.id === "string" && body.id.startsWith(DOOR_INVITE_PREFIX)) return acceptDoorInvite(db, deps, auth.user, body.id);
     user = auth.user;
   } else if (sameOrigin) {
     user = await sessionUser(db, req, deps);
@@ -632,6 +644,25 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
   if (!user.emailVerified || normalizeEmail(user.email) !== i.to_email) {
     return err(403, "wrong_account", "This invite is for another address. Sign in as that address, or ask for an invite to yours.");
   }
+  return admitMember(db, deps, found, user, nowIso, { signedIn, setCookie });
+}
+
+/**
+ * Let `user` in on the invite `found` (the caller has established who they are and that the invite is theirs to take):
+ * the invite closes and the member row is written in one batch, each conditional on the other; a person let in again
+ * after an end gets their new tokens taken and their old ones still refused. The one place a member is made, for
+ * every way of proving who accepts (the mailed code, the account's own credential, another door's statement, a key).
+ */
+export async function admitMember(
+  db: D1Database,
+  deps: OAuthDeps,
+  found: { invite: InviteRow; vault: Vault },
+  user: User,
+  nowIso: string,
+  session: { signedIn: boolean; setCookie: string | null } = { signedIn: false, setCookie: null },
+): Promise<Response> {
+  const { invite: i, vault } = found;
+  const { signedIn, setCookie } = session;
   if (user.id === vault.ownerUserId) return err(409, "that_is_you", `You own ${vault.name} already.`);
 
   const res = await db.batch([
@@ -670,10 +701,11 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
 }
 
 async function invitesForMe(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
-  const auth = await requireAccount(db, req, deps, "read");
+  const auth = await requireAccount(db, req, deps, "read", { guest: true });
   if (!auth.ok) return withAnyOrigin(auth.response);
   if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "the invites to a person are theirs to read in Parachute, not an app's");
   if (!auth.user.emailVerified) return json(200, { invites: [] });
+  const elsewhere = await doorInvitesFor(db, deps, auth.user);
   const nowIso = nowOf(deps).toISOString();
   const res = await db
     .prepare("SELECT * FROM vault_invites WHERE to_email = ? AND state = 'open' AND expires_at > ? ORDER BY created_at")
@@ -685,16 +717,16 @@ async function invitesForMe(db: D1Database, req: Request, deps: OAuthDeps): Prom
     const owner = await getUserById(db, row.from_user_id);
     out.push({ id: row.id, vault: row.vault_name, from: row.from_name ?? owner?.email ?? null, name: row.name, can: row.can, expires_at: row.expires_at });
   }
-  return json(200, { invites: out });
+  return json(200, { invites: [...out, ...elsewhere] });
 }
 
 // --- a member's side -------------------------------------------------------------------------------------------------
 
 async function sharedWithMe(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
-  const auth = await requireAccount(db, req, deps, "read");
+  const auth = await requireAccount(db, req, deps, "read", { guest: true });
   if (!auth.ok) return withAnyOrigin(auth.response);
   if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "who shared what with a person is theirs to read in Parachute, not an app's");
-  return json(200, { vaults: await sharedVaultsFor(db, deps, auth.accountId) });
+  return json(200, { vaults: [...(await sharedVaultsFor(db, deps, auth.accountId)), ...(await doorSharedFor(db, deps, auth.accountId))] });
 }
 
 /** The vaults shared with this account, in force (memberLevel's own conditions), with who let them in. */
@@ -725,7 +757,7 @@ export async function sharedVaultsFor(db: D1Database, deps: OAuthDeps, userId: s
 async function leave(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<Response> {
   let subject = await vaultTokenSubject(db, req, deps, vaultName);
   if (!subject) {
-    const auth = await requireAccount(db, req, deps, "admin");
+    const auth = await requireAccount(db, req, deps, "admin", { guest: true });
     if (!auth.ok) return withAnyOrigin(auth.response);
     if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "leaving is the person's, not an app's");
     subject = auth.accountId;

@@ -30,6 +30,7 @@
  * discovery.
  */
 import { APP_KEY_CLIENT_ID } from "./account-keys.ts";
+import { isDoorGuest } from "./door-gate.ts";
 import { parseKeyLabel } from "@openparachute/core/src/write-stamp.js";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "@openparachute/core/src/mcp-refusal.js";
@@ -245,6 +246,11 @@ async function authenticate(db: D1Database, req: Request, deps: OAuthDeps): Prom
   }
   if (user.suspendedAt !== null) {
     return { ok: false, status: 401, error: "account_suspended", message: "this account is suspended" };
+  }
+
+  // A single-owner door's guest owns no vault and makes none (door-gate.ts): this door has nothing for them.
+  if (await isDoorGuest(db, deps, user)) {
+    return { ok: false, status: 403, error: "guest_account", message: "this Parachute has one owner; a guest reaches only the vaults shared with them" };
   }
 
   const clientId = typeof validated.token.payload.client_id === "string" ? validated.token.payload.client_id : null;

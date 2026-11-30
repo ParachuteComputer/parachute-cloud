@@ -4,5 +4,7 @@ import type { Env } from "../src/env.ts";
 declare module "cloudflare:test" {
   interface ProvidedEnv extends Env {
     TEST_MIGRATIONS: D1Migration[];
+    /** Another door's own D1 (vitest.config.ts), for the cross-door tests. */
+    DB_DOOR: D1Database;
   }
 }

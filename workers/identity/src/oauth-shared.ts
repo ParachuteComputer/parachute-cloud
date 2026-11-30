@@ -13,6 +13,7 @@ import { isRequestableAccountScope } from "@openparachute/door-contract";
 import { VAULT_VERBS } from "./audience.ts";
 import { type BillingMode, billingConfig, billingMode, mockBillingEnabled } from "./billing-config.ts";
 import { randomBase64url } from "./crypto.ts";
+import { doorOrigin } from "./door-statements.ts";
 import type { Env } from "./env.ts";
 import { isDevExposureEnv } from "./env-gates.ts";
 import type { RateLimiterNamespace } from "./rate-limit.ts";
@@ -109,6 +110,15 @@ export interface OAuthDeps {
   adminPubkeys?: string[];
   /** The single-owner deploy's owner plan (env OWNER_PLAN: entry|standard|plus|power), set when the owner is made. */
   ownerPlan?: PaidPlanId;
+  /**
+   * The issuers whose sign-in statements this single-owner door takes (env TRUSTED_ISSUERS, each a checked origin;
+   * door-statements.ts). Empty or absent: none. Never set without an owner key.
+   */
+  trustedIssuers?: string[];
+  /** Parachute Cloud's side of cross-door sharing is on (env CROSS_DOOR = "on", and no owner key; door-shares.ts). */
+  crossDoor?: boolean;
+  /** How this worker reaches another door (env DOOR_FETCH, tests only); absent, the network. */
+  doorFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
 export type PaidPlanId = "entry" | "standard" | "plus" | "power";
@@ -260,7 +270,27 @@ export function depsForEnv(env: Env): OAuthDeps {
     ...(parseOwnerPubkey(env.OWNER_PUBKEY) ? { ownerPubkey: parseOwnerPubkey(env.OWNER_PUBKEY)! } : {}),
     ...(parseOwnerPubkey(env.OWNER_PUBKEY) && parseAdminPubkeys(env.ADMIN_PUBKEYS).length ? { adminPubkeys: parseAdminPubkeys(env.ADMIN_PUBKEYS) } : {}),
     ...(parseOwnerPubkey(env.OWNER_PUBKEY) && PAID_PLAN_IDS.includes(env.OWNER_PLAN ?? "") ? { ownerPlan: env.OWNER_PLAN as PaidPlanId } : {}),
+    ...(parseOwnerPubkey(env.OWNER_PUBKEY) && parseTrustedIssuers(env.TRUSTED_ISSUERS, isDevExposureEnv(env.ENVIRONMENT), issuer).length
+      ? { trustedIssuers: parseTrustedIssuers(env.TRUSTED_ISSUERS, isDevExposureEnv(env.ENVIRONMENT), issuer) }
+      : {}),
+    ...(!parseOwnerPubkey(env.OWNER_PUBKEY) && env.CROSS_DOOR === "on" ? { crossDoor: true } : {}),
+    ...(env.DOOR_FETCH ? { doorFetch: env.DOOR_FETCH.fetch.bind(env.DOOR_FETCH) } : {}),
   };
+}
+
+/**
+ * TRUSTED_ISSUERS: door origins separated by commas or spaces. Each must be a callable door address
+ * (door-statements.ts doorOrigin) and not this door itself; a malformed one is dropped, never widened.
+ */
+export function parseTrustedIssuers(raw: string | undefined, dev: boolean, self: string): string[] {
+  return [
+    ...new Set(
+      (raw ?? "")
+        .split(/[\s,]+/)
+        .map((x) => doorOrigin(x, { exposeDevLinks: dev }))
+        .filter((x): x is string => x !== null && x !== self),
+    ),
+  ];
 }
 
 /** ADMIN_PUBKEYS: hex or npub keys separated by commas or spaces; a malformed one is dropped, never widened. */

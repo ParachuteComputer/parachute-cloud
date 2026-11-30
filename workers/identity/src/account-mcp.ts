@@ -36,6 +36,7 @@
  * the owner can already mint through public OAuth, and no more.
  */
 import { sharedVaultsFor } from "./vault-members.ts";
+import { DoorHopError, callDoorVault, doorMembershipByRef, doorSharedFor, doorVaultRef, type DoorMembership } from "./door-shares.ts";
 import {
   type ComposedVaultVerb,
   COMPOSED_VERB_RANK,
@@ -307,10 +308,41 @@ const listVaultsTool: AccountMcpTool = {
     // T-476: the vaults shared with this account, apart from its own (vault-members.ts): reached by signing in to
     // each, never through this door's other tools, which act on the account's own vaults only.
     // Names and levels only: who shared each, and their address, are the person's to read in Parachute, not every app's.
-    const shared = (await sharedVaultsFor(ctx.db, ctx.deps, ctx.accountId)).map((v) => ({ name: v.name, url: v.url, level: v.level }));
+    const shared: Record<string, unknown>[] = (await sharedVaultsFor(ctx.db, ctx.deps, ctx.accountId)).map((v) => ({ name: v.name, url: v.url, level: v.level }));
+    // And the vaults on other doors this connection reaches ({@link doorTarget}): each is read and written through this
+    // door's own tools, named by its `vault` (`<name>@<door host>`). The same rule: where it is and the level, no more.
+    if (ctx.grant.wildcard !== null) {
+      for (const row of await doorSharedFor(ctx.db, ctx.deps, ctx.accountId)) {
+        shared.push({ name: row.name, vault: row.vault, door: row.door, url: row.url, level: lowerLevel(ctx.grant.wildcard, row.level), reach: `pass vault: "${row.vault}" to query-records and the record writes` });
+      }
+    }
     return { covered: coverage.covered, vaults, ...(shared.length ? { shared } : {}) };
   },
 };
+
+// --- vaults on other doors -------------------------------------------------------
+
+const lowerLevel = (a: ComposedVaultVerb, b: "read" | "write"): "read" | "write" =>
+  COMPOSED_VERB_RANK[a] >= COMPOSED_VERB_RANK.write && b === "write" ? "write" : "read";
+
+/**
+ * A vault on another door that a tool's `vault` names (`<name>@<door host>`; T-476, door-shares.ts), when this
+ * connection reaches it: only a connection whose grant covers EVERY vault of the account does (the grant the person
+ * gave "all my vaults", which takes in a vault shared with them later, as it takes in one they make later); a
+ * connection narrowed to named vaults never does. Its level there is the lower of the grant's and the member's. Null
+ * otherwise. The other door checks the member again at every call; this is this door's own lock.
+ */
+async function doorTarget(ctx: AccountToolContext, named: string): Promise<{ m: DoorMembership; level: "read" | "write" } | null> {
+  if (!ctx.deps.crossDoor || ctx.grant.wildcard === null || !named.includes("@")) return null;
+  const m = await doorMembershipByRef(ctx.db, ctx.deps, ctx.accountId, named);
+  return m ? { m, level: lowerLevel(ctx.grant.wildcard, m.can) } : null;
+}
+
+/** A door hop's refusal, in this door's words. */
+function hopRefusal(e: unknown, ref: string): never {
+  if (e instanceof DoorHopError) throw new AccountToolError(e.errorType === "not_shared" ? "vault_not_covered" : "vault_unavailable", e.message, { vault: ref });
+  throw e;
+}
 
 // --- create-vault ------------------------------------------------------------
 
@@ -590,6 +622,25 @@ const queryRecordsTool: AccountMcpTool = {
 async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, door: "notes" | "records") {
   const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
   let targets = coverage.names;
+  // A vault on another door is queried only when named: the fan-out stays among the account's own vaults.
+  if (typeof args.vault === "string" && args.vault.includes("@")) {
+    const there = await doorTarget(ctx, args.vault.toLowerCase());
+    if (!there) throw new AccountToolError("vault_not_covered", `Vault "${args.vault}" is not among the vaults this connection reaches.`);
+    const ref = doorVaultRef(there.m);
+    const qs = door === "records" ? buildRecordsQuery(args) : buildNotesQuery(args);
+    let entry: VaultQueryEntry;
+    try {
+      const res = await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, { method: "GET", path: qs ? `/api/${door}?${qs}` : `/api/${door}`, need: "read", timeoutMs: FANOUT_TIMEOUT_MS });
+      const answer = (await res.json().catch(() => null)) as Record<string, unknown> | unknown[] | null;
+      if (!res.ok || answer === null) {
+        const b = (answer ?? {}) as Record<string, unknown>;
+        entry = { vault: ref, error: typeof b.error === "string" ? b.error : `vault responded ${res.status}`, ...(typeof b.error_type === "string" ? { error_type: b.error_type } : {}) };
+      } else entry = door === "records" ? { vault: ref, records: answer } : { vault: ref, notes: answer };
+    } catch (e) {
+      hopRefusal(e, ref);
+    }
+    return { vaults_queried: [ref], results: [entry] };
+  }
   if (typeof args.vault === "string" && args.vault.length > 0) {
     const wanted = args.vault.toLowerCase();
     if (!coverage.names.includes(wanted)) {
@@ -626,6 +677,12 @@ async function writableVault(tool: string, args: Record<string, unknown>, ctx: A
       `${tool} needs \`vault\`: the vault to write to. This connection reaches ${reachList(coverage, ctx.grant)}.`,
       { vaults: Object.fromEntries(coverage.names.map((n) => [n, keyLevelOnVault(ctx.grant, n)])) },
     );
+  }
+  if (named.includes("@")) {
+    const there = await doorTarget(ctx, named);
+    if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`);
+    if (there.level !== "write") throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.`);
+    return named;
   }
   if (!coverage.names.includes(named)) {
     throw new AccountToolError(
@@ -669,7 +726,20 @@ function writeTool(name: string, description: string): AccountMcpTool {
       const vault = await writableVault(name, args, ctx);
       const { vault: _named, ...rest } = args;
       const attribution = principalAttributionClaims(ctx.principal);
-      const res = await callVaultApi(ctx.db, ctx.deps, {
+      const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: rest } };
+      // A vault on another door: the same call, sent there with the member's own token (never this account's).
+      const there = vault.includes("@") ? await doorTarget(ctx, vault) : null;
+      if (vault.includes("@") && !there) throw new AccountToolError("vault_not_covered", `Vault "${vault}" is not among the vaults this connection reaches.`);
+      const res = there
+        ? await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, {
+            method: "POST",
+            path: "/mcp",
+            need: "write",
+            jsonBody: rpc,
+            headers: { accept: "application/json, text/event-stream" },
+            timeoutMs: WRITE_TIMEOUT_MS,
+          }).catch((e) => hopRefusal(e, vault))
+        : await callVaultApi(ctx.db, ctx.deps, {
         userId: ctx.accountId,
         vaultName: vault,
         method: "POST",
@@ -677,7 +747,7 @@ function writeTool(name: string, description: string): AccountMcpTool {
         verb: "write",
         clientId: ACCOUNT_TOKEN_CLIENT_ID,
         extraHeaders: { accept: "application/json, text/event-stream" },
-        jsonBody: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: rest } },
+        jsonBody: rpc,
         signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
         ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
         ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
