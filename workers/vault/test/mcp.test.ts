@@ -525,9 +525,12 @@ describe("MCP — vault-info (server-layer override)", () => {
   // parity). Refusal is pinned for BOTH lower tiers: the read token (the
   // outer-gate bypass) and the write token (the write/admin collapse,
   // cloud#134 A.2 — a credential minted at write must never confer admin).
+  // T-476 (11-30, core type-write.ts): a write token may set a description the vault lacks, or replace only its
+  // starter text (below); so here the vault already has a real one.
   for (const [tier, mint] of [["read-only", READ], ["write", WRITE]] as const) {
     it(`description update: ${tier} token → refused (Forbidden / vault:admin), description unchanged`, async () => {
       const v = freshVault();
+      await callVaultInfo(v, await ADMIN(v), { description: "A curated research vault." });
       const res = await mcpPost(v, await mint(v), {
         jsonrpc: "2.0",
         id: 31,
@@ -539,11 +542,27 @@ describe("MCP — vault-info (server-layer override)", () => {
       const text = refused(body, "insufficient_scope").message as string;
       expect(text).toContain("Forbidden");
       expect(text).toContain("vault:admin");
-      // And nothing was persisted — still the fresh-vault default.
+      // And nothing was persisted — still the admin's.
       const proj = await callVaultInfo(v, OP, {});
-      expect(proj.description).toBe(DEFAULT_VAULT_DESCRIPTION);
+      expect(proj.description).toBe("A curated research vault.");
     });
   }
+
+  it("description update: a write token replaces the starter text once (T-476, 11-30); then it is refused", async () => {
+    const v = freshVault();
+    expect((await callVaultInfo(v, OP, {})).description).toBe(DEFAULT_VAULT_DESCRIPTION);
+    const set = await callVaultInfo(v, await WRITE(v), { description: "Films and books (made up)." });
+    expect(set.description).toBe("Films and books (made up).");
+    const res = await mcpPost(v, await WRITE(v), {
+      jsonrpc: "2.0",
+      id: 32,
+      method: "tools/call",
+      params: { name: "vault-info", arguments: { description: "should not stick" } },
+    });
+    const text = refused((await res.json()) as any, "insufficient_scope").message as string;
+    expect(text).toContain("while it has none");
+    expect((await callVaultInfo(v, OP, {})).description).toBe("Films and books (made up).");
+  });
 
   it("FROZEN vault: a description update is refused by the #82 write gate (402 plan_required); a READ still works", async () => {
     const v = freshVault();
@@ -704,6 +723,8 @@ describe("MCP — docs for this version (T-476)", () => {
 
   it("a writer refused the vault's description gets the person's step and the fix page; the tool reads that page", async () => {
     const v = freshVault();
+    // T-476 (11-30): write may replace only the starter text, so the vault has a real description first.
+    await call(v, await mintToken({ vault: v, scopes: `vault:${v}:admin` }), "vault-info", { description: "A curated vault (made up)." });
     const token = await mintToken({ vault: v, scopes: `vault:${v}:write` });
     const body = await call(v, token, "vault-info", { description: "Films and books" });
     const r = refused(body, "insufficient_scope");

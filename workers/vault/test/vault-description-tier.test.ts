@@ -5,6 +5,9 @@
  * refused a write token (mcp.test.ts); REST `PATCH /api/vault` took any write
  * token, so a write key could plant a lasting prompt injection.
  *
+ * T-476 (11-30, core type-write.ts): a write token may set a description the vault lacks, or replace only the
+ * starter text a new vault is given; replacing or clearing a real one stays admin.
+ *
  * Only the description moves to admin. A PATCH carrying only `config`
  * (audio_retention, auto_transcribe) stays at write: the Notes app connects
  * with `vault:read vault:write` and sets audio retention through this route.
@@ -50,6 +53,7 @@ describe("PATCH /api/vault: the description is admin-only (L3-01)", () => {
   it("a write token sending a description gets 403 insufficient_scope, and the AI instructions don't change", async () => {
     const v = freshVault("desc");
     const admin = await ADMIN(v);
+    expect((await patchVault(v, admin, { description: "kept (made up)" })).status).toBe(200);
     const before = await instructions(v, admin);
     const res = await patchVault(v, await WRITE(v), { description: INJECTION });
     expect(res.status).toBe(403);
@@ -73,10 +77,29 @@ describe("PATCH /api/vault: the description is admin-only (L3-01)", () => {
 
   it("a write token sending description beside config changes neither", async () => {
     const v = freshVault("desc");
+    expect((await patchVault(v, await ADMIN(v), { description: "kept (made up)" })).status).toBe(200);
     const res = await patchVault(v, await WRITE(v), { description: INJECTION, config: { audio_retention: "never" } });
     expect(res.status).toBe(403);
     const get = await SELF.fetch(`${base(v)}/api/vault`, { headers: { Authorization: `Bearer ${await ADMIN(v)}` } });
     expect(((await get.json()) as any).config.audio_retention).toBe("keep");
+  });
+
+  it("a write token replaces the starter text a new vault is given, once (T-476, 11-30)", async () => {
+    const v = freshVault("desc");
+    const admin = await ADMIN(v);
+    const res = await patchVault(v, await WRITE(v), { description: "A made-up reading list." });
+    expect(res.status).toBe(200);
+    expect(await instructions(v, admin)).toContain("A made-up reading list.");
+    expect((await patchVault(v, await WRITE(v), { description: "Another." })).status).toBe(403);
+  });
+
+  it("a write token's first description beside config.search is refused whole: search settings are admin's", async () => {
+    const v = freshVault("desc");
+    for (const search of [{ auto_hybrid: true }, null]) {
+      const res = await patchVault(v, await WRITE(v), { description: "A made-up reading list.", config: { search } });
+      expect(res.status).toBe(403);
+    }
+    expect(await instructions(v, await ADMIN(v))).not.toContain("A made-up reading list.");
   });
 
   it("a write token can still set audio retention (the Notes app's setting)", async () => {

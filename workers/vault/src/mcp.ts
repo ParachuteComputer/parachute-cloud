@@ -36,6 +36,7 @@
  * structuredContent {error_type, message, ...fields}, as a box answers it, so
  * an agent keys off the same discriminators on either runtime.
  */
+import { writeMaySetVaultDescription, VAULT_DESCRIPTION_WRITE_MAY } from "@openparachute/core/src/type-write.js";
 import type { Database } from "bun:sqlite";
 import { generateMcpTools, type McpToolDef } from "@openparachute/core/src/mcp.js";
 import { buildVaultProjection, connectionReach, projectionToMarkdown, resolveTagInheritance, type VaultProjection } from "@openparachute/core/src/vault-projection.js";
@@ -456,10 +457,15 @@ function overrideVaultInfo(
       // (vault-do.ts), so this check is a real boundary, not an advisory one.
       // Tagged `insufficient_scope`, as a box's is since T-476 (core packages/vault/src/mcp-tools.ts), so it is a
       // refusal, not an `internal_error`.
-      if (!hasScopeForVault(auth.scopes, vaultName, "admin")) {
+      // T-476 (11-30, core type-write.ts): write with no tag scope may set a description the vault lacks, or replace only
+      // its starter text, as on a box (core packages/vault/src/mcp-tools.ts); the refusal says so to a writer.
+      const typed = !!auth.scoped_tags && auth.scoped_tags.length > 0;
+      const writes = hasScopeForVault(auth.scopes, vaultName, "write");
+      const writeMay = writes && !typed && writeMaySetVaultDescription(opts.description, params.description);
+      if (!writeMay && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
         throw Object.assign(
           new Error(
-            `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth.scopes.join(" ") || "(none)"}.`,
+            `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth.scopes.join(" ") || "(none)"}.${writes ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : ""}`,
           ),
           { error_type: "insufficient_scope" },
         );
@@ -591,6 +597,8 @@ function visibleTools(
     hybridAuto: () => hybridAuto?.() ?? CLOUD_HYBRID_AUTO_DEFAULT,
     // T-476: only an admin key adds or changes a skill (core skills.ts); a typed key never, as on a box (mcp-tools.ts).
     maySkills: hasScopeForVault(auth.scopes, vaultName, "admin") && !(auth.scoped_tags && auth.scoped_tags.length > 0),
+    // T-476 call 4 (core type-declare.ts): a new type takes the fields its records carry; not for a typed key.
+    declareTypeFields: !scope,
     attachmentTickets: {
       provider: attachmentTickets.provider,
       vaultName,
@@ -774,6 +782,8 @@ async function handleOne(
     tools: McpToolDef[];
     /** The connection's level on this vault, for the tools' MCP annotations (two tools' hints follow it). */
     level: McpLevel;
+    /** May this connection set the vault's description now? If not, vault-info only reads for it (core mcp-annotations.ts). */
+    describes?: boolean;
     vaultName: string;
     description: string | null;
     /** The connect-time brief (`serverInstruction`), built only when a client asks for it. */
@@ -811,7 +821,7 @@ async function handleOne(
           // tell a read from a change: ChatGPT's "Allow read-only tools" otherwise asks before every read.
           // T-476: a file argument is marked `x-mcp-file` only for a client that declared the file-transfer extension,
           // as a box lists it (core src/mcp-http.ts).
-          tools: ctx.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(params?._meta)), annotations: toolAnnotations(t.name, ctx.level) })),
+          tools: ctx.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(params?._meta)), annotations: toolAnnotations(t.name, ctx.level, ctx.describes) })),
         });
       case "tools/call":
         // T-476: every refusal (the tool's, the gate's, an unknown tool's) carries `docs`, as a box's does. Returned
@@ -1156,7 +1166,11 @@ export async function handleMcp(
     }, docs);
   // The connection's level here (cloud has no tag-scoped passes, so an admin scope is a vault-wide admin).
   const level: McpLevel = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
-  const ctx = { tools, level, vaultName, description, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
+  // May this connection set the vault's description now (core mcp-annotations.ts toolAnnotations' `describes`)? A typed
+  // key never; a writer while the vault has none (core type-write.ts). If not, vault-info only reads for it.
+  const typed = !!auth.scoped_tags && auth.scoped_tags.length > 0;
+  const describes = !typed && (level === "admin" || (level === "write" && writeMaySetVaultDescription(description, "a description")));
+  const ctx = { tools, level, describes, vaultName, description, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
   if (modern) {
     // The Skills extension reads through this connection's own query-records and projection, so a key sees only the
     // skill records it could read anyway, and only this vault's (the store is this Durable Object's).
