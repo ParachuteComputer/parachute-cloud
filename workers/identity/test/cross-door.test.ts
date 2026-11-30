@@ -234,7 +234,7 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     const made = await w.door(`/account/vaults/${ada.v}/invites`, { auth: ada.auth, body: { email: bo.email, name: "Bo", can: "write", from: "Ada" } });
     expect(made.status, made.text).toBe(201);
     expect(made.json).toMatchObject({ sent: false, passed_to: [CLOUD] });
-    expect(made.json.link).toMatch(new RegExp(`^${DOOR}/invite#`));
+    expect(made.json.link).toMatch(new RegExp(`^${DOOR}/account/invite#`));
     expect(made.json.code).toMatch(/^\d{6}$/);
     // The notice carries a hash of the address, never the address.
     const notice = w.wire.find((x) => x.url === `${CLOUD}/account/door-invites`)!;
@@ -519,6 +519,20 @@ describe("a door that can't mail: a link and a code, accepted with a key", { tim
     // A stranger's key still makes nobody.
     const eve = nostrKey();
     expect((await w.door("/account/token", { method: "POST", auth: await nip98(eve, `${DOOR}/account/token`, "POST") })).status).toBe(401);
+  });
+
+  test("the invite link opens a page on the door that lets nobody in; on Cloud the path is not this page", async () => {
+    const w = world();
+    await w.ownerAuth();
+    const page = await w.door("/account/invite");
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(page.text).toContain("With your Parachute Cloud account");
+    expect(page.text).toContain(new URL(CLOUD).host);
+    expect(page.text).not.toContain("innerHTML");
+    expect((await w.cloud("/account/invite")).status).toBe(404);
+    const closed = world({ trust: false });
+    expect((await closed.door("/account/invite")).text).not.toContain("With your Parachute Cloud account");
   });
 
   test("five wrong codes close the invite", async () => {

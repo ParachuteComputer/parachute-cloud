@@ -519,7 +519,7 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
   }
   // The app's own page for an invite (its web build serves /invite on Cloud); the code rides the fragment, so it never
   // reaches a server log.
-  const link = deps.ownerPubkey ? `${deps.issuer}/invite#${code}` : `${deps.appOrigin}/invite#${code}`;
+  const link = deps.ownerPubkey ? `${deps.issuer}/account/invite#${code}` : `${deps.appOrigin}/invite#${code}`;
   if (deps.ownerPubkey) {
     const passed = await passOnInvite(db, deps, { id, email, vault: vault.name, from, name, can, expiresAt, link });
     return json(201, { id, name, email, can, expires_at: expiresAt, sent: false, ...passed });

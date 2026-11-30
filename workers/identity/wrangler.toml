@@ -477,6 +477,10 @@ run_worker_first = [
 # iss=<staging identity>, and the staging vault worker's ISSUER_ORIGIN matches).
 [env.staging.vars]
 ISSUER = "https://parachute-identity-staging.parachute-staging.workers.dev"
+# One person, two doors (T-476, door-shares.ts): on for staging. Production's top-level [vars] leave it unset (off)
+# until Aaron says go: with it on, another door's signed invite notice can reach an account, and the account MCP
+# forwards to vaults on other doors. deploy/personal/README.md "Share a vault with someone on Parachute Cloud".
+CROSS_DOOR = "on"
 # CONSOLE_REDIRECT_HOST (P1.1) is DELIBERATELY UNSET on staging — the omission is
 # the point: with no console-redirect host, `/` serves the SPA shell at the
 # staging workers.dev origin, so the Static-Assets serving is provable here

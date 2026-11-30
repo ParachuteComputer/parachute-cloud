@@ -14,7 +14,8 @@ pilot (`arcade-parachute-*`, T-335).
   list and deploy again; it can't sign in from then on, and its last 10-minute account token runs out. App keys it
   made stay until revoked by name (`DELETE /account/keys/<name>`; name them for the admin, e.g. `uni-*`). The owner
   is untouched.
-- **Closed**: no sign-up mail is ever sent (no mail binding), billing is off (no Stripe), the owner starts on
+- **Closed**: sign-up is closed by the door itself. With an owner key set, it mints no sign-in link or code and makes
+  no account but yours and a guest's you invited (below). Billing is off (no Stripe), the owner starts on
   `OWNER_PLAN` (default `power`: 10 vaults, 50 GiB of attachments).
 - **One address**: `https://<PREFIX>-identity.<sub>.workers.dev` (and `PUBLIC_DOMAIN`, when set) is your Parachute. Sign-in, the account, every
   vault (`/vault/<name>`, its REST and `/mcp`) and the root `/mcp` (every vault an AI may reach) answer there; the
@@ -41,6 +42,7 @@ OWNER_PUBKEY=npub1...        # or 64 hex; "rehearsal": a made-up key made by the
 ADMIN_PUBKEYS=npub1...       # comma- or space-separated; "rehearsal" as above
 OWNER_PLAN=power             # entry | standard | plus | power
 # PUBLIC_DOMAIN=parachute.example.com   (optional: one public name, on the identity worker)
+# TRUSTED_ISSUERS=https://cloud.parachute.computer   (optional: let people sign in with Parachute Cloud; below)
 ```
 
 Beside it, `private/` (0700) holds what is never printed: the ops token the deploy makes, and a rehearsal's keys.
@@ -169,10 +171,43 @@ bash deploy/personal/end-typed-keys.sh https://<identity> <your key file>     # 
 
 Rolling back to #437 or #438 needs nothing: those refuse a typed key outright.
 
+## Share a vault with someone (T-476)
+
+You invite an address. The person becomes a **guest** of this door: they reach that one vault, read and write or read
+only, never admin. A guest can hold no vault here, mint no key, invite nobody, and the account door refuses them
+everything but leaving. Their edits carry the name you gave them. You end it in one call.
+
+```bash
+curl -K acct.curl https://<identity>/account/vaults/podcast/invites \
+  -d '{"email":"yun@example.com","name":"Yun","can":"write","from":"Ada"}'
+#   → {"id":"…","sent":false,"link":"https://<identity>/account/invite#…","code":"123456","passed_to":[…]}
+curl -K acct.curl https://<identity>/account/vaults/podcast/people            # who is on it, and the open invites
+curl -K acct.curl -X DELETE https://<identity>/account/vaults/podcast/people/<id>      # End: their next request is refused
+curl -K acct.curl -X DELETE https://<identity>/account/vaults/podcast/invites/<id>     # take an invite back
+```
+
+This door sends no mail, so the invite is yours to pass on. There are two ways the person gets in:
+
+- **With their Parachute Cloud account** (set `TRUSTED_ISSUERS=https://cloud.parachute.computer` in the profile and
+  deploy again: "Let people sign in with Parachute Cloud"). The door tells Parachute Cloud that an invite is open
+  (a hash of the address, never the address; `passed_to` lists who was told). The person signs in to Parachute Cloud
+  with that address, finds the invite under Shared with you, and accepts. From then on the vault is in their vault
+  list there, and their AI reads and writes it through their own Parachute Cloud connection, as them. Nothing of yours
+  is held at Parachute Cloud: each call asks this door for a 60-second token for that one person on that one vault,
+  so End here is felt on their next call. What trusting an issuer means: it can say who an invited address is. It
+  can't invite anyone, and it never reaches a vault its person wasn't invited to. Without `TRUSTED_ISSUERS` this door
+  takes no other door's word.
+- **With the Parachute app and their own key.** Send them the `link` and, by another way, the 6-digit `code`. They
+  accept by signing with their key (`POST /account/invites/accept {code, pass_code}`, NIP-98, as on a box). Five wrong
+  codes close the invite. The app's screen for this on a personal door is not built yet.
+
+Parachute Cloud's side of this is on staging only until it is turned on in production (`CROSS_DOOR`).
+
 ## What this door doesn't do yet
 
-- **Sharing a vault with another person** (an invite they accept with their own key): a box does; a cloud-style door
-  has no sign-in for a second person yet.
+- **A guest opening the vault in the Parachute app.** A guest's AI reaches it through Parachute Cloud; the app's own
+  screens for a vault on someone else's personal door are not built.
+- **Mail.** An invite is passed on by you or reaches a Parachute Cloud account; this door mails nobody.
 - **The app's link for a published record** needs an app build that reads this door's `published_view`; an older
   app says "This Parachute doesn't show published records to others yet". The page itself works.
 - The refusal at the vault limit still says to write to Parachute's mail address: on your own door, use

@@ -129,6 +129,7 @@ import { handleVaultConnectionDelete, handleVaultConnectionsList } from "./oauth
 import { anyOriginPreflight, routeVaultGrants } from "./vault-grants.ts";
 import { routeVaultMembers } from "./vault-members.ts";
 import { handleMemberToken } from "./door-guests.ts";
+import { doorInvitePage } from "./door-invite-page.ts";
 import { handleDoorInviteNotice, handleDoorShareLeave } from "./door-shares.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
 
@@ -399,6 +400,9 @@ app.on(
   ],
   async (c) => (await routeVaultMembers(c.env.DB, c.req.raw, depsFor(c.env), senderFor(c.env))) ?? c.notFound(),
 );
+// T-476: the page an invite link opens on a single-owner door (it serves no web app). On Cloud the invite page is the
+// app's own (/invite), and this is the router's 404.
+app.get("/account/invite", (c) => (depsFor(c.env).ownerPubkey ? doorInvitePage(depsFor(c.env)) : c.notFound()));
 // T-476, one person, two doors. A single-owner door: a member's own 60-second token (door-guests.ts; the router's 404
 // on Cloud). Cloud (CROSS_DOOR): another door's invite notice, and leaving a vault on another door (door-shares.ts).
 app.on(["POST", "OPTIONS"], "/account/member-token", (c) =>
