@@ -782,8 +782,8 @@ async function handleOne(
     tools: McpToolDef[];
     /** The connection's level on this vault, for the tools' MCP annotations (two tools' hints follow it). */
     level: McpLevel;
-    /** The key is typed (tag-scoped): vault-info only reads for it (core mcp-annotations.ts). */
-    typed?: boolean;
+    /** May this connection set the vault's description now? If not, vault-info only reads for it (core mcp-annotations.ts). */
+    describes?: boolean;
     vaultName: string;
     description: string | null;
     /** The connect-time brief (`serverInstruction`), built only when a client asks for it. */
@@ -821,7 +821,7 @@ async function handleOne(
           // tell a read from a change: ChatGPT's "Allow read-only tools" otherwise asks before every read.
           // T-476: a file argument is marked `x-mcp-file` only for a client that declared the file-transfer extension,
           // as a box lists it (core src/mcp-http.ts).
-          tools: ctx.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(params?._meta)), annotations: toolAnnotations(t.name, ctx.level, ctx.typed) })),
+          tools: ctx.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(params?._meta)), annotations: toolAnnotations(t.name, ctx.level, ctx.describes) })),
         });
       case "tools/call":
         // T-476: every refusal (the tool's, the gate's, an unknown tool's) carries `docs`, as a box's does. Returned
@@ -1166,10 +1166,11 @@ export async function handleMcp(
     }, docs);
   // The connection's level here (cloud has no tag-scoped passes, so an admin scope is a vault-wide admin).
   const level: McpLevel = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
-  // A typed key can't set the vault-wide description at any level: its vault-info hint stays read-only (core
-  // mcp-annotations.ts toolAnnotations' `tagScoped`).
+  // May this connection set the vault's description now (core mcp-annotations.ts toolAnnotations' `describes`)? A typed
+  // key never; a writer while the vault has none (core type-write.ts). If not, vault-info only reads for it.
   const typed = !!auth.scoped_tags && auth.scoped_tags.length > 0;
-  const ctx = { tools, level, typed, vaultName, description, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
+  const describes = !typed && (level === "admin" || (level === "write" && writeMaySetVaultDescription(description, "a description")));
+  const ctx = { tools, level, describes, vaultName, description, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
   if (modern) {
     // The Skills extension reads through this connection's own query-records and projection, so a key sees only the
     // skill records it could read anyway, and only this vault's (the store is this Durable Object's).
