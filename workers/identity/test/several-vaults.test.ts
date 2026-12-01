@@ -15,8 +15,8 @@ import worker from "../src/index.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { signAccessToken } from "../src/tokens.ts";
-import { deleteVaultD1Rows } from "../src/vaults.ts";
-import { ISSUER, decodeJwtPayload, seedSession, seedUser, seedVault } from "./helpers.ts";
+import { createVault, deleteVaultD1Rows } from "../src/vaults.ts";
+import { ISSUER, decodeJwtPayload, seedApprovedClient, seedSession, seedUser, seedVault } from "./helpers.ts";
 
 type Hop = { url: string; vault: string; claims: Record<string, any>; body: any };
 
@@ -353,5 +353,58 @@ describe("several vaults: an AI in a vault shared with the person (5b, 5c)", () 
 
     const stranger = await a.call(`/account/shared-vault?vault=${family}`, { cookie: `parachute_id_session=${await seedSession(yun.id)}` });
     expect(stranger.status).toBe(404);
+  });
+});
+
+describe("which vaults the person has now, asked by their own Parachute app (GET /account/vaults/:name/listing)", () => {
+  /** Parachute's own web app on Cloud: a client whose every return is Cloud's own page (clients.ts redirectsAreFirstParty). */
+  const webApp = async () => (await seedApprovedClient({ redirectUris: [`${ISSUER}/oauth/callback`], clientName: "Parachute" })).clientId;
+
+  test("a token the app holds for one vault lists a vault made later in the console, and the vaults shared with them", async () => {
+    const { a, ari, own, podcast, family } = await scene();
+    const app = await webApp();
+    const held = await vaultBearer(ari.id, own, ["read", "write"], app);
+    const later = uniq("wren");
+    await createVault(env.DB, later, ari.id);
+    const r = await a.call(`/account/vaults/${own}/listing`, { auth: held });
+    expect(r.status, JSON.stringify(r.json)).toBe(200);
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    expect(r.headers.get("access-control-allow-origin")).toBe("*");
+    expect(r.json.vaults).toEqual([{ name: own }, { name: podcast }, { name: later }]);
+    // family is Ines's, shared with Ari at write; his AI there starts at read, so the row says where he allows writing
+    expect(r.json.shared).toEqual([{ name: family, vault: family, level: "read", to_write: expect.stringContaining(`/account/shared-vault?vault=${family}`) }]);
+    // names and levels only: nothing of who shared it, ids, usage or addresses
+    expect(JSON.stringify(r.json)).not.toMatch(/Ines|example\.com|vault_id|usage|from|you_are/);
+    // the same vaults and shared rows list-vaults gives a connection with every vault at write, so the app's parser reads both
+    const listed = await a.tool(await aiBearer(ari.id), "list-vaults");
+    expect(r.json.vaults.map((v: { name: string }) => v.name)).toEqual(listed.vaults.map((v: { name: string }) => v.name));
+    expect(r.json.shared).toEqual(listed.shared.map(({ name, vault, level, to_write }: Record<string, unknown>) => ({ name, vault, level, to_write })));
+    // the app's installed sibling (parachute-app) and the person's own account token are the person too
+    expect((await a.call(`/account/vaults/${own}/listing`, { auth: await vaultBearer(ari.id, own, ["read", "write"]) })).json).toEqual(r.json);
+    expect((await a.call(`/account/vaults/${own}/listing`, { auth: ari.auth })).json).toEqual(r.json);
+  });
+
+  test("a member's own token for the shared vault answers the same", async () => {
+    const { a, ari, own, podcast, family } = await scene();
+    const r = await a.call(`/account/vaults/${family}/listing`, { auth: await vaultBearer(ari.id, family, ["read"], await webApp()) });
+    expect(r.status, JSON.stringify(r.json)).toBe(200);
+    expect(r.json.vaults).toEqual([{ name: own }, { name: podcast }]);
+    expect(r.json.shared.map((s: { name: string }) => s.name)).toEqual([family]);
+  });
+
+  test("another app's token, an AI's connection or an app's account token is refused; a vault they aren't in is not found", async () => {
+    const { a, ari, yun, own, family } = await scene();
+    for (const auth of [await vaultBearer(ari.id, own, ["read", "write"], "claude-ai"), await aiBearer(ari.id), await accountBearer(ari.id, "some-app")]) {
+      const r = await a.call(`/account/vaults/${own}/listing`, { auth });
+      expect(r.status, JSON.stringify(r.json)).toBe(403);
+      expect(r.json.vaults).toBeUndefined();
+    }
+    // Yun is in podcast, not in Ari's own vault nor in family
+    for (const v of [own, family]) expect((await a.call(`/account/vaults/${v}/listing`, { auth: yun.auth })).status).toBe(404);
+    // a token for one vault never stands for another
+    expect((await a.call(`/account/vaults/${family}/listing`, { auth: await vaultBearer(yun.id, own, ["read", "write"], await webApp()) })).status).toBe(403);
+    expect((await a.call(`/account/vaults/${own}/listing`)).status).toBe(401);
+    const pre = await a.call(`/account/vaults/${own}/listing`, { method: "OPTIONS", origin: "https://elsewhere.example" });
+    expect(pre.status).toBe(204);
   });
 });

@@ -326,7 +326,7 @@ export async function briefRows(ctx: AccountToolContext, coverage?: Coverage, he
 }
 
 /** What a vault shared with the person says to an AI that may only read it but could be allowed to write. */
-const toWrite = (page: string) => `only the person can allow writing for this vault (once): give them this link, do not open it yourself: ${page}`;
+export const toWrite = (page: string) => `only the person can allow writing for this vault (once): give them this link, do not open it yourself: ${page}`;
 
 const listVaultsTool: AccountMcpTool = {
   name: "list-vaults",
