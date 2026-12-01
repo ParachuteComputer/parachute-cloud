@@ -24,8 +24,10 @@ follow() { # DIR REF
   # as fetched: HEAD is the shallow commit `fetch --depth 1` brought. A full clone, or a commit made on top, is not.
   grep -qx "$(git -C "$dir" rev-parse HEAD)" "$(git -C "$dir" rev-parse --absolute-git-dir)/shallow" 2>/dev/null || return 0
   [ -z "$(git -C "$dir" status --porcelain)" ] || return 0                      # changed: someone's work
-  echo "moving $(basename "$dir") to this version's pin (${ref:0:7})"
   git -C "$dir" fetch --quiet --depth 1 origin "$ref"
+  # an ignored file of theirs (status doesn't list those) that the new pin tracks would be overwritten: leave it
+  if [ -n "$(comm -12 <(git -C "$dir" ls-files -oi --exclude-standard | sort) <(git -C "$dir" ls-tree -r --name-only FETCH_HEAD | sort))" ]; then return 0; fi
+  echo "moving $(basename "$dir") to this version's pin (${ref:0:7})"
   git -C "$dir" checkout --quiet --detach FETCH_HEAD
 }
 

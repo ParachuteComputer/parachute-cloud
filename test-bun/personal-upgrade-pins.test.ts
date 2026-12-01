@@ -96,6 +96,29 @@ describe("a personal door's upgrade follows the engine pins", () => {
     expect(head(w.core)).toBe(mine);
   });
 
+  it("an ignored file of theirs that the new pin tracks is not overwritten", () => {
+    const base = join(dir, "ignored");
+    const origin = join(base, "origin");
+    mkdirSync(join(origin, "packages/vault/core"), { recursive: true });
+    must(origin, "git init -q -b main . && git config uploadpack.allowAnySHA1InWant true");
+    writeFileSync(join(origin, ".gitignore"), "local.env\n");
+    must(origin, "git add -A && git commit -q -m old");
+    const oldPin = must(origin, "git rev-parse HEAD");
+    writeFileSync(join(origin, ".gitignore"), "");
+    writeFileSync(join(origin, "local.env"), "tracked now");
+    must(origin, "git add -A && git commit -q -m new");
+    const newPin = must(origin, "git rev-parse HEAD");
+    const core = join(base, "parachute-core");
+    must(base, `git init -q ${core} && git -C ${core} remote add origin ${origin} && git -C ${core} fetch -q --depth 1 origin ${oldPin} && git -C ${core} checkout -q --detach FETCH_HEAD`);
+    writeFileSync(join(core, "local.env"), "mine");
+    const source = join(base, "core.env");
+    writeFileSync(source, `PARACHUTE_CORE_REPO_URL="${origin}"\nPARACHUTE_CORE_REF="${newPin}"\nPARACHUTE_CORE_VERSION="0"\nCORE_ENGINE_DIR="packages/vault/core"\nCORE_ENGINE_VERSION="0"\n`);
+    const r = sh(ROOT, "bash scripts/follow-pins.sh", { ...GIT_ENV, CORE_SOURCE_FILE: source, PARACHUTE_CORE_REPO: core, PARACHUTE_HUB_REPO: join(base, "no-hub") });
+    expect(r.code).toBe(0);
+    expect(head(core)).toBe(oldPin);
+    expect(must(core, "cat local.env")).toBe("mine");
+  });
+
   it("a checkout with changes is left alone, changes kept", () => {
     const w = world("changed");
     writeFileSync(join(w.core, "notes.txt"), "mine");
