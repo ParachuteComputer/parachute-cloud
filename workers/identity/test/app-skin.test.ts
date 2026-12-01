@@ -41,7 +41,8 @@ describe("the app's skin on Cloud's own pages", () => {
       expect(font.headers.get("content-type")).toBe("font/woff2");
       expect(new TextDecoder().decode(new Uint8Array(await font.arrayBuffer()).slice(0, 4))).toBe("wOF2");
     }
-    expect((await get("/console/fonts/../index.ts")).status).toBe(404);
+    expect((await get("/console/fonts/%2e%2e%2findex.ts")).status).toBe(404);
+    expect((await get("/console/fonts/__proto__")).status).toBe(404);
     expect((await get("/console/fonts/nope.woff2")).status).toBe(404);
   });
 
