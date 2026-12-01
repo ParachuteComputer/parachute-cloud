@@ -360,9 +360,9 @@ describe("the app's Settings links each land on their own control (#download, #c
     expect(to.pathname + to.hash).toBe("/settings#account");
     expect(to.origin).toBe(new URL(resolveAppOrigin(env)).origin);
     expect(html.indexOf('data-testid="account-frame"')).toBeLessThan(html.indexOf("<h1"));
-    // an account with no vaults has it too
+    // a newcomer naming their first vault hasn't been in the app yet: no way "back" is offered there
     const { id: userId } = await seedUser(`frz-${crypto.randomUUID()}@example.com`);
-    expect(await consolePage(await seedSession(userId))).toContain('data-testid="back-to-app"');
+    expect(await consolePage(await seedSession(userId))).not.toContain('data-testid="account-frame"');
   });
 
   test("an account with no vaults still has #delete, and no dangling #download/#connected", async () => {

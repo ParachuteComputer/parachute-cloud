@@ -2010,7 +2010,8 @@ export function renderConsole(props: ConsoleProps): string {
       : "";
   // The Admin link renders ONLY for operators — everyone else never learns the
   // route exists (it answers 404 to them anyway; admin.ts).
-  const frame = appOrigin
+  // (not on the first-vault page: a newcomer hasn't been in the app yet, and the one step they need is here)
+  const frame = appOrigin && vaults.length > 0
     ? `<p class="muted" data-testid="account-frame" style="margin:0 0 .9rem;font-size:.88rem">This is your Parachute Cloud account page. <a href="${esc(appOrigin)}/settings#account" data-testid="back-to-app">&larr; Back to Parachute</a></p>`
     : "";
   const header = (title: string) => `${frame}<div style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem">
