@@ -23,9 +23,14 @@
  * `listVaultsForOwner(sub)` — {@link resolveCoverage}. A narrowed grant naming a
  * since-deleted (or re-registered-to-someone-else) vault silently DROPS it
  * (fail-closed); a blanket grant means every vault the account CURRENTLY owns,
- * resolved fresh each call (future vaults auto-included, an unowned vault can
- * never be reached). The 4-part scope names are never trusted as an access grant
- * on their own.
+ * resolved fresh each call (future vaults auto-included). The 4-part scope names
+ * are never trusted as an access grant on their own.
+ *
+ * VAULTS SHARED WITH THE PERSON (T-476 several vaults, Aaron 11-30) are the one thing outside ownership this door
+ * reaches: a vault another account shares with them on this door ({@link sharedTarget}) or one on another door
+ * ({@link doorTarget}). Only when the call names it, only for a connection given every vault, at the lowest of the
+ * grant, the member's level and what the person allowed their AI there (read, until they allow writing). The
+ * membership is read live at every call, and the hop is the member's, never the owner's.
  *
  * THE BRIDGE. Every real vault op mints a 60s single-vault token through the
  * SAME `vault-call.ts` seam the console uses (`aud=vault.<name>`,
@@ -45,6 +50,8 @@ import {
   composedAccountGrant,
 } from "@openparachute/door-contract";
 import { plainMessage } from "@openparachute/core/src/mcp-refusal.js";
+import { type BriefVault, CREATE_VAULT_RULE, mainOf } from "@openparachute/core/src/account-brief.js";
+import { aiLevelHere, sharedHereByName, sharedHereFor, sharedStates, sharedVaultPage, wordsFor, type SharedHere } from "./vault-words.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { type AttributionPrincipal, principalAttributionClaims } from "./tokens.ts";
 import { type OAuthDeps, billingModeOf, vaultAdvertisedUrl } from "./oauth-shared.ts";
@@ -283,33 +290,94 @@ export interface AccountMcpTool {
 
 // --- list-vaults -------------------------------------------------------------
 
+/**
+ * What this connection is told about each vault it reaches (T-476 several vaults; the box's twin is parachute-core
+ * packages/hub/src/account-mcp.ts briefRows): its level there, whether other people read it, the person's own line on
+ * what it is for, and which one is main. The connect brief and `list-vaults` are both built from these rows, so they
+ * never disagree. A vault shared with the person (on this door, or on another) is a row only for a connection that
+ * reaches it ({@link sharedTarget}, {@link doorTarget}), named as a tool's `vault` names it. A vault's own description
+ * is never read here: another person can write it.
+ */
+export async function briefRows(ctx: AccountToolContext, coverage?: Coverage, here?: SharedHere[]): Promise<BriefVault[]> {
+  const cov = coverage ?? (await resolveCoverage(ctx.db, ctx.accountId, ctx.grant));
+  const now = ctx.deps.now?.() ?? new Date();
+  const words = await wordsFor(ctx.db, ctx.accountId);
+  const rows: Omit<BriefVault, "main">[] = [];
+  const states = await sharedStates(ctx.db, cov.vaults.map((v) => v.vaultId), now);
+  for (const v of cov.vaults) {
+    const level = keyLevelOnVault(ctx.grant, v.name);
+    if (level === null) continue;
+    rows.push({ name: v.name, level, ...((v.vaultId ? states.get(v.vaultId) : undefined) ?? { shared: false, othersWrite: false }), for: words.get(v.name)?.for ?? null });
+  }
+  if (ctx.grant.wildcard !== null) {
+    for (const m of here ?? (await sharedHereFor(ctx.db, ctx.accountId))) {
+      rows.push({ name: m.vault, level: lowerLevel(ctx.grant.wildcard, aiLevelHere(m)), shared: true, othersWrite: true, for: words.get(m.vault)?.for ?? null });
+    }
+    if (ctx.deps.crossDoor) {
+      for (const m of await doorMembershipsFor(ctx.db, ctx.deps, ctx.accountId)) {
+        const ref = doorVaultRef(m);
+        rows.push({ name: ref, level: lowerLevel(ctx.grant.wildcard, aiLevel(m)), shared: true, othersWrite: true, for: words.get(ref)?.for ?? null });
+      }
+    }
+  }
+  const hint = [...words].find(([, w]) => w.main)?.[0] ?? null;
+  const main = mainOf(rows, hint);
+  return rows.map((r) => ({ ...r, main: r.name === main }));
+}
+
+/** What a vault shared with the person says to an AI that may only read it but could be allowed to write. */
+const toWrite = (page: string) => `only the person can allow writing for this vault (once): give them this link, do not open it yourself: ${page}`;
+
 const listVaultsTool: AccountMcpTool = {
   name: "list-vaults",
   annotations: READ_ONLY,
   description:
-    "List the vaults this account can reach through the connection — the granted, currently-owned vaults. " +
-    "Returns each vault's name, URL, creation time, and latest recorded storage usage, plus whether the grant " +
-    "covers ALL of the account's vaults or a specific listed subset, and this connection's level on each " +
-    "(read, write or admin; a write needs write).",
+    "List the vaults this account can reach through the connection: the granted, currently-owned vaults, and under " +
+    "`shared` the vaults other people share with the person. Returns each vault's name, URL, creation time and latest " +
+    "recorded storage usage, this connection's level there (`level`: read, write or admin; a write needs write), " +
+    "whether other people read it (`shared`), which is the person's main vault (`main`), and their own line on what " +
+    "it is for (`for`). `covered` says whether the grant covers ALL of the account's vaults or a listed subset.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   async execute(_args, ctx) {
     const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
     const usage = await latestUsageForVaults(ctx.db, coverage.names);
+    const hereRows = await sharedHereFor(ctx.db, ctx.accountId);
+    const told = new Map((await briefRows(ctx, coverage, hereRows)).map((r) => [r.name, r]));
+    const words = (name: string) => {
+      const r = told.get(name);
+      return r ? { main: r.main, shared: r.shared, ...(r.for ? { for: r.for } : {}) } : {};
+    };
     const vaults = coverage.vaults.map((v) => {
       const row = usage.get(v.name);
       return {
         name: v.name,
         level: keyLevelOnVault(ctx.grant, v.name),
+        ...words(v.name),
         vault_id: v.vaultId,
         url: vaultAdvertisedUrl(v.name, ctx.deps),
         created_at: v.createdAt,
         usage: row ? { notes_bytes: row.dbBytes, attachment_bytes: row.r2Bytes } : null,
       };
     });
-    // T-476: the vaults shared with this account, apart from its own (vault-members.ts): reached by signing in to
-    // each, never through this door's other tools, which act on the account's own vaults only.
+    // T-476: the vaults shared with this account, apart from its own. A connection the person gave every vault reaches
+    // each through this door's own tools, named by its `vault`, at the level the person allowed their AI there
+    // ({@link sharedTarget}; Aaron, 11-30, call 5c). A connection narrowed to named vaults only sees that they exist.
     // Names and levels only: who shared each, and their address, are the person's to read in Parachute, not every app's.
-    const shared: Record<string, unknown>[] = (await sharedVaultsFor(ctx.db, ctx.deps, ctx.accountId)).map((v) => ({ name: v.name, url: v.url, level: v.level }));
+    const here = new Map(hereRows.map((m) => [m.vault, m]));
+    const shared: Record<string, unknown>[] = (await sharedVaultsFor(ctx.db, ctx.deps, ctx.accountId)).map((v) => {
+      const m = here.get(v.name);
+      if (ctx.grant.wildcard === null || !m) return { name: v.name, url: v.url, level: v.level };
+      const level = lowerLevel(ctx.grant.wildcard, aiLevelHere(m));
+      return {
+        name: v.name,
+        vault: v.name,
+        url: v.url,
+        level,
+        ...words(v.name),
+        reach: level === "write" ? `pass vault: "${v.name}" to query-records and the record writes` : `pass vault: "${v.name}" to query-records (read only)`,
+        ...(m.can === "write" && m.ai_can !== "write" ? { to_write: toWrite(sharedVaultPage(ctx.deps, v.name)) } : {}),
+      };
+    });
     // And the vaults on other doors this connection reaches ({@link doorTarget}): each is read and written through this
     // door's own tools, named by its `vault` (`<name>@<door host>`). The same rule: where it is and the level, no more.
     if (ctx.grant.wildcard !== null) {
@@ -322,9 +390,10 @@ const listVaultsTool: AccountMcpTool = {
           door: m.door,
           url: `${m.door}/vault/${m.vault}`,
           level,
+          ...words(ref),
           reach: level === "write" ? `pass vault: "${ref}" to query-records and the record writes` : `pass vault: "${ref}" to query-records (read only)`,
           // The person may write there but hasn't allowed their AI to: where they do, once.
-          ...(m.can === "write" && m.ai_can !== "write" ? { to_write: `only the person can allow writing for this vault (once): give them this link, do not open it yourself: ${doorSharePage(ctx.deps, m)}` } : {}),
+          ...(m.can === "write" && m.ai_can !== "write" ? { to_write: toWrite(doorSharePage(ctx.deps, m)) } : {}),
         });
       }
     }
@@ -351,6 +420,22 @@ async function doorTarget(ctx: AccountToolContext, named: string): Promise<{ m: 
   return m ? { m, level: lowerLevel(ctx.grant.wildcard, aiLevel(m)) } : null;
 }
 
+/**
+ * A vault on THIS door that someone shares with the person, when a tool's `vault` names it and this connection
+ * reaches it (T-476; Aaron, 11-30, call 5c: "your AI reaches vaults shared with you through your one address, at the
+ * level you were given"). The same rule as {@link doorTarget}: only a connection the person gave every vault, and its
+ * level there is the lowest of the grant's, the member's, and what the person allowed their AI in that vault, which
+ * is read until they allow writing there once (call 5b; vault-words.ts aiLevelHere). The membership is read live at
+ * every call (the row in force, the vault still its owner's), as it is at every sign-in mint (vaults.ts memberLevel).
+ * The hop is minted for the member, never the owner, so the vault stamps the write with the member and the owner's
+ * End cuts it (vault-members.ts endReach bars the subject).
+ */
+async function sharedTarget(ctx: AccountToolContext, named: string): Promise<{ m: SharedHere; level: "read" | "write" } | null> {
+  if (ctx.grant.wildcard === null || named.includes("@")) return null;
+  const m = await sharedHereByName(ctx.db, ctx.accountId, named);
+  return m ? { m, level: lowerLevel(ctx.grant.wildcard, aiLevelHere(m)) } : null;
+}
+
 /** A door hop's refusal, in this door's words. */
 function hopRefusal(e: unknown, ref: string): never {
   if (e instanceof DoorHopError) throw new AccountToolError(e.errorType === "not_shared" ? "vault_not_covered" : "vault_unavailable", e.message, { vault: ref });
@@ -364,7 +449,7 @@ const createVaultTool: AccountMcpTool = {
   // Adds a vault; never overwrites one (a taken name is refused).
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   description:
-    "Create a new vault under this account. Returns the new vault's name and URL. " +
+    `${CREATE_VAULT_RULE} Creates a new vault under this account. Returns the new vault's name and URL. ` +
     "The vault is subject to the account's plan vault-count limit.",
   inputSchema: {
     type: "object",
@@ -561,7 +646,7 @@ const queryNotesTool: AccountMcpTool = {
       vault: {
         type: "string",
         description:
-          "Target a single vault by name. Must be one of the account's granted, currently-owned vaults. Omit to query all.",
+          "Target a single vault by name: one of the vaults this connection reaches (list-vaults), a vault shared with the person included. Omit to query all of their own.",
       },
       search: { type: "string", description: "Full-text keyword query." },
       tag: {
@@ -602,7 +687,7 @@ const queryRecordsTool: AccountMcpTool = {
       vault: {
         type: "string",
         description:
-          "Target a single vault by name. Must be one of the account's granted, currently-owned vaults. Omit to query all.",
+          "Target a single vault by name: one of the vaults this connection reaches (list-vaults), a vault shared with the person included. Omit to query all of their own.",
       },
       search: { type: "string", description: "Full-text keyword query." },
       type: {
@@ -656,8 +741,9 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
   }
   if (typeof args.vault === "string" && args.vault.length > 0) {
     const wanted = args.vault.toLowerCase();
-    if (!coverage.names.includes(wanted)) {
-      throw new AccountToolError("vault_not_covered", `Vault "${args.vault}" is not among your granted, currently-owned vaults.`);
+    // A vault shared with the person is queried only when named (sharedTarget): the fan-out stays among their own.
+    if (!coverage.names.includes(wanted) && !(await sharedTarget(ctx, wanted))) {
+      throw new AccountToolError("vault_not_covered", `Vault "${args.vault}" is not among the vaults this connection reaches (list-vaults names them).`);
     }
     targets = [wanted];
   }
@@ -702,6 +788,19 @@ async function writableVault(tool: string, args: Record<string, unknown>, ctx: A
           ? ` A vault shared with a person starts at read for their AI. Only the person can allow writing there, once: give them this link and do not open it yourself: ${doorSharePage(ctx.deps, there.m)} . Nothing was written, here or anywhere else.`
           : "";
       throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.${allow}`, allow ? { vault: named, allow_at: doorSharePage(ctx.deps, there.m) } : { vault: named });
+    }
+    return named;
+  }
+  const here = coverage.names.includes(named) ? null : await sharedTarget(ctx, named);
+  if (here) {
+    if (here.level !== "write") {
+      // Read first (call 5b): say plainly whether the person can change that, and where. They allow it, never this connection.
+      const page = sharedVaultPage(ctx.deps, named);
+      const allow =
+        here.m.can === "write" && here.m.ai_can !== "write" && lowerLevel(ctx.grant.wildcard ?? "read", "write") === "write"
+          ? ` A vault shared with a person starts at read for their AI. Only the person can allow writing there, once: give them this link and do not open it yourself: ${page} . Nothing was written, here or anywhere else.`
+          : "";
+      throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.${allow}`, allow ? { vault: named, allow_at: page } : { vault: named });
     }
     return named;
   }

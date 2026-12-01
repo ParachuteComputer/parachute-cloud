@@ -87,6 +87,8 @@ function planLadder(): AccountPlanSummaryWithIntervals[] {
  */
 interface CloudMoneyFields {
   billing_mode: BillingMode;
+  /** The one address carries the several-vaults brief (T-476); the app offers it on Cloud only when this is set. */
+  account_mcp_brief?: number;
   money_line?: string;
   money_story?: string;
 }
@@ -159,6 +161,10 @@ export function accountDescriptor(deps: OAuthDeps): Response {
     // 4). Its RFC 9728 PRM sits at `<frontDoor>/.well-known/oauth-protected-
     // resource/account/mcp`.
     account_mcp_endpoint: `${frontDoorOrigin(deps)}/account/mcp`,
+    // T-476 several vaults: this door's one address tells an AI which vault is the person's main one, which are
+    // shared and what each is for, and carries the record tools. The Parachute app offers "All your vaults" on Cloud
+    // only when it reads this (an older Cloud gave a line about the tools and nothing else).
+    account_mcp_brief: 1,
     plans: mode === "paid" ? planLadder() : [],
     billing_mode: mode,
     ...(mode === "open_beta" ? { money_line: OPEN_BETA_SHORT, money_story: OPEN_BETA_LONG } : {}),
