@@ -39,7 +39,7 @@ import {
   IF_UPDATED_AT_HINT,
 } from "@openparachute/core/src/notes.js";
 import { applyContentRange } from "@openparachute/core/src/content-range.js";
-import { addedBlocks, applyEdits, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "@openparachute/core/src/line-edit.js";
+import { addedBlocks, applyEdits, asKept, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "@openparachute/core/src/line-edit.js";
 // applySchemaDefaults is the engine's (vault#553): only a field's declared `default` backfills; a field without one
 // stays absent. This door had its own pre-0.7 copy that filled the first enum value or "" (T-437), which also made
 // every later edit of a note with an indexed date 422. The box's REST and every door's MCP use this same function.
@@ -1713,6 +1713,8 @@ async function handleNotesInner(
             400,
           );
         }
+        // A note kept with "\r\n" is shown without the "\r": words copied from its lines still find it.
+        Object.assign(ce, asKept(note.content, ce.old_text, ce.new_text));
         const idx = note.content.indexOf(ce.old_text);
         if (idx < 0) {
           // 422, not 404: the note exists and the request is syntactically
