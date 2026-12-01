@@ -192,8 +192,9 @@ This door sends no mail, so the invite is yours to pass on. There are two ways t
   deploy again: "Let people sign in with Parachute Cloud"). The door tells Parachute Cloud that an invite is open
   (a hash of the address, never the address; `passed_to` lists who was told). The person signs in to Parachute Cloud
   with that address, finds the invite with their shared vaults, and accepts. From then on the vault is listed there,
-  and an AI they connected to **all** their vaults reads and writes it through that same connection, as them (a
-  connection they narrowed to named vaults doesn't reach it). Nothing of yours
+  and an AI they connected to **all** their vaults reads it through that same connection, as them (a connection they
+  narrowed to named vaults doesn't reach it). A vault shared with a person starts at read for their AI: they allow
+  writing there themselves, once, on a page at Parachute Cloud, and can take it back. Nothing of yours
   is held at Parachute Cloud: each call asks this door for a 60-second token for that one person on that one vault,
   so End here is felt on their next call. What trusting an issuer means: it can say who an invited address is. It
   can't invite anyone, and it never reaches a vault its person wasn't invited to. Without `TRUSTED_ISSUERS` this door
