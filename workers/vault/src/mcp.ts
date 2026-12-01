@@ -297,7 +297,8 @@ export function serverInstruction(
  * see): the box's filterProjectionByScope, recomputing map and stats through the key's types.
  */
 export function projectionFor(store: Store, auth: AuthResult): VaultProjection {
-  const projection = buildVaultProjection(store.db as never, { includeStats: true });
+  // The guide pointer is for a guide nobody but this reader has written (core vault-projection.ts, T-476).
+  const projection = buildVaultProjection(store.db as never, { includeStats: true, reader: { by: auth.actor } });
   if (!auth.scoped_tags) return projection;
   const scope = tagScopeFor(store, auth.scoped_tags);
   const visible = (t: string) => tagVisibleInScope(t, scope.allowed, scope.raw);
