@@ -678,7 +678,8 @@ function reachList(coverage: Coverage, grant: AccountConnectionGrant): string {
 
 /**
  * Resolve the vault a write names: it must be named, be EXACTLY one of the live coverage names (no case folding, no
- * path tricks — the name is compared as a whole string, never parsed), and carry `write` or more at the level seam.
+ * path tricks — the name is compared as a whole string, never parsed; a vault on another door, `<name>@<host>`, is
+ * matched lowercased, as the query tools match it), and carry `write` or more at the level seam.
  * Every refusal names the vaults the connection reaches and its level on each.
  */
 async function writableVault(tool: string, args: Record<string, unknown>, ctx: AccountToolContext): Promise<string> {

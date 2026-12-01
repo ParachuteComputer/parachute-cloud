@@ -397,10 +397,12 @@ async function leaveOne(db: D1Database, deps: OAuthDeps, user: User, m: DoorMemb
  */
 export async function setDoorShareAi(db: D1Database, deps: OAuthDeps, userId: string, m: DoorMembership, can: Can): Promise<boolean> {
   if (can === "write" && m.can !== "write") return false;
-  await db
-    .prepare("UPDATE door_memberships SET ai_can = ? WHERE user_id = ? AND door = ? AND vault = ? AND ended_at IS NULL")
-    .bind(can, userId, m.door, m.vault)
+  // Write is set only while the row itself says the person may write (the door may have lowered them a moment ago).
+  const res = await db
+    .prepare("UPDATE door_memberships SET ai_can = ? WHERE user_id = ? AND door = ? AND vault = ? AND ended_at IS NULL AND (? = 'read' OR can = 'write')")
+    .bind(can, userId, m.door, m.vault, can)
     .run();
+  if ((res.meta.changes ?? 0) === 0) return false;
   console.log(`event=door_share_ai_set can=${can}`);
   return true;
 }
