@@ -159,6 +159,19 @@ describe("the check-email page: didn't get it?", () => {
     expect(sender.tries).toHaveLength(MAGIC_MAX_PER_WINDOW);
   });
 
+  test("after a password sign-up the page offers sign up again, not a one-click resend that would drop the password", async () => {
+    const res = await handleSignupPost(
+      env.DB,
+      post("/signup", { email: "su-again@example.com", password: "correct horse battery" }, { ip: "10.47.0.1" }),
+      deps(),
+      scriptedSender([]),
+    );
+    const html = await res.text();
+    expect(html).toContain("Check your email");
+    expect(html).not.toContain('data-testid="magic-resend"');
+    expect(html).toContain('Didn\'t get it? Check spam, <a href="/signup">sign up again</a>, or write');
+  });
+
   test("the resend from a connect-an-app login carries the pending request", async () => {
     const { clientId } = await seedApprovedClient();
     const { challenge } = await makePkce();

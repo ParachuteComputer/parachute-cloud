@@ -974,7 +974,7 @@ export function renderMagicSent(opts: { email: string; csrfToken: string; signup
          <p class="muted" style="margin:.35rem 0 .5rem">Click the link in the email — or type the 6-digit code from it here.</p>
          ${codeForm(opts.csrfToken, opts.email, undefined)}
        </details>
-       ${resendForm(opts.csrfToken, opts.email, opts.resend ?? {})}
+       ${opts.signup ? signupAgainLine() : resendForm(opts.csrfToken, opts.email, opts.resend ?? {})}
      </div>
      <div class="foot"><a href="/login">← Back to sign in</a></div>`,
   );
@@ -996,6 +996,15 @@ function resendForm(csrfToken: string, email: string, resend: ResendFields): str
          <input type="hidden" name="email" value="${esc(email)}">
          Didn't get it? Check spam, <button class="linkbtn" type="submit">send it again</button>, or write <a href="mailto:hello@parachute.computer">hello@parachute.computer</a>.
        </form>`;
+}
+
+/**
+ * The sign-up page's "didn't get it?" line. Its way to send again is the sign-up form itself: a one-click resend
+ * through /auth/magic would mail a plain sign-in link, and a new account made from it would drop the password the
+ * person just chose (the pending password rides only a /signup send).
+ */
+function signupAgainLine(): string {
+  return `<p class="muted" data-testid="signup-again" style="margin:.8rem 0 0">Didn't get it? Check spam, <a href="/signup">sign up again</a>, or write <a href="mailto:hello@parachute.computer">hello@parachute.computer</a>.</p>`;
 }
 
 /** The TOTP second-factor prompt after primary auth, when 2FA is enabled. */
