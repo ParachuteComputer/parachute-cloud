@@ -213,7 +213,7 @@ This door sends no mail, so the invite is yours to pass on. There are two ways t
 Taking an invite back here doesn't remove it from the person's list at Parachute Cloud until it runs out (7 days) or
 they try it; a new invite to the same address replaces the old one there.
 
-Parachute Cloud's side of this is on staging only until it is turned on in production (`CROSS_DOOR`).
+Parachute Cloud's side of this is on in production and on staging (`CROSS_DOOR = "on"`, since 12-01).
 
 ## What this door doesn't do yet
 
