@@ -317,7 +317,7 @@ describe("several vaults: an AI in a vault shared with the person (5b, 5c)", () 
     await letIn(a, ines.auth, family, ari.email, "write", "Ari");
     await a.call(`/account/shared/${family}`, { method: "PUT", auth: ari.auth, body: { ai: "write" } });
     await env.DB.prepare("UPDATE users SET email_verified = 0 WHERE id = ?").bind(ari.id).run();
-    expect((await a.tool(ai, "create-record", { vault: family, path: "x", body: "y" })).refused?.error_type ?? "wrote").not.toBe("wrote");
+    expect((await a.tool(ai, "create-record", { vault: family, path: "x", body: "y" })).refused?.error_type).toBe("vault_not_covered");
     await env.DB.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(ari.id).run();
     await a.call(`/account/vaults/${family}/people/${(await a.call(`/account/vaults/${family}/people`, { auth: ines.auth })).json.people[0].id}`, { method: "DELETE", auth: ines.auth });
 
