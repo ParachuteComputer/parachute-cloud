@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Materialize the exact Hub door-contract source used by Cloud CI and deploys.
 # Existing developer checkouts are verified but never switched or reset.
+# (deploy/personal/deploy.sh first runs follow-pins.sh, which moves only a checkout still exactly as fetched here.)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -76,8 +76,8 @@ leaves a Custom Domain in place): delete it through the API (`DELETE /accounts/<
 redeploy without `PUBLIC_DOMAIN`.
 
 The deploy is idempotent: run it again to upgrade in place (pull `door/0.9` first; the two engine checkouts the first
-deploy fetched beside the clone move to the new version's pins by themselves, unless you put one on a branch or changed
-it). It refuses a non-0.9 engine pin, a dirty checkout, a
+deploy fetched beside the clone move to the new version's pins by themselves, unless one is a clone you made yourself or you
+changed it). It refuses a non-0.9 engine pin, a dirty checkout, a
 Parachute Cloud account and any `parachute-*` or `arcade-parachute*` prefix.
 
 ## Sign in, and point an app at it

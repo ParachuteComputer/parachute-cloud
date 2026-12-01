@@ -78,6 +78,24 @@ describe("a personal door's upgrade follows the engine pins", () => {
     expect(sh(ROOT, "bash scripts/materialize-vault-core.sh", w.upgraded).code).not.toBe(0);
   });
 
+  it("a clone someone made themselves (full history), parked on the old pin, is not moved or cut short", () => {
+    const w = world("own-clone");
+    const origin = join(dir, "own-clone", "origin");
+    must(dir, `rm -rf ${w.core} && git clone -q file://${origin} ${w.core} && git -C ${w.core} checkout -q --detach ${w.oldPin}`);
+    expect(sh(ROOT, "bash scripts/follow-pins.sh", w.upgraded).code).toBe(0);
+    expect(head(w.core)).toBe(w.oldPin);
+    expect(must(w.core, "git rev-parse --is-shallow-repository")).toBe("false");
+  });
+
+  it("a commit of their own on top of what was fetched stays where it is", () => {
+    const w = world("own-commit");
+    writeFileSync(join(w.core, "notes.txt"), "mine");
+    must(w.core, "git add -A && git commit -q -m mine");
+    const mine = head(w.core);
+    expect(sh(ROOT, "bash scripts/follow-pins.sh", w.upgraded).code).toBe(0);
+    expect(head(w.core)).toBe(mine);
+  });
+
   it("a checkout with changes is left alone, changes kept", () => {
     const w = world("changed");
     writeFileSync(join(w.core, "notes.txt"), "mine");

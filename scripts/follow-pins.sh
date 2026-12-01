@@ -4,9 +4,10 @@
 # deploy/personal/deploy.sh fetches parachute-core and parachute-hub beside the clone at the pinned commits
 # (materialize-vault-core.sh, materialize-door-contract.sh). A later version of this repo pins later commits, and the
 # materialize scripts never switch a checkout that exists, so "pull and deploy again" refused with "not the pinned
-# engine source" (T-476). This moves a checkout only when nothing can be lost: it sits on no branch (detached, as the
-# fetch left it) and has no changes. A checkout on a branch or with changes is someone's work: it is left alone, and
-# the materialize scripts refuse it as before. Same overrides as those scripts.
+# engine source" (T-476). This moves a checkout only when it is still exactly what a deploy fetched, so nothing can be
+# lost: on no branch, its commit the one shallow commit that fetch brought (nothing local sits on it), no changes.
+# Anyone's own clone (full history, a branch, a commit of their own, changes) is left alone, and the materialize
+# scripts refuse it as before. Same overrides as those scripts.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,6 +21,8 @@ follow() { # DIR REF
   git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0   # not fetched yet: materialize fetches it
   [ "$(git -C "$dir" rev-parse HEAD)" != "$ref" ] || return 0                  # at the pin already
   if git -C "$dir" symbolic-ref -q HEAD >/dev/null; then return 0; fi           # on a branch: someone's work
+  # as fetched: HEAD is the shallow commit `fetch --depth 1` brought. A full clone, or a commit made on top, is not.
+  grep -qx "$(git -C "$dir" rev-parse HEAD)" "$(git -C "$dir" rev-parse --absolute-git-dir)/shallow" 2>/dev/null || return 0
   [ -z "$(git -C "$dir" status --porcelain)" ] || return 0                      # changed: someone's work
   echo "moving $(basename "$dir") to this version's pin (${ref:0:7})"
   git -C "$dir" fetch --quiet --depth 1 origin "$ref"
