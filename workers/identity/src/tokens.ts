@@ -113,6 +113,24 @@ export interface SignedAccessToken {
   kid: string;
 }
 
+/**
+ * Is `sub` someone other than the owner of the vault this token is for (T-476, the fresh-eyes review's finding 2)?
+ * Then the token says so in a top-level `member: true`, and the vault lets its holder read and write at its level but
+ * not shape the vault: no new type or field, no description (core type-write.ts; the vault reads the claim with core
+ * write-stamp.ts parseMemberClaim). Decided here, the one place every access token is signed, from the vault's row
+ * alone, so no mint path (OAuth, a refresh, the account door's forward, a guest from another door) can leave it out
+ * and no caller can set or clear it. A vault with no row is nobody's: its token is a member's too.
+ * Only a vault token (`aud` = `vault.<name>`) carries it; the account token reaches no vault by itself.
+ */
+async function subjectIsMember(db: D1Database, sub: string, audience: string): Promise<boolean> {
+  if (!audience.startsWith("vault.")) return false;
+  const row = await db
+    .prepare("SELECT owner_user_id AS owner FROM vaults WHERE name = ?")
+    .bind(audience.slice("vault.".length).toLowerCase())
+    .first<{ owner: string | null }>();
+  return !row || row.owner !== sub;
+}
+
 export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts): Promise<SignedAccessToken> {
   const key = await getActiveSigningKey(db);
   const priv = await importPKCS8(key.privateKeyPem, SIGNING_ALGORITHM);
@@ -120,10 +138,12 @@ export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts)
   const nowMs = (opts.now?.() ?? new Date()).getTime();
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + (opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS);
+  const member = await subjectIsMember(db, opts.sub, opts.audience);
   const token = await new SignJWT({
     scope: opts.scopes.join(" "),
     client_id: opts.clientId,
     vault_scope: opts.vaultScope ?? [],
+    ...(member ? { member: true } : {}),
     ...(opts.permissions !== undefined ? { permissions: opts.permissions } : {}),
     ...(opts.emailVerified !== undefined ? { email_verified: opts.emailVerified } : {}),
     ...(opts.key !== undefined ? { key: opts.key } : {}),

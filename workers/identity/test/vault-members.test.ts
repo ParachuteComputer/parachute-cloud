@@ -477,3 +477,31 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     expect((await a.call("/account/invites/accept", { method: "POST", auth: bo.auth, body: { code } })).status).toBe(404);
   });
 });
+
+// T-476, the fresh-eyes review's finding 2: a token for a vault whose subject isn't its owner says `member: true`, and
+// the vault then refuses its holder any change to the vault's shape (workers/vault test/guest-shape.test.ts). Signed at
+// the one place tokens are made (tokens.ts signAccessToken), so every path carries it and no caller sets it.
+describe("a member's token says member", { timeout: 60_000 }, () => {
+  test("the member's own app, at first mint and after a refresh; never the owner's; never a caller's say", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await letIn(a, aaron.auth, v, bo.email);
+    const t = await ownAppToken(bo.id, `vault:${v}:read vault:${v}:write`);
+    expect(t.status).toBe(200);
+    expect(decodeJwtPayload(t.access)).toMatchObject({ sub: bo.id, aud: `vault.${v}`, member: true });
+    const again = (await (await refresh(t.client, t.refresh)).json()) as { access_token: string };
+    expect(decodeJwtPayload(again.access_token)).toMatchObject({ sub: bo.id, member: true });
+    // the owner: the app's token, and one signed for a vault they own by any path
+    const own = await ownAppToken(aaron.id, `vault:${v}:read vault:${v}:write`);
+    expect(own.status).toBe(200);
+    expect("member" in decodeJwtPayload(own.access)).toBe(false);
+    const sign = (sub: string, name: string) =>
+      signAccessToken(env.DB, { sub, scopes: [`vault:${name}:write`], audience: `vault.${name}`, clientId: "x", issuer: ISSUER, vaultScope: [name], ttlSeconds: 60 });
+    expect("member" in decodeJwtPayload((await sign(aaron.id, v)).token)).toBe(false);
+    // anyone else, by any path, and a vault with no row (nobody's)
+    expect(decodeJwtPayload((await sign(bo.id, v)).token).member).toBe(true);
+    expect(decodeJwtPayload((await sign(aaron.id, `no-such-${v}`)).token).member).toBe(true);
+    // the account token reaches no vault by itself: no claim
+    const acct = await signAccessToken(env.DB, { sub: bo.id, scopes: [`account:${bo.id}:admin`], audience: ACCOUNT_TOKEN_AUDIENCE, clientId: "x", issuer: ISSUER, vaultScope: [], ttlSeconds: 60 });
+    expect("member" in decodeJwtPayload(acct.token)).toBe(false);
+  });
+});

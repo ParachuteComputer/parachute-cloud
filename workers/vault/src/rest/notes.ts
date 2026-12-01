@@ -326,7 +326,7 @@ export async function handleNotes(
       req = new Request(url.toString(), req);
     }
     // door/0.9 (T-318 §8a, "writes accept both"): a body's `types` land in the one membership store with its tags.
-    const folded = await foldRestTypes(req, store, subpath);
+    const folded = await foldRestTypes(req, store, subpath, writeCtx.member === true);
     if (folded instanceof Response) return folded;
     if (!folded) return await handleNotesInner(req, store, subpath, deps, tagScope, writeCtx);
     let res: Response;
@@ -338,7 +338,8 @@ export async function handleNotes(
     if (res.status >= 300 || !folded.types.length) return res;
     markTypes(store.db as any, folded.types);
     // T-476 call 4 (core type-declare.ts): a new type takes the fields its records carry; not for a typed key.
-    if (tagScope.raw === null) await store.declareFieldsOfNewTypes(folded.types, { by: writeCtx.actor ?? null, via: writeCtx.via ?? null });
+    // Nor for a member (T-476, core type-write.ts): the fields a type declares are its owner's.
+    if (tagScope.raw === null && writeCtx.member !== true) await store.declareFieldsOfNewTypes(folded.types, { by: writeCtx.actor ?? null, via: writeCtx.via ?? null });
     // The body was built before the marking: read its notes' types again.
     if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
     const body = refreshTypes(store.db as any, await res.json());
@@ -384,6 +385,8 @@ async function foldRestTypes(
   req: Request,
   store: Store,
   subpath: string,
+  /** The caller is a member (T-476): its records name only types the vault has (core tag-kind.ts validateTypes). */
+  member = false,
 ): Promise<{ req: Request; types: string[]; release: () => void } | Response | null> {
   const mode = req.method === "POST" && (subpath === "" || subpath === "/") ? "create" : req.method === "PATCH" && /^\/[^/]+$/.test(subpath) ? "update" : null;
   // Read as JSON whatever the content-type says, as the handler below does (curl -d sends a form type).
@@ -406,7 +409,7 @@ async function foldRestTypes(
   const db = store.db as any;
   let prepared: { params: Record<string, unknown>; types: string[] };
   try {
-    prepared = prepareCallTypes(db, body, mode, { named: mode === "update" });
+    prepared = prepareCallTypes(db, body, mode, { named: mode === "update", member });
   } catch (err: any) {
     if (err?.error_type !== "tag_kind") throw err;
     return json({ error: err.message, error_type: "tag_kind", field: "types", hint: err.hint }, 422);
