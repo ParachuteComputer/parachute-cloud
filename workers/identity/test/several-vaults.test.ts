@@ -6,7 +6,7 @@
  *     is for in the person's own words; only the person can say those words.
  *   - A main vault is one nobody else is in: an invite or a member ends it, whatever was marked.
  *   - 5c: a connection the person gave every vault reaches a vault shared with them on this door, named, at their level.
- *   - 5b: it starts at read for the AI; the person allows write once, per vault; rejoining or being lowered puts it back.
+ *   - 5b: it starts at read for the AI; the person allows write once, per vault; joining again puts it back.
  *   - The hop is minted for the member, never the owner; End cuts it; a narrowed connection reaches no shared vault.
  */
 import { env } from "cloudflare:test";
@@ -151,6 +151,20 @@ describe("several vaults: what an AI is told on the one address (5a)", () => {
     expect(listed.shared).toHaveLength(1);
     expect(listed.shared[0]).toMatchObject({ name: family, vault: family, level: "read", shared: true, main: false, for: "The household: shopping, chores" });
     expect(listed.shared[0].to_write).toContain(`/account/shared-vault?vault=${family}`);
+  });
+
+  test("a browser can ask: the preflight for the words and the allowance allows PUT; a name typed in capitals is the same vault", async () => {
+    const { a, ari, own, family } = await scene();
+    for (const path of [`/account/vaults/${own}/brief`, `/account/shared/${family}`]) {
+      const pre = await a.call(path, { method: "OPTIONS", origin: "https://app.example" });
+      expect(pre.status, path).toBe(204);
+      expect(pre.headers.get("access-control-allow-methods"), path).toContain("PUT");
+      expect(pre.headers.get("access-control-allow-origin"), path).toBe("*");
+    }
+    const said = await a.call(`/account/vaults/${own.toUpperCase()}/brief`, { method: "PUT", auth: ari.auth, body: { for: "Own notes", main: true } });
+    expect(said.json).toEqual({ vault: own, for: "Own notes", main: true, shared: false });
+    expect(await a.brief(await aiBearer(ari.id))).toContain(`- ${own} (main): theirs alone. Own notes.`);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM vault_words WHERE user_id = ? AND vault_ref <> lower(vault_ref)").bind(ari.id).first<number>("n"))).toBe(0);
   });
 
   test("a main vault is one nobody else is in: refused on a shared vault, and dropped the moment someone is invited", async () => {
@@ -298,6 +312,14 @@ describe("several vaults: an AI in a vault shared with the person (5b, 5c)", () 
     expect((await a.tool(ai, "query-records", { vault: family })).refused.error_type).toBe("vault_not_covered");
     expect(a.hops.filter((h) => h.url.endsWith("/mcp")).length).toBe(before);
     expect(await a.brief(ai)).not.toContain(family);
+
+    // a member whose own account is suspended, or whose address is no longer proven, reaches nothing (memberLevel's lock)
+    await letIn(a, ines.auth, family, ari.email, "write", "Ari");
+    await a.call(`/account/shared/${family}`, { method: "PUT", auth: ari.auth, body: { ai: "write" } });
+    await env.DB.prepare("UPDATE users SET email_verified = 0 WHERE id = ?").bind(ari.id).run();
+    expect((await a.tool(ai, "create-record", { vault: family, path: "x", body: "y" })).refused?.error_type ?? "wrote").not.toBe("wrote");
+    await env.DB.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(ari.id).run();
+    await a.call(`/account/vaults/${family}/people/${(await a.call(`/account/vaults/${family}/people`, { auth: ines.auth })).json.people[0].id}`, { method: "DELETE", auth: ines.auth });
 
     // let in again: the allowance doesn't come back with the membership
     await letIn(a, ines.auth, family, ari.email, "write", "Ari");

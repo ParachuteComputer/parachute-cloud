@@ -64,19 +64,32 @@ export async function setWords(db: D1Database, userId: string, ref: string, chan
 export const purgeWords = (db: D1Database, userId: string): D1PreparedStatement => db.prepare("DELETE FROM vault_words WHERE user_id = ?").bind(userId);
 
 /**
- * Who else is in one of the owner's own vaults: a member in force, or an invite still open (someone may join at any
- * moment; a private note must not be waiting there). `othersWrite` when any of them may write.
+ * Who else is in each of these vaults (the owner's own): a member in force, or an invite still open (someone may join
+ * at any moment; a private note must not be waiting there). `othersWrite` when any of them may write. One read for
+ * all of them; a vault nobody else is in has no entry.
  */
+export async function sharedStates(db: D1Database, allIds: readonly (string | null)[], now: Date): Promise<Map<string, { shared: boolean; othersWrite: boolean }>> {
+  const out = new Map<string, { shared: boolean; othersWrite: boolean }>();
+  // members and invites are kept by a vault's id: a vault from before ids has neither
+  const vaultIds = allIds.filter((id): id is string => typeof id === "string");
+  for (let i = 0; i < vaultIds.length; i += 40) {
+    const ids = vaultIds.slice(i, i + 40);
+    const marks = ids.map(() => "?").join(", ");
+    const res = await db
+      .prepare(
+        `SELECT vault_id, can FROM vault_members WHERE vault_id IN (${marks}) AND ended_at IS NULL
+         UNION ALL SELECT vault_id, can FROM vault_invites WHERE vault_id IN (${marks}) AND state = 'open' AND expires_at > ?`,
+      )
+      .bind(...ids, ...ids, now.toISOString())
+      .all<{ vault_id: string; can: Can }>();
+    for (const r of res.results ?? []) out.set(r.vault_id, { shared: true, othersWrite: (out.get(r.vault_id)?.othersWrite ?? false) || r.can === "write" });
+  }
+  return out;
+}
+
+/** {@link sharedStates} for one vault. */
 export async function sharedState(db: D1Database, vault: Pick<Vault, "vaultId">, now: Date): Promise<{ shared: boolean; othersWrite: boolean }> {
-  const res = await db
-    .prepare(
-      `SELECT can FROM vault_members WHERE vault_id = ?1 AND ended_at IS NULL
-       UNION ALL SELECT can FROM vault_invites WHERE vault_id = ?1 AND state = 'open' AND expires_at > ?2`,
-    )
-    .bind(vault.vaultId, now.toISOString())
-    .all<{ can: Can }>();
-  const rows = res.results ?? [];
-  return { shared: rows.length > 0, othersWrite: rows.some((r) => r.can === "write") };
+  return (vault.vaultId ? (await sharedStates(db, [vault.vaultId], now)).get(vault.vaultId) : undefined) ?? { shared: false, othersWrite: false };
 }
 
 // --- a vault shared with this account, on this door ----------------------------------------------------------------------
@@ -102,6 +115,7 @@ export async function sharedHereFor(db: D1Database, userId: string): Promise<Sha
          FROM vault_members m
          JOIN vaults v ON v.vault_id = m.vault_id AND v.owner_user_id = m.owner_user_id
          JOIN users o ON o.id = m.owner_user_id AND o.deleted_at IS NULL AND o.suspended_at IS NULL
+         JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL AND u.suspended_at IS NULL AND u.email_verified = 1
         WHERE m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL AND m.user_id <> v.owner_user_id
         ORDER BY m.created_at`,
     )
@@ -122,7 +136,7 @@ export async function setSharedHereAi(db: D1Database, userId: string, vault: str
     .prepare(
       `UPDATE vault_members SET ai_can = ?1
         WHERE user_id = ?2 AND ended_at IS NULL AND (?1 = 'read' OR can = 'write')
-          AND vault_id = (SELECT vault_id FROM vaults WHERE name = ?3)`,
+          AND vault_id = (SELECT vault_id FROM vaults WHERE name = ?3 AND owner_user_id = vault_members.owner_user_id)`,
     )
     .bind(can, userId, vault)
     .run();
@@ -235,9 +249,10 @@ export async function handleVaultWords(db: D1Database, req: Request, deps: OAuth
   const member = vault && !mine ? await memberLevel(db, sub, vaultName) : null;
   if (!vault || (!mine && member === null)) return err(404, "vault_not_found", `you have no vault named "${vaultName}"`);
   const now = nowOf(deps);
+  const name = vault.name; // the vault's own name, whatever case the address was typed in: the brief looks words up by it
   const shared = mine ? (await sharedState(db, vault, now)).shared : true;
-  const reply = (w: VaultWords) => json(200, { vault: vaultName, for: w.for, main: w.main && !shared, shared });
-  if (req.method === "GET") return reply((await wordsFor(db, sub)).get(vaultName) ?? { for: null, main: false });
+  const reply = (w: VaultWords) => json(200, { vault: name, for: w.for, main: w.main && !shared, shared });
+  if (req.method === "GET") return reply((await wordsFor(db, sub)).get(name) ?? { for: null, main: false });
 
   const b = (await readJsonBody(req).catch(() => null)) as Record<string, unknown> | null;
   if (!b || typeof b !== "object" || Array.isArray(b)) return err(400, "invalid_request", "send JSON: {for?: string | null, main?: boolean}");
@@ -253,6 +268,6 @@ export async function handleVaultWords(db: D1Database, req: Request, deps: OAuth
   }
   if (change.for === undefined && change.main === undefined) return err(400, "invalid_request", "nothing to change: send `for`, `main` or both");
   // a main vault is where a thing goes when nobody said where, so nobody else may be in it
-  if (change.main === true && shared) return err(409, "shared_vault", `${vaultName} is shared: a main vault is one that is yours alone`);
-  return reply(await setWords(db, sub, vaultName, change, now));
+  if (change.main === true && shared) return err(409, "shared_vault", `${name} is shared: a main vault is one that is yours alone`);
+  return reply(await setWords(db, sub, name, change, now));
 }

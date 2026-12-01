@@ -623,7 +623,7 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     const off = await w.tool(bo.ai, "query-records", { vault: `${ada.v}@${new URL(DOOR).host}` });
     expect(off.ok).toBe(false);
     // the refusal's words are the ones this door has always used for a vault it doesn't cover (door parity)
-    expect(off.message).toContain("is not among your granted, currently-owned vaults");
+    expect(off.message).toContain("is not among the vaults this connection reaches");
   });
 });
 
