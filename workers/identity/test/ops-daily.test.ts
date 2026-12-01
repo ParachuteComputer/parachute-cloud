@@ -102,6 +102,10 @@ async function seedDay(): Promise<void> {
   await setCounter(`${DAY}T12:00`, "http_5xx", 2);
   await setCounter(`${DAY}T00:00`, "health_ok", 143);
   await setCounter(`${DAY}T13:00`, "health_fail", 1);
+  // Sign-in mail (T-476): the day's sends and failures, and the next day's, which this line must not count.
+  await env.DB.prepare("INSERT INTO magic_link_events (day, event, count) VALUES (?, 'sent', 30), (?, 'failed', 2), ('2026-10-28', 'failed', 9)")
+    .bind(DAY, DAY)
+    .run();
 
   // Backups: three vaults got last night's 04:00 snapshot; v-legacy's newest
   // is two nights older (its sweep has been failing) → 1 stale.
@@ -135,7 +139,7 @@ describe("daily ops line", () => {
 
     const expected =
       "parachute-cloud 2026-10-27 · users 4 (+3) · active vaults 2 · notes changed 210 · storage 1.2 GB · " +
-      "voice 34 min this month · sign-ins 25 · deletions pending 1 · stale backups 1 · alerts 0 · 5xx 2 · health ok 143/144 · worse 0";
+      "voice 34 min this month · sign-ins 25 · sign-in mail 30 sent, 2 failed · deletions pending 1 · stale backups 1 · alerts 0 · 5xx 2 · health ok 143/144 · worse 0";
     expect(r.day).toBe(DAY);
     expect(r.line).toBe(expected);
 
@@ -166,7 +170,7 @@ describe("daily ops line", () => {
     const stats = await collectDailyStats(env.DB, DAY, "staging");
     expect(renderDailyLine(stats)).toBe(
       "parachute-cloud staging 2026-10-27 · users 0 (+0) · active vaults n/a · notes changed n/a · storage n/a · " +
-        "voice n/a this month · sign-ins 0 · deletions pending 0 · stale backups 0 · alerts 0 · 5xx 0 · health ok 0/144",
+        "voice n/a this month · sign-ins 0 · sign-in mail 0 sent, 0 failed · deletions pending 0 · stale backups 0 · alerts 0 · 5xx 0 · health ok 0/144",
     );
   });
 

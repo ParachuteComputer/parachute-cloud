@@ -25,6 +25,7 @@ import {
 } from "./magic-links.ts";
 import { isPlaceholderAddress } from "./nostr-auth.ts";
 import { bumpMagicLinkEvent } from "./ops.ts";
+import { noteHealth } from "./health-counters.ts";
 import {
   buildPendingLoginCookie,
   clearPendingLoginCookie,
@@ -75,6 +76,7 @@ import {
   renderLogin,
   renderLogin2fa,
   renderMagicSent,
+  type ResendFields,
   renderSecurity,
   type SecurityHandle,
   type SecurityState,
@@ -198,18 +200,18 @@ export async function sendSignInLink(
   deps: OAuthDeps,
   sender: EmailSender,
   args: { email: string; existing: User | null; next: string | null; now: Date; pending?: PendingSignup | null },
-): Promise<Record<string, string>> {
+): Promise<SignInSend> {
   const { email, existing, next, now } = args;
   // T-442: on a single-owner door (OWNER_PUBKEY) the key-only owner's address is a public placeholder on the
   // reserved `.invalid` domain (`<pubkey>@nostr.invalid`, nostr-auth.ts) that no mail reaches. A link minted for
   // such an address reaches nobody, yet its 6-digit code could be guessed at POST /auth/code; so mint none, and the
   // caller's neutral answer stays the same (/auth/magic and /signup both come through here). The owner's browser
   // sign-in is POST /account/session-link. Parachute Cloud never sets OWNER_PUBKEY: nothing changes there.
-  if (deps.ownerPubkey && isPlaceholderAddress(email)) return {};
+  if (deps.ownerPubkey && isPlaceholderAddress(email)) return { sent: true, headers: {} };
   // The gate (T-476, door-gate.ts): a single-owner door mints no sign-in link or code for anyone. Sign-up is closed
   // there by this line, not by the missing mail binding: with a binding added, a stranger still gets nothing, and a
   // guest signs in with the door they came from or their key (door-guests.ts). Same neutral answer to the caller.
-  if (deps.ownerPubkey) return {};
+  if (deps.ownerPubkey) return { sent: true, headers: {} };
   const pending = existing ? null : (args.pending ?? null);
   const { rawToken, code } = await createMagicLink(db, email, existing?.id ?? null, now, next, pending);
   // Build the emailed link from the origin the request came in on (app. or
@@ -224,19 +226,28 @@ export async function sendSignInLink(
   // brand-new account this link will create. Only the address owner reads the
   // email, so this new-vs-returning distinction leaks nothing (the on-page
   // copy stays neutral).
-  const sent = await sender.sendMagicLink(email, link, code, !existing);
+  // T-476: a failed send is tried once more after a short pause (a Cloudflare transient is the common case), and a
+  // second failure is told to the person (the caller's page), never a "check your email" over an inbox that won't
+  // ring. Each failed try leaves a log line: the email's DOMAIN only, never the full address.
+  const domain = email.split("@")[1] ?? "unknown";
+  let sent = await sender.sendMagicLink(email, link, code, !existing);
+  for (let attempt = 1; !sent.ok && attempt < SEND_TRIES; attempt++) {
+    console.error(
+      `event=magic_link_send_retry sender=${sender.kind} domain=${domain} error=${JSON.stringify(sent.error)}`,
+    );
+    await new Promise((r) => setTimeout(r, SEND_RETRY_MS));
+    sent = await sender.sendMagicLink(email, link, code, !existing);
+  }
   if (!sent.ok) {
-    // A real-binding failure (bad address, quota, CF transient) must leave a
-    // log trail — otherwise it's a silent 200 and an inbox that never rings.
-    // Structured + PII-safe: the email's DOMAIN only, never the full address.
-    // The response below stays the same neutral 200 (no enumeration change).
-    const domain = email.split("@")[1] ?? "unknown";
     console.error(
       `event=magic_link_send_failed sender=${sender.kind} domain=${domain} error=${JSON.stringify(sent.error)}`,
     );
   }
-  // PII-free per-day counter for the weekly ops digest (never throws).
+  // PII-free per-day counter (the daily line's `sign-in mail`, the weekly digest; never throws), and the health
+  // counters' server-defined subject `mail:sign-in` (a failure is a server-class outcome there), written after the
+  // response by the fetch wrapper.
   await bumpMagicLinkEvent(db, sent.ok ? "sent" : "failed", now);
+  noteHealth(req, async () => [{ subject: SIGN_IN_MAIL_SUBJECT, outcome: sent.ok ? "ok" : "fail" }]);
   const extra: Record<string, string> = {};
   // DEV ONLY: echo the link + code so the flow is testable without real
   // email. Gated hard on isDevExposureEnv (deps.exposeDevLinks).
@@ -247,8 +258,22 @@ export async function sendSignInLink(
     extra["x-parachute-dev-magic-link"] = link;
     extra["x-parachute-dev-magic-code"] = code;
   }
-  return extra;
+  return { sent: sent.ok, headers: extra };
 }
+
+/** What a sign-in send did: `sent` false = both tries failed (the caller tells the person). */
+export interface SignInSend {
+  sent: boolean;
+  headers: Record<string, string>;
+}
+
+/** Tries per sign-in send, and the pause between them (short: the person is waiting on the page). */
+export const SEND_TRIES = 2;
+export const SEND_RETRY_MS = 600;
+/** The health counters' subject for a sign-in send (health-counters.ts: server-defined, never the address). */
+export const SIGN_IN_MAIL_SUBJECT = "mail:sign-in";
+/** What the person reads when the send failed twice: plain, and where to write. */
+export const SEND_FAILED_MESSAGE = "We couldn't send the email. Try again, or write hello@parachute.computer.";
 
 export async function handleMagicRequestPost(
   db: D1Database,
@@ -317,17 +342,40 @@ export async function handleMagicRequestPost(
     // no magic_links row, no email, and no dev echo header (there is no link).
     if (existing?.suspendedAt || existing?.deletedAt) {
       const csrfToken = ensureCsrfToken(req).token;
-      return wantsJson ? jsonResponse({ ok: true }, 200) : htmlResponse(renderMagicSent({ email, csrfToken }), 200);
+      return wantsJson
+        ? jsonResponse({ ok: true }, 200)
+        : htmlResponse(renderMagicSent({ email, csrfToken, resend: resendFields(authorizeParams, requestedNext) }), 200);
     }
-    const extra = await sendSignInLink(db, req, deps, sender, { email, existing, next, now });
+    const { sent, headers: extra } = await sendSignInLink(db, req, deps, sender, { email, existing, next, now });
+    if (!sent) {
+      // Both tries failed (T-476). Said plainly, with where to write; no oracle, since a send fails the same way
+      // whether or not the address has an account. 503: the mail service is what failed, not the request.
+      if (wantsJson) return jsonResponse({ error: SEND_FAILED_MESSAGE }, 503, extra);
+      const csrf = ensureCsrfToken(req);
+      const body = authorizeParams
+        ? renderLogin({ params: authorizeParams, csrfToken: csrf.token, error: SEND_FAILED_MESSAGE, showPassword: false, email })
+        : renderConsoleLogin({ csrfToken: csrf.token, error: SEND_FAILED_MESSAGE, email });
+      return htmlResponse(body, 503, { ...extra, ...csrfExtra(csrf.setCookie) });
+    }
     const csrfToken = ensureCsrfToken(req).token;
     return wantsJson
       ? jsonResponse({ ok: true }, 200, extra)
-      : htmlResponse(renderMagicSent({ email, csrfToken }), 200, extra);
+      : htmlResponse(renderMagicSent({ email, csrfToken, resend: resendFields(authorizeParams, requestedNext) }), 200, extra);
   }
   // Throttled: same neutral body, nothing sent.
   const csrfToken = ensureCsrfToken(req).token;
-  return wantsJson ? jsonResponse({ ok: true }, 200) : htmlResponse(renderMagicSent({ email, csrfToken }), 200);
+  return wantsJson
+    ? jsonResponse({ ok: true }, 200)
+    : htmlResponse(renderMagicSent({ email, csrfToken, resend: resendFields(authorizeParams, requestedNext) }), 200);
+}
+
+/**
+ * The fields "send it again" on the check-email page posts back to /auth/magic, so a resend lands where the first
+ * send would have: the pending authorize request, or the caller's `next`. It goes through the same handler, so the
+ * per-address limit (checkAndBumpMagic) holds for it too.
+ */
+function resendFields(authorizeParams: ReturnType<typeof authorizeParamsFromForm>, requestedNext: string): ResendFields {
+  return authorizeParams ? { params: authorizeParams } : requestedNext ? { next: requestedNext } : {};
 }
 
 function magicError(req: Request, message: string, email: string): Response {

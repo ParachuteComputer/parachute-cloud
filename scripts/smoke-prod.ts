@@ -304,7 +304,8 @@ async function main() {
       redirect: "manual",
       body: form({ __csrf: csrf!, email: operatorEmail }),
     });
-    assert(res.status === 200, "magic-link send for the operator → neutral 200", `status ${res.status}`);
+    // T-476: 503 here means the mail binding refused the send twice (production mail is down), not a smoke bug.
+    assert(res.status === 200, "magic-link send for the operator → neutral 200", res.status === 503 ? "503: the sign-in mail could not be sent (mail down)" : `status ${res.status}`);
     const echo = res.headers.get("x-parachute-dev-magic-link");
     assert(echo === null, "PRODUCTION: x-parachute-dev-magic-link echo header is ABSENT", echo ? "HEADER PRESENT (misconfigured!)" : "absent");
   }

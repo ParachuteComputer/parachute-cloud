@@ -458,6 +458,16 @@ async function people(db: D1Database, deps: OAuthDeps, vault: Vault): Promise<Re
   });
 }
 
+/** How many invites this sender has made since `sinceIso` (every open invite replaced or made counts). */
+async function invitesSentSince(db: D1Database, fromUserId: string, sinceIso: string): Promise<number> {
+  return (
+    (await db
+      .prepare("SELECT COUNT(*) AS n FROM vault_invites WHERE from_user_id = ? AND created_at > ?")
+      .bind(fromUserId, sinceIso)
+      .first<number>("n")) ?? 0
+  );
+}
+
 async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: EmailSender, owner: User, vault: Vault): Promise<Response> {
   const body = await readJsonBody(req);
   const email = normalizeEmail(typeof body.email === "string" ? body.email : "");
@@ -479,11 +489,8 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
     .bind(vault.vaultId, vault.ownerUserId, email)
     .first<{ n: number }>();
   if (already) return err(409, "already_member", `${email} is on ${vault.name} already.`);
-  const sentToday =
-    (await db
-      .prepare("SELECT COUNT(*) AS n FROM vault_invites WHERE from_user_id = ? AND created_at > ?")
-      .bind(owner.id, new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString())
-      .first<number>("n")) ?? 0;
+  const dayCutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+  const sentToday = await invitesSentSince(db, owner.id, dayCutoff);
   if (sentToday >= INVITES_PER_DAY) return err(429, "invite_limit", `You've sent ${INVITES_PER_DAY} invites today. Try again tomorrow.`);
 
   const id = randomBase64url(12);
@@ -494,20 +501,26 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
   // refused invite leaves the open one working, and two invites at once can't pass the limit together.
   const room = `((SELECT COUNT(*) FROM vault_members WHERE vault_id = ? AND owner_user_id = ? AND ended_at IS NULL)
     + (SELECT COUNT(*) FROM vault_invites WHERE vault_id = ? AND from_user_id = ? AND state = 'open' AND expires_at > ? AND to_email <> ?)) < ${PEOPLE_MAX}`;
-  const roomBinds = [vault.vaultId, vault.ownerUserId, vault.vaultId, vault.ownerUserId, nowIso, email];
+  // The day's cap counted inside the write too, for the same reason: the SELECT above is only a friendly early 429.
+  // Without it in the batch, a parallel burst each reads the same low count and each mails, so one address can be
+  // flooded past the cap (a replaced same-address invite still counts against the day). Every open invite replaced
+  // or made counts, so the sender can mint at most INVITES_PER_DAY mails a day no matter how many run at once.
+  const underDayCap = `(SELECT COUNT(*) FROM vault_invites WHERE from_user_id = ? AND created_at > ?) < ${INVITES_PER_DAY}`;
+  const guard = `${room} AND ${underDayCap}`;
+  const guardBinds = [vault.vaultId, vault.ownerUserId, vault.vaultId, vault.ownerUserId, nowIso, email, owner.id, dayCutoff];
   let res: D1Result[];
   try {
     res = await db.batch([
       // a new invite to the same address replaces the open one (its link stops working)
       db
-        .prepare(`UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_id = ? AND to_email = ? AND state = 'open' AND ${room}`)
-        .bind(nowIso, vault.vaultId, email, ...roomBinds),
+        .prepare(`UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_id = ? AND to_email = ? AND state = 'open' AND ${guard}`)
+        .bind(nowIso, vault.vaultId, email, ...guardBinds),
       db
         .prepare(
           `INSERT INTO vault_invites (id, vault_id, vault_name, from_user_id, from_name, to_email, name, can, code_hash, state, created_at, expires_at)
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ? WHERE ${room}`,
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ? WHERE ${guard}`,
         )
-        .bind(id, vault.vaultId, vault.name, owner.id, from, email, name, can, await sha256Hex(code), nowIso, expiresAt, ...roomBinds),
+        .bind(id, vault.vaultId, vault.name, owner.id, from, email, name, can, await sha256Hex(code), nowIso, expiresAt, ...guardBinds),
     ]);
   } catch (e) {
     // a racing invite to the same address got the one open slot
@@ -515,6 +528,10 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
     throw e;
   }
   if ((res[1]?.meta.changes ?? 0) === 0) {
+    // The write's guard refused: say which cap it was (the day's cap wins a race the early SELECT let through).
+    if ((await invitesSentSince(db, owner.id, dayCutoff)) >= INVITES_PER_DAY) {
+      return err(429, "invite_limit", `You've sent ${INVITES_PER_DAY} invites today. Try again tomorrow.`);
+    }
     return err(403, "people_limit", `${vault.name} has ${PEOPLE_MAX} people on it, with the open invites. End someone, or take an invite back, first.`);
   }
   // The app's own page for an invite (its web build serves /invite on Cloud); the code rides the fragment, so it never

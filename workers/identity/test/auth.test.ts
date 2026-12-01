@@ -387,10 +387,10 @@ describe("magic link — send + verify", () => {
     expect(await cloudDead.text()).toContain("Link expired");
   });
 
-  test("a failing sender still returns the neutral 200, with a structured PII-safe log trail", async () => {
+  test("a sender that keeps failing: tried twice, then the person is told plainly, with a PII-safe log trail", async () => {
     // A real-binding failure (bad address, quota, CF transient) must not turn
-    // into a silent 200: the handler logs event=magic_link_send_failed with the
-    // email's DOMAIN only. The response is unchanged (no enumeration signal).
+    // into a silent 200 (T-476): one retry, then the plain message, never
+    // "Check your email". Logged with the email's DOMAIN only.
     let attempts = 0;
     const sender: EmailSender = {
       kind: "binding",
@@ -408,11 +408,15 @@ describe("magic link — send + verify", () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const res = await handleMagicRequestPost(env.DB, magicReq("failsend@example.com", "10.8.8.8"), deps(), sender);
-      expect(res.status).toBe(200);
-      expect(await res.text()).toContain("Check your email"); // same neutral page
-      expect(attempts).toBe(1); // the failure path was exercised
+      expect(res.status).toBe(503);
+      const html = await res.text();
+      expect(html).not.toContain("Check your email");
+      expect(html).toContain("We couldn&#39;t send the email. Try again, or write hello@parachute.computer.");
+      expect(html).toContain('value="failsend@example.com"'); // the address stays in the field for Try again
+      expect(attempts).toBe(2); // the send, and one retry
 
       const logged = errSpy.mock.calls.map((c) => c.join(" ")).join("\n");
+      expect(logged).toContain("event=magic_link_send_retry");
       expect(logged).toContain("event=magic_link_send_failed");
       expect(logged).toContain("sender=binding");
       expect(logged).toContain("domain=example.com");
@@ -494,7 +498,7 @@ describe("magic link — send + verify", () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const res = await handleMagicRequestPost(env.DB, magicReq("counted-c@example.com", "10.9.9.3"), deps(() => now), failing);
-      expect(res.status).toBe(200); // counter never breaks the neutral flow
+      expect(res.status).toBe(503); // the person is told (T-476); the counter still runs
     } finally {
       errSpy.mockRestore();
     }
