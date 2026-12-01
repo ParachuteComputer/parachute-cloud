@@ -199,9 +199,15 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
       expect(look2.status).toBe(200);
       expect(JSON.stringify(look2.json)).not.toContain(aaron.email);
       expect(JSON.stringify((await a.call("/account/invites", { auth: cy.auth })).json)).not.toContain(aaron.email);
+      const cyJoined = await a.call("/account/invites/join", { method: "POST", body: { code: codeOf(bare) } });
+      const cyIn = await a.call("/account/invites/accept", { method: "POST", body: { code: codeOf(bare), signin_code: cyJoined.headers.get("x-parachute-dev-magic-code") }, origin: ISSUER });
+      expect(cyIn.status).toBe(200);
+      expect(cyIn.json.from).toBeNull();
+      expect(JSON.stringify((await a.call("/account/shared", { auth: cy.auth })).json)).not.toContain(aaron.email);
       // the mails: the invite (its subject names who it is from) and the join code
       const mails = logged.filter((l) => /^\[(invite-email|join-code)\]/.test(l));
-      expect(mails.length).toBeGreaterThanOrEqual(3);
+      expect(mails.length).toBeGreaterThanOrEqual(4);
+      expect(mails.filter((m) => m.startsWith("[join-code]")).map((m) => /\(from (.*)\)$/.exec(m)?.[1])).toEqual(["Aaron", "Someone"]);
       for (const m of mails) expect(m.replace(bo.email, "").replace(cy.email, "")).not.toContain(aaron.email);
     } finally { spy.mockRestore(); }
   });
