@@ -320,6 +320,67 @@ describe("console — Delete my account (POST /console/delete)", () => {
   });
 });
 
+/** How many times `id="<id>"` appears on the page. */
+function idCount(html: string, id: string): number {
+  return html.split(`id="${id}"`).length - 1;
+}
+
+/** The tag that carries `id="<id>"`, whole. */
+function tagWithId(html: string, id: string): string {
+  return html.match(new RegExp(`<[a-z]+\\b[^>]*\\bid="${id}"[^>]*>`))?.[0] ?? "";
+}
+
+describe("the app's Settings links each land on their own control (#download, #connected, #delete)", () => {
+  // Five of five simulated people on staging followed Settings' "Download everything", "Connected AIs" and "Delete my
+  // account" and all landed at the same place (#vaults, or the top), with Delete folded shut at the foot.
+  test("each anchor is on the page exactly once, on the control itself; #vaults still works", async () => {
+    const { sessionId } = await owner("anc");
+    const html = await consolePage(sessionId);
+    for (const id of ["download", "connected", "delete", "vaults"]) expect(idCount(html, id), id).toBe(1);
+    expect(tagWithId(html, "download")).toMatch(/^<form\b[^>]*action="\/console\/vaults\/export"/);
+    expect(tagWithId(html, "connected")).toContain('data-testid="vault-connected"');
+    expect(tagWithId(html, "delete")).toMatch(/^<details\b[^>]*data-testid="delete-account"/);
+    // Two vaults, so two of each control: the anchor is on the first card's.
+    expect(html.indexOf('id="download"')).toBeLessThan(html.indexOf('data-testid="vault-export"'));
+    expect(html.indexOf('id="connected"')).toBeLessThan(html.indexOf('data-testid="vault-connected"'));
+    expect(html.indexOf('data-testid="vault-export"')).toBeLessThan(html.lastIndexOf('data-testid="vault-export"'));
+  });
+
+  test("an account with no vaults still has #delete, and no dangling #download/#connected", async () => {
+    const email = `anz-${crypto.randomUUID()}@example.com`;
+    const { id: userId } = await seedUser(email);
+    const html = await consolePage(await seedSession(userId));
+    expect(idCount(html, "delete")).toBe(1);
+    expect(idCount(html, "download")).toBe(0);
+    expect(idCount(html, "connected")).toBe(0);
+  });
+
+  test("arriving at #delete opens the folded delete section: the page's one nonce'd script opens a target's <details>", async () => {
+    const { sessionId } = await owner("anr");
+    const html = await consolePage(sessionId);
+    // Closed by default on a plain visit (a fragment never reaches the server), so the opening is the script's.
+    expect(tagWithId(html, "delete")).not.toMatch(/\bopen\b/);
+    const scripts = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/g) ?? [];
+    const reveal = scripts.filter((s) => s.includes("hashchange"));
+    expect(reveal).toHaveLength(1);
+    // It carries the response's CSP nonce (no 'unsafe-inline' needed) …
+    expect(reveal[0]).toMatch(/^<script nonce="[A-Za-z0-9_-]{16,}">/);
+    // … names exactly the three anchors, and opens every <details> from the target up.
+    expect(reveal[0]).toContain('["download","connected","delete"]');
+    expect(reveal[0]).toMatch(/tagName==="DETAILS"\)\w+\.open=true/);
+  });
+
+  test("an open delete section deletes nothing on arrival: it still takes the typed email and the CSRF token", async () => {
+    const { userId, sessionId } = await owner("ano");
+    const html = await consolePage(sessionId);
+    const section = html.slice(html.indexOf('id="delete"'), html.indexOf("</details>", html.indexOf('id="delete"')));
+    expect(section).toContain('<input id="delete-confirm" name="confirm"');
+    expect(section).toMatch(/name="confirm"[^>]*required/);
+    expect(section).toContain('name="__csrf"');
+    expect((await deletionColumns(userId))!.deleted_at).toBeNull();
+  });
+});
+
 describe("the promise of a place to disconnect", () => {
   test("the consent page names the real place", async () => {
     const { vault, sessionId } = await owner("cs");
