@@ -15,7 +15,7 @@ import app from "../src/index.ts";
 import { handleConsoleDeletePost } from "../src/console-leave.ts";
 import { listVaultConnections } from "../src/oauth-connections.ts";
 import type { EmailSender, OpsEmail, SendResult } from "../src/email.ts";
-import type { OAuthDeps } from "../src/oauth-shared.ts";
+import { resolveAppOrigin, type OAuthDeps } from "../src/oauth-shared.ts";
 import { findActiveSession } from "../src/sessions.ts";
 import { getUserById } from "../src/users.ts";
 import {
@@ -344,6 +344,25 @@ describe("the app's Settings links each land on their own control (#download, #c
     expect(html.indexOf('id="download"')).toBeLessThan(html.indexOf('data-testid="vault-export"'));
     expect(html.indexOf('id="connected"')).toBeLessThan(html.indexOf('data-testid="vault-connected"'));
     expect(html.indexOf('data-testid="vault-export"')).toBeLessThan(html.lastIndexOf('data-testid="vault-export"'));
+  });
+
+  // Aaron, 12-01: the app's links drop a person on "a cloud console that is disconnected in style and flow from the
+  // rest of the app". The page says what it is, first thing, with the way back to where they came from in the app.
+  test("the page says it is the Parachute Cloud account page, with a way back to the app's Settings, before anything else", async () => {
+    const { sessionId } = await owner("frm");
+    const html = await consolePage(sessionId);
+    const frame = html.match(/<p\b[^>]*data-testid="account-frame"[^>]*>.*?<\/p>/s)?.[0] ?? "";
+    expect(frame).toContain("This is your Parachute Cloud account page.");
+    const back = frame.match(/<a href="([^"]+)" data-testid="back-to-app">([^<]+)<\/a>/);
+    expect(back?.[2]).toBe("&larr; Back to Parachute");
+    // the app's own origin (the page that serves the app), at the group the links came from
+    const to = new URL(back![1]);
+    expect(to.pathname + to.hash).toBe("/settings#account");
+    expect(to.origin).toBe(new URL(resolveAppOrigin(env)).origin);
+    expect(html.indexOf('data-testid="account-frame"')).toBeLessThan(html.indexOf("<h1"));
+    // a newcomer naming their first vault hasn't been in the app yet: no way "back" is offered there
+    const { id: userId } = await seedUser(`frz-${crypto.randomUUID()}@example.com`);
+    expect(await consolePage(await seedSession(userId))).not.toContain('data-testid="account-frame"');
   });
 
   test("an account with no vaults still has #delete, and no dangling #download/#connected", async () => {
