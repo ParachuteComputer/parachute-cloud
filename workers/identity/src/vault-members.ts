@@ -109,6 +109,9 @@ export function cleanName(raw: unknown): string | null {
   return x;
 }
 
+/** Who an invite is from when its owner gave no name: never their sign-in address (T-476). */
+const SOMEONE = "Someone";
+
 /** A readable date for the mail ("7 December 2026"), in UTC. */
 const readableDate = (iso: string) =>
   new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
@@ -542,7 +545,7 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
     return json(201, { id, name, email, can, expires_at: expiresAt, sent: false, ...passed });
   }
   const sent = sender.sendInvite
-    ? await sender.sendInvite(email, { from: from ? `${from} (${owner.email})` : owner.email, vault: vault.name, can, link, until: readableDate(expiresAt) })
+    ? await sender.sendInvite(email, { from: from ?? SOMEONE, vault: vault.name, can, link, until: readableDate(expiresAt) })
     : { ok: false as const, error: "this sender has no invite mail" };
   if (!sent.ok) console.error(`event=invite_send_failed sender=${sender.kind} domain=${email.split("@")[1] ?? "unknown"}`);
   const extra: Record<string, string> = deps.exposeDevLinks ? { "x-parachute-dev-invite-link": link } : {};
@@ -556,12 +559,11 @@ async function look(db: D1Database, req: Request, deps: OAuthDeps): Promise<Resp
   const found = await usableInvite(db, body.code, nowOf(deps).toISOString());
   if (!found) return noInvite();
   const { invite: i, vault } = found;
-  const owner = await getUserById(db, i.from_user_id);
   return json(200, {
     vault: vault.name,
-    from: i.from_name ?? owner?.email ?? null,
-    // the inviter's proven address beside the name they gave themself: a name alone could be anyone's
-    from_email: owner?.email ?? null,
+    // the name the owner gave themself, as the app's sheet tells them ("as the people you invite see it"); never their
+    // sign-in address (T-476: that was a stranger's view of the owner's mail). To be known by it, they write it there.
+    from: i.from_name,
     name: i.name,
     can: i.can === "write" ? "read and write" : "read",
     email: i.to_email,
@@ -585,9 +587,8 @@ async function join(db: D1Database, req: Request, deps: OAuthDeps, sender: Email
     const existing = await getUserByEmail(db, email);
     if (!existing?.suspendedAt && !existing?.deletedAt) {
       const { code } = await createMagicLink(db, email, existing?.id ?? null, now, "/", null);
-      const owner = await getUserById(db, i.from_user_id);
       const sent = sender.sendJoinCode
-        ? await sender.sendJoinCode(email, { from: i.from_name ?? owner?.email ?? "Someone", vault: vault.name, code })
+        ? await sender.sendJoinCode(email, { from: i.from_name ?? SOMEONE, vault: vault.name, code })
         : { ok: false as const, error: "no join mail" };
       if (!sent.ok) console.error(`event=join_code_send_failed sender=${sender.kind} domain=${email.split("@")[1] ?? "unknown"}`);
       if (deps.exposeDevLinks) extra["x-parachute-dev-magic-code"] = code;
@@ -707,10 +708,9 @@ export async function admitMember(
   // land, the answer says so (`cut_now: false`), and accepting the same invite again as the same account (above)
   // pushes again.
   const cutNow = await pushMemberCut(db, deps, vault, user.id, false, nowIso);
-  const owner = await getUserById(db, i.from_user_id);
   const headers: Record<string, string> = setCookie ? { "set-cookie": setCookie } : {};
   const answer = jsonResponse(
-    { vault: vault.name, name: i.name, can: i.can, from: i.from_name ?? owner?.email ?? null, url: vaultAdvertisedUrl(vault.name, deps), signed_in: signedIn, cut_now: cutNow },
+    { vault: vault.name, name: i.name, can: i.can, from: i.from_name, url: vaultAdvertisedUrl(vault.name, deps), signed_in: signedIn, cut_now: cutNow },
     200,
     { "cache-control": "no-store", ...headers },
   );
@@ -732,8 +732,7 @@ async function invitesForMe(db: D1Database, req: Request, deps: OAuthDeps): Prom
   const out = [];
   for (const row of res.results ?? []) {
     if (!(await stillUsable(db, row, nowIso))) continue;
-    const owner = await getUserById(db, row.from_user_id);
-    out.push({ id: row.id, vault: row.vault_name, from: row.from_name ?? owner?.email ?? null, name: row.name, can: row.can, expires_at: row.expires_at });
+    out.push({ id: row.id, vault: row.vault_name, from: row.from_name, name: row.name, can: row.can, expires_at: row.expires_at });
   }
   return json(200, { invites: [...out, ...elsewhere] });
 }
@@ -751,7 +750,7 @@ async function sharedWithMe(db: D1Database, req: Request, deps: OAuthDeps): Prom
 export async function sharedVaultsFor(db: D1Database, deps: OAuthDeps, userId: string) {
   const res = await db
     .prepare(
-      `SELECT v.name AS vault, m.can AS can, m.name AS you_are, m.created_at AS since, i.from_name AS from_name, o.email AS owner_email
+      `SELECT v.name AS vault, m.can AS can, m.name AS you_are, m.created_at AS since, i.from_name AS from_name
          FROM vault_members m
          JOIN vaults v ON v.vault_id = m.vault_id AND v.owner_user_id = m.owner_user_id
          JOIN users o ON o.id = m.owner_user_id AND o.deleted_at IS NULL AND o.suspended_at IS NULL
@@ -760,12 +759,12 @@ export async function sharedVaultsFor(db: D1Database, deps: OAuthDeps, userId: s
         ORDER BY m.created_at`,
     )
     .bind(userId)
-    .all<{ vault: string; can: Can; you_are: string; since: string; from_name: string | null; owner_email: string }>();
+    .all<{ vault: string; can: Can; you_are: string; since: string; from_name: string | null }>();
   return (res.results ?? []).map((r) => ({
     name: r.vault,
     url: vaultAdvertisedUrl(r.vault, deps),
     level: r.can,
-    from: r.from_name ?? r.owner_email,
+    from: r.from_name,
     you_are: r.you_are,
     since: r.since,
   }));
