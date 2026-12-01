@@ -37,6 +37,8 @@ export type WriteCtx = {
   bypassStrict?: boolean;
   /** T-476: only an admin key adds or changes a skill (core skills.ts); the box's routing.ts sets it the same way. */
   maySkills?: boolean;
+  /** T-476: the caller is a member of this vault, which another account owns: it may not shape it (core type-write.ts). */
+  member?: boolean;
 };
 
 export const NO_WRITE_CTX: WriteCtx = { actor: null, via: null };

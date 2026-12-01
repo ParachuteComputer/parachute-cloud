@@ -42,6 +42,8 @@ export async function mintToken(opts: {
   key?: unknown;
   /** Raw top-level `key_label` claim (the key's plain name, T-476 picks; identity signs an OAuth app's name). */
   keyLabel?: unknown;
+  /** Raw top-level `member` claim (T-476): identity signs `true` for a subject that isn't the vault's owner. */
+  member?: unknown;
 }): Promise<string> {
   const key = await importJWK(TEST_PRIVATE_JWK as any, "RS256");
   return new SignJWT({
@@ -51,6 +53,7 @@ export async function mintToken(opts: {
     ...(opts.permissions !== undefined ? { permissions: opts.permissions } : {}),
     ...(opts.key !== undefined ? { key: opts.key } : {}),
     ...(opts.keyLabel !== undefined ? { key_label: opts.keyLabel } : {}),
+    ...(opts.member !== undefined ? { member: opts.member } : {}),
   })
     .setProtectedHeader({ alg: "RS256", kid: opts.kid ?? TEST_KID })
     .setIssuer(opts.iss ?? ISSUER)
