@@ -62,7 +62,7 @@ import {
   parseSessionCookie,
 } from "./sessions.ts";
 import { sessionUser } from "./session-user.ts";
-import { finishPrimaryAuth, safeNext, sendSignInLink } from "./auth-handlers.ts";
+import { SEND_FAILED_MESSAGE, finishPrimaryAuth, safeNext, sendSignInLink } from "./auth-handlers.ts";
 import type { EmailSender } from "./email.ts";
 import { buildSignupBindingCookie, signupBindingFor } from "./signup-binding.ts";
 import { EMAIL_RE, PASSWORD_MIN, normalizeEmail } from "./validation.ts";
@@ -226,25 +226,26 @@ export async function handleSignupPost(db: D1Database, req: Request, deps: OAuth
   if ((await checkAndBumpMagic(deps.rateLimiter, clientIp(req), email, now)).allowed) {
     const existing = await getUserByEmail(db, email);
     if (!existing?.suspendedAt && !existing?.deletedAt) {
-      Object.assign(
-        headers,
-        await sendSignInLink(db, req, deps, sender, {
-          email,
-          existing,
-          next: null,
-          now,
-          pending: { passwordHash, bindingHash: binding.hash },
-        }),
-      );
+      const send = await sendSignInLink(db, req, deps, sender, {
+        email,
+        existing,
+        next: null,
+        now,
+        pending: { passwordHash, bindingHash: binding.hash },
+      });
+      Object.assign(headers, send.headers);
+      // Both tries failed (T-476): say so, never "check your email". No oracle: a send fails the same way for a new
+      // address and an existing one.
+      if (!send.sent) return signupError(req, SEND_FAILED_MESSAGE, email, deps, 503);
     }
   }
   const csrfToken = ensureCsrfToken(req).token;
   return htmlResponse(renderMagicSent({ email, csrfToken, signup: true }), 200, headers);
 }
 
-function signupError(req: Request, message: string, email: string, deps: OAuthDeps): Response {
+function signupError(req: Request, message: string, email: string, deps: OAuthDeps, status = 200): Response {
   const csrf = ensureCsrfToken(req);
-  return htmlResponse(renderSignup({ csrfToken: csrf.token, error: message, email, billingMode: billingModeOf(deps) }), 200, csrfExtra(csrf.setCookie));
+  return htmlResponse(renderSignup({ csrfToken: csrf.token, error: message, email, billingMode: billingModeOf(deps) }), status, csrfExtra(csrf.setCookie));
 }
 
 // --- login / logout --------------------------------------------------------
@@ -374,7 +375,7 @@ export async function renderConsoleFor(
   for (const card of cards) {
     const row = usage.get(card.name);
     // Kept SPLIT by meter (#107): dbBytes → the notes graph, r2Bytes → the
-    // attachment blobs. They are separate pooled budgets, so the card renders
+    // attachment blobs. They are separate per-vault budgets, so the card renders
     // them as two meters; summing here is what hid the split.
     card.usage = row ? { notesBytes: row.dbBytes, attachmentBytes: row.r2Bytes, day: row.day } : null;
   }

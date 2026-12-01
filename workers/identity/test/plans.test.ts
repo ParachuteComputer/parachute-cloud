@@ -38,6 +38,7 @@ import {
   isPaidTier,
   planEntitlement,
   planLine,
+  tierCapSummary,
   tierIntervalPricing,
   tierIntervals,
   planTotalBytes,
@@ -165,11 +166,9 @@ describe("PLAN_SPECS — the ratified ladder", () => {
   });
 
   test("display copy derives from the specs", () => {
-    expect(planLine("entry", "paid")).toBe("Entry plan — 1 vault, 100 MB notes (notes only) across your vaults");
-    expect(planLine("standard", "paid")).toBe(
-      "Standard plan — 3 vaults, 250 MB notes + 2 GiB attachments across your vaults",
-    );
-    expect(planLine("trial", "paid")).toBe("Free trial — 5 vaults, 500 MB notes + 8 GiB attachments across your vaults");
+    expect(planLine("entry", "paid")).toBe("Entry plan — 1 vault, 100 MB notes per vault (notes only)");
+    expect(planLine("standard", "paid")).toBe("Standard plan — 3 vaults, 250 MB notes + 2 GiB attachments per vault");
+    expect(planLine("trial", "paid")).toBe("Free trial — 5 vaults, 500 MB notes + 8 GiB attachments per vault");
     expect(planLine("expired", "paid")).toBe(
       "Trial ended — your notes are safe to read and export; pick a plan to write again",
     );
@@ -409,7 +408,7 @@ describe("console plan display", () => {
 
 // --- the card's two-meter usage copy (#107) ----------------------------------
 
-describe("vaultUsageLine — two meters, each of its OWN pooled budget", () => {
+describe("vaultUsageLine — two meters, each of this vault's OWN budget", () => {
   test("renders one meter per budget, both denominators straight from PLAN_SPECS", () => {
     const spec = PLAN_SPECS.plus;
     const line = vaultUsageLine("plus", 1_048_576, 3_145_728);
@@ -427,10 +426,11 @@ describe("vaultUsageLine — two meters, each of its OWN pooled budget", () => {
     }
   });
 
-  test("the copy names the numerator as THIS vault and the denominator as POOLED", () => {
+  test("the copy names the numerator as THIS vault and never calls the caps pooled (they are per vault)", () => {
     const line = vaultUsageLine("standard", 1_048_576, 1_048_576);
     expect(line).toContain("This vault:"); // numerators = this vault
-    expect(line).toContain("pooled across your vaults"); // denominators = shared
+    // T-476: each vault gets the caps whole (planEntitlement, pushed to every vault); nothing pools them.
+    expect(line).not.toMatch(/pooled|across your vaults/);
     // The old wording implied the whole budget belonged to this one card.
     expect(line).not.toMatch(/^Using /);
   });
@@ -911,5 +911,24 @@ describe("applyPlanToVaults — the seam admin/Stripe/promo/sweep call", () => {
     await applyPlanToVaults(env.DB, boundDeps, userId);
     expect(body).toEqual(planEntitlement("trial")); // NOT the expired floor
     expect((body as { frozen: boolean }).frozen).toBe(false);
+  });
+});
+
+// --- the words match the caps that apply (T-476) ------------------------------
+
+describe("storage caps are per vault, and every line says so", () => {
+  test("each vault is pushed the plan's caps whole, and the plan copy says per vault, never across your vaults", () => {
+    for (const plan of ["entry", "standard", "plus", "power", "trial"] as const) {
+      const spec = PLAN_SPECS[plan];
+      // What one vault's Durable Object enforces (vault-call.ts applyPlanToVaults pushes this to every vault): the
+      // whole budget, not a share of an account total.
+      expect(planEntitlement(plan).caps).toEqual({ notes_bytes: spec.notes_bytes, attachment_bytes: spec.attachment_bytes });
+      const line = planLine(plan, "paid");
+      expect(line).toContain("per vault");
+      expect(line).not.toMatch(/across (all )?your vaults|pooled|shared total/);
+    }
+    for (const tier of ["entry", "standard", "plus", "power"] as const) {
+      expect(tierCapSummary(tier)).toMatch(/vaults?, each with /);
+    }
   });
 });

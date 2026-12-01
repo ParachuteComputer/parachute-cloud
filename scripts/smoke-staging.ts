@@ -1507,11 +1507,11 @@ async function main() {
       ).text();
       assert(
         // The arrival user is on the no-card trial (mirrors Plus): per-meter
-        // copy since cloud#107 — per-vault numerators, pooled denominators
-        // named explicitly (notes 500 MB pool, attachments 8 GiB pool).
+        // copy since cloud#107 — this vault's usage against its own caps
+        // (T-476: the caps are per vault, and the copy no longer says pooled).
         conHtml.includes('data-testid="vault-usage"') &&
           /This vault: notes \d+(\.\d+)? [KM]B of 500 MB/.test(conHtml) &&
-          conHtml.includes("pooled across your vaults"),
+          !conHtml.includes("pooled across your vaults"),
         "usage: the vault card shows 'Using X of Y' from the rollup row",
         arrivalVault,
       );
