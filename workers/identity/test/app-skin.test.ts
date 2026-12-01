@@ -65,9 +65,19 @@ describe("the app's skin on Cloud's own pages", () => {
     for (const f of ['name="__csrf"', 'name="__action" value="consent"', 'type="checkbox" name="vault_create"', 'name="vault_mode"', 'name="access_verb"', 'name="decision" value="approve"']) expect(html).toContain(f);
   });
 
+  test("the admin pages keep their chart bars apart from the top bar (two classes, two rules)", async () => {
+    const { id } = await seedUser(`skin-op-${crypto.randomUUID().slice(0, 8)}@example.com`);
+    await env.DB.prepare("UPDATE users SET role = 'operator' WHERE id = ?").bind(id).run();
+    const html = await (await get("/admin", await seedSession(id))).text();
+    expect(html).toContain('<header class="topbar"><span class="brand">Parachute</span></header>');
+    // the shared sheet styles only the top bar; `.bar` is the admin's own chart bar
+    expect(sheet(html)).toMatch(/\.topbar\{position:sticky/);
+    expect(sheet(html)).not.toMatch(/\.bar[{>\s,]/);
+  });
+
   test("Security has the app's bar: back to the account page, and the page's name as its heading", async () => {
     const html = await (await get("/console/security", await person())).text();
-    const bar = html.match(/<header class="bar" data-testid="account-bar">.*?<\/header>/s)?.[0] ?? "";
+    const bar = html.match(/<header class="topbar" data-testid="account-bar">.*?<\/header>/s)?.[0] ?? "";
     expect(bar).toMatch(/<a class="bar-back" href="\/console">.*Account<\/a>/);
     expect(bar).toContain('<h1 class="bar-title">Security</h1>');
     expect(html.match(/<h1\b/g)?.length).toBe(1);

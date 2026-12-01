@@ -351,7 +351,7 @@ describe("the app's Settings links each land on their own control (#download, #c
   test("the page opens with the app's top bar: \"‹ Parachute\" back to the app's Settings › Account, and the page's name", async () => {
     const { sessionId } = await owner("frm");
     const html = await consolePage(sessionId);
-    const bar = html.match(/<header class="bar" data-testid="account-bar">.*?<\/header>/s)?.[0] ?? "";
+    const bar = html.match(/<header class="topbar" data-testid="account-bar">.*?<\/header>/s)?.[0] ?? "";
     expect(bar).toContain('<span class="bar-title">Account</span>');
     const back = bar.match(/<a class="bar-back" href="([^"]+)" data-testid="back-to-app">(.*?)<\/a>/);
     expect(back?.[2].replace(/<[^>]+>/g, "")).toBe("&lsaquo;Parachute");

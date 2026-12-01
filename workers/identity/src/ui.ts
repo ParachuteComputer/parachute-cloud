@@ -107,8 +107,8 @@ const STYLE = `${FONTS_CSS}
   a{color:var(--accent);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 40%,transparent);text-underline-offset:.18em}
   :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   /* the top bar, as the app's: the way back, the page's name */
-  .bar{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px;min-height:52px;margin:0 -16px 16px;padding:0 16px;background:var(--bg);border-bottom:1px solid var(--line)}
-  .bar>:first-child{justify-self:start}
+  .topbar{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px;min-height:52px;margin:0 -16px 16px;padding:0 16px;background:var(--bg);border-bottom:1px solid var(--line)}
+  .topbar>:first-child{justify-self:start}
   .bar-back{display:inline-flex;align-items:center;gap:2px;min-height:44px;margin-left:-4px;padding-right:8px;color:var(--accent);text-decoration:none;font-size:var(--fs-body)}
   .bar-back .chev{font-size:1.7em;line-height:1;margin-top:-.14em}
   .bar-title{grid-column:2;margin:0;font:600 var(--fs-lead)/1.2 var(--font-read);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -124,6 +124,7 @@ const STYLE = `${FONTS_CSS}
   /* a tick and a choice drawn as the app draws them: a ring, filled in the sky ink when chosen; never the browser's own blue */
   input[type=checkbox],input[type=radio]{appearance:none;-webkit-appearance:none;display:inline-grid;place-content:center;flex:none;width:18px;height:18px;margin:0;vertical-align:middle;border:1.5px solid var(--muted);border-radius:5px;background:var(--card);cursor:pointer}
   input[type=radio]{border-radius:50%}
+  input[type=checkbox]:disabled,input[type=radio]:disabled{opacity:.5;cursor:default}
   input[type=checkbox]::before,input[type=radio]::before{content:"";width:8px;height:8px;border-radius:50%}
   input[type=radio]:checked{border-color:var(--accent)}
   input[type=radio]:checked::before{background:var(--accent)}
@@ -245,13 +246,13 @@ export function accountBar(opts: { title: string; back?: { href: string; label: 
   const left = opts.back
     ? `<a class="bar-back" href="${esc(opts.back.href)}"${opts.back.testid ? ` data-testid="${esc(opts.back.testid)}"` : ""}><span class="chev" aria-hidden="true">&lsaquo;</span>${esc(opts.back.label)}</a>`
     : `<span class="brand">Parachute</span>`;
-  return `<header class="bar" data-testid="account-bar">${left}<${tag} class="bar-title">${esc(opts.title)}</${tag}></header>`;
+  return `<header class="topbar" data-testid="account-bar">${left}<${tag} class="bar-title">${esc(opts.title)}</${tag}></header>`;
 }
 
 // Exported for admin-ui.ts (the operator console reuses the exact page shell +
 // brand styles, widening itself with its own style block). Every page opens with the app's top bar: an account page
 // passes its own (`accountBar`), the rest carry the name Parachute.
-export function page(title: string, inner: string, bar = `<header class="bar"><span class="brand">Parachute</span></header>`): string {
+export function page(title: string, inner: string, bar = `<header class="topbar"><span class="brand">Parachute</span></header>`): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${esc(title)}</title><style>${STYLE}</style></head><body>${bar}${inner}</body></html>`;
 }
 
