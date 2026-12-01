@@ -9,8 +9,10 @@ import { esc, page } from "./ui.ts";
 
 export function doorInvitePage(deps: OAuthDeps): Response {
   const doors = deps.trustedIssuers ?? [];
+  // One button per trusted door: its own join page, told this door's address and the invite's id (never its code).
   const withCloud = doors.length
-    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in to Parachute with the address this invite is for. The invite is waiting there, with your shared notebooks. Accept it, and an AI you have connected to all your notebooks can use this one too, as far as the invite allows.<br><span class="muted">${doors.map((d) => esc(new URL(d).host)).join(", ")}</span></p>`
+    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in there with the address this invite is for, and join. An AI you connected there to all your notebooks can then use this one too.</p>
+       <p>${doors.map((d) => `<a class="primary" style="display:block;text-align:center;padding:.7rem 1rem;text-decoration:none" data-join="${esc(d)}" href="${esc(d)}">Join with Parachute Cloud</a> <span class="muted">${esc(new URL(d).host)}</span>`).join("<br>")}</p>`
     : "";
   const inner = `
 <main class="card">
@@ -18,7 +20,7 @@ export function doorInvitePage(deps: OAuthDeps): Response {
   <p id="who" class="muted">Reading the invite…</p>
   <div id="ways" hidden>
     ${withCloud}
-    <p><strong>With your own Parachute key.</strong> Accepting is signed with your key, together with the 6-digit code you were given with this link. The Parachute app has no screen for this yet; the person who invited you can tell you how.</p>
+    <p><strong>With your own Parachute key.</strong> Signed with your key, plus the 6-digit code you were given with this link. The Parachute app has no screen for this yet.</p>
     <p class="muted">Opening this page lets nobody in. This Parachute sends no mail and never asks for a password.</p>
   </div>
 </main>
@@ -34,6 +36,11 @@ export function doorInvitePage(deps: OAuthDeps): Response {
       if (!i) return gone();
       t.textContent = (i.from || "Someone") + " invites you to " + i.vault;
       who.textContent = "For " + i.email + ", as " + i.name + ". You can " + (i.can === "read" ? "read it" : "read and change it") + ". Open until " + new Date(i.expires_at).toLocaleDateString() + ".";
+      var links = document.querySelectorAll("a[data-join]");
+      for (var k = 0; k < links.length; k++) {
+        links[k].href = links[k].getAttribute("data-join") + "/account/door-join?door=" + encodeURIComponent(${JSON.stringify(deps.issuer)}) + "&invite=" + encodeURIComponent(i.id);
+        links[k].rel = "noreferrer";
+      }
       ways.hidden = false;
     })
     .catch(gone);

@@ -195,7 +195,7 @@ async function openDoorInvites(db: D1Database, user: User, nowIso: string): Prom
 
 /** Other doors' open invites to this account's proven address, in the shape of the account's own invite list, each
  *  with `door` (where it lives). Empty when cross-door is off. */
-export async function doorInvitesFor(db: D1Database, deps: OAuthDeps, user: User) {
+export async function doorInvitesFor(db: D1Database, deps: OAuthDeps, user: User, opts: { withInviteIds?: boolean } = {}) {
   if (!deps.crossDoor) return [];
   return (await openDoorInvites(db, user, nowOf(deps).toISOString())).map((r) => ({
     id: `${DOOR_INVITE_PREFIX}${r.id}`,
@@ -205,7 +205,9 @@ export async function doorInvitesFor(db: D1Database, deps: OAuthDeps, user: User
     can: r.can,
     expires_at: r.expires_at,
     door: r.door,
-  }));
+    // The invite's own id at that door: for this door's join page (door-join-page.ts), not for the lists.
+    ...(opts.withInviteIds ? { invite_id: r.invite_id } : {}),
+  })) as { id: string; vault: string; from: string | null; name: string; can: Can; expires_at: string; door: string; invite_id?: string }[];
 }
 
 /** This account's memberships on other doors, in force as far as this door knows. */
@@ -216,6 +218,16 @@ export async function doorMembershipsFor(db: D1Database, deps: OAuthDeps, userId
     .bind(userId)
     .all<DoorMembership>();
   return res.results ?? [];
+}
+
+/** The membership this account holds through that very invite (it accepted it, and is still in), or null. */
+export async function joinedByInvite(db: D1Database, deps: OAuthDeps, user: User, door: string, inviteId: string): Promise<DoorMembership | null> {
+  if (!deps.crossDoor || !user.emailVerified) return null;
+  const vault = await db
+    .prepare("SELECT vault FROM door_invites WHERE door = ? AND invite_id = ? AND email_hash = ? AND state = 'accepted'")
+    .bind(door, inviteId, await inviteEmailHash(user.email))
+    .first<string>("vault");
+  return vault ? ((await doorMembershipsFor(db, deps, user.id)).find((m) => m.door === door && m.vault === vault) ?? null) : null;
 }
 
 /** The same, in the shape of the account's shared list: `door` set, and `vault` what the tools take. */
@@ -429,6 +441,9 @@ export async function handleDoorShare(db: D1Database, req: Request, deps: OAuthD
   if (!(await setDoorShareAi(db, deps, auth.accountId, m, ai))) return err(403, "read_only", `You can only read ${doorVaultRef(m)}, so your AI can only read it too.`);
   return json(200, { vault: doorVaultRef(m), level: m.can, ai });
 }
+
+/** The person leaves one vault on another door (this door's own page; the REST twin is {@link handleDoorShare}). */
+export const leaveDoorShare = (db: D1Database, deps: OAuthDeps, user: User, m: DoorMembership): Promise<boolean> => leaveOne(db, deps, user, m);
 
 /** An account's purge (account-delete.ts): what this door kept about it on either side of a share. The invite rows
  *  hold no account id (a hash of an address) and go by their date. */

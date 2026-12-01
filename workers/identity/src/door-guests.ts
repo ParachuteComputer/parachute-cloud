@@ -70,8 +70,10 @@ const err = (status: number, error: string, message: string) => json(status, { e
 const nowOf = (deps: OAuthDeps) => deps.now?.() ?? new Date();
 
 /** How a person joins an invite at this door, for `look`: with a trusted door's account, or with their own key. */
-export function doorJoinWays(deps: OAuthDeps): { join: "link"; with: { doors: string[]; key: true } } {
-  return { join: "link", with: { doors: deps.trustedIssuers ?? [], key: true } };
+export function doorJoinWays(deps: OAuthDeps, inviteId: string): { join: "link"; id: string; with: { doors: string[]; key: true } } {
+  // `id` is the invite's handle, not its secret: it lets the invite page hand the person to a trusted door's own
+  // join page (which accepts only with that door's statement for the invited address).
+  return { join: "link", id: inviteId, with: { doors: deps.trustedIssuers ?? [], key: true } };
 }
 
 // --- the owner's side: the invite is passed on -------------------------------------------------------------------------

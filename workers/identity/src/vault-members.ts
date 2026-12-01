@@ -549,7 +549,7 @@ async function look(db: D1Database, req: Request, deps: OAuthDeps): Promise<Resp
     can: i.can === "write" ? "read and write" : "read",
     email: i.to_email,
     expires_at: i.expires_at,
-    ...(deps.ownerPubkey ? doorJoinWays(deps) : { join: "email" }),
+    ...(deps.ownerPubkey ? doorJoinWays(deps, i.id) : { join: "email" }),
   });
 }
 
