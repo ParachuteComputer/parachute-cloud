@@ -370,9 +370,11 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
 
     // Bo's lists on Cloud.
     const ref = `${ada.v}@${new URL(DOOR).host}`;
-    expect((await w.cloud("/account/shared", { auth: bo.auth })).json.vaults).toEqual([expect.objectContaining({ name: ada.v, vault: ref, door: DOOR, level: "write", from: "Ada", you_are: "Bo" })]);
+    expect((await w.cloud("/account/shared", { auth: bo.auth })).json.vaults).toEqual([expect.objectContaining({ name: ada.v, vault: ref, door: DOOR, level: "write", ai: "read", from: "Ada", you_are: "Bo" })]);
+    // Bo may write there; his AI starts at read (Aaron, 11-30), and the list says where he allows more.
     const listed = await w.tool(bo.ai, "list-vaults", {});
-    expect(listed.ok && listed.value.shared).toEqual([expect.objectContaining({ vault: ref, door: DOOR, level: "write" })]);
+    expect(listed.ok && listed.value.shared).toEqual([expect.objectContaining({ vault: ref, door: DOOR, level: "read" })]);
+    expect(listed.ok && listed.value.shared[0].to_write).toContain("/account/door-share?vault=");
 
     // Bo's AI reads it: the door's vault sees a token of the member's own, for that vault only, never admin.
     w.hops.length = 0;
@@ -381,6 +383,27 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     expect(w.hops).toHaveLength(1);
     expect(w.hops[0]!.claims).toMatchObject({ iss: DOOR, sub: guestId, aud: `vault.${ada.v}`, client_id: "parachute-member", scope: `vault:${ada.v}:read vault:${ada.v}:write`, vault_scope: [ada.v] });
     expect(w.hops[0]!.claims.exp - w.hops[0]!.claims.iat).toBe(60);
+    // A write is refused until Bo allows it for this vault: nothing is sent to the door, and the refusal says where.
+    w.hops.length = 0;
+    const wireBefore = w.wire.length;
+    const early = await w.tool(bo.ai, "create-record", { vault: ref, content: "Guest idea (made up)" });
+    expect(early.ok).toBe(false);
+    expect(early.data).toMatchObject({ error_type: "vault_read_only" });
+    expect(early.data.allow_at).toContain(`/account/door-share?vault=${encodeURIComponent(ref)}`);
+    expect(early.message).toContain("starts at read");
+    expect(w.hops).toHaveLength(0);
+    expect(w.wire.length).toBe(wireBefore);
+    // Only the person allows it: not the AI's own connection, not an app holding his account scope.
+    const allow = (auth: string, ai = "write") => w.cloud(`/account/shared/${encodeURIComponent(ref)}`, { method: "PUT", auth, body: { ai } });
+    expect((await allow(bo.ai)).status).toBe(403);
+    expect((await allow(`Bearer ${app.token}`)).status).toBe(403);
+    expect((await allow(cy.auth)).status).toBe(404);
+    expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
+    expect((await allow(bo.auth)).json).toMatchObject({ vault: ref, level: "write", ai: "write" });
+    expect(((await w.tool(bo.ai, "list-vaults", {})) as any).value.shared[0]).toMatchObject({ level: "write" });
+    // a connection Bo gave read to all his vaults stays at read there
+    expect(((await w.tool(bo.aiReadOnly, "list-vaults", {})) as any).value.shared[0].level).toBe("read");
+    expect((await w.tool(bo.aiReadOnly, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
     // and writes it, as the member
     const wrote = await w.cloud("/account/mcp", { auth: bo.ai, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create-record", arguments: { vault: ref, content: "Guest idea (made up)" } } } });
     expect(wrote.json.result.isError).toBeFalsy();
@@ -421,6 +444,11 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     const readOnly = await w.tool(cy.ai, "create-record", { vault: ref, content: "x" });
     expect(readOnly.ok).toBe(false);
     expect(readOnly.data.error_type).toBe("vault_read_only");
+    expect(readOnly.data.allow_at).toBeUndefined(); // Cy can only read: there is nothing for her to allow
+    const cant = await w.cloud(`/account/shared/${encodeURIComponent(ref)}`, { method: "PUT", auth: cy.auth, body: { ai: "write" } });
+    expect(cant.status).toBe(403);
+    expect(cant.json.error).toBe("read_only");
+    expect((await w.tool(cy.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
     expect(w.hops).toHaveLength(1);
 
     const r2 = (await share(w, ada, bo, "write", "Bo")).ref;
@@ -442,6 +470,35 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     expect((await w.tool(eve.ai, "create-record", { vault: r2, content: "x" })).ok).toBe(false);
     expect(w.hops).toHaveLength(0);
     expect(w.wire.length).toBe(wireBefore);
+  });
+
+  test("the allowance is per vault, can be taken back, and starts at read again when the person is let in again", async () => {
+    const w = world();
+    const ada = await doorWithVault(w);
+    const bo = await cloudPerson("bo");
+    const { ref } = await share(w, ada, bo);
+    const put = (ai: string) => w.cloud(`/account/shared/${encodeURIComponent(ref)}`, { method: "PUT", auth: bo.auth, body: { ai } });
+    expect((await put("admin")).status).toBe(400);
+    expect((await put("write")).status).toBe(200);
+    expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(true);
+    // a second vault shared by the same door is its own decision
+    const other = uniq("garden");
+    await w.door("/account/vaults", { auth: ada.auth, body: { name: other } });
+    const second = await share(w, { auth: ada.auth, v: other }, bo);
+    expect((await w.tool(bo.ai, "create-record", { vault: second.ref, content: "x" })).ok).toBe(false);
+    // taken back
+    expect((await put("read")).status).toBe(200);
+    expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
+    expect((await w.tool(bo.ai, "query-records", { vault: ref })).ok).toBe(true);
+    // allowed again, then ended by Ada and invited again: read again
+    await put("write");
+    const people = (await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people;
+    await w.door(`/account/vaults/${ada.v}/people/${people[0].id}`, { method: "DELETE", auth: ada.auth });
+    await w.tool(bo.ai, "query-records", { vault: ref });
+    await share(w, ada, bo);
+    const again = await w.tool(bo.ai, "create-record", { vault: ref, content: "x" });
+    expect(again.ok).toBe(false);
+    expect(again.data.error_type).toBe("vault_read_only");
   });
 
   test("leave from the Cloud account ends the membership at the door", async () => {
@@ -469,6 +526,7 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     w.faults.on = () => {
       throw new Error("connect failed");
     };
+    await w.cloud(`/account/shared/${encodeURIComponent(ref)}`, { method: "PUT", auth: bo.auth, body: { ai: "write" } });
     const down = await w.tool(bo.ai, "create-record", { vault: ref, content: "x" });
     expect(down.ok).toBe(false);
     expect(down.data.error_type).toBe("vault_unavailable");

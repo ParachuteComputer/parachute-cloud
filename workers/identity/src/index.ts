@@ -130,7 +130,7 @@ import { anyOriginPreflight, routeVaultGrants } from "./vault-grants.ts";
 import { routeVaultMembers } from "./vault-members.ts";
 import { handleMemberToken } from "./door-guests.ts";
 import { doorInvitePage } from "./door-invite-page.ts";
-import { handleDoorInviteNotice, handleDoorShareLeave } from "./door-shares.ts";
+import { handleDoorInviteNotice, handleDoorShare } from "./door-shares.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
 
 // The rate-limiter DO class (#30) — the runtime resolves it from this module
@@ -409,12 +409,12 @@ app.on(["POST", "OPTIONS"], "/account/member-token", (c) =>
   c.req.method === "OPTIONS" ? anyOriginPreflight() : depsFor(c.env).ownerPubkey ? handleMemberToken(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound(),
 );
 app.post("/account/door-invites", (c) => (depsFor(c.env).crossDoor ? handleDoorInviteNotice(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound()));
-app.on(["DELETE", "OPTIONS"], "/account/shared/:ref", (c) =>
+app.on(["DELETE", "PUT", "OPTIONS"], "/account/shared/:ref", (c) =>
   !depsFor(c.env).crossDoor
     ? c.notFound()
     : c.req.method === "OPTIONS"
       ? anyOriginPreflight()
-      : handleDoorShareLeave(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("ref")),
+      : handleDoorShare(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("ref")),
 );
 // T-442: a one-time browser sign-in link for a single-owner door's key-only owner (account-session-link.ts). Only
 // there: without OWNER_PUBKEY (Parachute Cloud) this is the router's own 404, the same as an unknown route.

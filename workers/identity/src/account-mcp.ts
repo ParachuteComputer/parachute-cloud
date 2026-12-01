@@ -36,7 +36,7 @@
  * the owner can already mint through public OAuth, and no more.
  */
 import { sharedVaultsFor } from "./vault-members.ts";
-import { DOOR_ANSWER_MAX_BYTES, DoorHopError, callDoorVault, doorMembershipByRef, doorSharedFor, doorVaultRef, type DoorMembership } from "./door-shares.ts";
+import { DOOR_ANSWER_MAX_BYTES, DoorHopError, aiLevel, callDoorVault, doorMembershipByRef, doorMembershipsFor, doorSharePage, doorVaultRef, type DoorMembership } from "./door-shares.ts";
 import { readDoorJson } from "./door-statements.ts";
 import {
   type ComposedVaultVerb,
@@ -313,8 +313,19 @@ const listVaultsTool: AccountMcpTool = {
     // And the vaults on other doors this connection reaches ({@link doorTarget}): each is read and written through this
     // door's own tools, named by its `vault` (`<name>@<door host>`). The same rule: where it is and the level, no more.
     if (ctx.grant.wildcard !== null) {
-      for (const row of await doorSharedFor(ctx.db, ctx.deps, ctx.accountId)) {
-        shared.push({ name: row.name, vault: row.vault, door: row.door, url: row.url, level: lowerLevel(ctx.grant.wildcard, row.level), reach: `pass vault: "${row.vault}" to query-records and the record writes` });
+      for (const m of await doorMembershipsFor(ctx.db, ctx.deps, ctx.accountId)) {
+        const ref = doorVaultRef(m);
+        const level = lowerLevel(ctx.grant.wildcard, aiLevel(m));
+        shared.push({
+          name: m.vault,
+          vault: ref,
+          door: m.door,
+          url: `${m.door}/vault/${m.vault}`,
+          level,
+          reach: level === "write" ? `pass vault: "${ref}" to query-records and the record writes` : `pass vault: "${ref}" to query-records (read only)`,
+          // The person may write there but hasn't allowed their AI to: where they do, once.
+          ...(m.can === "write" && m.ai_can !== "write" ? { to_write: `the person allows writing for this vault once, at ${doorSharePage(ctx.deps, m)}` } : {}),
+        });
       }
     }
     return { covered: coverage.covered, vaults, ...(shared.length ? { shared } : {}) };
@@ -330,13 +341,14 @@ const lowerLevel = (a: ComposedVaultVerb, b: "read" | "write"): "read" | "write"
  * A vault on another door that a tool's `vault` names (`<name>@<door host>`; T-476, door-shares.ts), when this
  * connection reaches it: only a connection whose grant covers EVERY vault of the account does (the grant the person
  * gave "all my vaults", which takes in a vault shared with them later, as it takes in one they make later); a
- * connection narrowed to named vaults never does. Its level there is the lower of the grant's and the member's. Null
- * otherwise. The other door checks the member again at every call; this is this door's own lock.
+ * connection narrowed to named vaults never does. Its level there is the lowest of the grant's, the member's, and
+ * what the person allowed their AI in that vault: read, until they allow writing there once (door-shares.ts
+ * aiLevel). Null otherwise. The other door checks the member again at every call; this is this door's own lock.
  */
 async function doorTarget(ctx: AccountToolContext, named: string): Promise<{ m: DoorMembership; level: "read" | "write" } | null> {
   if (!ctx.deps.crossDoor || ctx.grant.wildcard === null || !named.includes("@")) return null;
   const m = await doorMembershipByRef(ctx.db, ctx.deps, ctx.accountId, named);
-  return m ? { m, level: lowerLevel(ctx.grant.wildcard, m.can) } : null;
+  return m ? { m, level: lowerLevel(ctx.grant.wildcard, aiLevel(m)) } : null;
 }
 
 /** A door hop's refusal, in this door's words. */
@@ -682,7 +694,14 @@ async function writableVault(tool: string, args: Record<string, unknown>, ctx: A
   if (ctx.deps.crossDoor && named.includes("@")) {
     const there = await doorTarget(ctx, named);
     if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`);
-    if (there.level !== "write") throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.`);
+    if (there.level !== "write") {
+      // Read first: say plainly whether the person can change that, and where (they allow it, never this connection).
+      const allow =
+        there.m.can === "write" && there.m.ai_can !== "write" && lowerLevel(ctx.grant.wildcard ?? "read", "write") === "write"
+          ? ` A vault shared with a person starts at read for their AI. They can allow writing there, once, at ${doorSharePage(ctx.deps, there.m)}. Nothing was written, here or anywhere else.`
+          : "";
+      throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.${allow}`, allow ? { vault: named, allow_at: doorSharePage(ctx.deps, there.m) } : { vault: named });
+    }
     return named;
   }
   if (!coverage.names.includes(named)) {

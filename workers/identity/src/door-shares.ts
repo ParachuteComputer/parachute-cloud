@@ -16,6 +16,7 @@
  *                                               it there (door-guests.ts accept), then keeps the membership row.
  *   GET    /account/shared                      (vault-members.ts) also lists them, each with `door`
  *   DELETE /account/shared/<vault>@<door host>  leave: the member's own token at that door ends the membership there
+ *   PUT    /account/shared/<vault>@<door host>  {ai: "write" | "read"}: what the person's AI may do there
  *
  * What this door holds for another door's vault: where it is and what to call it. No token of that door is kept: each
  * forwarded call asks that door for a 60-second member token with a fresh statement, so the other door decides at
@@ -28,8 +29,11 @@
  *     hold at most {@link NOTICES_PER_DOOR_PER_DAY} notices a day, {@link OPEN_INVITES_PER_DOOR_AND_ADDRESS} open for
  *     one address, and an address at most {@link OPEN_INVITES_PER_ADDRESS} open from all doors; notices are fenced
  *     per sender (a Worker's own zone, else the address: rate-limit.ts doorNoticeSender) before anything is fetched;
- *   - a connection reaches another door's vault only when its grant covers every vault of the account, at no more
- *     than the lower of its own level and the member's; a narrowed connection (named vaults) never does;
+ *   - a connection reaches another door's vault only when its grant covers every vault of the account (the person's
+ *     one address), and **reads only, until the person allows writing for that vault, once** ({@link aiLevel};
+ *     Aaron, 11-30: "a vault shared with you starts at Read for your AI"). Then it is the lowest of the grant's
+ *     level, the member's and that allowance. A narrowed connection (named vaults) never reaches it. Only the person
+ *     sets the allowance (their own token, or this door's own page): never an app, never the AI;
  *   - the other door's answer is data, read up to a bound: nothing in it is followed, and nothing but the member's
  *     own token (which that door minted) is sent to it;
  *   - a membership ends here only on that door's own word (`not_a_member`), never on some other refusal on the way.
@@ -48,7 +52,7 @@ import {
   signSignInStatement,
   verifyDoorJwt,
 } from "./door-statements.ts";
-import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
+import { frontDoorOrigin, jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
 import { checkAndBumpDoorNotice, doorNoticeSender } from "./rate-limit.ts";
 import type { User } from "./users.ts";
 
@@ -83,10 +87,20 @@ export interface DoorMembership {
   door: string;
   vault: string;
   name: string;
+  /** The level the vault's owner gave the person. */
   can: Can;
+  /** The level the person gave their AI there: read until they allow writing ({@link setDoorShareAi}). */
+  ai_can: Can;
   from_name: string | null;
   created_at: string;
 }
+
+/** What an AI of this person may do in a vault shared with them: the lower of what they were given and what they
+ *  allowed their AI. A shared vault starts at read for an AI (Aaron, 11-30, several vaults, call 5b). */
+export const aiLevel = (m: Pick<DoorMembership, "can" | "ai_can">): Can => (m.can === "write" && m.ai_can === "write" ? "write" : "read");
+
+/** Where the person allows (or takes back) writing for their AI in one shared vault: this door's own page. */
+export const doorSharePage = (deps: OAuthDeps, m: { vault: string; door: string }) => `${frontDoorOrigin(deps)}/account/door-share?vault=${encodeURIComponent(doorVaultRef(m))}`;
 
 const json = (status: number, body: unknown) => withAnyOrigin(jsonResponse(body, status, { "cache-control": "no-store" }));
 const err = (status: number, error: string, message: string) => json(status, { error, message });
@@ -198,7 +212,7 @@ export async function doorInvitesFor(db: D1Database, deps: OAuthDeps, user: User
 export async function doorMembershipsFor(db: D1Database, deps: OAuthDeps, userId: string): Promise<DoorMembership[]> {
   if (!deps.crossDoor) return [];
   const res = await db
-    .prepare("SELECT door, vault, name, can, from_name, created_at FROM door_memberships WHERE user_id = ? AND ended_at IS NULL ORDER BY created_at")
+    .prepare("SELECT door, vault, name, can, ai_can, from_name, created_at FROM door_memberships WHERE user_id = ? AND ended_at IS NULL ORDER BY created_at")
     .bind(userId)
     .all<DoorMembership>();
   return res.results ?? [];
@@ -212,6 +226,8 @@ export async function doorSharedFor(db: D1Database, deps: OAuthDeps, userId: str
     door: m.door,
     url: `${m.door}/vault/${m.vault}`,
     level: m.can,
+    // what the person's AI may do there (read until they allow writing)
+    ai: aiLevel(m),
     from: m.from_name,
     you_are: m.name,
     since: m.created_at,
@@ -267,7 +283,7 @@ export async function acceptDoorInvite(db: D1Database, deps: OAuthDeps, user: Us
       .prepare(
         `INSERT INTO door_memberships (user_id, door, vault, name, can, from_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (user_id, door, vault) DO UPDATE SET name = excluded.name, can = excluded.can, from_name = excluded.from_name,
-           created_at = excluded.created_at, ended_at = NULL`,
+           created_at = excluded.created_at, ended_at = NULL, ai_can = 'read'`,
       )
       .bind(user.id, row.door, row.vault, row.name, answer.can, row.from_name, nowIso),
   ]);
@@ -366,16 +382,42 @@ async function leaveOne(db: D1Database, deps: OAuthDeps, user: User, m: DoorMemb
   return told;
 }
 
-/** `DELETE /account/shared/<vault>@<door host>`: the person leaves a vault on another door. */
-export async function handleDoorShareLeave(db: D1Database, req: Request, deps: OAuthDeps, ref: string): Promise<Response> {
+/**
+ * Set what the person's AI may do in one vault shared with them: `write` (only when they may write there themself)
+ * or back to `read`. The person's own act: the callers are the account's own token and this door's own page, never an
+ * app or the AI. False when they may only read the vault and asked for write.
+ */
+export async function setDoorShareAi(db: D1Database, deps: OAuthDeps, userId: string, m: DoorMembership, can: Can): Promise<boolean> {
+  if (can === "write" && m.can !== "write") return false;
+  await db
+    .prepare("UPDATE door_memberships SET ai_can = ? WHERE user_id = ? AND door = ? AND vault = ? AND ended_at IS NULL")
+    .bind(can, userId, m.door, m.vault)
+    .run();
+  console.log(`event=door_share_ai_set can=${can}`);
+  return true;
+}
+
+/**
+ * `/account/shared/<vault>@<door host>`, the person's own account token only (never an app's):
+ *   DELETE            leave the vault
+ *   PUT {ai}          what their AI may do there: "write" or "read"
+ */
+export async function handleDoorShare(db: D1Database, req: Request, deps: OAuthDeps, ref: string): Promise<Response> {
   if (!deps.crossDoor) return err(404, "not_found", "no such route");
   const auth = await requireAccount(db, req, deps, "admin");
   if (!auth.ok) return withAnyOrigin(auth.response);
-  if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "leaving is the person's, not an app's");
+  if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return err(403, "insufficient_scope", "a shared vault is left, and what an AI may do there is set, by the person, not by an app");
   const m = await doorMembershipByRef(db, deps, auth.accountId, ref);
   if (!m) return err(404, "not_a_member", `you aren't on ${ref}`);
-  const told = await leaveOne(db, deps, auth.user, m);
-  return json(200, { vault: doorVaultRef(m), left: true, told_door: told });
+  if (req.method === "DELETE") {
+    const told = await leaveOne(db, deps, auth.user, m);
+    return json(200, { vault: doorVaultRef(m), left: true, told_door: told });
+  }
+  const body = (await readDoorJson(req, 1024)) as { ai?: unknown } | null;
+  const ai = body?.ai === "write" || body?.ai === "read" ? body.ai : null;
+  if (!ai) return err(400, "invalid_request", 'send {"ai": "write"} or {"ai": "read"}');
+  if (!(await setDoorShareAi(db, deps, auth.accountId, m, ai))) return err(403, "read_only", `You can only read ${doorVaultRef(m)}, so your AI can only read it too.`);
+  return json(200, { vault: doorVaultRef(m), level: m.can, ai });
 }
 
 /** An account's purge (account-delete.ts): what this door kept about it on either side of a share. The invite rows

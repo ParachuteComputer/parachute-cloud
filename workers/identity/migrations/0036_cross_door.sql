@@ -74,5 +74,8 @@ CREATE TABLE door_memberships (
   from_name  TEXT,
   created_at TEXT NOT NULL,
   ended_at   TEXT,
+  -- What the person lets their AI do there: read until they allow writing, once, for this vault (Aaron, 11-30:
+  -- "a vault shared with you starts at Read for your AI"). Never more than `can`. Joining again starts at read.
+  ai_can     TEXT NOT NULL DEFAULT 'read' CHECK (ai_can IN ('read', 'write')),
   PRIMARY KEY (user_id, door, vault)
 );
