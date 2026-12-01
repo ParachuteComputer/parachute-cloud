@@ -492,6 +492,8 @@ export async function renderConsoleFor(
       // Operators get the quiet Admin header link (the surface itself 404s
       // for everyone else — admin.ts).
       isOperator: user.role === "operator",
+      // the page says what it is, with the way back to the app (ui.ts `appOrigin`)
+      appOrigin: deps.appOrigin.replace(/\/$/, ""),
       deleteError: opts.deleteError,
       hasSubscription: user.stripeSubscriptionId !== null,
     }),

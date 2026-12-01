@@ -1289,6 +1289,13 @@ export interface ConsoleProps {
   vaultLimitOverride?: number | null;
   /** Operator account → the quiet "Admin" header link (/admin). */
   isOperator?: boolean;
+  /**
+   * Where the Parachute app is (deps.appOrigin). The page then says what it is and
+   * gives a way back, first thing: people arrive here from the app's Settings ›
+   * Your account, and the page looks nothing like the app (T-476, Aaron 12-01:
+   * "a cloud console that is disconnected in style and flow from the rest of the app").
+   */
+  appOrigin?: string;
   /** A refused Delete my account (wrong email, or the request failed): shown in that section, opened. */
   deleteError?: string;
   /** A live subscription: the delete section says it stops renewing (account-delete.ts deferBilling). */
@@ -1920,6 +1927,7 @@ export function renderConsole(props: ConsoleProps): string {
     totalUsedBytes,
     atVaultCap,
     isOperator,
+    appOrigin,
     deleteError,
     billingConfigured,
     mockBillingEnabled,
@@ -2002,7 +2010,10 @@ export function renderConsole(props: ConsoleProps): string {
       : "";
   // The Admin link renders ONLY for operators — everyone else never learns the
   // route exists (it answers 404 to them anyway; admin.ts).
-  const header = (title: string) => `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem">
+  const frame = appOrigin
+    ? `<p class="muted" data-testid="account-frame" style="margin:0 0 .9rem;font-size:.88rem">This is your Parachute Cloud account page. <a href="${esc(appOrigin)}/settings#account" data-testid="back-to-app">&larr; Back to Parachute</a></p>`
+    : "";
+  const header = (title: string) => `${frame}<div style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem">
        <h1 style="margin:0">${esc(title)}</h1>
        <span style="display:flex;gap:1rem;align-items:baseline">${isOperator ? `<a href="/admin" data-testid="admin-link">Admin</a>` : ""}<a href="/console/security">Security</a></span>
      </div>
