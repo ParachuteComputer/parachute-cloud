@@ -169,7 +169,7 @@ describe("the check-email page: didn't get it?", () => {
     const html = await res.text();
     expect(html).toContain("Check your email");
     expect(html).not.toContain('data-testid="magic-resend"');
-    expect(html).toContain('Didn\'t get it? Check spam, <a href="/signup">sign up again</a>, or write');
+    expect(html).toContain('Didn\'t get it? Check spam, <a href="/login">sign up again</a>, or write');
   });
 
   test("the resend from a connect-an-app login carries the pending request", async () => {
