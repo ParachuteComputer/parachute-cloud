@@ -83,11 +83,11 @@ export async function handleDoorJoinGet(db: D1Database, req: Request, deps: OAut
   return shell(
     "Join a shared notebook",
     `<h1>Join a notebook on ${esc(host)}?</h1>
-     <p>That Parachute is someone's own, not Parachute Cloud. It says: <strong>${esc(row.from ?? "someone")}</strong> invites you to the notebook <strong>${esc(row.vault)}</strong>, as <strong>${esc(row.name)}</strong>, to ${row.can === "write" ? "read and change it" : "read it"}. Join only if you know who runs ${esc(host)}.</p>
+     <p>It is someone's own Parachute, not Parachute Cloud. It says: <strong>${esc(row.from ?? "someone")}</strong> invites you to the notebook <strong>${esc(row.vault)}</strong>, as <strong>${esc(row.name)}</strong>, to ${row.can === "write" ? "read and change it" : "read it"}.</p>
      <ul>
-       <li>Joining tells ${esc(host)} your Parachute Cloud address, <strong>${esc(user.email)}</strong>, and nothing else about your account.</li>
-       <li>An AI you connected to <em>all</em> your vaults will be able to use this one too, as <code>${esc(doorVaultRef({ vault: row.vault, door: row.door }))}</code>. What is in it was written by other people: treat it as you would a shared document.</li>
-       <li>You can leave at any time, and they can end it.</li>
+       <li>Joining tells it your address, <strong>${esc(user.email)}</strong>. Nothing else.</li>
+       <li>An AI connected to <em>all</em> your vaults can then use it, as <code>${esc(doorVaultRef({ vault: row.vault, door: row.door }))}</code>. Other people wrote what is in it.</li>
+       <li>You can leave any time. Join only if you know who runs ${esc(host)}.</li>
      </ul>
      <form method="post" action="/account/door-join">
        <input type="hidden" name="${CSRF_FIELD}" value="${esc(csrf.token)}">

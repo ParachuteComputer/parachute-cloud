@@ -11,7 +11,7 @@ export function doorInvitePage(deps: OAuthDeps): Response {
   const doors = deps.trustedIssuers ?? [];
   // One button per trusted door: its own join page, told this door's address and the invite's id (never its code).
   const withCloud = doors.length
-    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in there with the address this invite is for, and join. An AI you have connected to all your notebooks can then use this one too, as far as the invite allows.</p>
+    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in there with the address this invite is for, and join. Your AI there can then use this notebook too.</p>
        <p>${doors.map((d) => `<a class="primary" style="display:block;text-align:center;padding:.7rem 1rem;text-decoration:none" data-join="${esc(d)}" href="${esc(d)}">Join with Parachute Cloud</a> <span class="muted">${esc(new URL(d).host)}</span>`).join("<br>")}</p>`
     : "";
   const inner = `
@@ -20,7 +20,7 @@ export function doorInvitePage(deps: OAuthDeps): Response {
   <p id="who" class="muted">Reading the invite…</p>
   <div id="ways" hidden>
     ${withCloud}
-    <p><strong>With your own Parachute key.</strong> Accepting is signed with your key, together with the 6-digit code you were given with this link. The Parachute app has no screen for this yet; the person who invited you can tell you how.</p>
+    <p><strong>With your own Parachute key.</strong> Signed with your key, plus the 6-digit code you were given with this link. The Parachute app has no screen for this yet.</p>
     <p class="muted">Opening this page lets nobody in. This Parachute sends no mail and never asks for a password.</p>
   </div>
 </main>
