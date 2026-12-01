@@ -391,6 +391,8 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     expect(early.data).toMatchObject({ error_type: "vault_read_only" });
     expect(early.data.allow_at).toContain(`/account/door-share?vault=${encodeURIComponent(ref)}`);
     expect(early.message).toContain("starts at read");
+    expect(early.message).toContain("Only the person can allow writing");
+    expect(early.message).toContain("do not open it yourself");
     expect(w.hops).toHaveLength(0);
     expect(w.wire.length).toBe(wireBefore);
     // Only the person allows it: not the AI's own connection, not an app holding his account scope.
@@ -486,6 +488,16 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     await w.door("/account/vaults", { auth: ada.auth, body: { name: other } });
     const second = await share(w, { auth: ada.auth, v: other }, bo);
     expect((await w.tool(bo.ai, "create-record", { vault: second.ref, content: "x" })).ok).toBe(false);
+    // the door lowers Bo to read (its answer to the next call says so): Cloud's copy follows, and so does his AI's
+    w.faults.on = (req) => (new URL(req.url).pathname === "/account/member-token" ? Response.json({ token: "x.y.z", level: "read" }) : null);
+    await w.tool(bo.ai, "query-records", { vault: ref });
+    w.faults.on = undefined;
+    expect((await w.cloud("/account/shared", { auth: bo.auth })).json.vaults.find((v: any) => v.vault === ref)).toMatchObject({ level: "read", ai: "read" });
+    expect((await put("write")).status).toBe(403);
+    // and raises him again: he may allow it again, and it isn't on by itself
+    await w.tool(bo.ai, "query-records", { vault: ref });
+    expect((await w.cloud("/account/shared", { auth: bo.auth })).json.vaults.find((v: any) => v.vault === ref)).toMatchObject({ level: "write", ai: "read" });
+    expect((await put("write")).status).toBe(200);
     // taken back
     expect((await put("read")).status).toBe(200);
     expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);

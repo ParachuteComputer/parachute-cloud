@@ -324,7 +324,7 @@ const listVaultsTool: AccountMcpTool = {
           level,
           reach: level === "write" ? `pass vault: "${ref}" to query-records and the record writes` : `pass vault: "${ref}" to query-records (read only)`,
           // The person may write there but hasn't allowed their AI to: where they do, once.
-          ...(m.can === "write" && m.ai_can !== "write" ? { to_write: `the person allows writing for this vault once, at ${doorSharePage(ctx.deps, m)}` } : {}),
+          ...(m.can === "write" && m.ai_can !== "write" ? { to_write: `only the person can allow writing for this vault (once): give them this link, do not open it yourself: ${doorSharePage(ctx.deps, m)}` } : {}),
         });
       }
     }
@@ -692,13 +692,13 @@ async function writableVault(tool: string, args: Record<string, unknown>, ctx: A
     );
   }
   if (ctx.deps.crossDoor && named.includes("@")) {
-    const there = await doorTarget(ctx, named);
+    const there = await doorTarget(ctx, named.toLowerCase());
     if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`);
     if (there.level !== "write") {
       // Read first: say plainly whether the person can change that, and where (they allow it, never this connection).
       const allow =
         there.m.can === "write" && there.m.ai_can !== "write" && lowerLevel(ctx.grant.wildcard ?? "read", "write") === "write"
-          ? ` A vault shared with a person starts at read for their AI. They can allow writing there, once, at ${doorSharePage(ctx.deps, there.m)}. Nothing was written, here or anywhere else.`
+          ? ` A vault shared with a person starts at read for their AI. Only the person can allow writing there, once: give them this link and do not open it yourself: ${doorSharePage(ctx.deps, there.m)} . Nothing was written, here or anywhere else.`
           : "";
       throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.${allow}`, allow ? { vault: named, allow_at: doorSharePage(ctx.deps, there.m) } : { vault: named });
     }
@@ -748,7 +748,7 @@ function writeTool(name: string, description: string): AccountMcpTool {
       const attribution = principalAttributionClaims(ctx.principal);
       const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: rest } };
       // A vault on another door: the same call, sent there with the member's own token (never this account's).
-      const there = ctx.deps.crossDoor && vault.includes("@") ? await doorTarget(ctx, vault) : null;
+      const there = ctx.deps.crossDoor && vault.includes("@") ? await doorTarget(ctx, vault.toLowerCase()) : null;
       if (ctx.deps.crossDoor && vault.includes("@") && !there) throw new AccountToolError("vault_not_covered", `Vault "${vault}" is not among the vaults this connection reaches.`);
       const res = there
         ? await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, {

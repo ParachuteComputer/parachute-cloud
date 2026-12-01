@@ -333,6 +333,14 @@ async function memberToken(db: D1Database, deps: OAuthDeps, user: User, m: DoorM
   if (res.status !== 200 || typeof answer?.token !== "string" || (answer.level !== "read" && answer.level !== "write")) {
     throw new DoorHopError("door_unreachable", `${hostOf(m.door)} didn't answer; nothing was read or written.`);
   }
+  // The level is the door's to change. This door's copy follows it: lowered, the person's allowance for their AI goes
+  // back to read with it; raised, they may now allow writing.
+  if (answer.level !== m.can) {
+    await db
+      .prepare("UPDATE door_memberships SET can = ?, ai_can = CASE WHEN ? = 'read' THEN 'read' ELSE ai_can END WHERE user_id = ? AND door = ? AND vault = ? AND ended_at IS NULL")
+      .bind(answer.level, answer.level, user.id, m.door, m.vault)
+      .run();
+  }
   return { token: answer.token, level: answer.level };
 }
 
