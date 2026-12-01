@@ -45,6 +45,8 @@ CORE_VERSION="$(. "$ROOT/scripts/core-source.env"; echo "$PARACHUTE_CORE_VERSION
 case "$CORE_VERSION" in 0.9.*) ;; *) die "this checkout pins core $CORE_VERSION, not 0.9 (door/0.9 only)" ;; esac
 [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || die "the checkout has local changes"
 [ -z "${WANT_SHA:-}" ] || [ "$(git -C "$ROOT" rev-parse HEAD)" = "$WANT_SHA" ] || die "the checkout is not $WANT_SHA"
+# An upgrade pins later engine commits: the two checkouts an earlier deploy fetched beside the clone follow them.
+(cd "$ROOT" && bash scripts/follow-pins.sh) || fail "moving the core or hub checkout to this version's pin"
 (cd "$ROOT" && bash scripts/materialize-vault-core.sh >/dev/null && bash scripts/materialize-door-contract.sh >/dev/null) || die "the core or hub checkout is not the pin"
 (cd "$ROOT" && bun install --frozen-lockfile >/dev/null 2>&1) || fail "bun install"
 mkdir -p "$PRIVATE" && chmod 700 "$PRIVATE"

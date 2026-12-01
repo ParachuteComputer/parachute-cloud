@@ -75,7 +75,9 @@ name, so back that record up first if the name was in use. Taking the name off a
 leaves a Custom Domain in place): delete it through the API (`DELETE /accounts/<id>/workers/domains/<domain id>`), then
 redeploy without `PUBLIC_DOMAIN`.
 
-The deploy is idempotent: run it again to upgrade in place. It refuses a non-0.9 engine pin, a dirty checkout, a
+The deploy is idempotent: run it again to upgrade in place (pull `door/0.9` first; the two engine checkouts the first
+deploy fetched beside the clone move to the new version's pins by themselves, unless you put one on a branch or changed
+it). It refuses a non-0.9 engine pin, a dirty checkout, a
 Parachute Cloud account and any `parachute-*` or `arcade-parachute*` prefix.
 
 ## Sign in, and point an app at it
