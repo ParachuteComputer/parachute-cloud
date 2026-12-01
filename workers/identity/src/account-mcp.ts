@@ -35,6 +35,7 @@
  * seam is gated on. These fan-out reads are exactly as powerful as a vault token
  * the owner can already mint through public OAuth, and no more.
  */
+import { sharedVaultsFor } from "./vault-members.ts";
 import {
   type ComposedVaultVerb,
   COMPOSED_VERB_RANK,
@@ -303,7 +304,11 @@ const listVaultsTool: AccountMcpTool = {
         usage: row ? { notes_bytes: row.dbBytes, attachment_bytes: row.r2Bytes } : null,
       };
     });
-    return { covered: coverage.covered, vaults };
+    // T-476: the vaults shared with this account, apart from its own (vault-members.ts): reached by signing in to
+    // each, never through this door's other tools, which act on the account's own vaults only.
+    // Names and levels only: who shared each, and their address, are the person's to read in Parachute, not every app's.
+    const shared = (await sharedVaultsFor(ctx.db, ctx.deps, ctx.accountId)).map((v) => ({ name: v.name, url: v.url, level: v.level }));
+    return { covered: coverage.covered, vaults, ...(shared.length ? { shared } : {}) };
   },
 };
 

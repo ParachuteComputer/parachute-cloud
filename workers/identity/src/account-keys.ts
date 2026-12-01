@@ -583,7 +583,7 @@ export async function callGrant(
 /** The clients whose vault admin credential may manage that vault's keys: Parachute's own (the account door's hop
  *  the owner mints, the app, the console), never an app that was granted admin over OAuth (it must not mint keys that
  *  outlive its own grant, the same rule `ownerGate` holds for the account). */
-const VAULT_ADMIN_CLIENTS = new Set([ACCOUNT_TOKEN_CLIENT_ID, "parachute-app", "parachute-console"]);
+export const VAULT_ADMIN_CLIENTS = new Set([ACCOUNT_TOKEN_CLIENT_ID, "parachute-app", "parachute-console"]);
 
 /**
  * A vault's own admin credential (T-476, core vault-grants.ts ownerOrVaultAdmin): a token for one vault

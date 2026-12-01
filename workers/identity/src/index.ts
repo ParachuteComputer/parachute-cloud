@@ -127,6 +127,7 @@ import { handlePromoRedeemPost } from "./promo.ts";
 import { handleAccountMcp, accountMcpProtectedResource } from "./account-mcp-http.ts";
 import { handleVaultConnectionDelete, handleVaultConnectionsList } from "./oauth-connections.ts";
 import { anyOriginPreflight, routeVaultGrants } from "./vault-grants.ts";
+import { routeVaultMembers } from "./vault-members.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
 
 // The rate-limiter DO class (#30) — the runtime resolves it from this module
@@ -379,6 +380,22 @@ app.delete("/account/keys/:name", (c) => handleAccountKeyRevoke(c.env.DB, c.req.
 app.options("/account/keys", () => anyOriginPreflight());
 app.on(["GET", "POST", "DELETE", "PUT", "PATCH", "OPTIONS"], ["/account/vaults/:name/statements", "/account/vaults/:name/statements/:id"], async (c) =>
   (await routeVaultGrants(c.env.DB, c.req.raw, depsFor(c.env))) ?? c.notFound(),
+);
+// T-476 sharing by email: invites, people, names, leave, and the invitee's look/join/accept (vault-members.ts).
+app.on(
+  ["GET", "POST", "DELETE", "PUT", "PATCH", "OPTIONS"],
+  [
+    "/account/vaults/:name/people",
+    "/account/vaults/:name/people/:id",
+    "/account/vaults/:name/invites",
+    "/account/vaults/:name/invites/:id",
+    "/account/vaults/:name/names",
+    "/account/vaults/:name/membership",
+    "/account/invites",
+    "/account/invites/:step",
+    "/account/shared",
+  ],
+  async (c) => (await routeVaultMembers(c.env.DB, c.req.raw, depsFor(c.env), senderFor(c.env))) ?? c.notFound(),
 );
 // T-442: a one-time browser sign-in link for a single-owner door's key-only owner (account-session-link.ts). Only
 // there: without OWNER_PUBKEY (Parachute Cloud) this is the router's own 404, the same as an unknown route.

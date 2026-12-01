@@ -37,7 +37,7 @@
  * flow keeps working).
  */
 import { EmailMessage } from "cloudflare:email";
-import { magicLinkEmail } from "./email-templates.ts";
+import { joinCodeEmail, magicLinkEmail, vaultInviteEmail } from "./email-templates.ts";
 
 /**
  * The subset of the Cloudflare `send_email` binding we use. Takes the real
@@ -87,6 +87,25 @@ export interface EmailSender {
   sendOps(msg: OpsEmail): Promise<SendResult>;
   /** Onboarding-drip send — plain text + unsubscribe headers. Used by drip.ts. */
   sendDrip(msg: DripEmail): Promise<SendResult>;
+  /** A vault invite (T-476, vault-members.ts). Optional so older test senders still type; absent = not sent. */
+  sendInvite?(to: string, msg: InviteEmail): Promise<SendResult>;
+  /** The code that opens an invite (T-476): the magic-link row's code, to the invited address only. */
+  sendJoinCode?(to: string, msg: JoinCodeEmail): Promise<SendResult>;
+}
+
+export interface InviteEmail {
+  from: string;
+  vault: string;
+  can: "read" | "write";
+  link: string;
+  /** A readable date the invite works until. */
+  until: string;
+}
+
+export interface JoinCodeEmail {
+  from: string;
+  vault: string;
+  code: string;
 }
 
 const FROM_NAME = "Parachute";
@@ -246,6 +265,12 @@ export function bindingSender(binding: SendEmailBinding, fromAddress: string): E
     async sendDrip({ to, subject, text, html, unsubscribeUrl, replyTo }) {
       return send({ to, subject, text, html, unsubscribeUrl, replyTo });
     },
+    async sendInvite(to, msg) {
+      return send({ to, ...vaultInviteEmail(msg) });
+    },
+    async sendJoinCode(to, msg) {
+      return send({ to, ...joinCodeEmail(msg) });
+    },
   };
 }
 
@@ -269,6 +294,15 @@ export function devLogSender(): EmailSender {
       // Deliberately logs only the PLAINTEXT part — the readable form; the
       // HTML part is presentation, not information.
       console.log(`[drip-email] would email ${to}: ${subject}\n${text}`);
+      return { ok: true };
+    },
+    async sendInvite(to, msg) {
+      // The link carries the invite's code: logged only by this sender, which never runs in production.
+      console.log(`[invite-email] would email ${to}: ${vaultInviteEmail(msg).subject} ${msg.link}`);
+      return { ok: true };
+    },
+    async sendJoinCode(to, msg) {
+      console.log(`[join-code] would email ${to}: ${joinCodeEmail(msg).subject}`);
       return { ok: true };
     },
   };

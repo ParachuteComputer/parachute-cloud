@@ -15,8 +15,10 @@
  *   - an app connected by OAuth (oauth-connections.ts): id `oauth:<client_id>` (a key's name holds no colon), named
  *     by the app's registered name; `types: {"*": …}`.
  * Parachute's own clients (the console, the app, the account door's hops) are Parachute, not something you let in,
- * and aren't listed (oauth-connections.ts FIRST_PARTY_CLIENTS). Cloud has no members yet (sharing a vault with a
- * person is core #141's, not here).
+ * and aren't listed (oauth-connections.ts FIRST_PARTY_CLIENTS).
+ *   - a person the vault is shared with (T-476, vault-members.ts): id `person:<their account id>`, `kind: "person"`,
+ *     `by: "self"`, `grantee` their account id, named as invited, `signs_in` "email" or "key". One row for them and all
+ *     their sign-ins; ending it ends their membership (their tokens too), as `DELETE /account/vaults/<v>/people/<id>`.
  *
  * Ending a row: a key is revoked as `DELETE /account/keys/<name>` does (the vault refuses it on its next request, and a
  * typed key's grant ends there too); an OAuth app is disconnected from this vault (its grant, its tokens and its
@@ -35,11 +37,13 @@ import { disconnectVaultClient, listVaultConnections } from "./oauth-connections
 import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
 import { ACCESS_TOKEN_TTL_SECONDS } from "./tokens.ts";
 import { callVaultApi } from "./vault-call.ts";
-import { userOwnsVault } from "./vaults.ts";
+import { getVault, userOwnsVault } from "./vaults.ts";
+import { endMember, membersOf } from "./vault-members.ts";
 
 const VERBS_READ = ["read"];
 const VERBS_WRITE = ["read", "create", "update", "delete"];
 const OAUTH_ROW = "oauth:";
+const PERSON_ROW = "person:";
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   withAnyOrigin(jsonResponse(body, status, { "cache-control": "no-store", ...headers }));
@@ -123,7 +127,30 @@ export async function vaultGrantRows(db: D1Database, userId: string, vault: stri
     created_at: c.connected_at,
     last_used_at: c.last_used_at,
   }));
-  return [...keys, ...apps];
+  const vaultRow = await getVault(db, vault);
+  const people =
+    vaultRow && vaultRow.ownerUserId === userId
+      ? (await membersOf(db, vaultRow)).map((m) => ({
+          id: `${PERSON_ROW}${m.user_id}`,
+          origin: "door" as const,
+          state: "in_force" as const,
+          signer: null,
+          grantee: m.user_id as string | null,
+          by: "self" as const,
+          types: { "*": m.can === "write" ? VERBS_WRITE : VERBS_READ },
+          deny: [] as string[],
+          expires_at: null,
+          event: null,
+          name: m.name,
+          kind: "person" as const,
+          app: null as string | null,
+          client: null as string | null,
+          signs_in: m.keyed ? ("key" as const) : ("email" as const),
+          created_at: m.created_at,
+          last_used_at: null as string | null,
+        }))
+      : [];
+  return [...keys, ...apps, ...people];
 }
 
 /** Route `/account/vaults/<v>/statements[/<id>]` (any method; OPTIONS answers the preflight); null for another path. */
@@ -151,6 +178,12 @@ export async function routeVaultGrants(db: D1Database, req: Request, deps: OAuth
 }
 
 async function endRow(db: D1Database, deps: OAuthDeps, g: { accountId: string; owner: boolean }, vault: string, id: string, now: Date): Promise<Response> {
+  if (id.startsWith(PERSON_ROW)) {
+    const v = await getVault(db, vault);
+    const r = v && v.ownerUserId === g.accountId ? await endMember(db, deps, v, id.slice(PERSON_ROW.length), "ended") : { ended: false };
+    if (!r.ended) return err(404, "not_found", `nothing called "${id}" reaches ${vault}`);
+    return json(200, { id, state: "revoked", revoked_at: now.toISOString() });
+  }
   if (id.startsWith(OAUTH_ROW)) {
     const clientId = id.slice(OAUTH_ROW.length);
     const conn = (await listVaultConnections(db, g.accountId, vault)).find((c) => c.client_id === clientId);

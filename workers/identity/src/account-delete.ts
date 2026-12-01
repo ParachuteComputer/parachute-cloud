@@ -60,6 +60,7 @@ import { makeStripe } from "./stripe-client.ts";
 import { type User, getUserById } from "./users.ts";
 import { applyPlanToVaults, callVaultDestroy, pushVaultsClosed, readDestroyOutcome } from "./vault-call.ts";
 import { deleteVaultD1Rows, listVaultsForOwner } from "./vaults.ts";
+import { endMembershipsOfAccount } from "./vault-members.ts";
 import { type AuditActor, auditStatement, recordAudit, scrubOperatorImportNotes } from "./account-audit.ts";
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import { frontDoorOrigin, htmlResponse, isSameOriginRequest, resolveBoundOrigins } from "./oauth-shared.ts";
@@ -383,6 +384,15 @@ export async function requestAccountDeletion(
     console.error(
       `event=account_delete_vault_lock_failed user=${user.id} error=${err instanceof Error ? err.message : String(err)}`,
     );
+  }
+
+  // 3c. The vaults shared with this account stop reaching it now, and the invites it sent are taken back (T-476).
+  //     The mint gates already refuse a tombstoned member or owner; this revokes what they hold and tells each vault.
+  //     Undo doesn't bring a membership back: the owner invites again. Best-effort like the steps above.
+  try {
+    await endMembershipsOfAccount(env.DB, deps, user.id);
+  } catch (err) {
+    console.error(`event=account_delete_memberships_failed user=${user.id} error=${err instanceof Error ? err.message : String(err)}`);
   }
 
   // 4. The notice, carrying the way back.
@@ -975,6 +985,10 @@ async function purgeAccountRows(
     db.prepare("DELETE FROM user_pubkeys WHERE user_id = ?").bind(userId),
     // T-446: handover offers this account made, accepted, or that name its address (the audit rows keep only ids).
     db.prepare("DELETE FROM vault_handovers WHERE from_user_id = ? OR to_user_id = ? OR to_email = ?").bind(userId, userId, email),
+    // T-476 sharing: invites they sent or were sent, and their memberships (ended at the delete request). A member's
+    // old edits then read with no name, as any purged account's do.
+    db.prepare("DELETE FROM vault_invites WHERE from_user_id = ? OR to_email = ? OR accepted_by = ?").bind(userId, email, userId),
+    db.prepare("DELETE FROM vault_members WHERE user_id = ? OR owner_user_id = ?").bind(userId, userId),
     db.prepare("DELETE FROM grants WHERE user_id = ?").bind(userId),
     db.prepare("DELETE FROM auth_codes WHERE user_id = ?").bind(userId),
     // T-318: by EMAIL too. A sign-up link is minted before the account exists,

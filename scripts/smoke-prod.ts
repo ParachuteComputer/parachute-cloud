@@ -417,6 +417,13 @@ async function main() {
     // that unset, so the route is the router's 404 even before any credential is looked at.
     const sessionLink = await fetch(`${IDENTITY}/account/session-link`, { method: "POST" });
     assert(sessionLink.status === 404, "PRODUCTION: /account/session-link does not exist (404, OWNER_PUBKEY unset)", `status ${sessionLink.status}`);
+    // T-476 sharing by email: the invite routes are live, a made-up code opens nothing, and a vault's people are its
+    // owner's to read (no credential: 401). Read-only: nothing is made or sent.
+    const look = await fetch(`${IDENTITY}/account/invites/look`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: `smoke-${"x".repeat(40)}` }) });
+    const lookBody = (await look.json().catch(() => ({}))) as { error?: string };
+    assert(look.status === 404 && lookBody.error === "no_invite", "sharing: a made-up invite code opens nothing (404 no_invite)", `status ${look.status} ${lookBody.error ?? ""}`);
+    const people = await fetch(`${IDENTITY}/account/vaults/demo/people`);
+    assert(people.status === 401, "sharing: a vault's people need its owner's credential (401)", `status ${people.status}`);
     // THE MOCK-BILLING SECURITY PIN: the interim mock-checkout endpoint is
     // hard-gated to non-production (billing-config.ts mockBillingEnabled). In
     // prod it 404s exactly like the __test/* hooks — a free self-upgrade is

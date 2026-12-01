@@ -1055,6 +1055,16 @@ export class VaultDO extends DurableObject {
     // Handover (T-446) — POST /api/internal/handover-cut, dispatched here, ahead of the tenant door's bar check:
     // the push for a vault handed BACK is minted for its returning owner, whom the earlier handover barred. Same
     // first-party gate as every /internal/* route.
+    // A person on this vault (T-476): POST /api/internal/member-cut {subject, barred, at}, the same first-party gate,
+    // minted for the vault's owner (never barred by it: identity refuses to name the owner).
+    if (rest === "/api/internal/member-cut") {
+      const memberAuth = await authenticateVaultRequest(request, this.env, vaultName);
+      if ("error" in memberAuth) return memberAuth.error;
+      const memberForbidden = this.internalForbidden(memberAuth, vaultName);
+      if (memberForbidden) return memberForbidden;
+      if (this.destroyed) return json({ error: "Gone", error_type: "vault_destroyed" }, 410);
+      return this.handleMemberCut(request, memberAuth.actor);
+    }
     if (rest === "/api/internal/handover-cut") {
       const cutAuth = await authenticateVaultRequest(request, this.env, vaultName);
       if ("error" in cutAuth) return cutAuth.error;
@@ -2017,6 +2027,31 @@ export class VaultDO extends DurableObject {
     // (a hibernated WebSocket is swept against the bar when the DO wakes). Only when this push changed who is barred:
     // a stale or replayed push must not become a way to drop the current owner's streams.
     if (await this.appKeys.handover(body.from, body.to, at)) this.subManager?.closeAll();
+    return json({ cut: true });
+  }
+
+  /**
+   * POST /api/internal/member-cut {subject, barred, at} — identity's push when a person's membership of this vault ends
+   * (`barred: true`: End, Leave, a handover, their account's delete) or begins again (`barred: false`; their tokens from
+   * before stay refused). Idempotent and order-safe by `at` (ISO), like the handover cut (app-keys.ts `member`). The
+   * push is minted for the vault's owner; a subject that is the push's own subject is refused, so the owner is never
+   * barred this way.
+   */
+  private async handleMemberCut(request: Request, pushedFor: string | null): Promise<Response> {
+    if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+    let body: { subject?: unknown; barred?: unknown; at?: unknown };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return json({ error: "Bad request", message: "send {subject, barred, at}" }, 400);
+    }
+    const at = typeof body.at === "string" ? Date.parse(body.at) : NaN;
+    const subject = body.subject;
+    if (typeof subject !== "string" || subject.length === 0 || subject === "operator" || subject === pushedFor || typeof body.barred !== "boolean" || Number.isNaN(at)) {
+      return json({ error: "Bad request", message: "send {subject, barred, at}" }, 400);
+    }
+    // A barred person's open streams end now (each reconnects through the door that refuses them); only on a change.
+    if ((await this.appKeys.member(subject, body.barred, at)) && body.barred) this.subManager?.closeAll();
     return json({ cut: true });
   }
 

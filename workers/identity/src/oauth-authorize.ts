@@ -30,7 +30,7 @@ import {
   retireSupersededConnections,
 } from "./oauth-connections.ts";
 import { findGrant, GrantWriteConflictError, isCoveredByGrant, recordGrant } from "./grants.ts";
-import { listVaultsForOwner, unownedNamedVaults, userOwnsVault } from "./vaults.ts";
+import { listVaultsForOwner, namedVaultsInScopes, unreachableNamedVaults, userOwnsVault } from "./vaults.ts";
 import {
   SESSION_COOKIE,
   buildSessionCookie,
@@ -280,18 +280,22 @@ function denyMixedOrForeignAccountVaults(
 }
 
 /**
- * Vault-ownership gate: a user may only authorize a vault they OWN. Returns an
- * `invalid_scope` error redirect naming the unowned vault(s), or null when every
- * named vault in `scopes` is owned (or none is named). Called before consent for
- * already-named vaults and at consent submit once the pick has been resolved.
+ * Vault-ownership gate: a user may only authorize a vault they OWN, or (T-476, sharing by email) one shared with them,
+ * at no more than their level and never admin, and only for Parachute's own web app (`client`: clients.ts
+ * redirectsAreFirstParty); another app reaches a shared vault in a later slice. Returns an `invalid_scope` error
+ * redirect naming the unreachable vault(s), or null when every named vault in `scopes` is reachable (or none is
+ * named). Called before consent for already-named vaults and at consent submit once the pick has been resolved.
  */
 async function denyUnownedVaults(
   db: D1Database,
   userId: string,
   scopes: readonly string[],
   params: AuthorizeParams,
+  client: OAuthClient,
+  deps: OAuthDeps,
 ): Promise<Response | null> {
-  const unowned = await unownedNamedVaults(db, userId, scopes);
+  const members = redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps));
+  const unowned = await unreachableNamedVaults(db, userId, scopes, { members });
   if (unowned.length === 0) return null;
   return oauthErrorRedirect(
     params.redirectUri,
@@ -515,7 +519,7 @@ async function authorizeCore(
   // — refuse before consent so the user never approves a vault they can't get.
   // The unnamed `vault:<verb>` + pick case is gated at consent submit; the token
   // endpoint re-checks as defense-in-depth.
-  const ownershipDenied = await denyUnownedVaults(db, session.userId, requestedScopes, params);
+  const ownershipDenied = await denyUnownedVaults(db, session.userId, requestedScopes, params, client, deps);
   if (ownershipDenied) return ownershipDenied;
 
   // Skip-consent when a prior grant covers the request. Unnamed vault verbs
@@ -526,7 +530,10 @@ async function authorizeCore(
   // page with its box for other connections left unticked (no other device's Parachute is replaced), without the page.
   if (ownWebApp && !hasUnnamedVault && requestedScopes.length > 0 && requestedScopes.every((s) => OWN_VAULT_ASK.test(s))) {
     const prior = await findGrant(db, session.userId, client.clientId);
-    if (prior?.scopes.includes(composedWildcardVaultsScope(session.userId, "write"))) {
+    // T-476: or only vaults shared with the person, at their level (checked just above): the same app, the same page
+    // it would show, for vaults they were let into by their owner.
+    const sharedOnly = (await Promise.all(namedVaultsInScopes(requestedScopes).map((n) => userOwnsVault(db, session.userId, n)))).every((owned) => !owned);
+    if (prior?.scopes.includes(composedWildcardVaultsScope(session.userId, "write")) || sharedOnly) {
       return recordGrantAndRedirect(db, params, requestedScopes, session.userId, client, session.id, deps, false);
     }
   }
@@ -1007,7 +1014,7 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
 
   // Ownership gate — now that any pick is resolved, every named vault must be
   // owned before we record consent or issue a code.
-  const ownershipDenied = await denyUnownedVaults(db, session.userId, scopes, params);
+  const ownershipDenied = await denyUnownedVaults(db, session.userId, scopes, params, client, deps);
   if (ownershipDenied) return ownershipDenied;
 
   return recordGrantAndRedirect(db, params, scopes, session.userId, client, session.id, deps, replaceEarlier);
