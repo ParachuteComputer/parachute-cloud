@@ -12,7 +12,7 @@
  *   - Names: a member's stamp reads as the name they were invited by, after they're ended too.
  */
 import { env } from "cloudflare:test";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import worker from "../src/index.ts";
 import { INVITES_PER_DAY } from "../src/vault-members.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
@@ -26,10 +26,12 @@ import { ISSUER, authorizeGetReq, bridgeTarget, db, decodeJwtPayload, deps, make
 type Call = { url: string; body: any; sub: string | null };
 const OWN = `${ISSUER}/oauth/callback`;
 
-function app() {
+/** `devlog`: no mail binding, so mails are logged (devLogSender), for a test to read what they say. */
+function app(opts: { devlog?: boolean } = {}) {
   const calls: Call[] = [];
   const e = {
     ...env,
+    ...(opts.devlog ? { EMAIL: undefined } : {}),
     VAULT_SERVICE: {
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
         const req = new Request(input, init);
@@ -85,8 +87,8 @@ async function person(name: string) {
 }
 
 /** Aaron owns a vault; Bo and Cy are made-up people with accounts; Dee has none yet. */
-async function scene() {
-  const a = app();
+async function scene(opts: { devlog?: boolean } = {}) {
+  const a = app(opts);
   const aaron = await person("aaron");
   const bo = await person("bo");
   const v = uniq("podcast");
@@ -144,7 +146,7 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     const code = codeOf(made);
     // the invite shows, and nothing opens
     const look = await a.call("/account/invites/look", { method: "POST", body: { code } });
-    expect(look.json).toMatchObject({ vault: v, from: "Aaron", from_email: aaron.email, name: "Bo", can: "read and write", email: bo.email });
+    expect(look.json).toMatchObject({ vault: v, from: "Aaron", name: "Bo", can: "read and write", email: bo.email });
     expect((await a.call("/account/invites/accept", { method: "POST", body: { code }, origin: ISSUER })).status).toBe(401);
     expect((await ownAppToken(bo.id, `vault:${v}:read`)).status).not.toBe(200);
     // join mails the invited address a code; a wrong code opens nothing
@@ -172,6 +174,42 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     // Bo's side: the vault shared with him, and in his account door's list beside his own
     const shared = await a.call("/account/shared", { auth: bo.auth });
     expect(shared.json.vaults).toEqual([expect.objectContaining({ name: v, level: "write", from: "Aaron", you_are: "Bo" })]);
+  });
+
+  test("the person invited sees the name the owner gave, never the owner's sign-in address (T-476 demo snag 5)", async () => {
+    const { a, aaron, bo, v } = await scene({ devlog: true });
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...x: unknown[]) => { logged.push(x.map(String).join(" ")); });
+    try {
+      // with a name, and with none (an API caller that gives no name)
+      const named = await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo", can: "write", from: "Aaron" });
+      const code = codeOf(named);
+      const look = await a.call("/account/invites/look", { method: "POST", body: { code } });
+      expect(look.json.from).toBe("Aaron");
+      expect(JSON.stringify(look.json)).not.toContain(aaron.email);
+      expect((await a.call("/account/invites", { auth: bo.auth })).json.invites).toEqual([expect.objectContaining({ vault: v, from: "Aaron" })]);
+      const joined = await a.call("/account/invites/join", { method: "POST", body: { code } });
+      const ok = await a.call("/account/invites/accept", { method: "POST", body: { code, signin_code: joined.headers.get("x-parachute-dev-magic-code") }, origin: ISSUER });
+      expect(ok.status).toBe(200);
+      expect(JSON.stringify(ok.json)).not.toContain(aaron.email);
+      expect(JSON.stringify((await a.call("/account/shared", { auth: bo.auth })).json)).not.toContain(aaron.email);
+      const cy = await person("cy");
+      const bare = await inviteBy(a, aaron.auth, v, { email: cy.email, name: "Cy", can: "read" });
+      const look2 = await a.call("/account/invites/look", { method: "POST", body: { code: codeOf(bare) } });
+      expect(look2.status).toBe(200);
+      expect(JSON.stringify(look2.json)).not.toContain(aaron.email);
+      expect(JSON.stringify((await a.call("/account/invites", { auth: cy.auth })).json)).not.toContain(aaron.email);
+      const cyJoined = await a.call("/account/invites/join", { method: "POST", body: { code: codeOf(bare) } });
+      const cyIn = await a.call("/account/invites/accept", { method: "POST", body: { code: codeOf(bare), signin_code: cyJoined.headers.get("x-parachute-dev-magic-code") }, origin: ISSUER });
+      expect(cyIn.status).toBe(200);
+      expect(cyIn.json.from).toBeNull();
+      expect(JSON.stringify((await a.call("/account/shared", { auth: cy.auth })).json)).not.toContain(aaron.email);
+      // the mails: the invite (its subject names who it is from) and the join code
+      const mails = logged.filter((l) => /^\[(invite-email|join-code)\]/.test(l));
+      expect(mails.length).toBeGreaterThanOrEqual(4);
+      expect(mails.filter((m) => m.startsWith("[join-code]")).map((m) => /\(from (.*)\)$/.exec(m)?.[1])).toEqual(["Aaron", "Someone"]);
+      for (const m of mails) expect(m.replace(bo.email, "").replace(cy.email, "")).not.toContain(aaron.email);
+    } finally { spy.mockRestore(); }
   });
 
   test("the app on another of Cloud's origins (my., while sign-in is on the issuer) gets the session, with credentials", async () => {
