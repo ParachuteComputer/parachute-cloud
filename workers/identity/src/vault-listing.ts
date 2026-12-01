@@ -8,11 +8,12 @@
  * connected or the account door's connection. The vault named must be theirs or one they are in.
  *
  * The answer is `list-vaults`' own shape (account-mcp.ts), so the app reads it with the parser it already has, as
- * a connection given every vault at write sees it: `vaults` (the vaults they own, as resolveCoverage lists them) and
+ * a connection given every vault at write sees it, without `covered` (the app reads `covered: "all"` as admin): `vaults` (the vaults they own, as resolveCoverage lists them) and
  * `shared` (vaults shared with them on this door, and on other doors when CROSS_DOOR is on). Names, levels and where
  * to allow writing only: no usage, ids, emails or who shared what.
  */
 import { requireAccount } from "./account-api.ts";
+import { ACCOUNT_TOKEN_AUDIENCE } from "./account-auth.ts";
 import { withAnyOrigin } from "./account-keys.ts";
 import { toWrite } from "./account-mcp.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
@@ -27,13 +28,14 @@ const json = (status: number, body: unknown) => withAnyOrigin(jsonResponse(body,
 const err = (status: number, error: string, message: string) => json(status, { error, message });
 const notTheirs = () => err(403, "insufficient_scope", "which vaults a person has is theirs to read in Parachute, not an app's or a connection's");
 
-/** A token this door issued and that is still good (an app's vault token, say): refused as not the person's, not as a bad token. */
-async function isLiveToken(db: D1Database, req: Request, deps: OAuthDeps): Promise<boolean> {
+/** A good token this door issued for something other than the account (an app's vault token, say): refused as not
+ *  the person's, not as a bad token. An account token's own 401 (suspended, deleted, claimed since) stands. */
+async function isOtherLiveToken(db: D1Database, req: Request, deps: OAuthDeps): Promise<boolean> {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
   if (!m) return false;
   try {
-    await validateAccessToken(db, m[1]!, deps.issuer);
-    return true;
+    const aud = (await validateAccessToken(db, m[1]!, deps.issuer)).payload.aud;
+    return (Array.isArray(aud) ? aud[0] : aud) !== ACCOUNT_TOKEN_AUDIENCE;
   } catch {
     return false;
   }
@@ -72,7 +74,7 @@ export async function handleVaultListing(db: D1Database, req: Request, deps: OAu
   let sub = await ownParachuteSubject(db, req, deps, vaultName);
   if (!sub) {
     const auth = await requireAccount(db, req, deps, "read");
-    if (!auth.ok) return auth.response.status === 401 && (await isLiveToken(db, req, deps)) ? notTheirs() : withAnyOrigin(auth.response);
+    if (!auth.ok) return auth.response.status === 401 && (await isOtherLiveToken(db, req, deps)) ? notTheirs() : withAnyOrigin(auth.response);
     if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return notTheirs();
     sub = auth.accountId;
   }
