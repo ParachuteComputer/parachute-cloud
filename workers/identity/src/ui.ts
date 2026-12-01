@@ -1001,10 +1001,11 @@ function resendForm(csrfToken: string, email: string, resend: ResendFields): str
 /**
  * The sign-up page's "didn't get it?" line. Its way to send again is the sign-up form itself: a one-click resend
  * through /auth/magic would mail a plain sign-in link, and a new account made from it would drop the password the
- * person just chose (the pending password rides only a /signup send).
+ * person just chose (the pending password rides only a /signup send). The link goes to /login, whose "Use a password
+ * instead" holds the sign-up form (GET /signup redirects to the app's front door).
  */
 function signupAgainLine(): string {
-  return `<p class="muted" data-testid="signup-again" style="margin:.8rem 0 0">Didn't get it? Check spam, <a href="/signup">sign up again</a>, or write <a href="mailto:hello@parachute.computer">hello@parachute.computer</a>.</p>`;
+  return `<p class="muted" data-testid="signup-again" style="margin:.8rem 0 0">Didn't get it? Check spam, <a href="/login">sign up again</a>, or write <a href="mailto:hello@parachute.computer">hello@parachute.computer</a>.</p>`;
 }
 
 /** The TOTP second-factor prompt after primary auth, when 2FA is enabled. */
