@@ -39,6 +39,7 @@ import {
   IF_UPDATED_AT_HINT,
 } from "@openparachute/core/src/notes.js";
 import { applyContentRange } from "@openparachute/core/src/content-range.js";
+import { addedBlocks, applyEdits, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "@openparachute/core/src/line-edit.js";
 // applySchemaDefaults is the engine's (vault#553): only a field's declared `default` backfills; a field without one
 // stays absent. This door had its own pre-0.7 copy that filled the first enum value or "" (T-437), which also made
 // every later edit of a note with an indexed date 422. The box's REST and every door's MCP use this same function.
@@ -1488,6 +1489,21 @@ async function handleNotesInner(
     const includeContent = parseBool(parseQuery(url, "include_content"), true);
     const contentRange = parseContentRangeQuery(url, includeContent);
     if (contentRange.error) return contentRange.error;
+    // T-476: `?lines=120-160` reads those lines numbered; `?find=text` (with `&context=1`) the lines holding it. The
+    // box's twin is parachute-core src/routes.ts; the logic is the engine's (core/src/line-edit.ts).
+    const findQ = parseQuery(url, "find");
+    let lineRange: LineRange | null;
+    try {
+      lineRange = parseLineRange(parseQuery(url, "lines") ?? undefined);
+    } catch (e: any) {
+      return json({ error: "bad_request", error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, 400);
+    }
+    if ((lineRange || findQ !== null) && (contentRange.range || !includeContent || parseBool(parseQuery(url, "expand_links"), false))) {
+      // expand_links too: its line numbers would be the expanded text's, not the note's, and an edit by them would
+      // land on the wrong lines.
+      const field = lineRange ? "lines" : "find";
+      return json({ error: "bad_request", error_type: "invalid_query", field, message: `\`${field}\` reads the note's own text: it can't be combined with content_offset/content_length, include_content=false or expand_links.`, hint: `pass \`${field}\` alone` }, 400);
+    }
     let result: any = includeContent ? { ...note } : toNoteIndex(note);
     const expand = parseExpandParams(url, db, tagScope);
     if (expand && includeContent && typeof result.content === "string") {
@@ -1495,6 +1511,16 @@ async function handleNotesInner(
       result.content = expandContent(result.content, expand.ctx, expand.depth);
     }
     if (contentRange.range && includeContent) applyContentRange(result, contentRange.range);
+    if ((lineRange || findQ !== null) && typeof result.content === "string") {
+      const text = result.content as string;
+      delete result.content;
+      try {
+        if (findQ !== null) result.found = findInLines(text, findQ, parseQuery(url, "context") ?? undefined, lineRange);
+        else result.lines = readLines(text, lineRange!);
+      } catch (e: any) {
+        return json({ error: "bad_request", error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, 400);
+      }
+    }
     result = filterMetadata(result, parseIncludeMetadata(url));
     if (parseBool(parseQuery(url, "include_links"), false)) {
       result.links = filterHydratedLinksByTagScope(
@@ -1623,6 +1649,20 @@ async function handleNotesInner(
         && body.path === undefined && body.metadata === undefined
         && body.created_at === undefined && body.createdAt === undefined
         && body.tags === undefined && body.links === undefined;
+      // An edit by line number (T-476) needs the read's own `if_updated_at`: `force` can't stand in for a line number.
+      // Checked before the general rule, which would offer `force` and then see it refused.
+      if (hasContentEdit && isLineEdit(body.content_edit) && usesLineNumbers(body.content_edit) && body.if_updated_at === undefined) {
+        return json(
+          {
+            error: "precondition_required",
+            error_type: "precondition_required",
+            field: "if_updated_at",
+            message: "content_edit: an edit by line number needs `if_updated_at` (the `updatedAt` that came with the lines you read), so a line that moved since is never overwritten. `force` doesn't cover it.",
+            hint: "pass if_updated_at, or edit by old_text/new_text",
+          },
+          428,
+        );
+      }
       const isTransitionOnly = body.state_transition !== undefined
         && !hasContent && !hasAppendPrepend && !hasContentEdit
         && body.path === undefined && body.metadata === undefined
@@ -1643,7 +1683,23 @@ async function handleNotesInner(
       }
 
       let contentOverride = body.content as string | undefined;
-      if (hasContentEdit) {
+      // The lines an edit, append or prepend left, for the reply's `changed` (T-476, core line-edit.ts).
+      let changedLines: ChangedBlock[] | undefined;
+      let editCount: { replaced: number; changed_more?: true; lines_shifted?: number } | undefined;
+      if (hasContentEdit && isLineEdit(body.content_edit)) {
+        // A list of edits, a line range or replace_all: all or none.
+        try {
+          const { content: editedContent, changed, total_lines: _n, ...counts } = applyEdits(note.content, body.content_edit);
+          contentOverride = editedContent;
+          changedLines = changed;
+          editCount = counts;
+        } catch (e: any) {
+          if (typeof e?.error_type !== "string") throw e;
+          const status = e.error_type === "invalid_content_edit" ? 400 : e.error_type === "content_edit_not_found" ? 422 : 409;
+          const word = status === 400 ? "bad_request" : status === 422 ? "unprocessable_content" : e.error_type === "content_edit_overlap" ? "overlap" : "ambiguous";
+          return json({ error: word, error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, status);
+        }
+      } else if (hasContentEdit) {
         const ce = body.content_edit as { old_text?: unknown; new_text?: unknown };
         if (typeof ce?.old_text !== "string" || typeof ce?.new_text !== "string") {
           return json(
@@ -1680,13 +1736,18 @@ async function handleNotesInner(
               error: "ambiguous",
               error_type: "content_edit_ambiguous",
               field: "content_edit.old_text",
-              message: `content_edit: \`old_text\` matches multiple times in note "${note.id}" — must match exactly once. Add surrounding context.`,
-              hint: "add surrounding context to old_text so it matches exactly once",
+              message: `content_edit: \`old_text\` matches multiple times in note "${note.id}" — must match exactly once. Add surrounding context, or pass replace_all: true to change every one.`,
+              hint: "add surrounding context to old_text so it matches exactly once, or pass replace_all: true",
             },
             409,
           );
         }
         contentOverride = note.content.slice(0, idx) + ce.new_text + note.content.slice(idx + ce.old_text.length);
+        if (ce.old_text.length > 0) {
+          const { content: _c, changed, total_lines: _n, ...counts } = applyEdits(note.content, ce);
+          changedLines = changed;
+          editCount = counts;
+        }
       }
 
       const linksRemove = body.links?.remove as { target: string; relationship: string }[] | undefined;
@@ -1830,13 +1891,19 @@ async function handleNotesInner(
       }
       if (linkWarnings.length > 0) validated.warnings = linkWarnings;
       const includeContentResp = body.include_content !== false;
-      if (includeContentResp) return json({ ...validated, created: false });
+      // T-476: an edit, append or prepend answers with the lines it left, so the caller needn't read again.
+      if (changedLines === undefined && contentOverride === undefined && hasAppendPrepend) {
+        changedLines = addedBlocks(updatedNote.content, typeof body.prepend === "string" ? body.prepend : undefined, typeof body.append === "string" ? body.append : undefined);
+      }
+      const edited = changedLines !== undefined ? { changed: changedLines, total_lines: countLines(updatedNote.content), ...editCount } : {};
+      if (includeContentResp) return json({ ...validated, created: false, ...edited });
       const lean: any = toNoteIndex(validated);
       const vs = (validated as any).validation_status;
       if (vs !== undefined) lean.validation_status = vs;
       if (validated.links !== undefined) lean.links = validated.links;
       if (linkWarnings.length > 0) lean.warnings = linkWarnings;
       lean.created = false;
+      Object.assign(lean, edited);
       return json(lean);
     } catch (e: any) {
       if (e instanceof NotFoundError) return json({ error: e.message, error_type: "not_found" }, 404);
