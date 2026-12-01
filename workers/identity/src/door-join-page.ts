@@ -85,7 +85,7 @@ export async function handleDoorJoinGet(db: D1Database, req: Request, deps: OAut
     `<h1>Join a notebook on ${esc(host)}?</h1>
      <p>It is someone's own Parachute, not Parachute Cloud. It says: <strong>${esc(row.from ?? "someone")}</strong> invites you to the notebook <strong>${esc(row.vault)}</strong>, as <strong>${esc(row.name)}</strong>, to ${row.can === "write" ? "read and change it" : "read it"}.</p>
      <ul>
-       <li>Joining tells it your address, <strong>${esc(user.email)}</strong>. Nothing else.</li>
+       <li>Joining tells it your address, <strong>${esc(user.email)}</strong>, and an id for your Parachute Cloud account. Nothing else.</li>
        <li>An AI connected to <em>all</em> your vaults can then use it, as <code>${esc(doorVaultRef({ vault: row.vault, door: row.door }))}</code>. Other people wrote what is in it.</li>
        <li>You can leave any time. Join only if you know who runs ${esc(host)}.</li>
      </ul>
@@ -114,7 +114,7 @@ export async function handleDoorJoinPost(db: D1Database, req: Request, deps: OAu
     shell(
       "Joined",
       `<h1>You're in ${esc(m.vault)}</h1>
-       <p>It stays on ${esc(new URL(m.door).host)}. An AI connected to all your vaults at <code>${esc(frontDoorOrigin(deps))}/account/mcp</code> now lists it as <code>${esc(doorVaultRef(m))}</code> and can ${m.can === "write" ? "read and write" : "read"} it as you.</p>
+       <p>It stays on ${esc(new URL(m.door).host)}. An AI connected to all your vaults at <code>${esc(frontDoorOrigin(deps))}/account/mcp</code> now lists it as <code>${esc(doorVaultRef(m))}</code> and can ${m.can === "write" ? "read and write it as you, as far as that connection allows" : "read it as you"}.</p>
        <p><a href="/">Open Parachute</a></p>`,
     );
   if (!row) {

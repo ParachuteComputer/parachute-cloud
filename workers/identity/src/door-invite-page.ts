@@ -11,7 +11,7 @@ export function doorInvitePage(deps: OAuthDeps): Response {
   const doors = deps.trustedIssuers ?? [];
   // One button per trusted door: its own join page, told this door's address and the invite's id (never its code).
   const withCloud = doors.length
-    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in there with the address this invite is for, and join. Your AI there can then use this notebook too.</p>
+    ? `<p><strong>With your Parachute Cloud account.</strong> Sign in there with the address this invite is for, and join. An AI you connected there to all your notebooks can then use this one too.</p>
        <p>${doors.map((d) => `<a class="primary" style="display:block;text-align:center;padding:.7rem 1rem;text-decoration:none" data-join="${esc(d)}" href="${esc(d)}">Join with Parachute Cloud</a> <span class="muted">${esc(new URL(d).host)}</span>`).join("<br>")}</p>`
     : "";
   const inner = `
