@@ -119,6 +119,7 @@ const STYLE = `
   .muted{color:var(--muted);font-size:.86rem}
   .err{color:var(--danger);font-size:.9rem;margin-top:.6rem}
   .notice{background:var(--accent-soft);border:1px solid var(--accent-soft-line);color:var(--accent-soft-ink);padding:.7rem .9rem;border-radius:var(--radius-control);font-size:.9rem;margin-bottom:1rem}
+  #download,#connected,#delete{scroll-margin-top:1rem}
   .vault{border:1px solid var(--line);border-radius:var(--radius-panel);padding:1rem 1.1rem;margin-bottom:.9rem;background:var(--field);box-shadow:var(--shadow-soft)}
   .vault h3{margin:0 0 .5rem;font-size:1.05rem;font-family:var(--font-round);font-weight:600}
   .field{margin:.55rem 0}
@@ -1466,7 +1467,7 @@ const ACCESS_WORDS: Record<ConsoleConnection["access"], string> = {
  * Connected apps (T-476): every app or AI that reaches this vault, each with a Disconnect button
  * (POST /console/vaults/disconnect). The promise the consent page makes ("disconnect it anytime") is kept here.
  */
-function connectedSection(v: ConsoleVaultCard, csrfToken: string): string {
+function connectedSection(v: ConsoleVaultCard, csrfToken: string, anchor: boolean): string {
   if (!v.connections) return "";
   const body =
     v.connections.length === 0
@@ -1487,7 +1488,7 @@ function connectedSection(v: ConsoleVaultCard, csrfToken: string): string {
         )
         .join("\n")}
     </ul>`;
-  return `<div data-testid="vault-connected" style="margin-top:1.1rem;border-top:1px solid var(--line);padding-top:.9rem">
+  return `<div${anchor ? ' id="connected"' : ""} data-testid="vault-connected" style="margin-top:1.1rem;border-top:1px solid var(--line);padding-top:.9rem">
       <p style="margin:0;font-size:.9rem;font-weight:600">Connected apps</p>
       ${body}
     </div>`;
@@ -1495,10 +1496,11 @@ function connectedSection(v: ConsoleVaultCard, csrfToken: string): string {
 
 /**
  * Delete my account (T-476) — the same request the API makes (account-delete.ts requestAccountDeletion), in its own
- * words: closed at once, 24 hours to undo from the mail, then erased. Closed by default; opened on a refusal.
+ * words: closed at once, 24 hours to undo from the mail, then erased. Closed by default; opened on a refusal, or on
+ * arrival at #delete (the app's Settings link; consoleScript reveal).
  */
 function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: boolean, error?: string): string {
-  return `<details data-testid="delete-account"${error ? " open" : ""} style="margin-top:1.6rem">
+  return `<details id="delete" data-testid="delete-account"${error ? " open" : ""} style="margin-top:1.6rem">
     <summary style="color:var(--muted)">Delete my account</summary>
     <p class="muted" style="margin:.2rem 0 .5rem">Your account closes at once: you are signed out everywhere and every connected app loses access. For 24 hours you can undo it from the email we send you. After that, your vaults and everything in them are erased for good.${hasSubscription ? " Your subscription stops renewing." : ""}</p>
     ${hasVaults ? `<p class="muted" style="margin:0 0 .5rem">Download everything first: each vault above has a <strong>Download everything</strong> button.</p>` : ""}
@@ -1512,7 +1514,8 @@ function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: b
   </details>`;
 }
 
-function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId): string {
+/** `anchors`: the first card carries #download and #connected, where the app's Settings links land (consoleScript reveal). */
+function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId, anchors: boolean): string {
   // Storage line: the latest rollup row as TWO meters, each against this
   // vault's own plan budget (vaultUsageLine — plans.ts owns the copy and the
   // denominators, so the card can never drift from the plan ladder). No row yet
@@ -1532,9 +1535,9 @@ function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId): string
       <summary>Connect your AI</summary>
       ${connectAiContent(v)}
     </details>
-    ${connectedSection(v, csrfToken)}
+    ${connectedSection(v, csrfToken, anchors)}
     ${historySection(v, csrfToken)}
-    <form method="post" action="/console/vaults/export" data-testid="vault-export" style="margin-top:.8rem">
+    <form${anchors ? ' id="download"' : ""} method="post" action="/console/vaults/export" data-testid="vault-export" style="margin-top:1.1rem;border-top:1px solid var(--line);padding-top:.9rem">
       <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
       <input type="hidden" name="vault" value="${esc(v.name)}">
       <button class="linkbtn" type="submit">Download everything (.tar)</button>
@@ -1689,6 +1692,18 @@ function consoleScript(csrfToken: string): string {
       fetch("/console/checklist",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({__csrf:CSRF,item:d.getAttribute("data-check")}).toString()});
     });
   })(ds[i]);
+  // The app's Settings links land on their own control (#download, #connected, #delete). A fragment never reaches the
+  // server, so it can't render the fold open: open every <details> that holds the target (Delete is folded shut at the
+  // foot), then bring it into view. Opening shows the form; deleting still takes the typed email and the button.
+  function reveal(){
+    var id=location.hash.slice(1);
+    if(["download","connected","delete"].indexOf(id)<0)return;
+    var t=document.getElementById(id);
+    for(var n=t;n;n=n.parentElement)if(n.tagName==="DETAILS")n.open=true;
+    if(t)t.scrollIntoView({block:"start"});
+  }
+  reveal();
+  window.addEventListener("hashchange",reveal);
   var forms=document.querySelectorAll('form[action="/console/vaults"]');
   for(var fi=0;fi<forms.length;fi++)wireCreate(forms[fi]);
   function wireCreate(form){
@@ -2011,7 +2026,7 @@ export function renderConsole(props: ConsoleProps): string {
     );
   }
 
-  const list = vaults.map((v) => vaultCard(v, csrfToken, plan)).join("\n");
+  const list = vaults.map((v, i) => vaultCard(v, csrfToken, plan, i === 0)).join("\n");
   // At the account's vault limit the create form yields to the friendly note (the
   // POST handler enforces regardless — this keeps the door honest). An error
   // still renders inside whichever card is shown.
