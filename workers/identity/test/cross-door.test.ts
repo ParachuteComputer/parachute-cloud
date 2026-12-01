@@ -1198,9 +1198,13 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     const out = await browser(w, null)(pagePath);
     expect(out.text).toContain('action="/auth/magic"');
     expect(out.text).not.toContain("Leave this notebook");
-    // leave
-    const left = await go("/account/door-share", { form: { vault: ref, do: "leave", __csrf: CSRF } });
+    // leave: asked once more first, and the ask itself leaves nobody
+    const ask = await go("/account/door-share", { form: { vault: ref, do: "leave", __csrf: CSRF } });
+    expect(ask.text).toContain(`Leave ${ada.v}?`);
+    expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toHaveLength(1);
+    const left = await go("/account/door-share", { form: { vault: ref, do: "leave-yes", __csrf: CSRF } });
     expect(left.text).toContain(`You left ${ada.v}`);
+    expect(left.text).not.toContain("couldn't be reached");
     expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toEqual([]);
     expect((await go(pagePath)).status).toBe(404);
   });
@@ -1219,7 +1223,11 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     expect((await w.tool(cy.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
     const off = world({ crossDoor: false });
     expect((await browser(off, null)(`/account/door-share?vault=${encodeURIComponent(ref)}`)).status).toBe(404);
-    expect((await browser(off, cy.id)("/account/door-share", { form: { vault: ref, do: "leave", __csrf: CSRF } })).status).toBe(404);
+    expect((await browser(off, cy.id)("/account/door-share", { form: { vault: ref, do: "leave-yes", __csrf: CSRF } })).status).toBe(404);
+    // leaving while the door can't be reached says so
+    w.faults.on = () => new Response("down", { status: 503 });
+    const alone = await go("/account/door-share", { form: { vault: ref, do: "leave-yes", __csrf: CSRF } });
+    expect(alone.text).toContain("couldn't be reached to be told");
   });
 
   test("an invite taken back at the door says so; with cross-door off the page doesn't exist", async () => {

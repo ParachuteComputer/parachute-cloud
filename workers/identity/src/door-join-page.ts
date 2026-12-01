@@ -21,7 +21,7 @@
  * And one more page, for a vault the person is already in:
  *
  *   GET  /account/door-share?vault=<name>@<door host>    what they and their AI may do there
- *   POST /account/door-share  {vault, do, __csrf}         do = ai-write | ai-read | leave
+ *   POST /account/door-share  {vault, do, __csrf}         do = ai-write | ai-read | leave (asks) | leave-yes
  *
  * A vault shared with a person starts at read for their AI (Aaron, 11-30). This page is where they allow writing,
  * once, for that vault, or take it back, or leave. The same three gates. Only the person: there is no token an app
@@ -151,7 +151,7 @@ const notShared = (email: string, setCookie?: string) =>
 
 export async function handleDoorShareGet(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   const ref = new URL(req.url).searchParams.get("vault") ?? "";
-  if (!REF_RE.test(ref)) return nothing(null);
+  if (!REF_RE.test(ref)) return shell("Not found", `<h1>No such notebook</h1><p><a href="/">Open Parachute</a></p>`, 404);
   const csrf = ensureCsrfToken(req);
   const user = await sessionUser(db, req, deps);
   if (!user) {
@@ -210,8 +210,28 @@ export async function handleDoorSharePost(db: D1Database, req: Request, deps: OA
   const act = String(form.get("do") ?? "");
   const csrf = String(form.get(CSRF_FIELD) ?? "");
   if (act === "leave") {
-    await leaveDoorShare(db, deps, user, m);
-    return shell("Left", `<h1>You left ${esc(m.vault)}</h1><p>Your AI no longer reaches it. What you wrote there stays, with your name.</p><p><a href="/">Open Parachute</a></p>`);
+    // Leaving is undone only by a new invite: ask once more.
+    return shell(
+      "Leave?",
+      `<h1>Leave ${esc(m.vault)}?</h1>
+       <p>You and your AI will no longer reach it. What you wrote there stays, with your name. Coming back needs a new invite from ${esc(new URL(m.door).host)}.</p>
+       <form method="post" action="/account/door-share">
+         <input type="hidden" name="${CSRF_FIELD}" value="${esc(csrf)}">
+         <input type="hidden" name="vault" value="${esc(doorVaultRef(m))}">
+         <button class="primary" type="submit" name="do" value="leave-yes">Leave ${esc(m.vault)}</button>
+       </form>
+       <p style="text-align:center;margin-top:.8rem"><a href="/account/door-share?vault=${esc(encodeURIComponent(doorVaultRef(m)))}">Stay</a></p>`,
+    );
+  }
+  if (act === "leave-yes") {
+    const told = await leaveDoorShare(db, deps, user, m);
+    const host = esc(new URL(m.door).host);
+    return shell(
+      "Left",
+      `<h1>You left ${esc(m.vault)}</h1><p>Your AI no longer reaches it. What you wrote there stays, with your name.</p>
+       ${told ? "" : `<p>${host} couldn't be reached to be told. Parachute Cloud no longer sends anything there for you, but its owner may still see you in the list until they end it.</p>`}
+       <p><a href="/">Open Parachute</a></p>`,
+    );
   }
   if (act !== "ai-write" && act !== "ai-read") return sharePage(m, csrf);
   const want = act === "ai-write" ? "write" : "read";
