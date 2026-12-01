@@ -1137,7 +1137,8 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     const joined = await browser(w, bo.id)("/account/door-join", { form: { __csrf: CSRF, door: DOOR, invite: id } });
     expect(joined.status).toBe(200);
     expect(joined.text).toContain("can read it as you");
-    expect(joined.text).not.toContain("read and write");
+    // the door gave read: there is nothing to allow, and the page doesn't offer it
+    expect(joined.text).not.toContain("Let it write there too");
   });
 
   test("a door that fails when asked says nothing changed, and nothing did", async () => {
@@ -1155,6 +1156,70 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     const res = await worker.fetch(new Request(`${CLOUD}${link}`, { redirect: "manual" }), prod as never);
     expect(res.status).toBe(301);
     expect(res.headers.get("location")).toBe(`https://my.parachute.example${link}`);
+  });
+
+  test("the person allows their AI to write, on the vault's own page; takes it back; leaves", async () => {
+    const { w, ada, bo, id } = await invited();
+    const go = browser(w, bo.id);
+    const joined = await go("/account/door-join", { form: { __csrf: CSRF, door: DOOR, invite: id } });
+    const ref = `${ada.v}@${new URL(DOOR).host}`;
+    const pagePath = `/account/door-share?vault=${encodeURIComponent(ref)}`;
+    // joined: the AI reads; the page says where writing is allowed
+    expect(joined.text).toContain("can read it as you");
+    expect(joined.text).toContain("starts at read for your AI");
+    expect(joined.text).toContain(pagePath.replace(/&/g, "&amp;"));
+    const page = await go(pagePath);
+    expect(page.status).toBe(200);
+    for (const words of [ada.v, new URL(DOOR).host, "<strong>You</strong> can read and change it", "can read it.", "Let my AI write there too", "Leave this notebook"]) expect(page.text, words).toContain(words);
+    expect(page.headers.get("referrer-policy")).toBe("same-origin");
+    expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
+    // the three gates, and none of them changes anything
+    const form = { vault: ref, do: "ai-write" };
+    expect((await go("/account/door-share", { form })).status).toBe(403);
+    expect((await go("/account/door-share", { form: { ...form, __csrf: CSRF }, origin: "https://evil.example" })).status).toBe(403);
+    expect((await go("/account/door-share", { form: { ...form, __csrf: CSRF }, origin: "null" })).status).toBe(403);
+    expect((await browser(w, null)("/account/door-share", { form: { ...form, __csrf: CSRF } })).status).toBe(403);
+    expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
+    // another account can't see it or set it
+    const cy = await cloudPerson("cy");
+    expect((await browser(w, cy.id)(pagePath)).status).toBe(404);
+    expect((await browser(w, cy.id)("/account/door-share", { form: { ...form, __csrf: CSRF } })).status).toBe(404);
+    expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
+    // Bo allows it
+    const allowed = await go("/account/door-share", { form: { ...form, __csrf: CSRF } });
+    expect(allowed.status).toBe(200);
+    expect(allowed.text).toContain("Your AI can write there now.");
+    expect(allowed.text).toContain("Back to read only for my AI");
+    expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(true);
+    // and takes it back
+    expect((await go("/account/door-share", { form: { vault: ref, do: "ai-read", __csrf: CSRF } })).text).toContain("Your AI can only read it now.");
+    expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
+    // signed out: a sign-in form that comes back, nothing else
+    const out = await browser(w, null)(pagePath);
+    expect(out.text).toContain('action="/auth/magic"');
+    expect(out.text).not.toContain("Leave this notebook");
+    // leave
+    const left = await go("/account/door-share", { form: { vault: ref, do: "leave", __csrf: CSRF } });
+    expect(left.text).toContain(`You left ${ada.v}`);
+    expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toEqual([]);
+    expect((await go(pagePath)).status).toBe(404);
+  });
+
+  test("someone who can only read gets no way to let their AI write; with cross-door off the page doesn't exist", async () => {
+    const w = world();
+    const ada = await doorWithVault(w);
+    const cy = await cloudPerson("cy");
+    const { ref } = await share(w, ada, cy, "read", "Cy");
+    const go = browser(w, cy.id);
+    const page = await go(`/account/door-share?vault=${encodeURIComponent(ref)}`);
+    expect(page.text).toContain("<strong>You</strong> can read it");
+    expect(page.text).not.toContain("Let my AI write there too");
+    const forced = await go("/account/door-share", { form: { vault: ref, do: "ai-write", __csrf: CSRF } });
+    expect(forced.text).toContain("You can only read this notebook");
+    expect((await w.tool(cy.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
+    const off = world({ crossDoor: false });
+    expect((await browser(off, null)(`/account/door-share?vault=${encodeURIComponent(ref)}`)).status).toBe(404);
+    expect((await browser(off, cy.id)("/account/door-share", { form: { vault: ref, do: "leave", __csrf: CSRF } })).status).toBe(404);
   });
 
   test("an invite taken back at the door says so; with cross-door off the page doesn't exist", async () => {

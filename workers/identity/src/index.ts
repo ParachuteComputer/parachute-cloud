@@ -130,7 +130,7 @@ import { anyOriginPreflight, routeVaultGrants } from "./vault-grants.ts";
 import { routeVaultMembers } from "./vault-members.ts";
 import { handleMemberToken } from "./door-guests.ts";
 import { doorInvitePage } from "./door-invite-page.ts";
-import { handleDoorJoinGet, handleDoorJoinPost } from "./door-join-page.ts";
+import { handleDoorJoinGet, handleDoorJoinPost, handleDoorShareGet, handleDoorSharePost } from "./door-join-page.ts";
 import { handleDoorInviteNotice, handleDoorShare } from "./door-shares.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
 
@@ -414,6 +414,11 @@ app.get("/account/door-join", (c) =>
   depsFor(c.env).crossDoor ? (cloudFrontDoorRedirect(c.env, c.req.raw) ?? handleDoorJoinGet(c.env.DB, c.req.raw, depsFor(c.env))) : c.notFound(),
 );
 app.post("/account/door-join", (c) => (depsFor(c.env).crossDoor ? handleDoorJoinPost(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound()));
+// A vault on another door the person is in: what their AI may do there (read, until they allow writing), and Leave.
+app.get("/account/door-share", (c) =>
+  depsFor(c.env).crossDoor ? (cloudFrontDoorRedirect(c.env, c.req.raw) ?? handleDoorShareGet(c.env.DB, c.req.raw, depsFor(c.env))) : c.notFound(),
+);
+app.post("/account/door-share", (c) => (depsFor(c.env).crossDoor ? handleDoorSharePost(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound()));
 app.post("/account/door-invites", (c) => (depsFor(c.env).crossDoor ? handleDoorInviteNotice(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound()));
 app.on(["DELETE", "PUT", "OPTIONS"], "/account/shared/:ref", (c) =>
   !depsFor(c.env).crossDoor

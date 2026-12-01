@@ -442,6 +442,9 @@ export async function handleDoorShare(db: D1Database, req: Request, deps: OAuthD
   return json(200, { vault: doorVaultRef(m), level: m.can, ai });
 }
 
+/** The person leaves one vault on another door (this door's own page; the REST twin is {@link handleDoorShare}). */
+export const leaveDoorShare = (db: D1Database, deps: OAuthDeps, user: User, m: DoorMembership): Promise<boolean> => leaveOne(db, deps, user, m);
+
 /** An account's purge (account-delete.ts): what this door kept about it on either side of a share. The invite rows
  *  hold no account id (a hash of an address) and go by their date. */
 export function purgeDoorRows(db: D1Database, userId: string): D1PreparedStatement[] {
