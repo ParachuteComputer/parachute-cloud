@@ -36,7 +36,7 @@
  * structuredContent {error_type, message, ...fields}, as a box answers it, so
  * an agent keys off the same discriminators on either runtime.
  */
-import { writeMaySetVaultDescription, VAULT_DESCRIPTION_WRITE_MAY } from "@openparachute/core/src/type-write.js";
+import { MEMBER_HINT, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY } from "@openparachute/core/src/type-write.js";
 import type { Database } from "bun:sqlite";
 import { generateMcpTools, type McpToolDef } from "@openparachute/core/src/mcp.js";
 import { buildVaultProjection, connectionReach, projectionToMarkdown, resolveTagInheritance, type VaultProjection } from "@openparachute/core/src/vault-projection.js";
@@ -297,7 +297,8 @@ export function serverInstruction(
  * see): the box's filterProjectionByScope, recomputing map and stats through the key's types.
  */
 export function projectionFor(store: Store, auth: AuthResult): VaultProjection {
-  const projection = buildVaultProjection(store.db as never, { includeStats: true });
+  // The guide pointer is for a guide nobody but this reader has written (core vault-projection.ts, T-476).
+  const projection = buildVaultProjection(store.db as never, { includeStats: true, reader: { by: auth.actor } });
   if (!auth.scoped_tags) return projection;
   const scope = tagScopeFor(store, auth.scoped_tags);
   const visible = (t: string) => tagVisibleInScope(t, scope.allowed, scope.raw);
@@ -461,7 +462,11 @@ function overrideVaultInfo(
       // its starter text, as on a box (core packages/vault/src/mcp-tools.ts); the refusal says so to a writer.
       const typed = !!auth.scoped_tags && auth.scoped_tags.length > 0;
       const writes = hasScopeForVault(auth.scopes, vaultName, "write");
-      const writeMay = writes && !typed && writeMaySetVaultDescription(opts.description, params.description);
+      const writeMay = writes && !typed && writeMaySetVaultDescription(opts.description, params.description, { member: auth.member === true });
+      // A member (T-476): the description is the owner's, and no level a member can hold changes that.
+      if (!writeMay && auth.member === true && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
+        throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
+      }
       if (!writeMay && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
         throw Object.assign(
           new Error(
@@ -504,7 +509,7 @@ function overrideVaultInfo(
     }
 
     const includeStats = Boolean(params.include_stats);
-    const projection = buildVaultProjection(ctx.db, { includeStats });
+    const projection = buildVaultProjection(ctx.db, { includeStats, reader: { by: auth.actor } });
 
     // Cloud always knows its public origin (the request arrived through it), so
     // base_url is always absolute — unlike bun's loopback-fallback null case.
@@ -599,6 +604,8 @@ function visibleTools(
     maySkills: hasScopeForVault(auth.scopes, vaultName, "admin") && !(auth.scoped_tags && auth.scoped_tags.length > 0),
     // T-476 call 4 (core type-declare.ts): a new type takes the fields its records carry; not for a typed key.
     declareTypeFields: !scope,
+    // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
+    ...(auth.member === true ? { member: true } : {}),
     attachmentTickets: {
       provider: attachmentTickets.provider,
       vaultName,
@@ -638,7 +645,7 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
     // T-476 (core #134): a type this session defines records its write stamp, the same two facts its record writes
     // carry, so write access may later add fields to a type it made (core type-write.ts). (The engine lists
     // manage-types to any write session; the stamp is what makes "a type you made" hold.)
-    writer: { by: auth.actor, via: refineMcpVia(auth.via) },
+    writer: { by: auth.actor, via: refineMcpVia(auth.via), ...(auth.member === true ? { member: true } : {}) },
     // A typed key: the record surface's own type lookups see only its types (and it is refused manage-types anyway).
     ...(auth.scoped_tags
       ? (() => {
@@ -1169,7 +1176,7 @@ export async function handleMcp(
   // May this connection set the vault's description now (core mcp-annotations.ts toolAnnotations' `describes`)? A typed
   // key never; a writer while the vault has none (core type-write.ts). If not, vault-info only reads for it.
   const typed = !!auth.scoped_tags && auth.scoped_tags.length > 0;
-  const describes = !typed && (level === "admin" || (level === "write" && writeMaySetVaultDescription(description, "a description")));
+  const describes = !typed && (level === "admin" || (level === "write" && writeMaySetVaultDescription(description, "a description", { member: auth.member === true })));
   const ctx = { tools, level, describes, vaultName, description, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
   if (modern) {
     // The Skills extension reads through this connection's own query-records and projection, so a key sees only the

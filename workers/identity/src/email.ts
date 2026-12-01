@@ -302,7 +302,8 @@ export function devLogSender(): EmailSender {
       return { ok: true };
     },
     async sendJoinCode(to, msg) {
-      console.log(`[join-code] would email ${to}: ${joinCodeEmail(msg).subject}`);
+      // (who it says it is from, never the code: what a test reads of it)
+      console.log(`[join-code] would email ${to}: ${joinCodeEmail(msg).subject} (from ${msg.from})`);
       return { ok: true };
     },
   };

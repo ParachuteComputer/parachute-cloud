@@ -26,7 +26,7 @@ import {
 import { createLocalJWKSet, decodeJwt } from "jose";
 import type { Env } from "./env.js";
 import { APP_KEY_CLIENT_ID } from "./app-keys.js";
-import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
 
 export const SCOPE_READ = "vault:read";
 export const SCOPE_WRITE = "vault:write";
@@ -49,6 +49,13 @@ export type VaultVerb = "read" | "write" | "admin";
 const VERB_RANK: Record<VaultVerb, number> = { read: 0, write: 1, admin: 2 };
 
 export interface AuthResult {
+  /**
+   * The token's holder is a member of this vault, which another account owns (T-476; the token's top-level `member`
+   * claim, signed by identity for every subject that isn't the vault's owner: tokens.ts signAccessToken; read with
+   * core write-stamp.ts parseMemberClaim). A member reads and writes at its level and may not shape the vault: no new
+   * type or field, no description (core type-write.ts).
+   */
+  member?: boolean;
   /**
    * COARSE two-level summary (bun token-store back-compat shape): "full" =
    * the token can write, "read" = read-only. It deliberately collapses
@@ -705,6 +712,7 @@ export async function authenticateVaultToken(
         ? keyVia(stampKey.name)
         : principalPubkey !== null ? nostrVia(principalPubkey) : appKeyName !== null ? keyVia(appKeyName) : "api",
       acts_for: actsFor,
+      member: parseMemberClaim(payload, vaultName),
       grant,
       keyName,
       writer: stampKey !== null
