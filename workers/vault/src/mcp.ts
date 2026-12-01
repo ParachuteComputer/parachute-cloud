@@ -509,7 +509,7 @@ function overrideVaultInfo(
     }
 
     const includeStats = Boolean(params.include_stats);
-    const projection = buildVaultProjection(ctx.db, { includeStats });
+    const projection = buildVaultProjection(ctx.db, { includeStats, reader: { by: auth.actor } });
 
     // Cloud always knows its public origin (the request arrived through it), so
     // base_url is always absolute — unlike bun's loopback-fallback null case.
