@@ -29,6 +29,7 @@ import {
 import { isNativeAppRedirect } from "./clients.ts";
 import { type BillingInterval } from "./billing-config.ts";
 import { NONCE_ATTR } from "./oauth-shared.ts";
+import { FONTS_CSS } from "./fonts.ts";
 
 export interface AuthorizeParams {
   clientId: string;
@@ -67,154 +68,191 @@ function hiddenParams(p: AuthorizeParams): string {
   return fields.map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join("\n");
 }
 
-// Brand: system font stacks (--font-serif display, --font-round chrome,
-// --font-body copy) — no webfont download, matching the parachute.computer
-// brand decision to retire Google Fonts (brand-tokens.md §2). This also removes
-// the two third-party font requests that used to sit on the auth surface.
-// A warm paper ground with a coral accent; see the :root token block below.
-const STYLE = `
+// The look: the Parachute app's own (T-476, call 4, "one skin"), so the sign-in, consent and account pages a person
+// reaches from the app read as the same product: its three faces (served by this worker, fonts.ts), the paper palette
+// and its dark twin, five type sizes, a 16 px edge, groups of rows with 14 px corners, 44 px pills, ticks drawn in the
+// sky ink. The class names are the pages' own; only how they look changed.
+const STYLE = `${FONTS_CSS}
   :root{
-    /* fonts — brand system stacks, no webfont download (brand-tokens.md §2:
-       "Fonts are system stacks... Google Fonts retired"), copied verbatim */
-    --font-serif:ui-serif,"New York","Iowan Old Style",Georgia,"Times New Roman",serif;
-    --font-round:ui-rounded,"SF Pro Rounded","Arial Rounded MT Bold","Hiragino Maru Gothic ProN",Quicksand,system-ui,sans-serif;
-    --font-body:-apple-system,system-ui,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
-    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Monaco,"Cascadia Code",monospace;
-    /* grounds + ink — warm paper family (brand §1) */
-    --bg:#fdfaf4;--card:#ffffff;--ink:#2a2521;--muted:#6b6459;--line:#ece5d8;--line-2:#e2d9c8;
-    /* near-white utility fills — warm neutrals in the paper family */
-    --field:#fdfbf5;--fill:#f3ecdd;--fill-hover:#ece3d1;--fill-2:#f7f1e6;--code-bg:#f5efe2;
-    /* accent family — coral (brand §1): --accent/-strong = button bg + hover
-       (white text, 4.97:1), --accent-link = coral text on light (AA),
-       --accent-bright = LARGE decorative only (#e05d3c — never white text on it),
-       --accent-soft* = coral-soft badge bg / border / coral-ink text */
-    --accent:#bf4a2a;--accent-strong:#a5401f;--accent-link:#bf4a2a;--accent-bright:#e05d3c;
-    --accent-soft:#fbe4d9;--accent-soft-line:#f2ccbc;--accent-soft-ink:#8f3417;
-    /* semantic — danger/warn kept (brand has no danger token yet, §1 gap) */
-    --danger:#a5372b;--warn-bg:#faeee9;--warn-line:#e6c7ba;--warn-ink:#8a3a2a;
-    --dot-off:#cdbfa8;--mark-line:#d8ccb6;
-    /* elevation — warm ink-tinted shadows (brand §3, byte-identical from the doc) */
-    --shadow-soft:0 10px 30px rgba(60,45,30,.08);--shadow-lift:0 18px 44px rgba(60,45,30,.12);
-    /* radii (the 7-14px cluster + the ecosystem pill) */
-    --radius-card:14px;--radius-panel:11px;--radius-media:10px;--radius-control:9px;--radius-chip:8px;--radius-code:7px;--pill:999px;
+    color-scheme:light dark;
+    /* the app's three faces (fonts.ts): Fraunces for a page's name, Literata for reading, Instrument Sans for the rest */
+    --font-display:"Fraunces","Fraunces fallback",Georgia,serif;
+    --font-read:"Literata","Literata fallback","Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
+    --font-sans:"Instrument Sans","Instrument Sans fallback",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    --font-serif:var(--font-display);--font-round:var(--font-sans);--font-body:var(--font-sans);
+    --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+    /* five sizes (the app's scale): a page's name, a lead, the body, small, a label */
+    --fs-title:2rem;--fs-lead:1.12rem;--fs-body:1rem;--fs-small:.875rem;--fs-label:.8125rem;
+    /* the paper palette (the app's "Paper" look): sky ink for links, focus and ticks; coral only for the one thing to do */
+    --bg:#fbf8f1;--card:#ffffff;--ink:#27221d;--muted:#6b6459;--line:#e6ddcc;
+    --accent:#36627d;--primary:#bf4a2a;--primary-strong:#a5401f;--on-primary:#ffffff;--danger:#a3341f;
+    --line-2:var(--line);--field:var(--card);--accent-link:var(--accent);--accent-strong:var(--primary-strong);--accent-bright:var(--primary);
+    --fill:color-mix(in srgb,var(--ink) 6%,transparent);--fill-hover:color-mix(in srgb,var(--ink) 10%,transparent);
+    --fill-2:color-mix(in srgb,var(--ink) 4%,transparent);--code-bg:var(--fill-2);
+    --accent-soft:color-mix(in srgb,var(--accent) 9%,var(--card));--accent-soft-line:color-mix(in srgb,var(--accent) 28%,var(--card));--accent-soft-ink:var(--accent);
+    --sage-dark:var(--accent);
+    --warn-bg:color-mix(in srgb,var(--danger) 8%,var(--card));--warn-line:color-mix(in srgb,var(--danger) 30%,var(--card));--warn-ink:var(--danger);
+    --dot-off:var(--line);--mark-line:var(--muted);
+    --shadow-soft:none;--shadow-lift:0 1px 2px rgb(60 45 30 / .05),0 12px 32px -6px rgb(60 45 30 / .12);
+    /* three corners: a group of rows, a field, a pill */
+    --radius-card:14px;--radius-panel:14px;--radius-media:10px;--radius-control:10px;--radius-chip:10px;--radius-code:10px;--pill:999px;
   }
+  @media (prefers-color-scheme:dark){:root{
+    --bg:#1a1814;--card:#24211c;--ink:#ede6d9;--muted:#a89f90;--line:#3a352d;
+    --accent:#8fbad3;--primary:#e07552;--primary-strong:#ea8a6a;--on-primary:#1a1814;--danger:#f08f7f;
+    --shadow-lift:0 1px 0 rgb(0 0 0 / .3),0 12px 28px -18px rgb(0 0 0 / .6);
+  }}
   *{box-sizing:border-box}
-  body{font-family:var(--font-body);background:var(--bg);max-width:30rem;margin:0 auto;padding:3.5rem 1.25rem;color:var(--ink);line-height:1.55}
-  a{color:var(--accent-link)}
-  .brand{font-family:var(--font-serif);font-size:1.15rem;color:var(--accent-link);letter-spacing:.01em;margin:0 0 1.5rem;text-align:center}
-  h1{font-family:var(--font-serif);font-weight:400;font-size:1.9rem;line-height:1.15;margin:0 0 .35rem}
-  h2{font-family:var(--font-serif);font-weight:400;font-size:1.3rem;margin:0 0 .5rem}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-card);padding:1.6rem;margin-bottom:1.1rem;box-shadow:var(--shadow-soft)}
-  label{display:block;font-family:var(--font-round);font-size:.82rem;font-weight:600;margin:.85rem 0 .3rem;color:var(--ink)}
-  input[type=email],input[type=password],input[type=text],select.field{width:100%;padding:.6rem .7rem;border:1px solid var(--line-2);border-radius:var(--radius-control);font-size:1rem;background:var(--field);font-family:inherit}
+  body{font:400 var(--fs-body)/1.5 var(--font-body);background:var(--bg);max-width:34rem;margin:0 auto;padding:0 16px 32px;color:var(--ink);-webkit-text-size-adjust:100%}
+  a{color:var(--accent);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 40%,transparent);text-underline-offset:.18em}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  /* the top bar, as the app's: the way back, the page's name */
+  .bar{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px;min-height:52px;margin:0 -16px 16px;padding:0 16px;background:var(--bg);border-bottom:1px solid var(--line)}
+  .bar>:first-child{justify-self:start}
+  .bar-back{display:inline-flex;align-items:center;gap:2px;min-height:44px;margin-left:-4px;padding-right:8px;color:var(--accent);text-decoration:none;font-size:var(--fs-body)}
+  .bar-back .chev{font-size:1.7em;line-height:1;margin-top:-.14em}
+  .bar-title{grid-column:2;margin:0;font:600 var(--fs-lead)/1.2 var(--font-read);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .brand{font:600 var(--fs-lead)/1.2 var(--font-display);color:var(--ink)}
+  h1{font:600 var(--fs-title)/1.1 var(--font-display);letter-spacing:-.015em;margin:8px 0 8px}
+  h2{font:600 var(--fs-lead)/1.25 var(--font-read);margin:0 0 8px}
+  h3,h4{font-family:var(--font-read)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-card);padding:16px;margin-bottom:16px}
+  label{display:block;font-family:var(--font-sans);font-size:var(--fs-label);font-weight:600;margin:12px 0 4px;color:var(--muted)}
+  input[type=email],input[type=password],input[type=text],input:not([type]),select.field{width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-control);font:16px/1.3 var(--font-sans);background:var(--field);color:var(--ink)}
+  select{min-height:44px;padding:0 10px;border:1px solid var(--line);border-radius:var(--radius-control);font:var(--fs-body)/1.3 var(--font-sans);background:var(--field);color:var(--ink)}
   input:focus,select.field:focus{outline:2px solid var(--accent);outline-offset:0;border-color:var(--accent)}
-  button{font-size:1rem;font-family:var(--font-round);padding:.62rem 1rem;border-radius:var(--radius-control);border:0;cursor:pointer}
-  .primary{background:var(--accent);color:#fff;width:100%;margin-top:1.1rem;font-weight:600;border-radius:var(--pill)}
-  .primary:hover{background:var(--accent-strong)}
-  .row{display:flex;gap:.6rem;margin-top:1.1rem}
+  /* a tick and a choice drawn as the app draws them: a ring, filled in the sky ink when chosen; never the browser's own blue */
+  input[type=checkbox],input[type=radio]{appearance:none;-webkit-appearance:none;display:inline-grid;place-content:center;flex:none;width:18px;height:18px;margin:0;vertical-align:middle;border:1.5px solid var(--muted);border-radius:5px;background:var(--card);cursor:pointer}
+  input[type=radio]{border-radius:50%}
+  input[type=checkbox]::before,input[type=radio]::before{content:"";width:8px;height:8px;border-radius:50%}
+  input[type=radio]:checked{border-color:var(--accent)}
+  input[type=radio]:checked::before{background:var(--accent)}
+  input[type=checkbox]:checked{border-color:var(--accent);background:var(--accent)}
+  input[type=checkbox]:checked::before{width:11px;height:9px;border-radius:0;background:var(--card);clip-path:polygon(0 52%,14% 38%,38% 62%,86% 6%,100% 20%,38% 94%)}
+  @media (forced-colors:active){input[type=checkbox],input[type=radio]{appearance:auto;-webkit-appearance:auto}input[type=checkbox]::before,input[type=radio]::before{content:none}}
+  button{font:600 var(--fs-body)/1.2 var(--font-sans);min-height:44px;padding:0 20px;border-radius:var(--pill);border:1px solid transparent;cursor:pointer;color:var(--ink)}
+  .primary{background:var(--primary);color:var(--on-primary);width:100%;margin-top:16px;font-weight:600;border-radius:var(--pill)}
+  a.primary{display:block;text-align:center;line-height:1.6;min-height:44px;text-decoration:none;font-weight:600}
+  .primary:hover{background:var(--primary-strong)}
+  .row{display:flex;gap:8px;margin-top:16px}
   .row button{flex:1}
-  .deny{background:var(--fill);color:var(--ink);border-radius:var(--pill)}
-  .scopes{list-style:none;padding:0;margin:1rem 0}
-  .scopes li{padding:.5rem .7rem;background:var(--fill-2);border-radius:var(--radius-chip);margin-bottom:.4rem;font-size:.92rem}
-  .muted{color:var(--muted);font-size:.86rem}
-  .err{color:var(--danger);font-size:.9rem;margin-top:.6rem}
-  .notice{background:var(--accent-soft);border:1px solid var(--accent-soft-line);color:var(--accent-soft-ink);padding:.7rem .9rem;border-radius:var(--radius-control);font-size:.9rem;margin-bottom:1rem}
-  #download,#connected,#delete{scroll-margin-top:1rem}
-  .vault{border:1px solid var(--line);border-radius:var(--radius-panel);padding:1rem 1.1rem;margin-bottom:.9rem;background:var(--field);box-shadow:var(--shadow-soft)}
-  .vault h3{margin:0 0 .5rem;font-size:1.05rem;font-family:var(--font-round);font-weight:600}
-  .field{margin:.55rem 0}
-  .field .k{font-family:var(--font-round);font-size:.72rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:.15rem}
-  code,pre{font-family:var(--mono);font-size:.82rem}
-  pre{background:var(--code-bg);border:1px solid var(--line);border-radius:var(--radius-chip);padding:.6rem .7rem;overflow-x:auto;margin:.15rem 0 0;white-space:pre-wrap;word-break:break-all}
-  .foot{margin-top:1.4rem;text-align:center}
-  .linkbtn{background:none;border:0;color:var(--accent-link);text-decoration:underline;cursor:pointer;font-size:.9rem;padding:0}
+  .deny,.secondary{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--pill)}
+  .secondary{width:100%;margin-top:16px;font-weight:600}
+  .deny:hover,.secondary:hover{background:var(--fill-2)}
+  .scopes{list-style:none;padding:0;margin:16px 0;border:1px solid var(--line);border-radius:var(--radius-card)}
+  .scopes li{padding:12px 16px;font-size:var(--fs-small);border-top:1px solid var(--line)}
+  .scopes li:first-child{border-top:0}
+  .muted{color:var(--muted);font-size:var(--fs-small)}
+  .err{color:var(--danger);font-size:var(--fs-small);margin-top:8px}
+  .notice{background:var(--accent-soft);border:1px solid var(--accent-soft-line);color:var(--ink);padding:12px 16px;border-radius:var(--radius-card);font-size:var(--fs-small);margin-bottom:16px}
+  #download,#connected,#delete{scroll-margin-top:68px}
+  .vault{border:1px solid var(--line);border-radius:var(--radius-card);padding:16px;margin-bottom:16px;background:var(--card)}
+  .vault h3{margin:0 0 8px;font:600 var(--fs-lead)/1.25 var(--font-read)}
+  .field{margin:8px 0}
+  .field .k{font-family:var(--font-sans);font-size:var(--fs-label);font-weight:600;color:var(--muted);margin-bottom:2px}
+  code,pre{font-family:var(--mono);font-size:var(--fs-small)}
+  pre{background:var(--code-bg);border:1px solid var(--line);border-radius:var(--radius-chip);padding:8px 12px;overflow-x:auto;margin:4px 0 0;white-space:pre-wrap;word-break:break-all}
+  .foot{margin-top:24px;text-align:center}
+  .linkbtn{background:none;border:0;min-height:0;color:var(--accent);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 40%,transparent);text-underline-offset:.18em;cursor:pointer;font:inherit;padding:0}
   form.inline{display:inline}
-  .secondary{background:var(--fill);color:var(--ink);width:100%;margin-top:1.1rem;font-weight:600;border-radius:var(--pill)}
-  .secondary:hover{background:var(--fill-hover)}
-  details{margin-top:1.1rem;border-top:1px solid var(--line);padding-top:1rem}
-  details>summary{cursor:pointer;color:var(--accent-link);font-size:.9rem;font-weight:600;list-style:none}
+  details{margin-top:16px;border-top:1px solid var(--line);padding-top:4px}
+  details>summary{display:flex;align-items:center;min-height:44px;cursor:pointer;color:var(--accent);font-size:var(--fs-body);font-weight:600;list-style:none}
   details>summary::-webkit-details-marker{display:none}
-  details[open]>summary{margin-bottom:.6rem}
-  .qr{width:210px;max-width:100%;margin:.6rem auto;padding:.5rem;background:#fff;border:1px solid var(--line);border-radius:var(--radius-media)}
+  details[open]>summary{margin-bottom:8px}
+  .qr{width:210px;max-width:100%;margin:8px auto;padding:8px;background:#fff;border:1px solid var(--line);border-radius:var(--radius-media)}
   .qr svg{width:100%;height:auto;display:block}
-  .codegrid{list-style:none;padding:0;margin:.8rem 0;display:grid;grid-template-columns:repeat(2,1fr);gap:.5rem}
-  .codegrid li{background:var(--fill-2);border:1px solid var(--line);border-radius:var(--radius-code);padding:.45rem;text-align:center;font-family:var(--mono);font-size:.92rem;letter-spacing:.03em}
-  .warn{background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn-ink);padding:.7rem .9rem;border-radius:var(--radius-control);font-size:.88rem;margin:.6rem 0}
-  .status{display:flex;align-items:center;gap:.5rem;font-weight:600}
+  .codegrid{list-style:none;padding:0;margin:12px 0;display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+  .codegrid li{background:var(--fill-2);border:1px solid var(--line);border-radius:var(--radius-code);padding:8px;text-align:center;font-family:var(--mono);font-size:var(--fs-small);letter-spacing:.03em}
+  .warn{background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn-ink);padding:12px 16px;border-radius:var(--radius-card);font-size:var(--fs-small);margin:8px 0}
+  .status{font-weight:600}
+  .status .dot{margin-right:8px;vertical-align:.05em}
   .dot{width:.6rem;height:.6rem;border-radius:var(--pill);display:inline-block}
-  .dot-on{background:var(--accent-bright)}.dot-off{background:var(--dot-off)}
-  .h2row{display:flex;justify-content:space-between;align-items:baseline;gap:1rem;margin-bottom:.4rem}
-  .secret{font-family:var(--mono);font-size:1rem;letter-spacing:.14em;word-break:break-all;background:var(--code-bg);border:1px solid var(--line);border-radius:var(--radius-chip);padding:.55rem .7rem;text-align:center}
-  .biginput{font-size:1.15rem;padding:.75rem .8rem}
-  .chips{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.4rem}
+  .dot-on{background:var(--accent)}.dot-off{background:var(--dot-off)}
+  .h2row{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-bottom:8px}
+  .secret{font-family:var(--mono);font-size:var(--fs-body);letter-spacing:.14em;word-break:break-all;background:var(--code-bg);border:1px solid var(--line);border-radius:var(--radius-chip);padding:8px 12px;text-align:center}
+  .biginput{font-size:var(--fs-lead);padding:12px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
   .chips input{position:absolute;opacity:0;pointer-events:none}
-  .chips label{display:inline-block;margin:0;padding:.4rem .85rem;border:1px solid var(--line-2);border-radius:var(--pill);font-family:var(--font-round);font-size:.88rem;font-weight:500;cursor:pointer;background:var(--field);color:var(--ink)}
-  .chips input:checked+label{background:var(--accent);border-color:var(--accent);color:#fff}
+  .chips label{display:inline-flex;align-items:center;min-height:44px;margin:0;padding:0 16px;border:1px solid var(--line);border-radius:var(--pill);font-family:var(--font-sans);font-size:var(--fs-body);font-weight:500;cursor:pointer;background:var(--card);color:var(--ink)}
+  .chips input:checked+label{background:var(--accent);border-color:var(--accent);color:var(--card)}
   .chips input:focus-visible+label{outline:2px solid var(--accent);outline-offset:2px}
-  fieldset.verbsel{border:1px solid var(--line);border-radius:var(--radius-panel);padding:.4rem .9rem .9rem;margin:1rem 0 0}
-  fieldset.verbsel>legend{font-family:var(--font-round);font-size:.82rem;font-weight:600;padding:0 .35rem;color:var(--ink)}
-  .verbopt{display:flex;align-items:flex-start;gap:.6rem;margin:.55rem 0 0;padding:0;font-weight:400;font-family:var(--font-body)}
-  .verbopt input{margin:.2rem 0 0;flex:none}
-  .verbopt-body{display:flex;flex-direction:column;gap:.1rem}
-  .verbopt-title{font-family:var(--font-round);font-size:.9rem;font-weight:600;display:flex;align-items:center;gap:.4rem}
-  .verbopt-desc{color:var(--muted);font-size:.84rem}
-  .verbbadge{display:inline-block;background:var(--accent-soft);border:1px solid var(--accent-soft-line);color:var(--accent-soft-ink);border-radius:var(--pill);font-family:var(--font-round);font-size:.68rem;font-weight:700;letter-spacing:.03em;text-transform:uppercase;padding:.05rem .45rem}
-  fieldset.vaultinclude{border:1px solid var(--line);border-radius:var(--radius-panel);padding:.4rem .9rem .9rem;margin:1rem 0 0}
-  fieldset.vaultinclude>legend{font-family:var(--font-round);font-size:.82rem;font-weight:600;padding:0 .35rem;color:var(--ink)}
-  .vaultopt{display:flex;align-items:center;gap:.6rem;margin:.4rem 0 0;font-family:var(--font-round);font-size:.92rem}
+  fieldset.verbsel,fieldset.vaultinclude{border:1px solid var(--line);border-radius:var(--radius-card);padding:4px 16px 16px;margin:16px 0 0;min-width:0}
+  fieldset.verbsel>legend,fieldset.vaultinclude>legend{font-family:var(--font-sans);font-size:var(--fs-label);font-weight:600;padding:0 4px;color:var(--muted)}
+  .verbopt{display:flex;align-items:flex-start;gap:10px;margin:12px 0 0;padding:0;font-weight:400;font-family:var(--font-sans);font-size:var(--fs-body);color:var(--ink)}
+  .verbopt input{margin:2px 0 0;flex:none}
+  .verbopt-body{display:flex;flex-direction:column;gap:2px}
+  .verbopt-title{font-family:var(--font-sans);font-size:var(--fs-body);font-weight:600;display:flex;align-items:center;gap:6px;color:var(--ink)}
+  .verbopt-desc{color:var(--muted);font-size:var(--fs-small)}
+  .verbbadge{display:inline-block;background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn-ink);border-radius:var(--pill);font-family:var(--font-sans);font-size:var(--fs-label);font-weight:600;padding:0 8px}
+  .vaultopt{display:flex;align-items:center;gap:10px;margin:8px 0 0;font-family:var(--font-sans);font-size:var(--fs-body);font-weight:400;color:var(--ink)}
   .vaultopt input{margin:0;flex:none}
-  .check{list-style:none;padding:0;margin:.3rem 0 0}
+  .check{list-style:none;padding:0;margin:4px 0 0}
   .check>li{border-top:1px solid var(--line)}
   .check>li:first-child{border-top:0}
-  .door{display:flex;align-items:center;gap:.65rem;width:100%;background:none;border:0;padding:.62rem .15rem;font-size:.95rem;font-weight:500;font-family:var(--font-round);color:var(--ink);cursor:pointer;text-align:left}
-  .door:hover{color:var(--accent-link)}
-  .door .mark{width:1.3rem;height:1.3rem;border-radius:var(--pill);border:1.5px solid var(--mark-line);display:inline-flex;align-items:center;justify-content:center;font-size:.72rem;flex:none;color:transparent}
+  .door{display:flex;align-items:center;gap:12px;width:100%;min-height:52px;background:none;border:0;border-radius:0;padding:4px 0;font:500 var(--fs-body)/1.3 var(--font-sans);color:var(--ink);cursor:pointer;text-align:left}
+  .door:hover{color:var(--accent)}
+  .door .mark{width:1.3rem;height:1.3rem;border-radius:var(--pill);border:1.5px solid var(--mark-line);display:inline-flex;align-items:center;justify-content:center;font-size:var(--fs-label);flex:none;color:transparent}
   .check>li[data-done="1"] .door{color:var(--muted)}
-  .check>li[data-done="1"] .door .mark{background:var(--accent);border-color:var(--accent);color:#fff}
-  .door .go{margin-left:auto;color:var(--accent-link);flex:none}
+  .check>li[data-done="1"] .door .mark{background:var(--accent);border-color:var(--accent);color:var(--card)}
+  .door .go{margin-left:auto;color:var(--accent);flex:none}
   details.checkx{margin:0;border-top:0;padding:0}
-  details.checkx>.doorbody{padding:.1rem .3rem 1rem 2.1rem}
-  summary.door{font-size:.95rem;font-weight:500;color:var(--ink)}
+  details.checkx>.doorbody{padding:0 4px 16px 34px}
+  summary.door{font-size:var(--fs-body);font-weight:500;color:var(--ink)}
   details.checkx[open]>summary{margin-bottom:0}
-  .check-foot{display:flex;justify-content:space-between;align-items:baseline;gap:1rem;border-top:1px solid var(--line);padding-top:.7rem;margin-top:.2rem;font-size:.86rem}
+  .check-foot{display:flex;justify-content:space-between;align-items:baseline;gap:16px;border-top:1px solid var(--line);padding-top:12px;margin-top:4px;font-size:var(--fs-small)}
   .check-foot .hide{margin-left:auto}
-  ol.steps{margin:.5rem 0 .65rem;padding-left:1.35rem}
-  ol.steps li{margin:.32rem 0}
-  .copyrow{display:flex;gap:.5rem;align-items:stretch}
+  ol.steps{margin:8px 0 12px;padding-left:1.35rem}
+  ol.steps li{margin:4px 0}
+  .copyrow{display:flex;gap:8px;align-items:stretch}
   .copyrow pre{flex:1;margin:0}
-  .copybtn{flex:none;background:var(--fill);border:1px solid var(--line);border-radius:var(--radius-chip);padding:.4rem .85rem;font-size:.85rem;font-weight:600;color:var(--accent-soft-ink)}
-  .copybtn:hover{background:var(--fill-hover)}
-  ul.history,ul.conn{list-style:none;padding:0;margin:.3rem 0 0}
-  ul.history li,ul.conn li{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap;border-top:1px solid var(--line);padding:.45rem .1rem;font-size:.9rem}
+  .copybtn{flex:none;background:var(--card);border:1px solid var(--line);border-radius:var(--pill);padding:0 16px;font-size:var(--fs-small);font-weight:600;color:var(--ink)}
+  .copybtn:hover{background:var(--fill-2)}
+  ul.history,ul.conn{list-style:none;padding:0;margin:4px 0 0}
+  ul.history li,ul.conn li{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-top:1px solid var(--line);padding:8px 0;min-height:52px;font-size:var(--fs-small)}
   ul.history li:first-child,ul.conn li:first-child{border-top:0}
-  ul.history .when{font-family:var(--mono);font-size:.84rem}
+  ul.history .when{font-family:var(--mono);font-size:var(--fs-small)}
   ul.history form,ul.conn form{margin-left:auto}
-  .lead{margin:0 0 1.1rem;color:var(--ink);font-size:1rem;line-height:1.5}
+  .lead{margin:0 0 16px;color:var(--ink);font:400 var(--fs-lead)/1.5 var(--font-read)}
   .lead p{margin:0}
-  .pricepill{display:inline-block;background:var(--accent-soft);border:1px solid var(--accent-soft-line);color:var(--accent-soft-ink);padding:.32rem .7rem;border-radius:var(--pill);font-family:var(--font-round);font-size:.86rem;font-weight:600}
-  .secnav{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 1.3rem}
-  .secnav a{padding:.3rem .8rem;border-radius:var(--pill);background:var(--fill-2);color:var(--accent-soft-ink);text-decoration:none;font-family:var(--font-round);font-size:.88rem;font-weight:600;white-space:nowrap}
-  .secnav a:hover{background:var(--fill-hover)}
-  .interval-pricing{font-size:.82rem;color:var(--muted);margin:.3rem 0 0}
-  .connect-block{margin:.9rem 0 0;padding-top:.8rem;border-top:1px solid var(--line)}
-  .copyrow + .connect-block{margin-top:.5rem;padding-top:0;border-top:0}
-  .connect-block h4{margin:0 0 .35rem;font-size:.9rem;font-family:var(--font-round);font-weight:600}
-  .creating{display:flex;flex-direction:column;align-items:center;text-align:center;padding:1.3rem .5rem .9rem}
-  .creating-orb{width:2.7rem;height:2.7rem;border-radius:var(--pill);display:flex;align-items:center;justify-content:center;color:#fff;font-size:1.15rem;background:radial-gradient(circle at 50% 38%,var(--accent-bright),var(--accent-strong));margin:.2rem 0 1rem;animation:orbpulse 1.5s ease-in-out infinite}
-  .creating-title{font-family:var(--font-serif);font-size:1.35rem;margin:0 0 .3rem;color:var(--ink)}
+  .pricepill{display:inline-block;background:var(--accent-soft);border:1px solid var(--accent-soft-line);color:var(--accent-soft-ink);padding:4px 12px;border-radius:var(--pill);font-family:var(--font-sans);font-size:var(--fs-small);font-weight:600}
+  .secnav{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+  .secnav a{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:var(--pill);background:var(--card);border:1px solid var(--line);color:var(--ink);text-decoration:none;font-family:var(--font-sans);font-size:var(--fs-small);font-weight:600;white-space:nowrap}
+  .secnav a:hover{background:var(--fill-2)}
+  .interval-pricing{font-size:var(--fs-small);color:var(--muted);margin:4px 0 0}
+  .connect-block{margin:12px 0 0;padding-top:12px;border-top:1px solid var(--line)}
+  .copyrow + .connect-block{margin-top:8px;padding-top:0;border-top:0}
+  .connect-block h4{margin:0 0 4px;font:600 var(--fs-body)/1.3 var(--font-sans)}
+  .creating{display:flex;flex-direction:column;align-items:center;text-align:center;padding:20px 8px 16px}
+  .creating-orb{width:2.7rem;height:2.7rem;border-radius:var(--pill);display:flex;align-items:center;justify-content:center;color:var(--on-primary);font-size:var(--fs-lead);background:var(--primary);margin:4px 0 16px;animation:orbpulse 1.5s ease-in-out infinite}
+  .creating-title{font:600 var(--fs-lead)/1.25 var(--font-read);margin:0 0 4px;color:var(--ink)}
   .creating-sub{margin:0}
-  .creating.ready .creating-orb{animation:none;background:var(--accent);box-shadow:0 0 0 .4rem rgba(224,93,60,.14)}
+  .creating.ready .creating-orb{animation:none;background:var(--primary);box-shadow:0 0 0 .4rem color-mix(in srgb,var(--primary) 14%,transparent)}
   .creating.ready .creating-orb::after{content:"\\2713"}
   .creating.ready .creating-title,.creating.ready .creating-sub{animation:readyfade .5s ease}
   @keyframes orbpulse{0%,100%{transform:scale(.82);opacity:.55}50%{transform:scale(1);opacity:1}}
   @keyframes readyfade{from{opacity:0;transform:translateY(.18rem)}to{opacity:1;transform:none}}
-  @media (prefers-reduced-motion:reduce){.creating-orb{animation:none}.creating.ready .creating-title,.creating.ready .creating-sub{animation:none}}
+  /* nothing moves for a person who asked for stillness */
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 `;
 
+/**
+ * The top bar of an account page, as the app's (T-476): the way back on the left ("‹ Parachute" to the app's
+ * Settings › Account, "‹ Account" from Security), the page's name in the middle. With no way back (a newcomer naming
+ * their first vault hasn't been in the app yet) the left holds the name Parachute instead.
+ */
+export function accountBar(opts: { title: string; back?: { href: string; label: string; testid?: string } | null; titleTag?: "h1" | "span" }): string {
+  const tag = opts.titleTag ?? "span";
+  const left = opts.back
+    ? `<a class="bar-back" href="${esc(opts.back.href)}"${opts.back.testid ? ` data-testid="${esc(opts.back.testid)}"` : ""}><span class="chev" aria-hidden="true">&lsaquo;</span>${esc(opts.back.label)}</a>`
+    : `<span class="brand">Parachute</span>`;
+  return `<header class="bar" data-testid="account-bar">${left}<${tag} class="bar-title">${esc(opts.title)}</${tag}></header>`;
+}
+
 // Exported for admin-ui.ts (the operator console reuses the exact page shell +
-// brand styles, widening itself with its own style block).
-export function page(title: string, inner: string): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${STYLE}</style></head><body><div class="brand">Parachute</div>${inner}</body></html>`;
+// brand styles, widening itself with its own style block). Every page opens with the app's top bar: an account page
+// passes its own (`accountBar`), the rest carry the name Parachute.
+export function page(title: string, inner: string, bar = `<header class="bar"><span class="brand">Parachute</span></header>`): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${esc(title)}</title><style>${STYLE}</style></head><body>${bar}${inner}</body></html>`;
 }
 
 /**
@@ -463,7 +501,7 @@ function renderVerbSelector(selector: OwnerVerbSelector): string {
   };
   return `<fieldset class="verbsel">
            <legend>Access level</legend>
-           <p class="muted" style="margin:.3rem 0 0;font-size:.84rem">This app asked for ${asked} access. Because you own this vault, you can grant a different level.</p>
+           <p class="muted" style="margin:.3rem 0 0;font-size:var(--fs-small)">This app asked for ${asked} access. Because you own this vault, you can grant a different level.</p>
            ${option("read", "Read only", "Read the whole vault: every note, tag and attachment, and its settings.")}
            ${option("write", "Read & write", "Read the whole vault, and create, edit and delete its notes, tags and attachments.")}
            ${option("admin", "Full admin", "Powerful: everything above, and the app could change how the vault works and make keys of its own. Choose it only if you want this app to manage the vault.")}
@@ -1110,6 +1148,8 @@ function handleSection(csrfToken: string, handle: SecurityHandle): string {
 export function renderSecurity(props: SecurityProps): string {
   const { csrfToken, email, hasPassword, state, handle, error, notice } = props;
   const banner = `${notice ? `<div class="notice">${esc(notice)}</div>` : ""}${error ? `<div class="err" style="margin-bottom:1rem">${esc(error)}</div>` : ""}`;
+  // The app's top bar: back to the account page; the overview's name is the page's one heading.
+  const bar = (titleTag: "h1" | "span") => accountBar({ title: "Security", back: { href: "/console", label: "Account" }, titleTag });
 
   if (state.kind === "enrolling") {
     return page(
@@ -1130,6 +1170,7 @@ export function renderSecurity(props: SecurityProps): string {
            <button class="primary" type="submit">Confirm and enable</button>
          </form>
        </div>`,
+      bar("span"),
     );
   }
 
@@ -1144,6 +1185,7 @@ export function renderSecurity(props: SecurityProps): string {
          <ul class="codegrid" data-testid="backup-codes">${list}</ul>
          <a class="primary" href="/console/security" style="display:block;text-align:center;text-decoration:none;padding:.62rem 1rem">I've saved my codes</a>
        </div>`,
+      bar("span"),
     );
   }
 
@@ -1174,12 +1216,12 @@ export function renderSecurity(props: SecurityProps): string {
 
   return page(
     "Security — Parachute",
-    `<div class="h2row"><h1 style="margin:0">Security</h1><a href="/console">← Vaults</a></div>
-     <p class="muted" style="margin:.15rem 0 1.2rem">${esc(email)}</p>
+    `<p class="muted" style="margin:0 0 16px">${esc(email)}</p>
      ${banner}
      ${handle ? handleSection(csrfToken, handle) : ""}
      ${twoFactor}
      ${passwordSection(csrfToken, hasPassword)}`,
+    bar("h1"),
   );
 }
 
@@ -1407,8 +1449,8 @@ function addToPhoneContent(v: ConsoleVaultCard): string {
   // The Parachute app's web build is a page, not an installed app: it has no
   // offline copy. What a phone keeps is a shortcut to it, said as that.
   return `<p class="muted" style="margin:.15rem 0 .45rem">Parachute works in your phone's browser: open it there and sign in. A shortcut keeps it one tap away.</p>
-    <p style="margin:.3rem 0;font-size:.92rem"><strong>iPhone / iPad:</strong> open <a href="${esc(v.notesUrl)}" target="_blank" rel="noopener">${esc(appHost)}</a> in Safari → tap <strong>Share</strong> → <strong>Add to Home Screen</strong>.</p>
-    <p style="margin:.3rem 0;font-size:.92rem"><strong>Android:</strong> open it in Chrome → menu <strong>⋮</strong> → <strong>Add to Home screen</strong>.</p>`;
+    <p style="margin:.3rem 0;font-size:var(--fs-small)"><strong>iPhone / iPad:</strong> open <a href="${esc(v.notesUrl)}" target="_blank" rel="noopener">${esc(appHost)}</a> in Safari → tap <strong>Share</strong> → <strong>Add to Home Screen</strong>.</p>
+    <p style="margin:.3rem 0;font-size:var(--fs-small)"><strong>Android:</strong> open it in Chrome → menu <strong>⋮</strong> → <strong>Add to Home screen</strong>.</p>`;
 }
 
 /** "2026-07-03T04:00:12.345Z" → "2026-07-03 04:00 UTC" (deterministic, tz-free). */
@@ -1496,7 +1538,7 @@ function connectedSection(v: ConsoleVaultCard, csrfToken: string, anchor: boolea
         .join("\n")}
     </ul>`;
   return `<div${anchor ? ' id="connected"' : ""} data-testid="vault-connected" style="margin-top:1.1rem;border-top:1px solid var(--line);padding-top:.9rem">
-      <p style="margin:0;font-size:.9rem;font-weight:600">Connected apps</p>
+      <p style="margin:0;font-size:var(--fs-small);font-weight:600">Connected apps</p>
       ${body}
     </div>`;
 }
@@ -1536,7 +1578,7 @@ function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId, anchors
   // not removed.
   return `<div class="vault">
     <h3>${esc(v.name)}</h3>
-    <p class="muted" data-testid="vault-usage" style="margin:.1rem 0 0;font-size:.85rem">${esc(usageLine)}</p>
+    <p class="muted" data-testid="vault-usage" style="margin:.1rem 0 0;font-size:var(--fs-small)">${esc(usageLine)}</p>
     <a class="primary" href="${esc(v.notesUrl)}" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none;padding:.62rem 1rem;margin-top:.6rem">Open your notes &rarr;</a>
     <details>
       <summary>Connect your AI</summary>
@@ -1548,7 +1590,7 @@ function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId, anchors
       <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
       <input type="hidden" name="vault" value="${esc(v.name)}">
       <button class="linkbtn" type="submit">Download everything (.tar)</button>
-      <span class="muted" style="font-size:.8rem">— portable Markdown, attachment files included</span>
+      <span class="muted" style="font-size:var(--fs-label)">— portable Markdown, attachment files included</span>
     </form>
   </div>`;
 }
@@ -1650,7 +1692,7 @@ function firstRunHero(csrfToken: string, values: FirstRunValues, error?: string)
     <div class="card">
       <form method="post" action="/console/vaults">
         <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
-        <label for="name" style="font-size:.95rem">Vault name</label>
+        <label for="name" style="font-size:var(--fs-body)">Vault name</label>
         <input class="biginput" id="name" name="name" type="text" placeholder="e.g. field-notes" pattern="${VAULT_NAME_PATTERN}" value="${esc(values.name ?? "")}" required autofocus>
         <p class="muted" style="margin:.35rem 0 0">Lowercase letters, numbers, and hyphens. 2–63 characters.</p>
         ${error ? `<div class="err">${esc(error)}</div>` : ""}
@@ -1835,7 +1877,7 @@ function renderPlanCards(opts: {
     const isCurrent = isTrial && trial != null && trial.currentTier === tier;
     const badge =
       isCurrent && trial
-        ? `<div data-testid="current-tier-${tier}" style="font-size:.72rem;color:var(--sage-dark);font-weight:600;margin-top:.15rem">${trial.isDefault ? "Default while you decide" : "You're trying this"}</div>`
+        ? `<div data-testid="current-tier-${tier}" style="font-size:var(--fs-label);color:var(--sage-dark);font-weight:600;margin-top:.15rem">${trial.isDefault ? "Default while you decide" : "You're trying this"}</div>`
         : "";
     // The FREE "try this free" affordance — TRIAL ONLY. An expired user gets no
     // /console/plan form at all (their affordance is the checkout below). The
@@ -1849,7 +1891,7 @@ function renderPlanCards(opts: {
              isCurrent
                ? `<button class="linkbtn" type="submit" disabled style="opacity:.7;cursor:default">You're trying this</button>`
                : `<button class="linkbtn" type="submit">Try this free</button>
-              <span class="muted" style="display:block;font-size:.72rem;margin-top:.1rem">free during your trial</span>`
+              <span class="muted" style="display:block;font-size:var(--fs-label);margin-top:.1rem">free during your trial</span>`
            }
          </form>`
       : "";
@@ -1881,8 +1923,8 @@ function renderPlanCards(opts: {
   // billing tests key off it); absent → the no-card/reactivate line stands in.
   const billingWrap = checkoutAvailable ? ` data-testid="upgrade-billing"` : "";
   return `<section id="plans" data-testid="plans"${billingWrap} style="margin:0 0 1.1rem">
-       <h2 style="margin:0 0 .4rem;font-size:1rem">Plans${mockNote}</h2>
-       <p class="muted" data-testid="plans-storage-note" style="margin:0 0 .6rem;font-size:.82rem">Storage is per vault: each vault gets the plan's full notes and attachments space.</p>
+       <h2 style="margin:0 0 .4rem;font-size:var(--fs-body)">Plans${mockNote}</h2>
+       <p class="muted" data-testid="plans-storage-note" style="margin:0 0 .6rem;font-size:var(--fs-label)">Storage is per vault: each vault gets the plan's full notes and attachments space.</p>
        <div style="display:flex;flex-wrap:wrap;gap:.7rem">${cards}</div>
        ${noCardLine}
      </section>`;
@@ -1981,7 +2023,7 @@ export function renderConsole(props: ConsoleProps): string {
   // OPEN BETA: no plan grid, no picker, no Subscribe — the one money story.
   const plansSectionHtml = openBeta
     ? `<section id="plans" data-testid="open-beta" style="margin:0 0 1.1rem">
-       <h2 style="margin:0 0 .4rem;font-size:1rem">Plan</h2>
+       <h2 style="margin:0 0 .4rem;font-size:var(--fs-body)">Plan</h2>
        <p class="muted" data-testid="open-beta-story" style="margin:0">${esc(OPEN_BETA_LONG)}</p>
      </section>`
     : canCheckout === true
@@ -1999,27 +2041,29 @@ export function renderConsole(props: ConsoleProps): string {
   // noise otherwise. Inline styles undo the details/input defaults.
   const promoHtml =
     canCheckout && !openBeta
-      ? `<details data-testid="promo-code" style="margin:-.9rem 0 1.2rem;border-top:0;padding-top:0;font-size:.88rem">
+      ? `<details data-testid="promo-code" style="margin:-.9rem 0 1.2rem;border-top:0;padding-top:0;font-size:var(--fs-small)">
        <summary class="muted" style="font-weight:500">Have a code?</summary>
        <form method="post" action="/console/promo" style="display:flex;gap:.5rem;align-items:center;margin-top:.45rem;max-width:22rem">
          <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
-         <input name="code" type="text" placeholder="Your code" required aria-label="Promo code" autocomplete="off" spellcheck="false" style="text-transform:uppercase;font-size:.92rem;padding:.45rem .6rem">
-         <button class="secondary" type="submit" style="width:auto;margin-top:0;font-size:.92rem;padding:.45rem .9rem;white-space:nowrap">Redeem</button>
+         <input name="code" type="text" placeholder="Your code" required aria-label="Promo code" autocomplete="off" spellcheck="false" style="text-transform:uppercase;font-size:var(--fs-small);padding:.45rem .6rem">
+         <button class="secondary" type="submit" style="width:auto;margin-top:0;font-size:var(--fs-small);padding:.45rem .9rem;white-space:nowrap">Redeem</button>
        </form>
      </details>`
       : "";
   // The Admin link renders ONLY for operators — everyone else never learns the
   // route exists (it answers 404 to them anyway; admin.ts).
-  // (not on the first-vault page: a newcomer hasn't been in the app yet, and the one step they need is here)
-  const frame = appOrigin && vaults.length > 0
-    ? `<p class="muted" data-testid="account-frame" style="margin:0 0 .9rem;font-size:.88rem">This is your Parachute Cloud account page. <a href="${esc(appOrigin)}/settings#account" data-testid="back-to-app">&larr; Back to Parachute</a></p>`
-    : "";
-  const header = (title: string) => `${frame}<div style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem">
+  // The app's top bar: "‹ Parachute" back to the app's Settings › Account, where people come from (#482), and the
+  // page's name. Not on the first-vault page: a newcomer hasn't been in the app yet, and the one step they need is here.
+  const bar = accountBar({
+    title: "Account",
+    back: appOrigin && vaults.length > 0 ? { href: `${appOrigin}/settings#account`, label: "Parachute", testid: "back-to-app" } : null,
+  });
+  const header = (title: string) => `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem">
        <h1 style="margin:0">${esc(title)}</h1>
        <span style="display:flex;gap:1rem;align-items:baseline">${isOperator ? `<a href="/admin" data-testid="admin-link">Admin</a>` : ""}<a href="/console/security">Security</a></span>
      </div>
      ${signedInAsLine(email, csrfToken)}
-     <p class="muted" data-testid="plan-line" style="margin:0 0 1.2rem;font-size:.88rem">${planHtml}</p>
+     <p class="muted" data-testid="plan-line" style="margin:0 0 1.2rem;font-size:var(--fs-small)">${planHtml}</p>
      ${promoHtml}`;
 
   if (vaults.length === 0) {
@@ -2035,6 +2079,7 @@ export function renderConsole(props: ConsoleProps): string {
        ${plansSectionHtml}
        ${deleteSection(csrfToken, false, props.hasSubscription === true, deleteError)}
        ${consoleScript(csrfToken)}`,
+      bar,
     );
   }
 
@@ -2088,5 +2133,6 @@ export function renderConsole(props: ConsoleProps): string {
      ${restoreFoot}
      ${deleteSection(csrfToken, true, props.hasSubscription === true, deleteError)}
      ${consoleScript(csrfToken)}`,
+    bar,
   );
 }

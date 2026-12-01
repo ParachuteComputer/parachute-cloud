@@ -1,0 +1,75 @@
+/**
+ * The sign-in, consent and account pages wear the Parachute app's skin (T-476, call 4: "one skin"). Before this they
+ * looked like another product: system serif and Arial, tan pills, browser-blue checkboxes, no top bar. These tests read
+ * the pages as served (the real worker, real D1) and fetch the fonts the pages name, so a page that drifts back to the
+ * system faces, a face the worker can't serve, or a policy that blocks it fails here.
+ */
+import { env } from "cloudflare:test";
+import { describe, expect, test } from "vitest";
+import app from "../src/index.ts";
+import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
+import { CSRF, ISSUER, REDIRECT_URI, authorizeGetReq, db, deps, makePkce, seedApprovedClient, seedSession, seedUser, seedVault } from "./helpers.ts";
+
+const cookie = (s: string) => `parachute_id_csrf=${CSRF}; parachute_id_session=${s}`;
+const get = (path: string, sessionId?: string) => app.fetch(new Request(`${ISSUER}${path}`, { headers: sessionId ? { cookie: cookie(sessionId) } : {} }), env);
+const sheet = (html: string) => html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? "";
+
+async function person() {
+  const { id } = await seedUser(`skin-${crypto.randomUUID().slice(0, 8)}@example.com`);
+  await seedVault(`skin-${crypto.randomUUID().slice(0, 6)}`, id);
+  return seedSession(id);
+}
+
+describe("the app's skin on Cloud's own pages", () => {
+  test("every page names the app's three faces, and each face it names is served, same-origin, under the page's policy", async () => {
+    const res = await get("/login");
+    const css = sheet(await res.text());
+    const urls = [...css.matchAll(/@font-face\{font-family:"([^"]+)";src:url\(([^)]+)\)/g)].map((m) => [m[1], m[2]] as const);
+    expect(urls.map(([f]) => f).sort()).toEqual(["Fraunces", "Instrument Sans", "Literata"]);
+    // what draws the words: Instrument Sans for the page, Fraunces for its name, Literata for reading
+    expect(css).toMatch(/--font-sans:"Instrument Sans"/);
+    expect(css).toMatch(/--font-display:"Fraunces"/);
+    expect(css).toMatch(/--font-read:"Literata"/);
+    expect(css).toMatch(/body\{font:[^}]*var\(--font-body\)/);
+    expect(css).not.toMatch(/ui-serif|ui-rounded|"Times New Roman"/);
+    // the policy lets the page load them from its own origin, and from nowhere else
+    expect(res.headers.get("content-security-policy")).toContain("font-src 'self'");
+    for (const [, url] of urls) {
+      expect(url.startsWith("/console/fonts/")).toBe(true);
+      const font = await get(url);
+      expect(font.status, url).toBe(200);
+      expect(font.headers.get("content-type")).toBe("font/woff2");
+      expect(new TextDecoder().decode(new Uint8Array(await font.arrayBuffer()).slice(0, 4))).toBe("wOF2");
+    }
+    expect((await get("/console/fonts/../index.ts")).status).toBe(404);
+    expect((await get("/console/fonts/nope.woff2")).status).toBe(404);
+  });
+
+  test("the paper palette and its dark twin; ticks drawn in the sky ink, never the browser's blue; nothing moves for stillness", async () => {
+    const css = sheet(await (await get("/login")).text());
+    for (const c of ["--bg:#fbf8f1", "--card:#ffffff", "--ink:#27221d", "--accent:#36627d", "--primary:#bf4a2a"]) expect(css).toContain(c);
+    expect(css).toMatch(/@media \(prefers-color-scheme:dark\)\{:root\{\s*--bg:#1a1814;--card:#24211c;--ink:#ede6d9/);
+    expect(css).toMatch(/input\[type=checkbox\],input\[type=radio\]\{appearance:none/);
+    expect(css).toContain("input[type=checkbox]:checked{border-color:var(--accent);background:var(--accent)}");
+    expect(css).toMatch(/\.primary\{background:var\(--primary\)/);
+    expect(css).toMatch(/@media \(prefers-reduced-motion:reduce\)\{\*,\*::before,\*::after\{animation:none!important/);
+  });
+
+  test("consent draws its boxes in that sheet, and keeps every field it posts", async () => {
+    const sessionId = await person();
+    const { clientId } = await seedApprovedClient({ clientName: "Claude" });
+    const { challenge } = await makePkce();
+    const q = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "s" };
+    const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, sessionId), deps())).text();
+    expect(sheet(html)).toContain("input[type=checkbox]:checked{border-color:var(--accent)");
+    for (const f of ['name="__csrf"', 'name="__action" value="consent"', 'type="checkbox" name="vault_create"', 'name="vault_mode"', 'name="access_verb"', 'name="decision" value="approve"']) expect(html).toContain(f);
+  });
+
+  test("Security has the app's bar: back to the account page, and the page's name as its heading", async () => {
+    const html = await (await get("/console/security", await person())).text();
+    const bar = html.match(/<header class="bar" data-testid="account-bar">.*?<\/header>/s)?.[0] ?? "";
+    expect(bar).toMatch(/<a class="bar-back" href="\/console">.*Account<\/a>/);
+    expect(bar).toContain('<h1 class="bar-title">Security</h1>');
+    expect(html.match(/<h1\b/g)?.length).toBe(1);
+  });
+});

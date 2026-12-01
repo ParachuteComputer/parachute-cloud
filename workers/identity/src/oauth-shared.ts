@@ -550,6 +550,9 @@ export interface CspOptions {
  *     ELEMENTS but NOT style attributes, so `'unsafe-inline'` is required unless
  *     all attribute styles are refactored out (a later cleanup, not this PR).
  *     Style injection is far lower-risk than script injection — accepted.
+ *   - `font-src 'self'` — the app's three faces, served by this worker at
+ *     `/console/fonts/*` (fonts.ts), so these pages look like the app (T-476).
+ *     Same-origin only: no `data:`, no third-party font host.
  *   - `img-src 'self' data:` — no `<img>` today (the TOTP QR is inline `<svg>`),
  *     kept for favicons + forward-compat.
  *   - `connect-src` — see {@link CspOptions.connectSrc}.
@@ -577,6 +580,7 @@ export function contentSecurityPolicy(nonce: string, opts: CspOptions = {}): str
     `script-src 'self' 'nonce-${nonce}'`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
+    "font-src 'self'",
     `connect-src ${connectSrc.join(" ")}`,
     "form-action 'self'",
     "frame-ancestors 'none'",

@@ -15,6 +15,13 @@ main = "src/index.ts"
 compatibility_date = "2025-07-01"
 compatibility_flags = ["nodejs_compat"]
 
+# The app's three faces (src/fonts.ts), bundled as binary Data modules and served by the worker at /console/fonts/*,
+# so the sign-in, consent and account pages draw in the app's type. Top-level `rules` are inherited by [env.staging].
+[[rules]]
+type = "Data"
+globs = ["**/*.woff2"]
+fallthrough = true
+
 # Keep the workers.dev URL live alongside the custom domain (a fallback + the
 # OAuth wire endpoints work cross-origin regardless of front door). Declaring a
 # route otherwise disables workers.dev by default.
