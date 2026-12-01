@@ -11,7 +11,7 @@
  *     vault rows still exist,
  *   - latestUsageForVaults: newest row per vault, absent when none,
  *   - the console render: the card's TWO meters (notes / attachments, each of
- *     its own pooled plan budget — #107) from the latest row,
+ *     this vault's own plan budget — #107) from the latest row,
  *     "usage appears within a day" when none, the plan line's total,
  *   - the staging-only /__test/usage-run trigger (404 in production).
  */
@@ -985,17 +985,17 @@ describe("console usage display", () => {
       .run();
   }
 
-  test("a recorded vault card reads as TWO meters, each of its own pooled budget (latest row)", async () => {
+  test("a recorded vault card reads as TWO meters, each of its own budget (latest row)", async () => {
     const { id: userId } = await seedUser("shows@example.com");
     await seedVault("shows-v", userId);
     await seedRow("shows-v", "2026-07-01", 100_000, 0); // stale — must lose to the newer row
     await seedRow("shows-v", "2026-07-02", 150_000, 59_715);
     const html = await consoleHtml(await seedSession(userId));
     expect(html).toContain('data-testid="vault-usage"');
-    // The two meters, split (#107) — notes of the notes pool, attachments of
-    // the attachment pool, never the two budgets summed into one denominator.
+    // The two meters, split (#107) — notes of the notes cap, attachments of
+    // the attachment cap, never the two budgets summed into one denominator.
     expect(html).toContain(vaultUsageLine("trial", 150_000, 59_715));
-    // The plan line carries the across-vaults total against that same pool.
+    // The plan line carries the across-vaults usage total.
     expect(html).toContain('data-testid="usage-total"');
     expect(html).toMatch(/usage-total[^<]*>&middot; Using 0\.2 MB/);
   });
@@ -1016,13 +1016,13 @@ describe("console usage display", () => {
     await seedRow("two-b", "2026-07-02", 2_097_152, 1_048_576); // 2.0 MB notes + 1.0 MB attach
     const html = await consoleHtml(await seedSession(userId));
     // Each card carries its OWN per-meter numerators; the DENOMINATORS are the
-    // one pooled plan budget both vaults share, which is why the copy says so.
+    // plan's caps, which each vault gets whole (T-476: per vault, not pooled).
     expect(html).toContain(vaultUsageLine("trial", 1_048_576, 0));
     expect(html).toContain(vaultUsageLine("trial", 2_097_152, 1_048_576));
     expect(html).toMatch(/usage-total[^<]*>&middot; Using 4\.0 MB/);
   });
 
-  test("a power-plan card reads against POWER's per-meter pools (distinct from the trial default's)", async () => {
+  test("a power-plan card reads against POWER's per-meter caps (distinct from the trial default's)", async () => {
     const { id: userId } = await seedUser("paid@example.com");
     await env.DB.prepare("UPDATE users SET plan = 'power' WHERE id = ?").bind(userId).run();
     await seedVault("paid-v", userId);

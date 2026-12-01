@@ -156,6 +156,23 @@ export function senderFor(env: Env): EmailSender {
   return devLogSender();
 }
 
+/**
+ * The sender for a sign-in send. Staging/dev/test only (the dev-echo allowlist, deps.exposeDevLinks): a request
+ * carrying `x-parachute-test-send-fails: 1` gets a sender whose sign-in sends all fail, so the staging walk can show
+ * what a person sees when mail can't go out (T-476). Production ignores the header.
+ */
+export function signInSenderFor(env: Env, req: Request): EmailSender {
+  const sender = senderFor(env);
+  if (req.headers.get("x-parachute-test-send-fails") !== "1" || !depsFor(env).exposeDevLinks) return sender;
+  return {
+    ...sender,
+    kind: sender.kind,
+    async sendMagicLink() {
+      return { ok: false, error: "forced by x-parachute-test-send-fails (staging)" };
+    },
+  };
+}
+
 // Exported (named) so `route-manifest.test.ts` can introspect `app.routes` and
 // prove no server route escapes the ceremony manifest (the P0.4 drift-catcher).
 // The DEFAULT export stays the `{ fetch, scheduled }` handler wrangler runs.
@@ -302,7 +319,7 @@ function cloudFrontDoorRedirect(env: Env, req: Request): Response | null {
 
 // --- console (accounts + vaults) ---
 app.get("/signup", (c) => handleSignupGet(c.req.raw, depsFor(c.env)));
-app.post("/signup", (c) => handleSignupPost(c.env.DB, c.req.raw, depsFor(c.env), senderFor(c.env)));
+app.post("/signup", (c) => handleSignupPost(c.env.DB, c.req.raw, depsFor(c.env), signInSenderFor(c.env, c.req.raw)));
 app.get("/login", (c) => cloudFrontDoorRedirect(c.env, c.req.raw) ?? handleLoginGet(c.req.raw));
 app.post("/login", (c) => handleLoginPost(c.env.DB, c.req.raw, depsFor(c.env)));
 app.post("/logout", (c) => handleLogoutPost(c.env.DB, c.req.raw, depsFor(c.env)));
@@ -568,7 +585,7 @@ app.post("/billing/mock-checkout", (c) => {
 });
 
 // --- magic-link sign-in + second factor ---
-app.post("/auth/magic", (c) => handleMagicRequestPost(c.env.DB, c.req.raw, depsFor(c.env), senderFor(c.env)));
+app.post("/auth/magic", (c) => handleMagicRequestPost(c.env.DB, c.req.raw, depsFor(c.env), signInSenderFor(c.env, c.req.raw)));
 app.get("/auth/verify", (c) => handleMagicVerifyGet(c.env.DB, c.req.raw, depsFor(c.env)));
 // The magic link's 6-digit short-form spelling (auth redesign Wave 1, #34) —
 // verifies+consumes the SAME single-use token as GET /auth/verify above.

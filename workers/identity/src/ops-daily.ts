@@ -33,6 +33,11 @@
  *                             day of a month that is the rollup at 03:30 that
  *                             morning, because the next one has already reset.
  *   - sign-ins              — `ops_counters.sign_in` (sessions started).
+ *   - sign-in mail          — `magic_link_events` for the day: sign-in mails
+ *                             sent, and those that failed after the retry
+ *                             (T-476: a failed send shows here, the next
+ *                             morning, not only in Monday's digest; the
+ *                             health counters' `mail:sign-in` has it live).
  *   - deletions pending     — accounts inside their 24 h undo window right now.
  *   - stale backups         — vaults of live accounts whose newest snapshot
  *                             (`vault_snapshots`, or the vault's creation if
@@ -85,6 +90,9 @@ export interface DailyStats {
   usageVaults: number;
   vaultsTotal: number;
   signIns: number;
+  /** Sign-in mails sent and failed (after the retry) that day. Absent on lines stored before T-476. */
+  signInMailSent?: number;
+  signInMailFailed?: number;
   deletionsPending: number;
   /** Vaults whose newest backup is overdue at the time of the run. */
   staleSnapshots: number;
@@ -121,7 +129,7 @@ export async function collectDailyStats(
     return row?.n ?? 0;
   };
 
-  const [users, usersNew, deletionsPending, signIns, alerts, errors5xx, healthOk, healthFail] = await Promise.all([
+  const [users, usersNew, deletionsPending, signIns, alerts, errors5xx, healthOk, healthFail, mailSent, mailFailed] = await Promise.all([
     count("SELECT COUNT(*) AS n FROM users WHERE deleted_at IS NULL AND created_at < ?", end),
     count("SELECT COUNT(*) AS n FROM users WHERE deleted_at IS NULL AND created_at >= ? AND created_at < ?", day, end),
     count("SELECT COUNT(*) AS n FROM users WHERE deleted_at IS NOT NULL"),
@@ -130,6 +138,8 @@ export async function collectDailyStats(
     sumOpsCounter(db, "http_5xx", day, end),
     sumOpsCounter(db, "health_ok", day, end),
     sumOpsCounter(db, "health_fail", day, end),
+    count("SELECT COALESCE(SUM(count), 0) AS n FROM magic_link_events WHERE day = ? AND event = 'sent'", day),
+    count("SELECT COALESCE(SUM(count), 0) AS n FROM magic_link_events WHERE day = ? AND event = 'failed'", day),
   ]);
 
   // The vault figures: the newest rollup at or before the 03:30 run that
@@ -195,6 +205,8 @@ export async function collectDailyStats(
     usageVaults,
     vaultsTotal,
     signIns,
+    signInMailSent: mailSent,
+    signInMailFailed: mailFailed,
     deletionsPending,
     staleSnapshots,
     alerts,
@@ -233,6 +245,7 @@ export function renderDailyLine(s: DailyStats): string {
     `storage ${storage}`,
     `voice ${s.voiceMinutesThisMonth === null ? "n/a" : `${s.voiceMinutesThisMonth} min`} this month`,
     `sign-ins ${s.signIns}`,
+    ...(s.signInMailSent === undefined ? [] : [`sign-in mail ${s.signInMailSent} sent, ${s.signInMailFailed ?? 0} failed`]),
     `deletions pending ${s.deletionsPending}`,
     `stale backups ${s.staleSnapshots}`,
     `alerts ${s.alerts}`,
