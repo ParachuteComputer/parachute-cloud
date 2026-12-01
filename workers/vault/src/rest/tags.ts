@@ -5,7 +5,7 @@
  * no-ops (cloud tokens live in the Identity Worker, not the vault DB — see
  * ./shims.ts). Everything else is the shared wire contract.
  */
-import { stampTypeCreator, typeIsUndefined, writeTypeProblem, type TypeChange } from "@openparachute/core/src/type-write.js";
+import { MEMBER_HINT, stampTypeCreator, typeIsUndefined, writeTypeProblem, type TypeChange } from "@openparachute/core/src/type-write.js";
 import type { Store } from "@openparachute/core/src/types.js";
 import { stripTagHash, suggestSimilarTag } from "@openparachute/core/src/tag-hierarchy.js";
 import * as tagSchemaOps from "@openparachute/core/src/tag-schemas.js";
@@ -33,7 +33,7 @@ export async function handleTags(
   subpath = "",
   tagScope: TagScopeCtx = NO_TAG_SCOPE,
   /** `typeWriteOnly`: a write credential without admin on `PUT /api/types/:name` (vault-do.ts, T-476). */
-  writeCtx: { actor: string | null; via: string | null; typeWriteOnly?: boolean } = { actor: null, via: null },
+  writeCtx: { actor: string | null; via: string | null; typeWriteOnly?: boolean; member?: boolean } = { actor: null, via: null },
 ): Promise<Response> {
   const url = new URL(req.url);
 
@@ -286,7 +286,7 @@ export async function handleTags(
     // write credential without admin (only on `PUT /api/types/:name`, vault-do.ts) may make only what write may: a new
     // type, or new fields on a type it made. The rule is the engine's (type-write.ts), as on a box and on MCP.
     const typeDb = store.db as unknown as Parameters<typeof typeIsUndefined>[0];
-    const typeWriter = { by: writeCtx.actor, via: writeCtx.via };
+    const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
     if (writeCtx.typeWriteOnly) {
       const change: TypeChange = {};
       for (const k of ["description", "fields", "relationships", "parent_names", "kind", "replace_fields"] as const) {
@@ -294,6 +294,8 @@ export async function handleTags(
       }
       const problem = writeTypeProblem(typeDb, putTagName, change, typeWriter, tagScope.allowed !== null);
       if (problem) {
+        // A member (T-476): the vault's shape is its owner's, as on a box (core packages/vault/src/routes.ts).
+        if (problem.member) return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
         return problem.needsAdmin
           ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin" }, 403)
           : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);

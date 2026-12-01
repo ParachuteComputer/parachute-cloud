@@ -12,7 +12,7 @@
  * fts) so the spike conformance suite (test/spike.test.ts) keeps passing — they
  * exercise the shim + the four DO SQLite unknowns and are cheap to keep.
  */
-import { writeMaySetVaultDescription } from "@openparachute/core/src/type-write.js";
+import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER, writeMaySetVaultDescription } from "@openparachute/core/src/type-write.js";
 import { mcpHeaderRefusal, restWriteStamp } from "./rest/write-stamp.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
 import { DurableObject } from "cloudflare:workers";
@@ -1463,16 +1463,17 @@ export class VaultDO extends DurableObject {
     // with only `config` stays at write: the Notes app connects with vault:read vault:write and sets audio retention
     // there. The gate reads a clone of the body with the same Request.json() the handler uses; a body that doesn't
     // parse isn't a description write (the handler then fails on it, as before).
+    let namesDescription = false;
     const isDescriptionWrite = request.method === "PATCH" && apiPath === "/vault" &&
       await request.clone().json().then(
         // The vault's search settings are vault-wide too (config.search, 0.9.3): admin, as on a box.
         (b: unknown) =>
-          b !== null && typeof b === "object" && !Array.isArray(b) &&
+          b !== null && typeof b === "object" && !Array.isArray(b) && ((namesDescription = "description" in b), true) &&
           ("description" in b || ((b as { config?: unknown }).config !== null && typeof (b as { config?: unknown }).config === "object" && "search" in ((b as { config: object }).config))) &&
           // T-476 (11-30, core type-write.ts): write with no tag scope may set a description the vault lacks (or replace
           // only its starter text), as on a box; any other description write stays admin.
           !((b as { config?: { search?: unknown } }).config?.search === undefined && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
-            writeMaySetVaultDescription(this.config!.description, (b as { description?: unknown }).description)),
+            writeMaySetVaultDescription(this.config!.description, (b as { description?: unknown }).description, { member: auth.member === true })),
         () => false,
       );
     // T-476 (core #139, docs/contracts/write-defines-types.md "REST"): `PUT /api/types/:name`, the record door's, takes
@@ -1486,6 +1487,10 @@ export class VaultDO extends DurableObject {
       ? "admin"
       : isDeletedList ? "write" : verbForMethod(request.method);
     if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
+      // A member (T-476): the description is the owner's, and no level a member can hold changes that.
+      if (isDescriptionWrite && namesDescription && auth.member === true) {
+        return json({ error: "Forbidden", error_type: "insufficient_scope", message: VAULT_DESCRIPTION_MEMBER, hint: MEMBER_HINT, granted_scopes: auth.scopes }, 403);
+      }
       return insufficientScope(requiredVerb, vaultName, auth.scopes);
     }
 
@@ -1499,6 +1504,8 @@ export class VaultDO extends DurableObject {
       via: auth.via,
       // T-476: only an admin key adds or changes a skill (core skills.ts), as on a box (routing.ts writeCtx).
       maySkills: hasScopeForVault(auth.scopes, vaultName, "admin") && !(auth.scoped_tags && auth.scoped_tags.length > 0),
+      // T-476: a member may not shape the vault (core type-write.ts), as on a box (routing.ts writeCtx).
+      ...(auth.member === true ? { member: true } : {}),
     };
     const deps: RestDeps = {
       vaultName,
