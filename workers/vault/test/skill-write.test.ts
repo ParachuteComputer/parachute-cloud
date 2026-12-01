@@ -103,8 +103,13 @@ describe("skills: only an admin key adds or changes one", () => {
     const byParent = await rest(v, admin, "/tags/tips", { method: "PUT", body: { parent_names: ["skill"] } });
     expect(byParent.status).toBe(409);
     expect(await byParent.json()).toMatchObject({ error: "Conflict", error_type: "skill_relabel", tag: "tips", records: 1 });
-    expect((await rest(v, admin, "/tags/tips/rename", { method: "POST", body: { new_name: "skill" } })).status).toBe(409);
-    expect((await rest(v, admin, "/tags/merge", { method: "POST", body: { sources: ["tips"], target: "skill" } })).status).toBe(409);
+    // (a rename onto a name that exists is a 409 of its own, so the refusal's type is checked, not only its status)
+    const byRename = await rest(v, admin, "/tags/tips/rename", { method: "POST", body: { new_name: "skill" } });
+    expect(byRename.status).toBe(409);
+    expect(await byRename.json()).toMatchObject({ error_type: "skill_relabel" });
+    const byMerge = await rest(v, admin, "/tags/merge", { method: "POST", body: { sources: ["tips"], target: "skill" } });
+    expect(byMerge.status).toBe(409);
+    expect(await byMerge.json()).toMatchObject({ error_type: "skill_relabel" });
     const list = await rest(v, admin, `/notes?tag=skill`, { method: "GET" });
     expect(await list.json()).toEqual([]);
   });
