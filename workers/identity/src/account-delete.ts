@@ -62,6 +62,7 @@ import { applyPlanToVaults, callVaultDestroy, pushVaultsClosed, readDestroyOutco
 import { deleteVaultD1Rows, listVaultsForOwner } from "./vaults.ts";
 import { endMembershipsOfAccount } from "./vault-members.ts";
 import { leaveAllDoors, purgeDoorRows } from "./door-shares.ts";
+import { purgeWords } from "./vault-words.ts";
 import { type AuditActor, auditStatement, recordAudit, scrubOperatorImportNotes } from "./account-audit.ts";
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import { frontDoorOrigin, htmlResponse, isSameOriginRequest, resolveBoundOrigins } from "./oauth-shared.ts";
@@ -993,6 +994,7 @@ async function purgeAccountRows(
     db.prepare("DELETE FROM vault_members WHERE user_id = ? OR owner_user_id = ?").bind(userId, userId),
     // T-476, one person, two doors: its memberships on other doors, and (on a single-owner door) who a guest was.
     ...purgeDoorRows(db, userId),
+    purgeWords(db, userId),
     db.prepare("DELETE FROM grants WHERE user_id = ?").bind(userId),
     db.prepare("DELETE FROM auth_codes WHERE user_id = ?").bind(userId),
     // T-318: by EMAIL too. A sign-up link is minted before the account exists,

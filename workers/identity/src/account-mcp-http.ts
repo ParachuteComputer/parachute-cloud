@@ -35,11 +35,13 @@ import { parseKeyLabel } from "@openparachute/core/src/write-stamp.js";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "@openparachute/core/src/mcp-refusal.js";
 import { withRefusalDocs } from "@openparachute/core/src/docs-tool.js";
+import { accountBrief } from "@openparachute/core/src/account-brief.js";
 import { ACCOUNT_DOCS } from "./docs.ts";
 import { validateAccountToken } from "./account-auth.ts";
 import {
   ACCOUNT_OLD_NAMES,
   toolsFor,
+  briefRows,
   grantCanWrite,
   type AccountConnectionGrant,
   type AccountToolContext,
@@ -310,17 +312,13 @@ async function handleToolCall(
   }
 }
 
-function instructions(canWrite: boolean): string {
-  return (
-    "The Parachute account MCP — one connection across your vaults. " +
-    "Use list-vaults to see the vaults this connection can reach and its level on each, create-vault to add one, " +
-    "and query-records to search across them (omit `vault` to fan out, pass it to target one)" +
-    (canWrite
-      ? ". create-record, update-record and delete-record write to one vault, which every write must name in `vault`; " +
-        "a write needs write on that vault."
-      : ". This connection reads; it does not write.") +
-    " The note-named tools are the same tools under their 0.8 names, until 1.0."
-  );
+/**
+ * The connect brief (T-476 several vaults): which vaults this connection reaches, which is the person's main one,
+ * which other people read, and where a thing goes when nobody said. The words are the engine's (account-brief.ts),
+ * the same on a box; the rows are this door's (account-mcp.ts briefRows), the same ones `list-vaults` gives.
+ */
+async function instructions(ctx: AccountToolContext): Promise<string> {
+  return accountBrief(await briefRows(ctx));
 }
 
 async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<JsonRpcMessage> {
@@ -336,7 +334,7 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
           protocolVersion,
           capabilities: { tools: {} },
           serverInfo: { name: "parachute-account", version: "0.1.0" },
-          instructions: instructions(grantCanWrite(ctx.grant)),
+          instructions: await instructions(ctx),
         });
       }
       case "tools/list":
@@ -477,7 +475,7 @@ async function handleModern(m: JsonRpcMessage, ctx: AccountToolContext): Promise
       reply = result(id, {
         supportedVersions: ALL_SUPPORTED_VERSIONS,
         capabilities: { tools: {} },
-        instructions: instructions(grantCanWrite(ctx.grant)),
+        instructions: await instructions(ctx),
         ttlMs: MODERN_CACHE_TTL_MS,
         cacheScope: "private",
       });

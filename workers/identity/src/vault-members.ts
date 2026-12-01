@@ -122,7 +122,7 @@ const readableDate = (iso: string) =>
  * redirectsAreFirstParty: the rule that lets it skip the consent page), narrowed by nothing, not minted before the
  * address was proven. Its subject, or null. Never an app the person connected, never an app key.
  */
-async function ownParachuteSubject(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<string | null> {
+export async function ownParachuteSubject(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<string | null> {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
   if (!m) return null;
   let payload: Record<string, unknown>;
@@ -680,7 +680,7 @@ export async function admitMember(
          SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM vault_invites WHERE id = ? AND accepted_by = ? AND closed_at = ?)
          ON CONFLICT (vault_id, user_id) DO UPDATE SET vault_name = excluded.vault_name, owner_user_id = excluded.owner_user_id,
            name = excluded.name, can = excluded.can, invite_id = excluded.invite_id, created_at = excluded.created_at,
-           ended_at = NULL, ended_how = NULL`,
+           ended_at = NULL, ended_how = NULL, ai_can = 'read'`,
       )
       .bind(vault.vaultId, vault.name, user.id, i.from_user_id, i.name, i.can, i.id, nowIso, i.id, user.id, nowIso),
   ]);

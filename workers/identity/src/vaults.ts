@@ -326,6 +326,10 @@ export async function deleteVaultD1Rows(
     db.prepare("UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_id = (SELECT vault_id FROM vaults WHERE name = ? AND owner_user_id = ?) AND state = 'open'").bind(now.toISOString(), vaultName, ownerUserId),
   );
 
+  // What anyone said of it for their AI (vault-words.ts): a vault that takes the name later inherits none of it.
+  // Before `mirrorsAt`: the counts below are read by position from there.
+  statements.push(db.prepare("DELETE FROM vault_words WHERE vault_ref = ?").bind(vaultName));
+
   const mirrorsAt = statements.length;
   statements.push(
     db.prepare("DELETE FROM vault_usage WHERE vault_name = ?").bind(vaultName),

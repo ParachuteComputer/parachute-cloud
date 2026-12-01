@@ -132,6 +132,7 @@ import { handleMemberToken } from "./door-guests.ts";
 import { doorInvitePage } from "./door-invite-page.ts";
 import { handleDoorJoinGet, handleDoorJoinPost, handleDoorShareGet, handleDoorSharePost } from "./door-join-page.ts";
 import { handleDoorInviteNotice, handleDoorShare } from "./door-shares.ts";
+import { handleSharedHereAi, handleSharedVaultGet, handleSharedVaultPost, handleVaultWords } from "./vault-words.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
 
 // The rate-limiter DO class (#30) — the runtime resolves it from this module
@@ -420,12 +421,21 @@ app.get("/account/door-share", (c) =>
 );
 app.post("/account/door-share", (c) => (depsFor(c.env).crossDoor ? handleDoorSharePost(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound()));
 app.post("/account/door-invites", (c) => (depsFor(c.env).crossDoor ? handleDoorInviteNotice(c.env.DB, c.req.raw, depsFor(c.env)) : c.notFound()));
+// What a person says of one vault for their AI: its line and whether it is their main vault (T-476 several vaults).
+app.on(["GET", "PUT", "OPTIONS"], "/account/vaults/:name/brief", (c) =>
+  c.req.method === "OPTIONS" ? anyOriginPreflight() : handleVaultWords(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("name")),
+);
+// A vault on this door that is shared with the person: what their AI may do there (read, until they allow writing).
+app.get("/account/shared-vault", (c) => cloudFrontDoorRedirect(c.env, c.req.raw) ?? handleSharedVaultGet(c.env.DB, c.req.raw, depsFor(c.env)));
+app.post("/account/shared-vault", (c) => handleSharedVaultPost(c.env.DB, c.req.raw, depsFor(c.env)));
 app.on(["DELETE", "PUT", "OPTIONS"], "/account/shared/:ref", (c) =>
-  !depsFor(c.env).crossDoor
-    ? c.notFound()
-    : c.req.method === "OPTIONS"
-      ? anyOriginPreflight()
-      : handleDoorShare(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("ref")),
+  c.req.method === "OPTIONS"
+    ? anyOriginPreflight()
+    : c.req.method === "PUT" && !c.req.param("ref").includes("@")
+      ? handleSharedHereAi(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("ref"))
+      : !depsFor(c.env).crossDoor
+        ? c.notFound()
+        : handleDoorShare(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("ref")),
 );
 // T-442: a one-time browser sign-in link for a single-owner door's key-only owner (account-session-link.ts). Only
 // there: without OWNER_PUBKEY (Parachute Cloud) this is the router's own 404, the same as an unknown route.
