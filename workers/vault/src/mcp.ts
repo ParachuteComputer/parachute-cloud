@@ -36,6 +36,7 @@
  * structuredContent {error_type, message, ...fields}, as a box answers it, so
  * an agent keys off the same discriminators on either runtime.
  */
+import { mayWriteSkills } from "@openparachute/core/src/skills.js";
 import { MEMBER_HINT, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY } from "@openparachute/core/src/type-write.js";
 import type { Database } from "bun:sqlite";
 import { generateMcpTools, type McpToolDef } from "@openparachute/core/src/mcp.js";
@@ -600,8 +601,9 @@ function visibleTools(
     // call plus a batched scan of the candidates' vectors in the vault's DO). Off on cloud unless the vault turns it on
     // (CLOUD_HYBRID_AUTO_DEFAULT, measured there).
     hybridAuto: () => hybridAuto?.() ?? CLOUD_HYBRID_AUTO_DEFAULT,
-    // T-476: only an admin key adds or changes a skill (core skills.ts); a typed key never, as on a box (mcp-tools.ts).
-    maySkills: hasScopeForVault(auth.scopes, vaultName, "admin") && !(auth.scoped_tags && auth.scoped_tags.length > 0),
+    // T-476: only an admin key adds or changes a skill (core skills.ts mayWriteSkills, the box's rule too): a typed
+    // key never, and never a member, whatever its token carries (the brief calls a skill the owner's instructions).
+    maySkills: mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member === true }),
     // T-476 call 4 (core type-declare.ts): a new type takes the fields its records carry; not for a typed key.
     declareTypeFields: !scope,
     // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
