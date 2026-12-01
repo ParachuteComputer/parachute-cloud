@@ -63,7 +63,9 @@ export default defineConfig(async () => {
               // deploy): the suite depends on the x-parachute-dev-magic-link echo
               // being ON by default, with the production-drops-it case exercised
               // via an explicit env override in auth.test.ts.
-              bindings: { TEST_MIGRATIONS: migrations, ENVIRONMENT: "test", BILLING_MODE: billingMode },
+              // CROSS_DOOR is pinned off the same way (production's [vars] turn it on since 12-01): a test that wants
+              // it on says so in its own env (test/cross-door.test.ts), and the others see a door without it.
+              bindings: { TEST_MIGRATIONS: migrations, ENVIRONMENT: "test", BILLING_MODE: billingMode, CROSS_DOOR: "" },
               // A second, separate D1 (T-476 cross-door tests): another door's own database, so two doors with their
               // own accounts and signing keys run in one process (test/cross-door.test.ts).
               d1Databases: { DB_DOOR: { id: "identity-test-other-door" } },

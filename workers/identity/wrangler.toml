@@ -358,6 +358,12 @@ STRIPE_PRICE_PLUS_YEARLY = "price_1TqJlKIkisoTdlLqkyiPNzvZ"         # $40 / yr
 STRIPE_PRICE_POWER_MONTHLY = "price_1TqJlLIkisoTdlLqH0VxbJk7"       # $10 / mo
 STRIPE_PRICE_POWER_QUARTERLY = "price_1TqJlKIkisoTdlLqgrtikZGG"     # $25 / 3 months
 STRIPE_PRICE_POWER_YEARLY = "price_1TqJlJIkisoTdlLq8eE3JSBr"        # $80 / yr
+# One person, two doors (T-476, door-shares.ts): on in production from 12-01, Aaron's go (he approved a person on
+# Parachute Cloud being let into a vault on a personal door). With it on, another door's signed invite notice can
+# reach an account whose address it knows (shown, never mailed; accepting is the person's act), and an AI connected
+# to "any vault" reaches a vault on another door that is shared with the person, at read until they allow writing
+# there. Off again: remove this line and deploy; memberships stay in D1, unread.
+CROSS_DOOR = "on"
 # --- interim MOCK billing (mock-payments PR) ----------------------------------
 # The mock checkout demos the full upgrade → cap/voice-lift flow BEFORE real
 # Stripe keys land. It is HARD-gated to the isDevExposureEnv allowlist
@@ -477,9 +483,9 @@ run_worker_first = [
 # iss=<staging identity>, and the staging vault worker's ISSUER_ORIGIN matches).
 [env.staging.vars]
 ISSUER = "https://parachute-identity-staging.parachute-staging.workers.dev"
-# One person, two doors (T-476, door-shares.ts): on for staging. Production's top-level [vars] leave it unset (off)
-# until Aaron says go: with it on, another door's signed invite notice can reach an account, and the account MCP
-# forwards to vaults on other doors. deploy/personal/README.md "Share a vault with someone on Parachute Cloud".
+# One person, two doors (T-476, door-shares.ts): on for staging, as in production's top-level [vars] since 12-01
+# (a named env inherits no vars, so it is said here too). deploy/personal/README.md "Share a vault with someone on
+# Parachute Cloud".
 CROSS_DOOR = "on"
 # CONSOLE_REDIRECT_HOST (P1.1) is DELIBERATELY UNSET on staging — the omission is
 # the point: with no console-redirect host, `/` serves the SPA shell at the
