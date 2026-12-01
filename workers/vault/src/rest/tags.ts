@@ -9,6 +9,7 @@ import { MEMBER_HINT, stampTypeCreator, typeIsUndefined, writeTypeProblem, type 
 import type { Store } from "@openparachute/core/src/types.js";
 import { stripTagHash, suggestSimilarTag } from "@openparachute/core/src/tag-hierarchy.js";
 import * as tagSchemaOps from "@openparachute/core/src/tag-schemas.js";
+import { skillRelabel } from "@openparachute/core/src/skills.js";
 import { IndexedFieldError } from "@openparachute/core/src/indexed-fields.js";
 import { buildVaultProjection, resolveTagInheritance } from "@openparachute/core/src/vault-projection.js";
 import { loadSchemaConfig } from "@openparachute/core/src/schema-defaults.js";
@@ -146,6 +147,9 @@ export async function handleTags(
         409,
       );
     }
+    // T-476: never a type's records into skills (core skills.ts skillRelabel), as on a box (routes.ts).
+    const mergeRelabel = skillRelabel.refusal(() => skillRelabel.merge(store.db, sources, target));
+    if (mergeRelabel) return json(mergeRelabel, 409);
     const result = await store.mergeTags(sources, target);
     return json(result);
   }
@@ -165,6 +169,8 @@ export async function handleTags(
       return tagScopeForbidden(tagScope.raw ?? []);
     }
     // A rename rewrites notes: they carry the write stamp, as on the box (routes.ts).
+    const renameRelabel = skillRelabel.refusal(() => skillRelabel.rename(store.db, oldName, newName)); // T-476 (core skills.ts)
+    if (renameRelabel) return json(renameRelabel, 409);
     const result = await store.renameTag(oldName, newName, { actor: writeCtx.actor ?? undefined, via: writeCtx.via ?? undefined });
     if ("error" in result) {
       if (result.error === "not_found") return json({ error: "not_found", error_type: "tag_not_found", tag: oldName }, 404);
@@ -397,6 +403,9 @@ export async function handleTags(
       }
     }
 
+    // T-476: a parent that is a skill type would turn this type's records into skills (core skills.ts).
+    const parentRelabel = skillRelabel.refusal(() => skillRelabel.parents(store.db, putTagName, parentNamesPatch));
+    if (parentRelabel) return json(parentRelabel, 409);
     let result;
     try {
       result = await store.upsertTagRecord(putTagName, {

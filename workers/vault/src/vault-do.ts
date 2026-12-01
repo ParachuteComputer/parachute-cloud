@@ -12,6 +12,7 @@
  * fts) so the spike conformance suite (test/spike.test.ts) keeps passing — they
  * exercise the shim + the four DO SQLite unknowns and are cheap to keep.
  */
+import { mayWriteSkills } from "@openparachute/core/src/skills.js";
 import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER, writeMaySetVaultDescription } from "@openparachute/core/src/type-write.js";
 import { mcpHeaderRefusal, restWriteStamp } from "./rest/write-stamp.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
@@ -1502,8 +1503,9 @@ export class VaultDO extends DurableObject {
     const writeCtx = {
       actor: stamp.by,
       via: auth.via,
-      // T-476: only an admin key adds or changes a skill (core skills.ts), as on a box (routing.ts writeCtx).
-      maySkills: hasScopeForVault(auth.scopes, vaultName, "admin") && !(auth.scoped_tags && auth.scoped_tags.length > 0),
+      // T-476: only an admin key adds or changes a skill, and never a member (core skills.ts mayWriteSkills), as on
+      // a box (routing.ts writeCtx).
+      maySkills: mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member === true }),
       // T-476: a member may not shape the vault (core type-write.ts), as on a box (routing.ts writeCtx).
       ...(auth.member === true ? { member: true } : {}),
     };
