@@ -235,8 +235,10 @@ export function renderLogin(opts: {
   showCode?: boolean;
   /** The connecting app's display name (untrusted DCR `client_name`), when known. */
   clientName?: string | null;
+  /** The address to keep in the field (a failed send's "try again", T-476). */
+  email?: string;
 }): string {
-  const { params, csrfToken, error, showPassword, showCode, clientName } = opts;
+  const { params, csrfToken, error, showPassword, showCode, clientName, email } = opts;
   const heading = clientName ? `Sign in to connect ${esc(clientName)}` : "Sign in to Parachute";
   return page(
     "Sign in — Parachute",
@@ -246,7 +248,7 @@ export function renderLogin(opts: {
          <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
          ${hiddenParams(params)}
          <label for="email">Email</label>
-         <input id="email" name="email" type="email" autocomplete="email" required autofocus>
+         <input id="email" name="email" type="email" autocomplete="email" value="${esc(email ?? "")}" required autofocus>
          ${!showPassword && !showCode && error ? `<div class="err">${esc(error)}</div>` : ""}
          <button class="primary" type="submit">Email me a sign-in link</button>
        </form>
@@ -950,7 +952,13 @@ export function renderConsoleLogin(opts: {
  * same page whether or not the address already has an account, so its copy
  * covers both and never says which.
  */
-export function renderMagicSent(opts: { email: string; csrfToken: string; signup?: boolean }): string {
+/**
+ * What "send it again" posts back with the address (T-476): the pending authorize request's params, or the
+ * caller's `next`, so the new link lands where the first one would have.
+ */
+export type ResendFields = { params?: AuthorizeParams; next?: string };
+
+export function renderMagicSent(opts: { email: string; csrfToken: string; signup?: boolean; resend?: ResendFields }): string {
   const lead = opts.signup
     ? `<p>We sent a link to <strong>${esc(opts.email)}</strong>. Open it to confirm the address is yours. Your account is created only then. If the address already has an account, the link signs you in and nothing about it changes.</p>
        <p class="muted" data-testid="signup-same-browser">Open the link in this browser to keep the password you chose. Opened anywhere else, it still signs you in, and you can set a password later under Security. The link works once and expires in 10 minutes.</p>`
@@ -966,9 +974,28 @@ export function renderMagicSent(opts: { email: string; csrfToken: string; signup
          <p class="muted" style="margin:.35rem 0 .5rem">Click the link in the email — or type the 6-digit code from it here.</p>
          ${codeForm(opts.csrfToken, opts.email, undefined)}
        </details>
+       ${resendForm(opts.csrfToken, opts.email, opts.resend ?? {})}
      </div>
      <div class="foot"><a href="/login">← Back to sign in</a></div>`,
   );
+}
+
+/**
+ * "Didn't get it? Check spam, send it again, or write hello@…" — "send it again" is a button in a form that posts the
+ * same address back to /auth/magic, so the per-address limit applies to it like any send.
+ */
+function resendForm(csrfToken: string, email: string, resend: ResendFields): string {
+  const carry = resend.params
+    ? hiddenParams(resend.params)
+    : resend.next
+      ? `<input type="hidden" name="next" value="${esc(resend.next)}">`
+      : "";
+  return `<form method="post" action="/auth/magic" data-testid="magic-resend" class="muted" style="margin:.8rem 0 0">
+         <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+         ${carry}
+         <input type="hidden" name="email" value="${esc(email)}">
+         Didn't get it? Check spam, <button class="linkbtn" type="submit">send it again</button>, or write <a href="mailto:hello@parachute.computer">hello@parachute.computer</a>.
+       </form>`;
 }
 
 /** The TOTP second-factor prompt after primary auth, when 2FA is enabled. */
@@ -1476,8 +1503,8 @@ function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: b
 }
 
 function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId): string {
-  // Storage line: the latest rollup row as TWO meters, each against its own
-  // POOLED plan budget (vaultUsageLine — plans.ts owns the copy and the
+  // Storage line: the latest rollup row as TWO meters, each against this
+  // vault's own plan budget (vaultUsageLine — plans.ts owns the copy and the
   // denominators, so the card can never drift from the plan ladder). No row yet
   // (fresh vault, or the nightly rollup hasn't reached it) → the honest "within
   // a day" line, never a made-up zero.
@@ -1823,7 +1850,7 @@ function renderPlanCards(opts: {
   const billingWrap = checkoutAvailable ? ` data-testid="upgrade-billing"` : "";
   return `<section id="plans" data-testid="plans"${billingWrap} style="margin:0 0 1.1rem">
        <h2 style="margin:0 0 .4rem;font-size:1rem">Plans${mockNote}</h2>
-       <p class="muted" data-testid="plans-storage-note" style="margin:0 0 .6rem;font-size:.82rem">Storage is a shared total across all your vaults — use it for one big vault or several.</p>
+       <p class="muted" data-testid="plans-storage-note" style="margin:0 0 .6rem;font-size:.82rem">Storage is per vault: each vault gets the plan's full notes and attachments space.</p>
        <div style="display:flex;flex-wrap:wrap;gap:.7rem">${cards}</div>
        ${noCardLine}
      </section>`;

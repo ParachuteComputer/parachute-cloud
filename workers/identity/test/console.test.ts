@@ -1956,14 +1956,14 @@ describe("console — vaults", () => {
 
 /**
  * The vault card's storage line reads as TWO meters, each against its OWN
- * POOLED plan budget (notes → PLAN_SPECS[plan].notes_bytes, attachments →
+ * per-vault plan budget (notes → PLAN_SPECS[plan].notes_bytes, attachments →
  * .attachment_bytes), never against the two budgets SUMMED — the summed
- * denominator double-counted the shared pool and hid the split (#107).
+ * denominator double-counted the caps and hid the split (#107).
  *
  * Denominators are asserted from PLAN_SPECS, not hardcoded strings, so retuning
  * the plan ladder can never leave these tests asserting a stale number.
  */
-describe("console — per-card usage meters against the pooled two-meter budget (#107)", () => {
+describe("console — per-card usage meters against the vault's own two-meter budget (#107)", () => {
   async function seedUsageRow(vault: string, day: string, dbBytes: number, r2Bytes: number): Promise<void> {
     await env.DB.prepare("INSERT INTO vault_usage (vault_name, day, db_bytes, r2_bytes) VALUES (?, ?, ?, ?)")
       .bind(vault, day, dbBytes, r2Bytes)
@@ -1987,7 +1987,7 @@ describe("console — per-card usage meters against the pooled two-meter budget 
     return res.text();
   }
 
-  test("a recorded card shows notes and attachments as SEPARATE meters, each of its own pooled budget", async () => {
+  test("a recorded card shows notes and attachments as SEPARATE meters, each of this vault's own budget", async () => {
     const { id: userId } = await seedUser("meters-trial@example.com"); // signup default: trial
     await seedVault("meters-v", userId);
     await seedUsageRow("meters-v", "2026-07-01", 999_999, 999_999); // stale — must lose
@@ -1998,8 +1998,8 @@ describe("console — per-card usage meters against the pooled two-meter budget 
     // Each meter against its OWN budget, straight from PLAN_SPECS.
     expect(line).toContain(`notes ${formatUsageBytes(150_000)} of ${formatPlanBytes(spec.notes_bytes)}`);
     expect(line).toContain(`attachments ${formatUsageBytes(59_715)} of ${formatPlanBytes(spec.attachment_bytes)}`);
-    // The budget is POOLED — the copy must say so, never imply a per-vault cap.
-    expect(line).toContain("pooled across your vaults");
+    // The caps are per vault (T-476: each vault enforces the plan's caps whole) — the copy never says pooled.
+    expect(line).not.toContain("pooled");
     // And the summed denominator (the #107 bug: notes + attachments as ONE
     // number) must be gone.
     expect(line).not.toContain(formatPlanBytes(planTotalBytes("trial")));
@@ -2019,7 +2019,7 @@ describe("console — per-card usage meters against the pooled two-meter budget 
     expect(line).not.toContain("of 0 MB");
   });
 
-  test("each plan reads against ITS OWN pooled budgets (power ≠ the trial default)", async () => {
+  test("each plan reads against ITS OWN budgets (power ≠ the trial default)", async () => {
     const { id: userId } = await seedUser("meters-power@example.com");
     await env.DB.prepare("UPDATE users SET plan = 'power' WHERE id = ?").bind(userId).run();
     await seedVault("meters-power-v", userId);

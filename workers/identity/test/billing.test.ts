@@ -399,9 +399,10 @@ describe("NOT CONFIGURED — the clean degradation (today's deploy)", () => {
     expect(html).toContain('data-testid="plan-card-power"');
     expect(html).toContain("$1/mo");
     expect(html).toContain("$10/mo");
-    // The pooled-storage clarifier sits under the Plans heading.
+    // The storage note sits under the Plans heading, and says what the code enforces: per vault (T-476).
     expect(html).toContain('data-testid="plans-storage-note"');
-    expect(html).toContain("shared total across all your vaults");
+    expect(html).toContain("Storage is per vault");
+    expect(html).not.toContain("across all your vaults");
     // Picking a tier needs NO card — the free /console/plan affordance is present.
     expect(html).toContain('action="/console/plan"');
     expect(html).toContain('data-testid="choose-plus"');

@@ -582,11 +582,11 @@ export function planLine(plan: PlanId, mode: BillingMode, vaultLimit: number | n
   // `vaultLimit`: the account's own count when an operator set one (vaultLimitFor); else the plan's.
   const count = vaultLimit ?? spec.vault_count;
   const vaults = `${count} vault${count === 1 ? "" : "s"}`;
-  const attach =
-    spec.attachment_bytes > 0 ? ` + ${formatPlanBytes(spec.attachment_bytes)} attachments` : " (notes only)";
-  // "across your vaults" — storage is a POOLED total shared across every vault
-  // the plan includes, not a per-vault budget.
-  const body = `${vaults}, ${formatPlanBytes(spec.notes_bytes)} notes${attach} across your vaults`;
+  // "per vault" (T-476): each vault gets the plan's caps whole and its own Durable Object enforces them against its
+  // own usage (vault-call.ts applyPlanToVaults pushes the same caps to every vault). Nothing totals them across an
+  // account; the words said "across your vaults" until T-476 and were wrong.
+  const attach = spec.attachment_bytes > 0 ? ` + ${formatPlanBytes(spec.attachment_bytes)} attachments per vault` : " per vault (notes only)";
+  const body = `${vaults}, ${formatPlanBytes(spec.notes_bytes)} notes${attach}`;
   if (plan === "trial") return mode === "open_beta" ? `${OPEN_BETA_LABEL} — ${body}. ${OPEN_BETA_SHORT}` : `Free trial — ${body}`;
   return `${spec.label} plan — ${body}`;
 }
@@ -594,24 +594,15 @@ export function planLine(plan: PlanId, mode: BillingMode, vaultLimit: number | n
 /**
  * One vault card's storage line: TWO meters, each against its OWN plan budget
  * (#107). Reads "This vault: notes 0.1 MB of 500 MB · attachments 0.1 MB of
- * 8 GiB — pooled across your vaults".
+ * 8 GiB".
  *
- * WHY NOT a single "Using X of Y": the old line put this vault's notes+
- * attachments SUM over {@link planTotalBytes} (the two budgets summed into one
- * number), which is wrong twice. It double-counts — the budget is POOLED across
- * every vault on the plan, so each card claimed the whole shared pool as its
- * own denominator — and it hides the split, so a Power vault 3× OVER its 1 GiB
- * notes pool rendered as a comfortable "Using 4.0 GB of 51 GiB". The meters
- * cannot be summed because they are separate caps the vault DO enforces
- * separately (PlanCaps).
+ * WHY NOT a single "Using X of Y": the two budgets are separate caps the vault
+ * DO enforces separately (PlanCaps), so a sum hides which one is full.
  *
- * WHAT THE NUMBERS MEAN (stated in the copy, not left to inference): the
- * NUMERATORS are THIS vault's usage ("This vault:"), the DENOMINATORS are the
- * plan's per-meter budgets shared by every vault on the account ("pooled across
- * your vaults"). Per-vault usage is what a per-vault card is FOR; the pooled
- * clause is what stops the denominator reading as this vault's private
- * allowance. The across-vaults total against the same pool rides the plan line
- * (`usage-total`), so both halves are on screen.
+ * PER VAULT (T-476): the denominators are this vault's own caps. Every vault
+ * gets the plan's caps whole and enforces them against its own usage; nothing
+ * totals them across the account. Until T-476 this line ended "pooled across
+ * your vaults", which the code never did.
  *
  * `attachment_bytes: 0` (the Entry notes-only tier) renders "attachments not
  * included" — never a meter over a zero budget.
@@ -623,7 +614,7 @@ export function vaultUsageLine(plan: PlanId, notesUsedBytes: number, attachmentU
     spec.attachment_bytes > 0
       ? `attachments ${formatUsageBytes(attachmentUsedBytes)} of ${formatPlanBytes(spec.attachment_bytes)}`
       : "attachments not included";
-  return `This vault: ${notes} · ${attach} — pooled across your vaults`;
+  return `This vault: ${notes} · ${attach}`;
 }
 
 /**
@@ -635,16 +626,16 @@ export function upgradeTeaser(): string {
   return "Paid plans from $1/mo — pick a plan to keep writing after your trial. Have a code? Redeem it below.";
 }
 
-/** One tier's key caps as a short "5 vaults · 500 MB notes · 8 GiB attachments ·
- *  300 voice min/mo" line — the plan card body + the pick-a-plan confirmation
- *  both read it. Leads with the vault count (the storage is a shared total
- *  across that many vaults). */
+/** One tier's key caps as a short "5 vaults, each with 500 MB notes · 8 GiB
+ *  attachments · 300 voice min/mo" line — the plan card body + the pick-a-plan
+ *  confirmation both read it. The caps after the count are each vault's own. */
 export function tierCapSummary(tier: PaidTier): string {
   const spec = PLAN_SPECS[tier];
   const vaults = `${spec.vault_count} vault${spec.vault_count === 1 ? "" : "s"}`;
   const attach = spec.attachment_bytes > 0 ? `${formatPlanBytes(spec.attachment_bytes)} attachments` : "notes only";
   const voice = spec.voice_enabled ? `${spec.transcribe_minutes} voice min/mo` : "no voice";
-  return `${vaults} · ${formatPlanBytes(spec.notes_bytes)} notes · ${attach} · ${voice}`;
+  // Per vault (T-476): every vault gets these caps whole and enforces its own (vault-call.ts applyPlanToVaults).
+  return `${vaults}, each with ${formatPlanBytes(spec.notes_bytes)} notes · ${attach} · ${voice}`;
 }
 
 /**
