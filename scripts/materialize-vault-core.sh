@@ -5,6 +5,7 @@
 # depend on it via file:../../../parachute-core/packages/vault/core, so the checkout lives next to
 # this repo at ../parachute-core.
 # Existing developer checkouts are verified but never switched or reset.
+# (deploy/personal/deploy.sh first runs follow-pins.sh, which moves only a checkout still exactly as fetched here.)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
