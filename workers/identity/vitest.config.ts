@@ -64,6 +64,9 @@ export default defineConfig(async () => {
               // being ON by default, with the production-drops-it case exercised
               // via an explicit env override in auth.test.ts.
               bindings: { TEST_MIGRATIONS: migrations, ENVIRONMENT: "test", BILLING_MODE: billingMode },
+              // A second, separate D1 (T-476 cross-door tests): another door's own database, so two doors with their
+              // own accounts and signing keys run in one process (test/cross-door.test.ts).
+              d1Databases: { DB_DOOR: { id: "identity-test-other-door" } },
             },
           },
         },

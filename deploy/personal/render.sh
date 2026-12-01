@@ -27,6 +27,15 @@ if [ -n "$PD" ]; then
   [[ "$PD" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo "refused: PUBLIC_DOMAIN must be a plain host name" >&2; exit 2; }
   case "$PD" in *.workers.dev|parachute.computer|*.parachute.computer) echo "refused: PUBLIC_DOMAIN must be the owner's own name" >&2; exit 2 ;; esac
 fi
+# Let people sign in with Parachute Cloud (optional, T-476): TRUSTED_ISSUERS, the doors whose word this one takes for
+# who an invited address is (workers/identity door-statements.ts). Each is a plain https origin; never this door itself.
+TRUSTED='# no TRUSTED_ISSUERS: this door takes the word of no other door; an invite is passed on as a link and a code'
+if [ -n "${TRUSTED_ISSUERS:-}" ]; then
+  for t in ${TRUSTED_ISSUERS//,/ }; do
+    [[ "$t" =~ ^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo "refused: a TRUSTED_ISSUERS entry is not a plain https origin (https://cloud.parachute.computer)" >&2; exit 2; }
+  done
+  TRUSTED="TRUSTED_ISSUERS = \"${TRUSTED_ISSUERS//,/ }\""
+fi
 PLAN="${OWNER_PLAN:-power}"; case "$PLAN" in entry|standard|plus|power) ;; *) echo "refused: OWNER_PLAN" >&2; exit 2 ;; esac
 VAULT_HOST="$PREFIX-vault.$SUB.workers.dev"
 ID_ORIGIN="https://$PREFIX-identity.$SUB.workers.dev"
@@ -39,7 +48,7 @@ sub() {
   sed -e "s|@PREFIX@|$PREFIX|g" -e "s|@D1_ID@|$D1_ID|g" -e "s|@VAULT_HOST@|$VAULT_HOST|g" \
       -e "s|@VAULT_ORIGIN@|https://$VAULT_HOST|g" -e "s|@IDENTITY_ORIGIN@|$ID_ORIGIN|g" -e "s|@PUBLIC_ORIGIN@|$PUBLIC_ORIGIN|g" \
       -e "s|@OWNER_PUBKEY@|$OWNER_PUBKEY|g" -e "s|@ADMIN_PUBKEYS@|${ADMIN_PUBKEYS:-}|g" -e "s|@OWNER_PLAN@|$PLAN|g" \
-      -e "s|@IDENTITY_ROUTES@|$ID_ROUTES|" -e "s|@BOUND_ORIGINS@|$BOUND|" "$1"
+      -e "s|@IDENTITY_ROUTES@|$ID_ROUTES|" -e "s|@BOUND_ORIGINS@|$BOUND|" -e "s|@TRUSTED_ISSUERS@|$TRUSTED|" "$1"
 }
 sub "$HERE/vault.toml.tmpl" > "$ROOT/workers/vault/wrangler.personal.gen.toml"
 sub "$HERE/identity.toml.tmpl" > "$ROOT/workers/identity/wrangler.personal.gen.toml"

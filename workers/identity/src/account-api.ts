@@ -37,6 +37,7 @@
  * account surface — belt-and-suspenders with the account-token's `aud="account"`
  * pin (account-auth.ts).
  */
+import { isDoorGuest } from "./door-gate.ts";
 import { validateVaultScopes } from "@openparachute/door-contract";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import {
@@ -168,6 +169,8 @@ export async function requireAccount(
   req: Request,
   deps: OAuthDeps,
   verb: AccountVerb,
+  /** `guest: true` only on the few routes a single-owner door's guest may use (door-gate.ts); default deny. */
+  opts: { guest?: boolean } = {},
 ): Promise<{ ok: true; accountId: string; user: User; clientId: string | null; adminPubkey: string | null } | { ok: false; response: Response }> {
   const token = bearerToken(req);
   if (!token) {
@@ -203,6 +206,10 @@ export async function requireAccount(
       ok: false,
       response: authError(403, "insufficient_scope", `account:${accountId}:${verb} required`),
     };
+  }
+  // A single-owner door's guest (door-gate.ts): refused everywhere but the routes that say a guest may come in.
+  if (!opts.guest && (await isDoorGuest(db, deps, user))) {
+    return { ok: false, response: authError(403, "guest_account", "this Parachute has one owner; a guest reaches only the vaults shared with them") };
   }
   const clientId = typeof result.token.payload.client_id === "string" ? result.token.payload.client_id : null;
   // Signed in with an ADMIN_PUBKEYS key (account-token.ts), not the owner's own.

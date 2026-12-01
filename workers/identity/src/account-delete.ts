@@ -61,6 +61,7 @@ import { type User, getUserById } from "./users.ts";
 import { applyPlanToVaults, callVaultDestroy, pushVaultsClosed, readDestroyOutcome } from "./vault-call.ts";
 import { deleteVaultD1Rows, listVaultsForOwner } from "./vaults.ts";
 import { endMembershipsOfAccount } from "./vault-members.ts";
+import { leaveAllDoors, purgeDoorRows } from "./door-shares.ts";
 import { type AuditActor, auditStatement, recordAudit, scrubOperatorImportNotes } from "./account-audit.ts";
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import { frontDoorOrigin, htmlResponse, isSameOriginRequest, resolveBoundOrigins } from "./oauth-shared.ts";
@@ -391,6 +392,7 @@ export async function requestAccountDeletion(
   //     Undo doesn't bring a membership back: the owner invites again. Best-effort like the steps above.
   try {
     await endMembershipsOfAccount(env.DB, deps, user.id);
+    await leaveAllDoors(env.DB, deps, user); // and the vaults on other doors (door-shares.ts)
   } catch (err) {
     console.error(`event=account_delete_memberships_failed user=${user.id} error=${err instanceof Error ? err.message : String(err)}`);
   }
@@ -989,6 +991,8 @@ async function purgeAccountRows(
     // old edits then read with no name, as any purged account's do.
     db.prepare("DELETE FROM vault_invites WHERE from_user_id = ? OR to_email = ? OR accepted_by = ?").bind(userId, email, userId),
     db.prepare("DELETE FROM vault_members WHERE user_id = ? OR owner_user_id = ?").bind(userId, userId),
+    // T-476, one person, two doors: its memberships on other doors, and (on a single-owner door) who a guest was.
+    ...purgeDoorRows(db, userId),
     db.prepare("DELETE FROM grants WHERE user_id = ?").bind(userId),
     db.prepare("DELETE FROM auth_codes WHERE user_id = ?").bind(userId),
     // T-318: by EMAIL too. A sign-up link is minted before the account exists,

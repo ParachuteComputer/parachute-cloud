@@ -206,6 +206,10 @@ export async function sendSignInLink(
   // caller's neutral answer stays the same (/auth/magic and /signup both come through here). The owner's browser
   // sign-in is POST /account/session-link. Parachute Cloud never sets OWNER_PUBKEY: nothing changes there.
   if (deps.ownerPubkey && isPlaceholderAddress(email)) return {};
+  // The gate (T-476, door-gate.ts): a single-owner door mints no sign-in link or code for anyone. Sign-up is closed
+  // there by this line, not by the missing mail binding: with a binding added, a stranger still gets nothing, and a
+  // guest signs in with the door they came from or their key (door-guests.ts). Same neutral answer to the caller.
+  if (deps.ownerPubkey) return {};
   const pending = existing ? null : (args.pending ?? null);
   const { rawToken, code } = await createMagicLink(db, email, existing?.id ?? null, now, next, pending);
   // Build the emailed link from the origin the request came in on (app. or
@@ -359,6 +363,9 @@ export async function resolveVerifiedUser(
     if (!existing.emailVerified) await claimUnverifiedAccount(db, existing.id, now);
     return { userId: existing.id, bound: false };
   }
+  // The gate (T-476, door-gate.ts): a proven link never makes an account on a single-owner door. None is minted there
+  // (sendSignInLink); this is the second lock, for a row from before the gate or from any other path.
+  if (deps.ownerPubkey) return null;
   const bound = consumed.pending !== null && (await requestHoldsBinding(req, consumed.pending.bindingHash));
   const user = await createUser(db, consumed.email, "", now, {
     emailVerified: true,

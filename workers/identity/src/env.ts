@@ -274,4 +274,25 @@ export interface Env {
    * either way — full public URL + Bearer JWT through the vault router.
    */
   VAULT_SERVICE?: Fetcher;
+  /**
+   * Single-owner deploys only (deploy/personal, T-476): "Let people sign in with Parachute Cloud". The issuers whose
+   * signed sign-in statements this door takes for an invited member (door-statements.ts), comma- or space-separated
+   * `https://` origins, e.g. `https://cloud.parachute.computer`. Opt-in: unset, this door takes no other door's word
+   * and an invite is passed on as a link and a code. A trusted issuer can say who an invited address is; it can't
+   * invite anyone, and it never reaches a vault its person wasn't invited to. Ignored without OWNER_PUBKEY.
+   */
+  TRUSTED_ISSUERS?: string;
+  /**
+   * Parachute Cloud's side of one person, two doors (door-shares.ts, T-476): "on" lets another door's signed invite
+   * notice reach the account with that address, lists vaults on other doors under "Shared with you", and forwards
+   * the account door's tools to them as the member. Anything else: those routes are the router's 404 and nothing is
+   * forwarded. Ignored with OWNER_PUBKEY (a single-owner door has no accounts to share with).
+   */
+  CROSS_DOOR?: string;
+  /**
+   * TEST SEAM: how this worker reaches another door (door-statements.ts doorFetch). Unbound everywhere deployed, where
+   * it is the network, and ignored unless ENVIRONMENT = "test" (as TEST_JWKS); the workerd tests bind the other
+   * door's own router here so two doors run in one process.
+   */
+  DOOR_FETCH?: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
 }

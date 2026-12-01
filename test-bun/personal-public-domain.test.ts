@@ -168,3 +168,24 @@ describe("wr's child key template", () => {
     }
   });
 });
+
+describe("let people sign in with Parachute Cloud (TRUSTED_ISSUERS, T-476)", () => {
+  it("is off unless the profile asks: the rendered door takes no other door's word", () => {
+    const r = render("");
+    expect(r.err).toBe("");
+    expect(r.identity!.vars.TRUSTED_ISSUERS).toBeUndefined();
+  });
+
+  it("renders the issuers the profile names", () => {
+    const r = render("TRUSTED_ISSUERS=https://cloud.parachute.computer");
+    expect(r.err).toBe("");
+    expect(r.identity!.vars.TRUSTED_ISSUERS).toBe("https://cloud.parachute.computer");
+    expect(r.identity!.vars.OWNER_PUBKEY).toBe(OWNER);
+  });
+
+  it("refuses anything but a plain https origin", () => {
+    for (const bad of ["http://cloud.parachute.computer", "https://cloud.parachute.computer/x", "cloud.parachute.computer", "https://10.0.0.1:8443", 'https://a.example"\\nOWNER_PUBKEY = "x']) {
+      expect(render(`TRUSTED_ISSUERS='${bad}'`).code, bad).not.toBe(0);
+    }
+  });
+});

@@ -396,7 +396,8 @@ describe("only the owner's own account token mints a link", () => {
     ).token;
     const r = await mint(d.e, `Bearer ${t}`, { next: "/console" });
     expect(r.status).toBe(403);
-    expect(r.json.error).toBe("not_owner");
+    // The door's gate refuses a guest first (T-476, door-gate.ts); the route's own not_owner check stays behind it.
+    expect(r.json.error).toBe("guest_account");
     expect(await linkRows()).toBe(0);
   });
 
@@ -542,9 +543,9 @@ describe("the owner's placeholder address gets no sign-in link or code", () => {
       expect(r.status).toBe(200);
     }
     expect(await linkRows()).toBe(0);
-    // A real address still gets its link on the door (the guard is the placeholder only).
+    // Nor does any other address (T-476, the gate: sign-up is closed on a single-owner door, mail or no mail).
     expect((await askForLink(d.e, "/auth/magic", "mara@example.com")).status).toBe(200);
-    expect(await linkRows()).toBe(1);
+    expect(await linkRows()).toBe(0);
   });
 
   test("without OWNER_PUBKEY nothing changes: the same request mints as before", async () => {

@@ -108,6 +108,41 @@ export async function checkAndBumpNostrSignin(
   }
 }
 
+// --- another door's invite notice (T-476, door-shares.ts) ---------------------
+
+export const DOOR_NOTICE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+// A notice costs a signature check and, for a door not seen in the last minutes, one fetch of its keys. A door's own
+// worker sends a handful a day; a flood naming made-up doors is fenced per sender before any of it.
+export const DOOR_NOTICE_MAX_PER_WINDOW = 30;
+
+/** The one address every Cloudflare Worker's outbound request arrives from (Cloudflare's HTTP headers reference,
+ *  CF-Connecting-IP on a Worker subrequest). A door is a Worker, so every door shares it. */
+export const WORKER_SUBREQUEST_IP = "2a06:98c0:3600::103";
+
+/**
+ * Who a notice is counted against. A door is a Worker, and every Worker's request arrives from one shared address,
+ * so counting by address would put every door in one bucket (thirty junk posts from anyone's Worker would refuse
+ * every door's notices). From that address the sender is the Worker's own zone, which Cloudflare sets and a Worker
+ * can't choose (`CF-Worker`); from anywhere else the header is anyone's to type, so it is ignored and the address
+ * counts.
+ */
+export function doorNoticeSender(req: Request): string {
+  const ip = clientIp(req);
+  const zone = (req.headers.get("cf-worker") ?? "").trim().toLowerCase().slice(0, 255);
+  return ip === WORKER_SUBREQUEST_IP && zone ? `worker:${zone}` : `ip:${ip}`;
+}
+
+/** Reserve one invite notice for `sender` ({@link doorNoticeSender}). Fails open: the signature, the key cache and the
+ *  caps still hold when the limiter is down, and an invite that couldn't be told to Cloud can't be accepted there. */
+export async function checkAndBumpDoorNotice(limiter: RateLimiterNamespace, sender: string, now: Date = new Date()): Promise<BumpOutcome> {
+  try {
+    return await stubFor(limiter, `door-notice:${sender}`).checkAndBump(DOOR_NOTICE_WINDOW_MS, DOOR_NOTICE_MAX_PER_WINDOW, now.getTime());
+  } catch (err) {
+    limiterDown("door_notice", err);
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+}
+
 // --- session-link fence (T-442) ---------------------------------------------
 
 export const SESSION_LINK_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
