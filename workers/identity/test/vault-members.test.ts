@@ -14,6 +14,7 @@
 import { env } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
 import worker from "../src/index.ts";
+import { INVITES_PER_DAY } from "../src/vault-members.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
@@ -267,6 +268,25 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     await letIn(a, aaron.auth, v, cy.email, "read", "Cy");
     expect((await ownAppToken(cy.id, `vault:${v}:read`)).status).toBe(200);
     expect((await ownAppToken(cy.id, `vault:${v}:read vault:${v}:write`)).status).not.toBe(200);
+  });
+
+  test("the day's invite cap holds under a burst to one address (atomic, not read-then-check)", async () => {
+    const { a, aaron, bo, v } = await scene();
+    // One address: a new invite replaces the open one, so the per-vault PEOPLE_MAX never bites; the day's cap
+    // (INVITES_PER_DAY) is the only thing bounding how many mails the victim gets. Fire many at once: before the fix
+    // the cap was a plain SELECT before the write, so a parallel burst each read the same low count and each mailed.
+    const N = INVITES_PER_DAY + 10;
+    const burst = await Promise.all(
+      Array.from({ length: N }, () => inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo", can: "read", from: "A" })),
+    );
+    const mailed = burst.filter((r) => r.status === 201 && r.json?.sent === true).length;
+    // The security property: no burst can mail past the day's cap (was N without the fix).
+    expect(mailed).toBeLessThanOrEqual(INVITES_PER_DAY);
+    expect(mailed).toBeGreaterThan(0);
+    // Every refused request is a clean refusal, never a 5xx (a regression that errored the losers would hide here).
+    for (const r of burst) expect([201, 429, 409, 403]).toContain(r.status);
+    // and the cap, once reached, keeps refusing
+    expect((await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo", can: "read", from: "A" })).json.error).toBe("invite_limit");
   });
 
   test("owner-only doors stay the owner's: a member can't mint the stateless token, make keys, invite or list people", async () => {
