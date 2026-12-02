@@ -844,4 +844,51 @@ describe("transcription during an embedding backoff (T-318 day review 2)", () =>
     });
     expect(embedCalls).toBeGreaterThan(callsAtBackoff);
   });
+
+  // Core #200: patchNoteBody writes the transcript with skipUpdatedAt: true so updatedAt keeps its meaning for people.
+  // A line edit read before the transcript landed must be refused 409 conflict because body_rev moved.
+  it("a line edit read before patchNoteBody's skipUpdatedAt transcript write is refused 409 conflict", async () => {
+    const v = freshVault("tx");
+    await pushEntitlement(v, true, 600);
+    const { noteId } = await setupVoiceNote(v);
+    const readRes = await op(v, `/api/notes/${noteId}?lines=1-10`);
+    expect(readRes.status).toBe(200);
+    const read = (await readRes.json()) as any;
+    expect(typeof read.body_rev).toBe("string");
+
+    await runAlarmWith(v, stubProvider(() => ({ text: "transcript line 1\ntranscript line 2\ntranscript line 3", audioSeconds: 5 })));
+    const after = (await (await op(v, `/api/notes/${noteId}`)).json()) as any;
+    expect(after.content).toContain("transcript line 1");
+    // updatedAt stayed untouched for people
+    expect(after.updatedAt).toBe(read.updatedAt);
+
+    // Line edit with the pre-transcript tokens (even with current updatedAt) conflicts 409
+    const staleRes = await op(v, `/api/notes/${noteId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        if_updated_at: read.updatedAt,
+        if_body_rev: read.body_rev,
+        content_edit: [{ from: 1, to: 1, text: "clobbered" }],
+      }),
+    });
+    expect(staleRes.status).toBe(409);
+    const staleBody = (await staleRes.json()) as any;
+    expect(staleBody.error_type).toBe("conflict");
+    expect(await noteBody(v, noteId)).toBe(after.content);
+
+    // Re-reading lines gives the fresh body_rev and the edit succeeds
+    const fresh = (await (await op(v, `/api/notes/${noteId}?lines=1-10`)).json()) as any;
+    expect(fresh.body_rev).not.toBe(read.body_rev);
+    const okRes = await op(v, `/api/notes/${noteId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        if_body_rev: fresh.body_rev,
+        content_edit: [{ from: 1, to: 1, text: "updated first line" }],
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(await noteBody(v, noteId)).toContain("updated first line");
+  });
 });

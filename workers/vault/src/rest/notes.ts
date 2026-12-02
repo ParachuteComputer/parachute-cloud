@@ -17,6 +17,7 @@ import { latestTombstone } from "@openparachute/core/src/history.js";
 import { historyBody } from "./history.js";
 import {
   HINT_CONFLICT,
+  HINT_BODY_CONFLICT,
   HINT_HISTORY_OVERFLOW,
   HINT_PATH_CONFLICT,
   HINT_PATH_CONFLICT_ON_CREATE,
@@ -35,11 +36,12 @@ import {
   MAX_BATCH_SIZE,
   validateExtension,
   PathConflictError,
+  BodyConflictError,
   isValidIfUpdatedAt,
   IF_UPDATED_AT_HINT,
 } from "@openparachute/core/src/notes.js";
 import { applyContentRange } from "@openparachute/core/src/content-range.js";
-import { addedBlocks, applyEdits, asKept, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "@openparachute/core/src/line-edit.js";
+import { addedBlocks, applyEdits, asKept, bodyRevision, countLines, findInLines, IF_BODY_REV_HINT, isLineEdit, isValidIfBodyRev, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "@openparachute/core/src/line-edit.js";
 // applySchemaDefaults is the engine's (vault#553): only a field's declared `default` backfills; a field without one
 // stays absent. This door had its own pre-0.7 copy that filled the first enum value or "" (T-437), which also made
 // every later edit of a note with an indexed date 422. The box's REST and every door's MCP use this same function.
@@ -132,6 +134,18 @@ function invalidIfUpdatedAtResponse(): Response {
       error_type: "invalid_request",
       field: "if_updated_at",
       hint: IF_UPDATED_AT_HINT,
+    },
+    400,
+  );
+}
+
+function invalidIfBodyRevResponse(): Response {
+  return json(
+    {
+      error: "if_body_rev must be a non-empty string",
+      error_type: "invalid_request",
+      field: "if_body_rev",
+      hint: IF_BODY_REV_HINT,
     },
     400,
   );
@@ -1514,6 +1528,7 @@ async function handleNotesInner(
     if ((lineRange || findQ !== null) && typeof result.content === "string") {
       const text = result.content as string;
       delete result.content;
+      result.body_rev = bodyRevision(text);
       try {
         if (findQ !== null) result.found = findInLines(text, findQ, parseQuery(url, "context") ?? undefined, lineRange);
         else result.lines = readLines(text, lineRange!);
@@ -1543,6 +1558,7 @@ async function handleNotesInner(
     try {
       const body = await req.json() as any;
       if (body?.if_updated_at !== undefined && !isValidIfUpdatedAt(body.if_updated_at)) return invalidIfUpdatedAtResponse();
+      if (body?.if_body_rev !== undefined && !isValidIfBodyRev(body.if_body_rev)) return invalidIfBodyRevResponse();
       const note = await resolveNote(store, idOrPath);
       if (!note) {
         if (body.if_missing === "create") {
@@ -1649,16 +1665,17 @@ async function handleNotesInner(
         && body.path === undefined && body.metadata === undefined
         && body.created_at === undefined && body.createdAt === undefined
         && body.tags === undefined && body.links === undefined;
-      // An edit by line number (T-476) needs the read's own `if_updated_at`: `force` can't stand in for a line number.
+      // An edit by line number (T-476, core #200) needs the read's own `if_body_rev`: neither `force` nor
+      // `if_updated_at` alone (which skipUpdatedAt machine writes leave untouched) can stand in for a line number.
       // Checked before the general rule, which would offer `force` and then see it refused.
-      if (hasContentEdit && isLineEdit(body.content_edit) && usesLineNumbers(body.content_edit) && body.if_updated_at === undefined) {
+      if (hasContentEdit && isLineEdit(body.content_edit) && usesLineNumbers(body.content_edit) && body.if_body_rev === undefined) {
         return json(
           {
             error: "precondition_required",
             error_type: "precondition_required",
-            field: "if_updated_at",
-            message: "content_edit: an edit by line number needs `if_updated_at` (the `updatedAt` that came with the lines you read), so a line that moved since is never overwritten. `force` doesn't cover it.",
-            hint: "pass if_updated_at, or edit by old_text/new_text",
+            field: "if_body_rev",
+            message: "content_edit: an edit by line number needs `if_body_rev` (the `body_rev` that came with the lines you read), so a body change — even one that didn't move `updatedAt` — never lands your edit on moved lines. `force` and `if_updated_at` alone don't cover it.",
+            hint: "read lines and pass body_rev as if_body_rev, or edit by old_text/new_text",
           },
           428,
         );
@@ -1668,7 +1685,14 @@ async function handleNotesInner(
         && body.path === undefined && body.metadata === undefined
         && body.created_at === undefined && body.createdAt === undefined
         && body.tags === undefined && body.links === undefined;
-      if (!isAppendOnly && !isTransitionOnly && body.if_updated_at === undefined && body.force !== true) {
+      const isBodyOnlyWithRev = body.if_body_rev !== undefined
+        && (hasContent || hasContentEdit || hasAppendPrepend)
+        && body.path === undefined && body.extension === undefined
+        && body.metadata === undefined
+        && body.created_at === undefined && body.createdAt === undefined
+        && body.tags === undefined && body.links === undefined
+        && body.state_transition === undefined;
+      if (!isAppendOnly && !isTransitionOnly && !isBodyOnlyWithRev && body.if_updated_at === undefined && body.force !== true) {
         return json(
           {
             error_type: "precondition_required",
@@ -1680,6 +1704,12 @@ async function handleNotesInner(
           },
           428,
         );
+      }
+      if (body.if_body_rev !== undefined) {
+        const currentRev = bodyRevision(note.content);
+        if (currentRev !== body.if_body_rev) {
+          throw new BodyConflictError(note.id, note.path ?? null, currentRev, body.if_body_rev as string);
+        }
       }
 
       let contentOverride = body.content as string | undefined;
@@ -1789,6 +1819,7 @@ async function handleNotesInner(
         updates.created_at = body.created_at ?? body.createdAt;
       }
       if (body.if_updated_at !== undefined) updates.if_updated_at = body.if_updated_at;
+      if (body.if_body_rev !== undefined) updates.if_body_rev = body.if_body_rev;
       const stBody = body.state_transition as { field?: unknown; from?: unknown; to?: unknown } | undefined;
       if (stBody !== undefined) {
         if (typeof stBody.field !== "string" || stBody.field.length === 0) {
@@ -1897,7 +1928,7 @@ async function handleNotesInner(
       if (changedLines === undefined && contentOverride === undefined && hasAppendPrepend) {
         changedLines = addedBlocks(updatedNote.content, typeof body.prepend === "string" ? body.prepend : undefined, typeof body.append === "string" ? body.append : undefined);
       }
-      const edited = changedLines !== undefined ? { changed: changedLines, total_lines: countLines(updatedNote.content), ...editCount } : {};
+      const edited = changedLines !== undefined ? { changed: changedLines, total_lines: countLines(updatedNote.content), body_rev: bodyRevision(updatedNote.content), ...editCount } : {};
       if (includeContentResp) return json({ ...validated, created: false, ...edited });
       const lean: any = toNoteIndex(validated);
       const vs = (validated as any).validation_status;
@@ -1921,6 +1952,21 @@ async function handleNotesInner(
             hint: HINT_CONFLICT,
             error: "conflict",
             expected_updated_at: e.expected_updated_at,
+          },
+          409,
+        );
+      }
+      if (e && e.code === "BODY_CONFLICT") {
+        return json(
+          {
+            error_type: "conflict",
+            error: "conflict",
+            current_body_rev: e.current_body_rev,
+            your_body_rev: e.expected_body_rev,
+            path: e.note_path ?? null,
+            note_id: e.note_id,
+            message: e.message,
+            hint: HINT_BODY_CONFLICT,
           },
           409,
         );

@@ -8,6 +8,8 @@
  */
 export const HINT_CONFLICT =
   "re-read the note (GET) and re-apply your change against its current `updated_at`, or pass `force: true` to overwrite";
+export const HINT_BODY_CONFLICT =
+  "re-read the note's lines (GET) and retry with its current `body_rev`";
 export const HINT_TRANSITION_CONFLICT =
   "re-read the note's current value for this field and retry the transition from its actual current state";
 export const HINT_SCHEMA_VALIDATION = "fix every field listed in `violations` and retry — none of this write was applied";
