@@ -96,14 +96,15 @@ async function normalizedExport(vault: string): Promise<Array<[string, string]>>
 }
 
 describe("import — end to end (upload export → new vault → equality + attachments)", () => {
-  it("imports notes/tags/links byte-equal; welcome seed wiped; attachment binary lands + meters", async () => {
+  it("imports notes/tags/links byte-equal; what the target held is wiped; attachment binary lands + meters", async () => {
     const src = freshVault("is");
     const { noteId, attachmentPath } = await seedSource(src);
     const tar = await exportTar(src);
 
     const dst = freshVault("it");
-    // Materialize the target first (welcome seed runs) so the wipe is real.
+    // The target holds a note first, so the wipe is real (a new vault starts empty since T-476).
     expect((await op(dst, "")).status).toBe(200);
+    await createNote(dst, { content: "held before the import", path: "Before/held" });
 
     const res = await importInto(dst, tar);
     expect(res.status).toBe(200);
@@ -121,7 +122,7 @@ describe("import — end to end (upload export → new vault → equality + atta
       };
     };
     expect(body.imported).toBe(true);
-    expect(body.stats.notes_wiped).toBeGreaterThan(0); // the welcome seed died
+    expect(body.stats.notes_wiped).toBeGreaterThan(0); // what the target held died
     expect(body.notes).toBeGreaterThanOrEqual(2);
     expect(body.stats.schemas_restored).toBeGreaterThanOrEqual(1);
     expect(body.stats.attachments_restored).toBe(1); // the ROW

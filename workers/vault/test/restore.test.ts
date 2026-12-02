@@ -100,15 +100,16 @@ async function normalizedExport(vault: string): Promise<Array<[string, string]>>
 }
 
 describe("restore — end to end (snapshot → new vault → equality)", () => {
-  it("restores notes/tags/links byte-equal; attachments referenced but absent; welcome seed wiped", async () => {
+  it("restores notes/tags/links byte-equal; attachments referenced but absent; what the target held is wiped", async () => {
     const src = freshVault("rs");
     const { noteId, attachmentPath } = await seedSource(src);
     const snap = await takeSnapshot(src);
 
     const dst = freshVault("rt");
-    // Materialize the target first (welcome seed runs) so the wipe is real.
+    // The target holds a note first, so the wipe is real (a new vault starts empty since T-476).
     const landing = await op(dst, "");
     expect(landing.status).toBe(200);
+    await createNote(dst, { content: "held before the restore", path: "Before/held" });
 
     const res = await restoreInto(dst, src, snap.key);
     expect(res.status).toBe(200);
@@ -117,7 +118,7 @@ describe("restore — end to end (snapshot → new vault → equality)", () => {
       stats: { notes_created: number; notes_wiped: number; schemas_restored: number; attachments_referenced: number; skipped_links: number };
     };
     expect(body.restored).toBe(true);
-    expect(body.stats.notes_wiped).toBeGreaterThan(0); // the welcome seed died
+    expect(body.stats.notes_wiped).toBeGreaterThan(0); // what the target held died
     expect(body.stats.notes_created).toBeGreaterThanOrEqual(2);
     expect(body.stats.schemas_restored).toBeGreaterThanOrEqual(1);
     expect(body.stats.attachments_referenced).toBe(1);

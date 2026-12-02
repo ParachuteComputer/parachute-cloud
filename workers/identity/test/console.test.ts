@@ -796,7 +796,8 @@ describe("console — Surface Starter pack button (POST /console/packs)", () => 
     expect(html).toContain('name="vault" value="cardvault"');
     expect(html).toContain("<title>Your account — Parachute</title>");
     expect(html).toContain('aria-label="Account sections"');
-    expect(html).not.toMatch(/>[^<]*\bconsole\b[^<]*</i);
+    // the words on the page (the sheet names the fonts' path, /console/fonts, which no one reads)
+    expect(html.replace(/<style>[\s\S]*?<\/style>/g, "")).not.toMatch(/>[^<]*\bconsole\b[^<]*</i);
   });
 
   test("an unowned vault is refused BEFORE any mint or outbound call", async () => {

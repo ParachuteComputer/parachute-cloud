@@ -135,6 +135,7 @@ import { handleDoorInviteNotice, handleDoorShare } from "./door-shares.ts";
 import { handleSharedHereAi, handleSharedVaultGet, handleSharedVaultPost, handleVaultWords } from "./vault-words.ts";
 import { handleVaultListing } from "./vault-listing.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
+import { serveFont } from "./fonts.ts";
 
 // The rate-limiter DO class (#30) — the runtime resolves it from this module
 // (wrangler.toml [[durable_objects.bindings]] class_name = "RateLimiterDO").
@@ -213,6 +214,9 @@ app.onError((err, c) => {
 // (bare/test configs). deploy-staging.sh polls this to confirm the just-
 // deployed version has actually propagated before running the smoke suite.
 app.get("/health", (c) => c.json({ status: "ok", service: "identity", version: c.env.CF_VERSION_METADATA?.id ?? null }));
+
+// The app's three faces for these pages (fonts.ts): public, same-origin, cached for good.
+app.get("/console/fonts/:file", (c) => serveFont(c.req.param("file")));
 
 // --- discovery (public, wildcard CORS) ---
 app.options("/.well-known/*", () => corsPreflight());
