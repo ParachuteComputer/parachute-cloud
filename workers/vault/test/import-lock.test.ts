@@ -19,7 +19,7 @@ import type { EmbeddingProvider, EmbedInput, EmbedResult } from "@openparachute/
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
 import { toTar } from "../src/export.ts";
 import { snapshotPrefix } from "../src/snapshots.ts";
-import { base, freshVault, mintToken, op, OP } from "./helpers.ts";
+import { base, createNote, freshVault, mintToken, op, OP } from "./helpers.ts";
 
 /** Enough notes for a few checkpoints (every 200). */
 const NOTES = 450;
@@ -110,7 +110,8 @@ function countingEmbedProvider(): EmbeddingProvider & { calls: number } {
 describe("import lock (T-318)", () => {
   it("refuses other requests mid-import, answers import-status, and records the attempt", async () => {
     const v = freshVault("ilock");
-    expect((await op(v, "")).status).toBe(200); // materialize: welcome seed, so the wipe is real
+    expect((await op(v, "")).status).toBe(200);
+    await createNote(v, { content: "held before the import", path: "Before/held" }); // so the wipe is real
 
     const hold = await holdImportAtCheckpoint(v);
     const importing = startImport(v, bigExportTar(NOTES), "attempt-1");
@@ -232,6 +233,8 @@ describe("import lock (T-318)", () => {
   it("an alarm already mid-inference when the import starts finishes before the replay begins", async () => {
     const v = freshVault("idrain");
     expect((await op(v, "")).status).toBe(200);
+    // A note for the alarm to embed (a new vault starts empty since T-476).
+    await createNote(v, { content: "a note to embed", path: "drain/one" });
     // An embedding provider that blocks inside embed() until released.
     let entered!: () => void;
     const inEmbed = new Promise<void>((r) => (entered = r));

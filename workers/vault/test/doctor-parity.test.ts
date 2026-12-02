@@ -129,8 +129,11 @@ describe("B4 doctor parity", () => {
     const body = await rpc(v, token, "tools/call", { name: "doctor", arguments: {} });
     expect(body.result.isError).toBeFalsy(); expect(JSON.parse(body.result.content[0].text).findings).toBeDefined();
   });
-  it("P2 a fresh seeded vault is doctor-clean", async () => {
-    const body = await report(freshVault("doctor"));
+  it("P2 a vault with the welcome and getting-started packs is doctor-clean", async () => {
+    // A new vault starts empty (T-476); the packs, added on request, must still leave no finding.
+    const v = freshVault("doctor");
+    for (const pack of ["welcome", "getting-started"]) expect((await op(v, `/api/packs/${pack}`, { method: "POST" })).status).toBe(200);
+    const body = await report(v);
     expect(body.findings).toEqual([]); expect(body.summary).toContain("clean");
   });
   it("P3 reports all five finding types in core order", async () => {

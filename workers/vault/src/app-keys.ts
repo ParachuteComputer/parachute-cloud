@@ -17,8 +17,9 @@
  */
 export const APP_KEY_CLIENT_ID = "parachute-app-key";
 /**
- * DO key: this vault materialized but its welcome seed hasn't run yet; it runs on the first authenticated request
- * (vault-do.ts seedIfPending), or never if a bare create lands first. Lives here beside the other T-414 keys.
+ * DO key: this vault materialized but its first-request bookkeeping hasn't run yet; it runs on the first
+ * authenticated request (vault-do.ts seedIfPending), or never if a bare create lands first. It seeded the welcome
+ * notes until T-476; now it only marks the vault set up. Lives here beside the other T-414 keys.
  */
 export const SEED_PENDING_KEY = "welcome_seed_pending";
 export const KEY_USE_INTERVAL_MS = 60_000;

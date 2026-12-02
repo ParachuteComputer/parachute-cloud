@@ -11,8 +11,8 @@
  *     root PRM + 401 challenge + equivalence with the per-vault door +
  *     confinement, section 6b)
  *   → SSE snapshot → portable-md export tarball (unpacked + checked)
- *   → console signup/vault-claim/ownership refusal → seed packs (default
- *     4-note seed, POST /api/packs, the console Surface-Starter button)
+ *   → console signup/vault-claim/ownership refusal → seed packs (a new vault
+ *     starts empty, T-476; POST /api/packs, the console Surface-Starter button)
  *   → login throttle → magic-link + TOTP → billing (state-adaptive: the
  *     not-configured 503 + hidden console doors today; the configured gates
  *     once the Stripe keys land — section 16) → GFS snapshots + paid restore
@@ -47,8 +47,6 @@ import { totpCodeAt } from "../workers/identity/src/totp.ts";
 import { isUnverifiable, resolveMinAssertions, STAGING_MIN_ASSERTIONS, summarize } from "./smoke-report.ts";
 // core resolves from the sibling parachute-core checkout, copied into the vault
 // worker's node_modules by `bun install` (the same explicit path test-bun uses).
-import { GETTING_STARTED_PACK, welcomePack } from "../workers/vault/node_modules/@openparachute/core/src/seed-packs.js";
-import { DEFAULT_SEED_OMITTED_TAGS } from "../workers/vault/src/welcome.ts";
 import { STAGING_IDENTITY, STAGING_VAULT } from "./staging-origins.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -694,46 +692,28 @@ async function main() {
       );
 
       // LAUNCH-CRITICAL: a fresh vault ships with core's DEFAULT_VAULT_DESCRIPTION
-      // (not null) so the connect-time MCP instruction orients the AI. On cloud
-      // that instruction is essentially just this description — a null here left
-      // every connected assistant unoriented. Would've caught the gap at deploy.
+      // (not null) so the connect-time MCP instruction orients the AI. Since T-476 it
+      // sends the AI to the live docs, not to a seeded note.
       assert(
         typeof landingJson.description === "string" &&
           landingJson.description.length > 0 &&
-          landingJson.description.includes("Getting Started"),
-        "fresh vault carries the default vault-info description (non-empty, mentions Getting Started)",
+          landingJson.description.includes("https://parachute.computer/docs/"),
+        "fresh vault carries the default vault-info description (non-empty, names the docs)",
         `description=${JSON.stringify(landingJson.description)}`,
       );
 
-      // The fresh vault materialized with the DEFAULT SEED PACKS (core's
-      // welcome + getting-started): exactly 6 notes (the five-guide welcome
-      // ring + Getting Started, the guides-ring rewrite vault#544) + core's
-      // declared seed tags minus DEFAULT_SEED_OMITTED_TAGS (so: guide, not
-      // capture — T-318), before this user writes anything. Asserted dynamically against the import so core-side
-      // vocabulary changes can't strand a stale literal pin here again.
-      const expectedSeedPaths = welcomePack().notes.map((n) => n.path).concat(GETTING_STARTED_PACK.notes.map((n) => n.path));
+      // T-476: a fresh vault starts empty, no notes and no tags, before this user writes anything. The welcome
+      // lives in the app's empty state; packs are opt-in (below).
       const seededRes = await fetch(`${VAULT}/vault/${newVault}/api/notes`, { headers: OWN_AUTH });
       const seeded = (await seededRes.json()) as Array<{ path?: string }>;
-      const seededPaths = seeded.map((n) => n.path).sort();
       assert(
-        seededRes.status === 200 &&
-          seeded.length === 6 &&
-          expectedSeedPaths.every((p) => seededPaths.includes(p)),
-        "fresh vault seeds the default packs (6 notes: five-guide welcome ring + Getting Started)",
-        `${seeded.length} notes: ${seededPaths.join(", ")}`,
+        seededRes.status === 200 && seeded.length === 0,
+        "fresh vault starts empty (no notes)",
+        `${seeded.length} notes: ${seeded.map((n) => n.path).join(", ")}`,
       );
       const tagRes = await fetch(`${VAULT}/vault/${newVault}/api/tags`, { headers: OWN_AUTH });
       const tagRows = (await tagRes.json()) as Array<{ name: string }>;
-      const expectedTagNames = welcomePack()
-        .tags.map((t) => t.name)
-        .filter((n) => !DEFAULT_SEED_OMITTED_TAGS.has(n))
-        .sort();
-      assert(
-        tagRes.status === 200 &&
-          tagRows.map((r) => r.name).sort().join(",") === expectedTagNames.join(","),
-        `fresh vault seeds core's declared tag set minus capture (${expectedTagNames.join(", ")})`,
-        tagRows.map((r) => r.name).join(", "),
-      );
+      assert(tagRes.status === 200 && tagRows.length === 0, "fresh vault starts with no tags", tagRows.map((r) => r.name).join(", "));
 
       // --- Seed packs. POST /api/packs/:name requires `vault:admin` since
       // cloud#235 (the write/admin re-tier): applySeedPack reaches core's
@@ -771,7 +751,7 @@ async function main() {
         ok("packs: owner mints a vault:admin token for their own vault");
         const ADMIN_AUTH = { authorization: `Bearer ${packAdmin.token}` };
 
-        // Surface Starter is NOT default-seeded; POST /api/packs applies it.
+        // No pack is default-seeded (T-476); POST /api/packs applies one.
         const packRes = await fetch(`${VAULT}/vault/${newVault}/api/packs/surface-starter`, {
           method: "POST",
           headers: ADMIN_AUTH,
@@ -1293,7 +1273,7 @@ async function main() {
 
     // The old auto-"first note" is gone; seed a marker note through the normal
     // owner API so downstream sections (the snapshot restore round-trip) still
-    // have a note to verify — and confirm it joins the welcome seed.
+    // have a note to verify — and confirm it is the vault's only note (a new vault starts empty, T-476).
     const owner = await authorizeFor(email, password, vaultName);
     assert(!!owner.token, "arrival: owner mints a token for the new vault", owner.error ? `error=${owner.error}` : "ok");
     if (owner.token) {
@@ -1314,8 +1294,8 @@ async function main() {
         `${notes.length} notes: ${notes.map((n) => n.path).join(", ")}`,
       );
       assert(
-        notes.length === 7 && notes.some((n) => n.path === "Welcome to your vault 🪂"),
-        "arrival: the marker note JOINS the welcome seed (6 seed notes + theirs)",
+        notes.length === 1,
+        "arrival: the marker note is the vault's only note (no starter notes, T-476)",
         `${notes.length} notes`,
       );
     }
@@ -1819,7 +1799,7 @@ async function main() {
       }
 
       // Live round-trip: the restored vault serves the SAME notes — this run's
-      // marker note included, welcome seed intact, nothing extra.
+      // marker note, nothing extra.
       if (restoredName) {
         const owner = await authorizeFor(arrivalEmail, arrivalPassword, restoredName);
         assert(!!owner.token, "snapshots: owner mints a token for the RESTORED vault", owner.error ? `error=${owner.error}` : "ok");
@@ -1831,8 +1811,8 @@ async function main() {
           const notes = (await notesRes.json()) as Array<{ path?: string; content?: string }>;
           const mine = notes.find((n) => n.path === "My first note");
           assert(
-            notesRes.status === 200 && notes.length === 7 && !!mine && (mine.content ?? "").includes(MARKER),
-            "snapshots: restored vault round-trips — 7 notes (6 seed + the marker note), verbatim",
+            notesRes.status === 200 && notes.length === 1 && !!mine && (mine.content ?? "").includes(MARKER),
+            "snapshots: restored vault round-trips — 1 note (the marker note), verbatim",
             `${notes.length} notes: ${notes.map((n) => n.path).join(", ")}`,
           );
         }

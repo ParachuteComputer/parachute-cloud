@@ -11,7 +11,7 @@ import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
 import { toTar } from "../src/export.ts";
-import { base, freshVault, mintToken, op } from "./helpers.ts";
+import { base, createNote, freshVault, mintToken, op } from "./helpers.ts";
 
 const NOTES = 600; // more than one 500-note wipe batch once ~600 have landed
 
@@ -101,6 +101,8 @@ describe("import retry after a part-way failure (T-318 review)", () => {
     // then has to wipe more than one batch.
     const v = freshVault("iretry");
     expect((await op(v, "")).status).toBe(200);
+    // The target holds something, so the replay's first checkpoint is the wipe (a new vault starts empty, T-476).
+    await createNote(v, { content: "held before the import", path: "Before/held" });
     let checkpoints = 0;
     await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
       inst.__setTestImportCheckpoint(async () => {

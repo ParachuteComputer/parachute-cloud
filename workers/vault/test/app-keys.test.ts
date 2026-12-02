@@ -10,7 +10,7 @@
  */
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { base, freshVault, mintToken, op } from "./helpers.ts";
+import { base, createNote, freshVault, mintToken, op } from "./helpers.ts";
 import { AppKeyLedger } from "../src/app-keys.ts";
 
 const FIRST_PARTY = "parachute-console";
@@ -92,13 +92,13 @@ describe("bare create at the vault", () => {
     expect((await (await op(v, "/api/notes?limit=50")).json()) as unknown[]).toEqual([]);
   });
 
-  it("on a vault that already exists it is refused and changes nothing; a plain vault is seeded", async () => {
+  it("on a vault that already exists it is refused and changes nothing; a plain vault starts empty (T-476)", async () => {
     const v = freshVault("seed");
-    const seeded = (await (await op(v, "/api/notes?limit=50")).json()) as unknown[];
-    expect(seeded.length).toBeGreaterThan(0);
+    expect((await (await op(v, "/api/notes?limit=50")).json()) as unknown[]).toEqual([]);
+    await createNote(v, { content: "the owner's first note", path: "Inbox/first" });
     const r = await call(v, "/api/internal/bare", await internal(v), { method: "POST" });
     expect(r.status).toBe(409);
-    expect(((await (await op(v, "/api/notes?limit=50")).json()) as unknown[]).length).toBe(seeded.length);
+    expect(((await (await op(v, "/api/notes?limit=50")).json()) as unknown[]).length).toBe(1);
   });
 
   it("a stranger's request wakes the vault but neither seeds it nor blocks a bare create", async () => {
@@ -109,11 +109,11 @@ describe("bare create at the vault", () => {
     expect((await (await op(v, "/api/notes?limit=50")).json()) as unknown[]).toEqual([]);
   });
 
-  it("a vault woken anonymously is seeded on its first authenticated request", async () => {
+  it("a vault woken anonymously is set up, empty, by its first authenticated request: bare then comes too late", async () => {
     const v = freshVault("wake");
     expect((await SELF.fetch(`${base(v)}/api/notes`)).status).toBe(401);
-    const notes = (await (await op(v, "/api/notes?limit=50")).json()) as unknown[];
-    expect(notes.length).toBeGreaterThan(0);
+    expect((await (await op(v, "/api/notes?limit=50")).json()) as unknown[]).toEqual([]);
+    expect((await call(v, "/api/internal/bare", await internal(v), { method: "POST" })).status).toBe(409);
   });
 
   it("after a destroy, the bare marker answers 410 like every other request", async () => {

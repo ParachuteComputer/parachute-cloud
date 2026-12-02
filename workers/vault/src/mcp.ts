@@ -294,12 +294,13 @@ export function serverInstruction(
 
 /**
  * The vault's projection for the connect-time brief. For a typed key (T-476) only its own types and the fields they
- * declare, counts over the records it can see, and no guide pointer or query hints (they could name what it can't
- * see): the box's filterProjectionByScope, recomputing map and stats through the key's types.
+ * declare, counts over the records it can see, and no query hints (they could name what it can't see): the box's
+ * filterProjectionByScope, recomputing map and stats through the key's types. The guide pointer stays: since T-476 it
+ * is the docs URL, which names nothing in the vault.
  */
-export function projectionFor(store: Store, auth: AuthResult): VaultProjection {
-  // The guide pointer is for a guide nobody but this reader has written (core vault-projection.ts, T-476).
-  const projection = buildVaultProjection(store.db as never, { includeStats: true, reader: { by: auth.actor } });
+export function projectionFor(store: Store, auth: AuthResult, docsOrigin: string | null): VaultProjection {
+  // Since T-476 the guide pointer is this door's docs URL (none when docs are off), never a record.
+  const projection = buildVaultProjection(store.db as never, { includeStats: true, docsOrigin });
   if (!auth.scoped_tags) return projection;
   const scope = tagScopeFor(store, auth.scoped_tags);
   const visible = (t: string) => tagVisibleInScope(t, scope.allowed, scope.raw);
@@ -308,9 +309,8 @@ export function projectionFor(store: Store, auth: AuthResult): VaultProjection {
     if (visible(r.tag_name)) tagFilter.add(r.tag_name);
   }
   const filter = { tagFilter: [...tagFilter] };
-  const { getting_started: _guide, ...rest } = projection;
   return {
-    ...rest,
+    ...projection,
     tags: projection.tags.filter((t) => visible(t.name)),
     indexed_fields: projection.indexed_fields.map((f) => ({ ...f, tags: f.tags.filter(visible) })).filter((f) => f.tags.length > 0),
     query_hints: [],
@@ -434,6 +434,8 @@ function overrideVaultInfo(
     description: string | null;
     origin: string;
     ctx: VaultInfoContext;
+    /** This door's docs origin (cloudDocs), for `getting_started`; null when docs are off. */
+    docsOrigin: string | null;
   },
 ): void {
   const { vaultName, auth, ctx } = opts;
@@ -510,7 +512,7 @@ function overrideVaultInfo(
     }
 
     const includeStats = Boolean(params.include_stats);
-    const projection = buildVaultProjection(ctx.db, { includeStats, reader: { by: auth.actor } });
+    const projection = buildVaultProjection(ctx.db, { includeStats, docsOrigin: opts.docsOrigin });
 
     // Cloud always knows its public origin (the request arrived through it), so
     // base_url is always absolute — unlike bun's loopback-fallback null case.
@@ -1155,7 +1157,7 @@ export async function handleMcp(
   // placeholder execute — "must be configured by the server layer"), then the
   // 0.9 shape and the scope filter. Parity with bun's mcp-tools.ts: override
   // first, so the record surface wraps the real vault-info.
-  overrideVaultInfo(all, { vaultName, auth, description, origin, ctx: vaultInfo });
+  overrideVaultInfo(all, { vaultName, auth, description, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null });
   // A skills request reads through query-records, which the client never called: it counts no name use.
   const skillsCall = modern && SKILL_METHODS.has(messages[0]?.method ?? "");
   const tools = scopedTools(store, all, vaultName, auth, skillsCall ? undefined : countName, docs);
@@ -1164,11 +1166,11 @@ export async function handleMcp(
   applyOnBehalf(tools, auth, (by) => {
     const forBy: AuthResult = { ...auth, actor: by, acts_for: null };
     const twin = visibleTools(store, vaultName, forBy, ticketSeam, tickets.bytes, vaultInfo.hybridAuto, app);
-    overrideVaultInfo(twin, { vaultName, auth: forBy, description, origin, ctx: vaultInfo });
+    overrideVaultInfo(twin, { vaultName, auth: forBy, description, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null });
     return scopedTools(store, twin, vaultName, forBy, countName, docs);
   });
   const instructions = () =>
-    serverInstruction(vaultName, description, connectionReachFor(auth, vaultName), projectionFor(store, auth), {
+    serverInstruction(vaultName, description, connectionReachFor(auth, vaultName), projectionFor(store, auth, docs?.origin ?? null), {
       readEnabled: tickets.bytes !== undefined,
       // As a box says it (core src/mcp-tools.ts): the brief names add-attachment where this connection lists it.
       addEnabled: tools.some((t) => t.name === ATTACHMENT_INLINE_TOOL),
