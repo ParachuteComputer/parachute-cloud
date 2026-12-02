@@ -70,10 +70,10 @@ describe("MCP tool crash → one server-side log line", () => {
     const marker = `MARKER-${crypto.randomUUID()}`;
     await createNote(v, { content: "x", path: `p/${marker}` });
     capture = captureLogs();
-    // update-note with `metadata: null`: the engine merges it and throws a real TypeError (parachute-core #175; pick
-    // another real crash when that is fixed). create-note's `tags` as an object did until core #173, which refuses
-    // wrong create shapes before writing.
-    const res = await call(v, "update-note", { id: `p/${marker}`, content: `secret ${marker}`, metadata: null, force: true });
+    // update-note with `notes` as text: the engine calls batch.map on it and throws a real TypeError (parachute-core
+    // #212; pick another real crash when that is fixed). `metadata: null` did until core #211 (null is nothing to
+    // set); create-note's `tags` as an object did until core #173.
+    const res = await call(v, "update-note", { notes: `secret ${marker}`, force: true });
     expect(res.status).toBe(200);
     // A crash is answered `internal_error` (one way to refuse, T-476), as a box answers it.
     refused(await res.json(), "internal_error");
@@ -83,7 +83,7 @@ describe("MCP tool crash → one server-side log line", () => {
     const line = lines[0]!;
     expect(line).toContain("tool=update-note");
     expect(line).toContain("class=TypeError");
-    expect(line).toMatch(/ msg="[^"]*null[^"]*"/);
+    expect(line).toMatch(/ msg="[^"]*map[^"]*"/);
     expect(line).toMatch(/ stack="at [^"]+"/);
     expect(line).toMatch(/ version=\S+/);
     expect(line).toContain(`vault_id=${doId(v)}`);

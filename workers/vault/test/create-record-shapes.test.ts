@@ -68,3 +68,42 @@ describe("create-record with a wrongly shaped argument (T-476)", () => {
     expect(Object.keys(c).filter((k) => k.includes("exception:"))).toEqual([]);
   });
 });
+
+/**
+ * T-476 (Agent Building Night, 12-01): Claude in claude.ai kept a task's status, due and priority as fields and "they
+ * came through as plain text and Parachute couldn't read them". Some MCP clients send an object argument as its JSON
+ * text; the engine stored that text as the record's fields, so this door's new-type declaring (declareTypeFields)
+ * declared nothing, a typed record crashed, and an update spread the text into one field per character. The engine
+ * (core #211, mcp.ts readFieldsArg) reads JSON text holding an object as that object, and refuses any other shape.
+ */
+describe("fields sent as JSON text (T-476, core #211)", () => {
+  const text = (o: unknown) => JSON.stringify(o);
+  /** A tool's reply: structuredContent when it has one, else its text block read as JSON. */
+  const reply = (body: any) => body.result.structuredContent ?? JSON.parse(body.result.content[0].text);
+  it("land as fields: the new type declares them, they filter, and an update merges them", async () => {
+    const f = await fixture();
+    const a = await f.call("create-record", { path: "Tasks/Book the venue", types: ["task"], fields: text({ status: "open", due: "2026-12-05", priority: "high" }) });
+    expect(a.result.isError).toBeFalsy();
+    expect(reply(a).fields).toEqual({ status: "open", due: "2026-12-05", priority: "high" });
+    const t = await f.call("list-types", { name: "task" });
+    expect(Object.keys(reply(t).fields ?? {}).sort()).toEqual(["due", "priority", "status"]);
+    // the type has fields now: a second record's JSON text is validated as fields, not crashed on
+    const b = await f.call("create-record", { path: "Tasks/Send the draft", types: ["task"], fields: text({ status: "done", due: "2026-12-03", priority: "low" }) });
+    expect(b.result.isError).toBeFalsy();
+    const u = await f.call("update-record", { id: "Tasks/Book the venue", force: true, fields: text({ status: "done" }) });
+    expect(reply(u).fields).toEqual({ status: "done", due: "2026-12-05", priority: "high" });
+    const done = reply(await f.call("query-records", { type: "task", fields: { status: "done" } }));
+    expect((Array.isArray(done) ? done : done.records).map((r: { path: string }) => r.path).sort()).toEqual(["Tasks/Book the venue", "Tasks/Send the draft"]);
+    const c = await f.counters();
+    expect(Object.keys(c).filter((k) => k.includes("exception:"))).toEqual([]);
+  });
+
+  it("any other shape is refused before a write, naming fields", async () => {
+    const f = await fixture();
+    for (const fields of ["status: open", 5, [1]]) {
+      const path = `Tasks/no-${typeof fields}`;
+      expect(refused(await f.call("create-record", { path, fields }), "invalid_query").field).toBe("fields");
+      refused(await f.call("query-records", { id: path }), "not_found");
+    }
+  });
+});
