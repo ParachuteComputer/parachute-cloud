@@ -894,7 +894,7 @@ async function importFailureResponse(
  * Failure posture — restore-door parity, NEVER free the name: on ANY
  * forward/replay failure the ownership row PERSISTS. Freeing a name whose DO may
  * still hold the just-uploaded data would let ANOTHER account claim it via the
- * create door and — the welcome seed already spent — read the previous
+ * create door and — the vault already set up — read the previous
  * uploader's notes (cross-account exposure, the exact class this door prevents).
  * The name stays the caller's; a retry re-imports into the SAME vault and
  * converges via the DO's blow-away purge.
@@ -1215,8 +1215,8 @@ export async function handleChecklistRestorePost(db: D1Database, req: Request, d
 // --- seed packs (POST /console/packs; the account page no longer shows its button, T-476 picks) ---
 
 /**
- * Packs the console offers. Only `surface-starter` today (ratified 2026-07-02:
- * it's out of the default seed, added on demand). The vault worker's
+ * Packs the console offers. Only `surface-starter` today (ratified 2026-07-02;
+ * since T-476 no pack is seeded by default, each is added on demand). The vault worker's
  * POST /api/packs/:name is the general seam; this allowlist is what POST /console/packs
  * accepts (the account page no longer shows its button, T-476 picks).
  */

@@ -501,6 +501,7 @@ export async function handleAccountVaultCreate(db: D1Database, req: Request, dep
   const body = await readJsonBody(req);
   const rawName = typeof body.name === "string" ? body.name : "";
   // `bare: true` (T-414, 0.9.1): no welcome or guide notes — an app's vault (Taste Arcade) brings its own types.
+  // Since T-476 every new vault starts empty, so bare makes the same vault; still accepted.
   if (body.bare !== undefined && typeof body.bare !== "boolean") {
     return restError(400, "invalid_request", '"bare" must be true or false');
   }
@@ -527,9 +528,9 @@ export async function handleAccountVaultCreate(db: D1Database, req: Request, dep
     throw err;
   }
 
-  // Bare: the marker must be the vault's FIRST Durable Object request, since the DO seeds the welcome notes on
-  // whatever request first materializes it. If the vault can't be told, the create is undone rather than handing
-  // back a seeded vault that was asked to be bare.
+  // Bare: the marker must be the vault's FIRST Durable Object request (the DO refuses it once a vault is set up).
+  // Since T-476 no vault is seeded either way, so bare makes the same empty vault; it stays for apps that ask for it.
+  // If the vault can't be told, the create is undone rather than handing back a vault that wasn't made bare.
   if (bare && !(await markVaultBare(db, deps, user.id, name))) {
     // Undo the create, but only drop the D1 rows (the only record of who owns this name's storage) once the DO
     // confirms it is destroyed — the rule every other delete follows. Otherwise the vault stays the caller's.

@@ -426,7 +426,7 @@ describe("MCP — vault-info (server-layer override)", () => {
     ]));
   });
 
-  it("P2: map includes created path and tag counts alongside welcome seeds", async () => {
+  it("P2: map includes created path and tag counts", async () => {
     const proj = await mapProjection();
     expect(proj.map.path_buckets).toContainEqual({ name: "People", count: 1 });
     // core #183 (merged into the pin): each map tag also says whether it is a type or a plain tag.
@@ -448,13 +448,9 @@ describe("MCP — vault-info (server-layer override)", () => {
     // vault-info actually orients the connected AI (on cloud the MCP server
     // instruction is essentially just this description).
     expect(proj.description).toBe(DEFAULT_VAULT_DESCRIPTION);
-    // The default seed declares the guides-ring tag `guide`. `capture` is NOT
-    // default-seeded on cloud (T-318: the Notes app declares it lazily, only
-    // when the owner opts in). `toContain` keeps the assertion robust to a
-    // growing seed set (the #86 robustness shape).
-    const tagNames = (proj.tags as any[]).map((t) => t.name);
-    expect(tagNames).toContain("guide");
-    expect(tagNames).not.toContain("capture");
+    // T-476: a new vault starts empty, no tags at all; the AI is pointed at the docs instead.
+    expect(proj.tags).toEqual([]);
+    expect(proj.getting_started).toBe("http://127.0.0.1:9/docs/"); // this door's docs origin (vitest.config.ts)
     expect(Array.isArray(proj.indexed_fields)).toBe(true);
     expect((proj.query_hints as string[]).length).toBeGreaterThan(0);
     // Cloud always knows its public origin → absolute coordinates.
@@ -499,7 +495,8 @@ describe("MCP — vault-info (server-layer override)", () => {
 
   it("include_stats: true → counts consistent with the vault (matches the landing stats)", async () => {
     const v = freshVault();
-    const landing = (await (await op(v, "")).json()) as any; // materializes + seeds
+    await createNote(v, { content: "a first note #first" }); // a new vault starts empty (T-476)
+    const landing = (await (await op(v, "")).json()) as any;
     const proj = await callVaultInfo(v, OP, { include_stats: true });
     expect(proj.stats).toBeTruthy();
     expect(proj.stats.totalNotes).toBeGreaterThan(0);

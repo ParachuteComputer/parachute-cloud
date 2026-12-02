@@ -118,7 +118,7 @@ import type { ExportEngineOptions } from "@openparachute/core/src/portable-md.js
 import { APP_KEY_CLIENT_ID, AppKeyLedger, SEED_PENDING_KEY } from "./app-keys.js";
 import { digestNotes, finishRun, graftBatch, graftStatus } from "./history-graft.js";
 import { GRAFT_MAX_BODY_BYTES, GRAFT_OUTCOMES, HISTORY_IMPORT_CAP_SHARE, parseDigestQuery, parseGraftBatch } from "./history-graft-shared.js";
-import { WELCOME_SEEDED_KEY, seedWelcome, withCloudGuideText, type WelcomeSeedResult } from "./welcome.js";
+import { WELCOME_SEEDED_KEY, withCloudGuideText } from "./welcome.js";
 import {
   SEED_PACK_NAMES,
   applySeedPack,
@@ -582,7 +582,7 @@ export class VaultDO extends DurableObject {
   private config: VaultConfigState | null = null;
   /** App keys revoked here and their last use (app-keys.ts; T-414). */
   private appKeys: AppKeyLedger;
-  /** Whether the pending welcome seed has been looked at in this warm instance (seedIfPending). */
+  /** Whether the pending first-request bookkeeping has been looked at in this warm instance (seedIfPending). */
   private seedChecked = false;
   private r2Bytes = 0;
   private stateLoaded = false;
@@ -1026,8 +1026,8 @@ export class VaultDO extends DurableObject {
     // state, so hoisting them ahead of ensureState changes nothing about what
     // they enforce.
     // Bare create (T-414) — POST /api/internal/bare, dispatched BEFORE ensureState for the reason destroy is:
-    // ensureState seeds the welcome notes on whatever request first materializes the vault, so the marker has to
-    // land first. Identity sends it as a new vault's first request; on a vault that already materialized it
+    // the first authenticated request marks the vault set up (it seeded the welcome notes until T-476), so the
+    // marker has to land first. Identity sends it as a new vault's first request; on a vault that already materialized it
     // answers 409 and changes nothing (a seeded vault is never emptied by this). Same first-party gate.
     if (rest === "/api/internal/bare") {
       const bareAuth = await authenticateVaultRequest(request, this.env, vaultName);
@@ -1685,16 +1685,16 @@ export class VaultDO extends DurableObject {
     };
     if (!stored) {
       await this.ctx.storage.put("config", this.config);
-      // First-ever materialization of this vault → seed the default packs
-      // (welcome: the five-guide welcome ring + the guide tag — not capture;
-      // getting-started: the AI-facing guide). This is
+      // First-ever materialization of this vault. Since T-476 nothing is seeded (a new vault starts empty; packs
+      // are opt-in through POST /api/packs/<name>), but the first-request bookkeeping below stays. This is
       // the create-time seam: the console's createVault is only a D1 ownership
       // claim ("the DO comes into existence on first access"), so the vault-as-
       // data first exists HERE, and this DO is the single writer for it.
       // Existing vaults are untouched — they all carry a stored config already.
       // T-414: the seed waits for the first AUTHENTICATED request (`authenticate` → seedIfPending), not this
       // wake: any request wakes a DO, a stranger's included, and a wake that seeded would let anyone who guesses
-      // a name fill it with the guides before its owner's `bare` create could say no. Until then it is pending.
+      // a name set it up before its owner's `bare` create could say no (it filled it with the guides until T-476).
+      // Until then it is pending.
       await this.ctx.storage.put(SEED_PENDING_KEY, true);
     }
     this.r2Bytes = (await this.ctx.storage.get<number>(R2_METER_KEY)) ?? 0;
@@ -1755,46 +1755,24 @@ export class VaultDO extends DurableObject {
   }
 
   /**
-   * Seed the default packs (welcome + getting-started) once per vault.
-   * Guards: the `welcome_seeded` marker (fast path), then a zero-notes check
-   * (belt-and-braces — never write
-   * into a vault that somehow already has content, e.g. a future restore path
-   * that plants data before config). Best-effort: a seed failure must never
-   * fail the request that materialized the vault; per-item guards inside
-   * `seedWelcome` make any retry/re-entry duplicate-safe.
+   * Mark the vault set up, once (the `welcome_seeded` marker). Since T-476 nothing is seeded: a new vault starts
+   * empty and the welcome lives in the app's empty state. The marker still tells a later `bare` create (POST
+   * /api/internal/bare) that this vault was already materialized.
    */
-  private async maybeSeedWelcome(): Promise<void> {
+  private async markSetUp(): Promise<void> {
     try {
       if (await this.ctx.storage.get<boolean>(WELCOME_SEEDED_KEY)) return;
-      const stats = await this.store.getVaultStats();
-      if (stats.totalNotes === 0) {
-        await seedWelcome(this.store, { consoleOrigin: this.env.CONSOLE_PUBLIC_ORIGIN ?? this.env.ISSUER_ORIGIN });
-      }
       await this.ctx.storage.put(WELCOME_SEEDED_KEY, true);
     } catch (e) {
-      // Non-fatal by design (mirrors the bun vault's best-effort onboarding
-      // seed): the vault is still fully usable without the welcome content.
-      console.warn(`[welcome-seed ${this.config?.name}]`, errText(e));
+      console.warn(`[set-up ${this.config?.name}]`, errText(e));
     }
   }
 
   /**
-   * Test RPC: re-run the welcome seed, BYPASSING the `welcome_seeded` marker.
-   * Pins the deeper idempotency invariant — even a marker-loss re-run (double
-   * cold start, restored storage) converges instead of duplicating, because
-   * every item is individually guarded (note-by-path absence, tag upsert).
-   */
-  async seedWelcomeAgain(vaultName: string): Promise<WelcomeSeedResult> {
-    await this.ensureState(vaultName);
-    return seedWelcome(this.store, { consoleOrigin: this.env.CONSOLE_PUBLIC_ORIGIN ?? this.env.ISSUER_ORIGIN });
-  }
-
-  /**
    * POST /api/packs/<name> — apply a named core seed pack, idempotently.
-   * `surface-starter` is the motivating case (opt-in, not default-seeded);
-   * `welcome` / `getting-started` are also allowed (harmless — every item is
-   * individually guarded, so a re-apply converges to {applied: [], skipped:
-   * [...]}). Unknown pack → 404 listing the available names. Errors propagate
+   * Every pack is opt-in since T-476 (a new vault starts empty): `welcome`,
+   * `getting-started`, `surface-starter`, … Every item is individually guarded,
+   * so a re-apply converges to {applied: [], skipped: [...]}. Unknown pack → 404 listing the available names. Errors propagate
    * to the router's 500 — unlike the create-time seed, an explicit pack apply
    * SHOULD report failure to its caller.
    */
@@ -1807,7 +1785,7 @@ export class VaultDO extends DurableObject {
       return json({ error: "Not found" }, 404);
     }
     // consoleOrigin only affects the `welcome` pack's Connect-your-AI note —
-    // same origin the create-time seed uses, so a re-apply is byte-identical.
+    // same origin on every apply, so a re-apply is byte-identical.
     const pack = getSeedPack(packName, { consoleOrigin: this.env.CONSOLE_PUBLIC_ORIGIN ?? this.env.ISSUER_ORIGIN });
     if (!pack) {
       return json({ error: `Unknown pack '${packName}'`, available: [...SEED_PACK_NAMES] }, 404);
@@ -2002,13 +1980,13 @@ export class VaultDO extends DurableObject {
   }
 
   /**
-   * The welcome seed for a vault first woken by any request (T-414): runs on the first request that authenticates
-   * (so a stranger's wake can't seed it, and a bare create can still follow), then never again.
+   * The first-request bookkeeping for a vault first woken by any request (T-414): runs on the first request that
+   * authenticates, then never again. It used to seed the guides; since T-476 it only marks the vault set up.
    */
   private async seedIfPending(): Promise<void> {
     if (this.seedChecked) return;
     if ((await this.ctx.storage.get<boolean>(SEED_PENDING_KEY)) === true) {
-      await this.maybeSeedWelcome();
+      await this.markSetUp();
       await this.ctx.storage.delete(SEED_PENDING_KEY);
     }
     this.seedChecked = true;
@@ -2405,7 +2383,7 @@ export class VaultDO extends DurableObject {
   /**
    * POST /api/internal/restore — replay a SOURCE vault's snapshot tarball into
    * THIS vault (the restore target), REPLACING its content (blow-away import:
-   * that's what clears the fresh target's welcome seed so the restored vault
+   * that's what clears whatever the target held so the restored vault
    * equals the snapshot exactly). Body:
    * `{ source_vault: string, snapshot_key: string }`.
    *
@@ -2457,8 +2435,8 @@ export class VaultDO extends DurableObject {
     // Chunked like the import door (T-318): a big snapshot hit the same ~30 s
     // storage-transaction reset.
     const stats = await restoreFromTar(this.store, tarBytes, { checkpoint: this.replayCheckpoint });
-    // Like import: the blow-away wiped the fresh target's welcome seed +
-    // DEFAULT_VAULT_DESCRIPTION, and this vault now carries a snapshot's worth of
+    // Like import: the blow-away wiped whatever the target held +
+    // its DEFAULT_VAULT_DESCRIPTION, and this vault now carries a snapshot's worth of
     // real content — so the connected AI should LEARN it, not re-seed. Flip the
     // vault-info description to IMPORTED_VAULT_DESCRIPTION (same config seam).
     this.config!.description = IMPORTED_VAULT_DESCRIPTION;
@@ -2954,8 +2932,8 @@ export class VaultDO extends DurableObject {
     this.r2Bytes = 0;
     await this.ctx.storage.put(R2_METER_KEY, 0);
 
-    // The blow-away import replaced ALL content (including the fresh vault's
-    // welcome seed + its DEFAULT_VAULT_DESCRIPTION), so re-point the vault-info
+    // The blow-away import replaced ALL content (whatever the target held,
+    // and its DEFAULT_VAULT_DESCRIPTION), so re-point the vault-info
     // description at IMPORTED_VAULT_DESCRIPTION: this vault ARRIVED with its own
     // notes/tags/history, so a connected AI's first job is to LEARN the shape,
     // not seed one. Same config-write seam as PUT /api/internal/config.

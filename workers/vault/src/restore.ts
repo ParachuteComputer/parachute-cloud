@@ -33,7 +33,7 @@
  * the no-lock-in promise runs in both directions.
  *
  * Blow-away is CORRECT for both callers: each targets a FRESH vault, and the
- * wipe clears the target's welcome seed so the imported/restored vault equals
+ * wipe clears whatever the target holds (it held the welcome seed until T-476) so the imported/restored vault equals
  * the source export exactly (nothing more).
  */
 import {

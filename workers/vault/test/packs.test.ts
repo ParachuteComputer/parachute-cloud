@@ -91,9 +91,12 @@ describe("POST /api/packs/:name", () => {
     expect(after.content).toContain("Our own version.");
   });
 
-  it("the default packs are re-applyable and converge (welcome + getting-started)", async () => {
+  it("welcome + getting-started apply on request and a second apply converges", async () => {
     const v = freshVault("p");
-    await op(v, "/api/health"); // materialize → default seed ran
+    await op(v, "/api/health"); // materialize: a new vault starts empty (T-476)
+    expect(await listNotes(v)).toHaveLength(0);
+    expect(((await (await applyPack(v, "welcome")).json()) as any).applied).toHaveLength(5);
+    expect(((await (await applyPack(v, "getting-started")).json()) as any).applied).toEqual([GETTING_STARTED_PATH]);
     const w = (await (await applyPack(v, "welcome")).json()) as any;
     expect(w.applied).toEqual([]);
     expect(w.skipped.sort()).toEqual(
