@@ -44,7 +44,7 @@ export const ADMIN_STYLE = `<style>
   .badge{display:inline-block;font-family:var(--font-round);font-size:.72rem;font-weight:600;padding:.1rem .5rem;border-radius:var(--pill);background:var(--fill);color:var(--muted)}
   .badge-warn{background:var(--warn-bg);color:var(--warn-ink)}
   .badge-on{background:var(--accent-soft);color:var(--accent-soft-ink)}
-  .rowbtn{font-size:.8rem;padding:.3rem .6rem;background:var(--fill);color:var(--ink);border-radius:var(--radius-code)}
+  .rowbtn{min-height:0;font-size:.8rem;padding:.3rem .6rem;background:var(--fill);color:var(--ink);border-radius:var(--radius-code)}
   .rowbtn:hover{background:var(--fill-hover)}
   .bars td{padding:.28rem .5rem}
   .bar{display:inline-block;height:.65rem;background:var(--accent);border-radius:3px;vertical-align:middle}
