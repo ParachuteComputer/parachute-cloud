@@ -133,6 +133,7 @@ import { doorInvitePage } from "./door-invite-page.ts";
 import { handleDoorJoinGet, handleDoorJoinPost, handleDoorShareGet, handleDoorSharePost } from "./door-join-page.ts";
 import { handleDoorInviteNotice, handleDoorShare } from "./door-shares.ts";
 import { handleSharedHereAi, handleSharedVaultGet, handleSharedVaultPost, handleVaultWords } from "./vault-words.ts";
+import { handleVaultListing } from "./vault-listing.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
 import { serveFont } from "./fonts.ts";
 
@@ -445,6 +446,10 @@ app.post("/account/door-invites", (c) => (depsFor(c.env).crossDoor ? handleDoorI
 // What a person says of one vault for their AI: its line and whether it is their main vault (T-476 several vaults).
 app.on(["GET", "PUT", "OPTIONS"], "/account/vaults/:name/brief", (c) =>
   c.req.method === "OPTIONS" ? anyOriginPreflight() : handleVaultWords(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("name")),
+);
+// Which vaults the person has now, asked by their own Parachute app with a token it holds for one of them (T-476).
+app.on(["GET", "OPTIONS"], "/account/vaults/:name/listing", (c) =>
+  c.req.method === "OPTIONS" ? anyOriginPreflight() : handleVaultListing(c.env.DB, c.req.raw, depsFor(c.env), c.req.param("name")),
 );
 // A vault on this door that is shared with the person: what their AI may do there (read, until they allow writing).
 app.get("/account/shared-vault", (c) => cloudFrontDoorRedirect(c.env, c.req.raw) ?? handleSharedVaultGet(c.env.DB, c.req.raw, depsFor(c.env)));

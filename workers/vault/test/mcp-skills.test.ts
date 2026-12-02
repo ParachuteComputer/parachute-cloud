@@ -130,9 +130,10 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     expect(md).toContain("See [the checklist](checklist.md).");
     const checklist = (await modern(v, token, "resources/read", { uri: "skill://vault/field-notes/checklist.md" })).result.contents[0].text;
     expect(checklist).toBe("- date\n- who was there");
-    // The engine's skill for building a screen over the vault: the entry (how to choose) and a recipe for each place.
+    // The engine's skill for building a screen over the vault: the entry (how to choose), a recipe for each place, and
+    // since core #201 (in the pin's range with #199) the kit's parts and three applets to copy from.
     const build = skills[1];
-    expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "applet.md", "live-page.md"]);
+    expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "live-page.md"]);
     const file = async (name: string) => (await modern(v, token, "resources/read", { uri: `skill://parachute/pages-and-applets/${name}` })).result.contents[0].text as string;
     expect(await file("SKILL.md")).toContain("Should this live here in our chat, or in your Parachute app?");
     const live = await file("live-page.md");

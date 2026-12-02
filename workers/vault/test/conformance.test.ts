@@ -1448,6 +1448,44 @@ describe("parity residue — cloud#112 / #113 / #115 / #157", () => {
       expect(typeof err.hint).toBe("string");
     });
 
+    // T-476: a note read and edited by line (the engine's line-edit.ts; this door's REST is its own port, so the
+    // wiring is held here too; parachute-core's suites/door/line-edit holds the behaviour on every door).
+    it("GET ?lines= and ?find= answer numbered lines; PATCH takes a list of edits, all or none, and says what changed", async () => {
+      const v = freshVault();
+      const n = await createNote(v, { content: "one\ntwo\nthree\nfour\n" });
+      const read = (await (await op(v, `/api/notes/${n.id}?lines=2-3`)).json()) as any;
+      expect(read.lines).toEqual({ from: 2, to: 3, total: 4, text: "2\ttwo\n3\tthree" });
+      expect(read.content).toBeUndefined();
+      expect(typeof read.body_rev).toBe("string");
+      const found = (await (await op(v, `/api/notes/${n.id}?find=THREE&context=0`)).json()) as any;
+      expect(found.found).toEqual({ count: 1, lines: [3], total: 4, text: "3\tthree" });
+      expect(found.body_rev).toBe(read.body_rev);
+      expect((await op(v, `/api/notes/${n.id}?lines=1-2&expand_links=true`)).status).toBe(400);
+      // a line number is only as good as its body_rev: neither force nor if_updated_at alone is enough (core #200)
+      expect((await patch(v, n.id, { content_edit: [{ from: 2, text: "TWO" }], force: true })).status).toBe(428);
+      expect((await patch(v, n.id, { content_edit: [{ from: 2, text: "TWO" }], if_updated_at: n.updatedAt })).status).toBe(428);
+      // one edit can't apply: nothing is written
+      const half = await patch(v, n.id, { content_edit: [{ old_text: "one", new_text: "1" }, { old_text: "absent", new_text: "x" }], force: true });
+      expect(half.status).toBe(422);
+      expect(((await (await op(v, `/api/notes/${n.id}`)).json()) as any).content).toBe("one\ntwo\nthree\nfour\n");
+      const ok = await patch(v, n.id, { content_edit: [{ from: 2, text: "TWO" }, { old_text: "four", new_text: "4" }], if_body_rev: read.body_rev });
+      expect(ok.status).toBe(200);
+      const body = (await ok.json()) as any;
+      expect(body.content).toBe("one\nTWO\nthree\n4\n");
+      expect(body.changed).toEqual([{ from: 2, to: 4, text: "1\tone\n2\tTWO\n3\tthree\n4\t4" }]);
+      expect(body.replaced).toBe(2);
+      expect(body.total_lines).toBe(4);
+      expect(typeof body.body_rev).toBe("string");
+      expect(body.body_rev).not.toBe(read.body_rev);
+      // stale if_body_rev conflicts 409
+      const stale = await patch(v, n.id, { content_edit: [{ from: 2, text: "TWO!" }], if_body_rev: read.body_rev });
+      expect(stale.status).toBe(409);
+      const staleBody = (await stale.json()) as any;
+      expect(staleBody.error_type).toBe("conflict");
+      expect(staleBody.current_body_rev).toBe(body.body_rev);
+      expect(staleBody.your_body_rev).toBe(read.body_rev);
+    });
+
     it("PATCH state_transition.field non-string → 400 invalid_state_transition", async () => {
       const v = freshVault();
       const n = await createNote(v, { content: "hello" });
