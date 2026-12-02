@@ -59,7 +59,7 @@ describe("smoke-staging §17 — the sweep cannot blind the restore contract (cl
 
   it("THE REGRESSION: the fleet sweep and the restore round-trip are in DIFFERENT try blocks", () => {
     const sweep = blockOf("/__test/snapshot-run?vault=", blocks);
-    const restore = blockOf("restored vault round-trips — 7 notes", blocks);
+    const restore = blockOf("restored vault round-trips — 1 note", blocks);
     expect(sweep, "the fleet sweep must be inside a liveCatch-wrapped block").not.toBeNull();
     expect(restore, "the restore round-trip must be inside a liveCatch-wrapped block").not.toBeNull();
     // The whole point: an abort in the sweep must not skip the seven restore
@@ -75,7 +75,7 @@ describe("smoke-staging §17 — the sweep cannot blind the restore contract (cl
       "restore POST creates the new vault and redirects",
       "the success notice renders with the attachments caveat",
       "owner mints a token for the RESTORED vault",
-      "restored vault round-trips — 7 notes",
+      "restored vault round-trips — 1 note",
     ];
     for (const label of restoreAssertions) {
       const b = blockOf(label, blocks);
