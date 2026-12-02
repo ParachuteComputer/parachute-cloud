@@ -10,6 +10,12 @@ compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 @IDENTITY_ROUTES@
 
+# The app's three faces for the sign-in, consent and account pages (workers/identity src/fonts.ts): bundled as Data.
+[[rules]]
+type = "Data"
+globs = ["**/*.woff2"]
+fallthrough = true
+
 [observability]
 enabled = true
 head_sampling_rate = 1
