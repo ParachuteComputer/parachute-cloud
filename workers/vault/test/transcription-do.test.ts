@@ -844,7 +844,9 @@ describe("transcription during an embedding backoff (T-318 day review 2)", () =>
     });
     expect(embedCalls).toBeGreaterThan(callsAtBackoff);
   });
+});
 
+describe("a line edit sees the transcript write (core #200)", () => {
   // Core #200: patchNoteBody writes the transcript with skipUpdatedAt: true so updatedAt keeps its meaning for people.
   // A line edit read before the transcript landed must be refused 409 conflict because body_rev moved.
   it("a line edit read before patchNoteBody's skipUpdatedAt transcript write is refused 409 conflict", async () => {

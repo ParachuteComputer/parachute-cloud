@@ -1480,7 +1480,10 @@ describe("parity residue — cloud#112 / #113 / #115 / #157", () => {
       // stale if_body_rev conflicts 409
       const stale = await patch(v, n.id, { content_edit: [{ from: 2, text: "TWO!" }], if_body_rev: read.body_rev });
       expect(stale.status).toBe(409);
-      expect(((await stale.json()) as any).error_type).toBe("conflict");
+      const staleBody = (await stale.json()) as any;
+      expect(staleBody.error_type).toBe("conflict");
+      expect(staleBody.current_body_rev).toBe(body.body_rev);
+      expect(staleBody.your_body_rev).toBe(read.body_rev);
     });
 
     it("PATCH state_transition.field non-string → 400 invalid_state_transition", async () => {
