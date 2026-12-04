@@ -918,6 +918,8 @@ function peekAudience(token: string): string[] | null {
 /**
  * The root `/mcp` (T-573): one address for every vault a connection reaches, the default on Parachute Cloud as on a
  * box (parachute-hub 0.9.0 dispatches the same way):
+ *   - a key in the address (`?key=`) → the account door, which refuses it 401 with its challenge (T-576), whatever
+ *     else the request carries;
  *   - no bearer → the account door's 401, whose challenge names `/.well-known/oauth-protected-resource/mcp`
  *     (`account:vaults`), so a new connection is a multi-vault one;
  *   - a token minted for the account (`aud=account`: an `account:vaults` connection or a multi-vault key) → the
@@ -939,13 +941,9 @@ async function rootMcp(c: { env: Env; req: { raw: Request }; executionCtx: { wai
     const res = await forwardToVault(vault, req);
     return res.ok ? res : accountMcpPreflight(); // a vault that can't answer must not leave the account door uncallable
   }
-  // A key in the address is refused here as at a vault's own door (T-576, vault auth.ts keyInUrl), with its words.
-  if (new URL(req.url).searchParams.get("key")) {
-    return Response.json(
-      { error: "Unauthorized", message: "a key in the address (?key=) is not accepted: send it as Authorization: Bearer <key>" },
-      { status: 401, headers: { "Access-Control-Allow-Origin": "*" } },
-    );
-  }
+  // A key in the address goes to the account door, which refuses it with its challenge (T-576; account-mcp-http.ts):
+  // never forwarded to a vault as a key.
+  if (new URL(req.url).searchParams.get("key")) return accountDoor(c, "/mcp");
   const m = /^Bearer\s+(.+)$/i.exec((req.headers.get("authorization") ?? "").trim());
   const bearer = m ? m[1]!.trim() : "";
   // The vault worker also takes its key as X-API-Key (vault auth.ts extractApiKey); the account door reads only a
