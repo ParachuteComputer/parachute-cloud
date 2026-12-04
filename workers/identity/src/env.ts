@@ -291,6 +291,9 @@ export interface Env {
    * forwarded. Ignored with OWNER_PUBKEY (a single-owner door has no accounts to share with).
    */
   CROSS_DOOR?: string;
+  /** Where the account door's `docs` tool reads Parachute's docs (T-573; a personal door's own copy of the site, `off` for
+   *  none). Unset: parachute.computer. The vault worker reads the same variable for its own `docs`. */
+  PARACHUTE_DOCS_URL?: string;
   /**
    * TEST SEAM: how this worker reaches another door (door-statements.ts doorFetch). Unbound everywhere deployed, where
    * it is the network, and ignored unless ENVIRONMENT = "test" (as TEST_JWKS); the workerd tests bind the other

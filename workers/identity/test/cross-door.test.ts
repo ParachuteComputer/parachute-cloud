@@ -474,6 +474,44 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     expect(w.wire.length).toBe(wireBefore);
   });
 
+  test("the rest of a vault's tools reach it the same way (T-573): a read at read as the member; a change only once allowed", async () => {
+    const w = world();
+    const ada = await doorWithVault(w);
+    const bo = await cloudPerson("bo");
+    const { ref } = await share(w, ada, bo, "write", "Bo");
+    const raw = (name: string, args: Record<string, unknown>) =>
+      w.cloud("/account/mcp", { auth: bo.ai, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { vault: ref, ...args } } } });
+    // A read: sent to that door's vault with the member's own token (the door mints it at the member's level, as for
+    // query-records; this door's own lock is the check before the hop), the arguments less `vault`.
+    w.hops.length = 0;
+    const read = await raw("list-types", { name: "episode" });
+    expect(read.json.result.isError, read.text).toBeFalsy();
+    expect(w.hops).toHaveLength(1);
+    expect(new URL(w.hops[0]!.url).pathname).toBe(`/vault/${ada.v}/mcp`);
+    expect(w.hops[0]!.claims).toMatchObject({ iss: DOOR, client_id: "parachute-member", vault_scope: [ada.v] });
+    expect(w.hops[0]!.body.params).toEqual({ name: "list-types", arguments: { name: "episode" } });
+    // A change while Bo's AI may only read there: refused here, nothing sent, and the refusal says where he allows it.
+    w.hops.length = 0;
+    const wireBefore = w.wire.length;
+    const early = await w.tool(bo.ai, "manage-types", { vault: ref, tag: "episode", kind: "type" });
+    expect(early.data).toMatchObject({ error_type: "vault_read_only" });
+    expect(early.data.allow_at).toContain("/account/door-share?vault=");
+    expect((await w.tool(bo.ai, "attachment-url", { vault: ref, action: "upload", record: "r1", filename: "a.txt", size_bytes: 1 })).data.error_type).toBe("vault_read_only");
+    expect(w.hops).toHaveLength(0);
+    expect(w.wire.length).toBe(wireBefore);
+    // docs touches no vault, there or here.
+    expect((await w.cloud("/account/mcp", { auth: bo.ai, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "docs", arguments: { topic: "fix/needs-admin" } } } })).json.result.isError).toBeFalsy();
+    expect(w.wire.length).toBe(wireBefore);
+    // Allowed: the change goes, at write, as the member.
+    expect((await w.cloud(`/account/shared/${encodeURIComponent(ref)}`, { method: "PUT", auth: bo.auth, body: { ai: "write" } })).status).toBe(200);
+    w.hops.length = 0;
+    const changed = await raw("manage-types", { tag: "episode", kind: "type" });
+    expect(changed.json.result.isError, changed.text).toBeFalsy();
+    expect(w.hops).toHaveLength(1);
+    expect(w.hops[0]!.claims.scope).toContain(`vault:${ada.v}:write`);
+    expect(w.hops[0]!.body.params).toEqual({ name: "manage-types", arguments: { tag: "episode", kind: "type" } });
+  });
+
   test("the allowance is per vault, can be taken back, and starts at read again when the person is let in again", async () => {
     const w = world();
     const ada = await doorWithVault(w);

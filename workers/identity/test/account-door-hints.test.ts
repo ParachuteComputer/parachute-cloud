@@ -1,21 +1,32 @@
-// The account door's tools say what they do (MCP annotations, T-456), and a write tool says what the vault's own tool of
-// that name says at `write`, the level the account door's hop runs at. The identity worker doesn't build against the
-// engine, so it restates those hints (workers/identity/src/account-mcp.ts); this holds them to the engine's table
-// (parachute-core mcp-annotations.ts, the one the vault worker lists).
+// The account door's tools say what they do (MCP annotations, T-456), and a vault tool it serves says what the vault's
+// own tool of that name says at the level the account door's hop runs at (write when the connection can write
+// somewhere, else read; never admin). The record writes restate those hints (workers/identity/src/account-mcp.ts); the
+// rest of a vault's tools (T-573) take them from the engine's table (account-vault-tools.ts). This holds both to that
+// table (parachute-core mcp-annotations.ts, the one the vault worker lists).
 import { describe, expect, test } from "vitest";
-import { ACCOUNT_MCP_TOOLS } from "../src/account-mcp.ts";
+import { ACCOUNT_MCP_TOOLS, toolsFor, type AccountConnectionGrant } from "../src/account-mcp.ts";
 import { toolAnnotations } from "../../vault/node_modules/@openparachute/core/src/mcp-annotations.js";
 
+const OWN = new Set(["list-vaults", "create-vault", "query-records", "query-notes"]);
+const grant = (verb: "read" | "write" | "admin"): AccountConnectionGrant => ({ wildcard: verb, vaults: new Map(), create: true });
+
 describe("the account door's MCP annotations", () => {
-  test("a write tool carries the vault's own hints at write", () => {
-    const writes = ACCOUNT_MCP_TOOLS.filter((t) => t.passThrough);
-    expect(writes.map((t) => t.name).sort()).toEqual(["create-note", "create-record", "delete-note", "delete-record", "update-note", "update-record"]);
-    for (const t of writes) expect({ tool: t.name, hints: t.annotations }).toEqual({ tool: t.name, hints: toolAnnotations(t.name, "write") });
+  test("a vault tool carries the vault's own hints at the hop's level: write for a connection that can write, read for one that can't", async () => {
+    const forwarded = ACCOUNT_MCP_TOOLS.filter((t) => t.passThrough);
+    expect(forwarded.map((t) => t.name).sort()).toEqual([
+      "attachment-url", "create-note", "create-record", "delete-note", "delete-record", "docs", "doctor", "list-types",
+      "manage-types", "read-attachment", "update-note", "update-record", "vault-info",
+    ]);
+    for (const [verb, level] of [["read", "read"], ["write", "write"], ["admin", "write"]] as const) {
+      for (const t of toolsFor(grant(verb)).filter((x) => !OWN.has(x.name))) {
+        expect({ verb, tool: t.name, hints: t.annotations }).toEqual({ verb, tool: t.name, hints: toolAnnotations(t.name, level) });
+      }
+    }
   });
-  test("the reads are read-only; create-vault adds and overwrites nothing; nothing reaches past Parachute", () => {
+  test("the reads are read-only; create-vault adds and overwrites nothing; nothing reaches past Parachute but docs, which reads the docs site", () => {
     const by = new Map(ACCOUNT_MCP_TOOLS.map((t) => [t.name, t.annotations]));
     for (const n of ["list-vaults", "query-records", "query-notes"]) expect({ n, hints: by.get(n) }).toEqual({ n, hints: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } });
     expect(by.get("create-vault")).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
-    for (const t of ACCOUNT_MCP_TOOLS) expect({ tool: t.name, openWorld: t.annotations.openWorldHint }).toEqual({ tool: t.name, openWorld: false });
+    for (const t of ACCOUNT_MCP_TOOLS) expect({ tool: t.name, openWorld: t.annotations.openWorldHint }).toEqual({ tool: t.name, openWorld: t.name === "docs" });
   });
 });
