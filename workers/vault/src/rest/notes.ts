@@ -55,7 +55,8 @@ import * as tagSchemaOps from "@openparachute/core/src/tag-schemas.js";
 import { foldTypeFilter, holdTypes, markTypes, prepareCallTypes, refreshTypes, refuseTypesInTags } from "@openparachute/core/src/tag-kind.js";
 import { RECORDS_REFUSALS, RECORDS_REQUESTS } from "./records.js";
 import type { ValidationWarning } from "@openparachute/core/src/schema-defaults.js";
-import { embeddingsPendingWarning, ignoredParamWarning, collectUnknownTagWarnings, computeSearchDidYouMean, searchDidYouMeanWarning, truncatedResultsWarning, type QueryWarning } from "@openparachute/core/src/query-warnings.js";
+import { anyWordFallbackQuery } from "@openparachute/core/src/hybrid.js";
+import { embeddingsPendingWarning, ignoredParamWarning, collectUnknownTagWarnings, computeSearchDidYouMean, searchDidYouMeanWarning, searchAnyWordWarning, truncatedResultsWarning, type QueryWarning } from "@openparachute/core/src/query-warnings.js";
 import {
   json,
   jsonWithWarnings,
@@ -706,6 +707,18 @@ async function handleNotesInner(
           // (SQLITE_AUTH), so every search with a visible match failed (T-476 review r3). The limit counts before
           // the scope, as the box's REST does.
           rawResults = await store.searchNotes(search, { tags: searchTags, limit, expand: tagExpand.expand });
+          // The box's any-word fallback (core #227, routes.ts): a search of 2+ words no record holds all of answers with
+          // the records holding some, and says so. Search here is always literal and ranked by relevance (sort is
+          // warned above). A typed key's results are filtered after, so it falls back, and hears so, only when a
+          // record it can see holds some of the words.
+          const anyWord = rawResults.length === 0 ? anyWordFallbackQuery(search) : "";
+          if (anyWord) {
+            const partial = await store.searchNotes(anyWord, { tags: searchTags, limit, expand: tagExpand.expand, mode: "advanced" });
+            if (filterNotesByTagScope(partial, tagScope.allowed, tagScope.raw).length > 0) {
+              rawResults = partial;
+              searchWarnings.push(searchAnyWordWarning(search, false));
+            }
+          }
         } catch (e: any) {
           if (e && e.name === "QueryError") {
             return json(

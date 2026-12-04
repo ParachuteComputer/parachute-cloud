@@ -163,6 +163,19 @@ describe("B6 REST warnings parity", () => {
       expect(rest.filter(w => w.code === code)).toEqual(mcpSide.map(({ docs: _link, ...w }: any) => w));
     }
   });
+  it("P18 a search no note holds every word of answers with notes holding some, on both doors (core #227)", async () => {
+    const f = await fixture(1, undefined, "Tuesday 2pm dentist");
+    const query = "calendar events Tuesday afternoon";
+    const res = await f.get(`search=${encodeURIComponent(query)}`);
+    expect((await res.json() as any[]).map(n => n.id)).toEqual(f.ids);
+    const rest = decodeWarnings(res).filter(w => w.code === "search_any_word");
+    expect(rest).toEqual([expect.objectContaining({ code: "search_any_word", query })]);
+    const other = await mcp(f.vault, { search: query });
+    expect(other.notes.map((n: any) => n.id)).toEqual(f.ids);
+    expect(rest).toEqual(other.warnings.filter((w: any) => w.code === "search_any_word").map(({ docs: _link, ...w }: any) => w));
+    // A search some note holds every word of doesn't fall back.
+    expect(decodeWarnings(await f.get("search=Tuesday%20dentist")).some(w => w.code === "search_any_word")).toBe(false);
+  });
   it("P17 warnings preserve assembly order", async () => {
     const f = await fixture(3);
     const w = decodeWarnings(await f.get(`tag=${f.real},nope-${f.vault}&near_text=x&date_from=2020-01-01&search_mode=advanced&limit=3`));
