@@ -835,7 +835,8 @@ async function vaultFor(tool: string, args: Record<string, unknown>, ctx: Accoun
 
 /** What a vault tool's call is called in a refusal: the tool, and its action where the action needs write. */
 function callLabel(name: string, args: Record<string, unknown>): string {
-  return name === "attachment-url" && args.action === "upload" ? 'attachment-url {action: "upload"}' : name === "vault-info" && args.description !== undefined ? "vault-info {description}" : name;
+  if (name === "attachment-url" && args.action !== "download") return 'attachment-url (anything but {action: "download"})';
+  return name === "vault-info" && args.description !== undefined ? "vault-info {description}" : name;
 }
 
 /** The `vault` selector every vault tool takes here (the box's account door's words, parachute-core hub account-mcp-backend.ts). */

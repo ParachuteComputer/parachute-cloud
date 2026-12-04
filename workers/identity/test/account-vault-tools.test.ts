@@ -217,6 +217,8 @@ describe("a vault's tools: one named vault, at the level the call needs there", 
       ["manage-types", { action: "update", tag: "book", kind: "type", fields: { title: { type: "string" } } }],
       ["vault-info", { description: "A made-up vault." }],
       ["attachment-url", { action: "upload", record: "r1", filename: "a.txt", size_bytes: 3 }],
+      // No action at all is not a read: only a plain download is.
+      ["attachment-url", { record: "r1", filename: "a.txt", size_bytes: 3 }],
     ];
     for (const [name, args] of changes) {
       a.hops.length = 0;
