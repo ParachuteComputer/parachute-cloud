@@ -1237,7 +1237,8 @@ export class VaultDO extends DurableObject {
     // fires the already-armed pipeline, exposes no data, and only exists on
     // staging (the echo-header posture).
     if (rest === "/__test/transcribe-run") {
-      if (this.env.ENVIRONMENT !== "staging") return json({ error: "Not found" }, 404);
+      // (a vault never made has nothing to drain, and must stay unbuilt: T-576)
+      if (this.env.ENVIRONMENT !== "staging" || !this.stateLoaded) return json({ error: "Not found" }, 404);
       if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
       return this.handleTranscribeRun(vaultName);
     }
@@ -1250,7 +1251,7 @@ export class VaultDO extends DurableObject {
     // exercise (no real inference under the pool). 404 in production AND
     // test/vitest (`ENVIRONMENT !== "staging"`), pinned by smoke-prod.
     if (rest === "/__test/embed-run") {
-      if (this.env.ENVIRONMENT !== "staging") return json({ error: "Not found" }, 404);
+      if (this.env.ENVIRONMENT !== "staging" || !this.stateLoaded) return json({ error: "Not found" }, 404);
       if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
       return this.handleEmbedRun();
     }
@@ -1731,6 +1732,10 @@ export class VaultDO extends DurableObject {
     if (!request.headers.has("Authorization") && extractApiKey(request) === null) return;
     const auth = await authenticateVaultRequest(request, this.env, vaultName);
     if ("error" in auth) return;
+    // The same key-value checks `authenticate` runs (no engine needed): a revoked key, or a bar from a handover or a
+    // member's end, makes nothing either.
+    if (auth.jti && (await this.appKeys.isRevoked(auth.jti))) return;
+    if (await this.appKeys.refuses(auth)) return;
     await this.ensureState(vaultName, true);
   }
 
@@ -2084,7 +2089,7 @@ export class VaultDO extends DurableObject {
     // Streams authenticate once, at open: end them all so each reconnects through the door that now bars `from`
     // (a hibernated WebSocket is swept against the bar when the DO wakes). Only when this push changed who is barred:
     // a stale or replayed push must not become a way to drop the current owner's streams.
-    if (await this.appKeys.handover(body.from, body.to, at)) this.subManager?.closeAll();
+    if (await this.appKeys.handover(body.from, body.to, at)) this._subManager?.closeAll(); // (never builds the engine, T-576)
     return json({ cut: true });
   }
 
@@ -2109,7 +2114,7 @@ export class VaultDO extends DurableObject {
       return json({ error: "Bad request", message: "send {subject, barred, at}" }, 400);
     }
     // A barred person's open streams end now (each reconnects through the door that refuses them); only on a change.
-    if ((await this.appKeys.member(subject, body.barred, at)) && body.barred) this.subManager?.closeAll();
+    if ((await this.appKeys.member(subject, body.barred, at)) && body.barred) this._subManager?.closeAll();
     return json({ cut: true });
   }
 
@@ -3781,8 +3786,11 @@ export class VaultDO extends DurableObject {
     if (!att || att.state !== "pending" || !att.vault) return null;
     await this.ensureState(att.vault);
     const parsed = parseClientMessage(message);
-    if (parsed.kind === "auth" && (await authenticateVaultToken(parsed.token, this.env, att.vault)).ok) {
-      await this.ensureState(att.vault, true);
+    if (parsed.kind === "auth") {
+      const r = await authenticateVaultToken(parsed.token, this.env, att.vault);
+      if (r.ok && !(r.auth.jti && (await this.appKeys.isRevoked(r.auth.jti))) && !(await this.appKeys.refuses(r.auth))) {
+        await this.ensureState(att.vault, true);
+      }
     }
     return att.vault;
   }

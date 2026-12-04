@@ -151,7 +151,7 @@ export async function ownParachuteSubject(db: D1Database, req: Request, deps: OA
   }
   // Parachute's own web app: its code lands only on Cloud's own page, so any level it holds is the person's own
   const client = await getClient(db, clientId);
-  if (!client || !isOwnWebClient(client, resolveBoundOrigins(deps))) return null;
+  if (!client || !isOwnWebClient(client)) return null;
   return payload.sub;
 }
 

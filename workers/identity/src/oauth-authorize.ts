@@ -23,7 +23,7 @@ import {
   unnamedVaultVerbs,
   widenUnnamedVaultVerb,
 } from "./audience.ts";
-import { type OAuthClient, approveClient, getClient, isOwnWebClient, requireRegisteredRedirectUri } from "./clients.ts";
+import { type OAuthClient, approveClient, getClient, isOwnWebClient, isOwnWebReturn, requireRegisteredRedirectUri } from "./clients.ts";
 import {
   earlierSameAppReach,
   findSupersededConnections,
@@ -308,7 +308,7 @@ async function denyUnownedVaults(
   client: OAuthClient,
   deps: OAuthDeps,
 ): Promise<Response | null> {
-  const members = isOwnWebClient(client, resolveBoundOrigins(deps));
+  const members = isOwnWebClient(client);
   const unowned = await unreachableNamedVaults(db, userId, scopes, { members });
   if (unowned.length === 0) return null;
   return oauthErrorRedirect(
@@ -438,6 +438,8 @@ async function authorizeCore(
   // 6749 §4.1.2.1 — an unvalidated redirect_uri error is shown, never redirected).
   try {
     requireRegisteredRedirectUri(client, params.redirectUri);
+    // The reserved web client returns only to a page that is first party now (T-576; clients.ts isOwnWebReturn).
+    if (isOwnWebClient(client) && !isOwnWebReturn(params.redirectUri, resolveBoundOrigins(deps))) throw new Error("retired return");
   } catch {
     return htmlError("Redirect mismatch", "The redirect_uri does not match any URI registered for this app.", 400);
   }
@@ -481,7 +483,7 @@ async function authorizeCore(
   // registered itself with Cloud's callback before registration stopped minting those gets the page. Not the installed
   // app's loopback client (cloud #425): any program on the device can hold that port. test/own-app-signin.test.ts
   // holds the rule.
-  const ownWebApp = isOwnWebClient(client, resolveBoundOrigins(deps));
+  const ownWebApp = isOwnWebClient(client);
 
   // Account-vaults (Wave A) — a wholly separate consent surface from the vault
   // picker. Refuse a mixed/foreign-id request, then ALWAYS render consent (never
@@ -872,6 +874,8 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
   if (!client) return htmlError("Unknown application", "The client is not registered.", 400);
   try {
     requireRegisteredRedirectUri(client, params.redirectUri);
+    // The reserved web client returns only to a page that is first party now (T-576; clients.ts isOwnWebReturn).
+    if (isOwnWebClient(client) && !isOwnWebReturn(params.redirectUri, resolveBoundOrigins(deps))) throw new Error("retired return");
   } catch {
     return htmlError("Redirect mismatch", "The redirect_uri does not match any URI registered for this app.", 400);
   }

@@ -272,7 +272,11 @@ export function extractApiKey(req: Request): string | null {
   return null;
 }
 
-/** A credential sent in the address (`?key=<anything>`): refused 401 wherever a credential is read (T-576). */
+/**
+ * A credential sent in the address (`?key=<anything>`): refused 401 wherever a credential is required (T-576). The
+ * public page of a published record (view.ts) needs none, and reads `?key=` as no credential: it shows what anyone
+ * sees.
+ */
 export function keyInUrl(req: Request): boolean {
   return !!new URL(req.url).searchParams.get("key");
 }

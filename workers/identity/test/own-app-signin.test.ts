@@ -222,7 +222,7 @@ describe("first party by id, not by redirect shape (T-576, Mythos 1.1)", () => {
     }
   });
 
-  test("a stranger's look-alike row, even allowed on its page, is stamped kind app, never person", async () => {
+  test("a look-alike row registered before (each device of the app once had one): its page, then invalid_client at the token endpoint; the app registers again and lands on the reserved client", async () => {
     const p = await person();
     const { clientId } = await seedApprovedClient({ redirectUris: [OWN], clientName: "Parachute in Chrome on Linux" });
     const { consentReq } = await import("./helpers.ts");
@@ -235,9 +235,40 @@ describe("first party by id, not by redirect shape (T-576, Mythos 1.1)", () => {
     const res = await handleAuthorizePost(db(), consentReq(q, { sessionId: p.sessionId }), deps());
     const loc = res.headers.get("location") ?? bridgeTarget(await res.clone().text());
     const code = new URL(loc!).searchParams.get("code")!;
+    // never a token for it, of any kind: the app forgets a client refused invalid_client (parachute vault/oauth.ts)
     const tok = await handleToken(db(), tokenReq({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: OWN, code_verifier: verifier }), deps());
-    expect(tok.status).toBe(200);
-    expect(claims(((await tok.json()) as { access_token: string }).access_token).key).toEqual({ name: clientId, kind: "app" });
+    expect(tok.status).toBe(401);
+    expect(((await tok.json()) as { error: string }).error).toBe("invalid_client");
+    const refresh = await handleToken(db(), tokenReq({ grant_type: "refresh_token", refresh_token: "whatever", client_id: clientId }), deps());
+    expect(((await refresh.json()) as { error: string }).error).toBe("invalid_client");
+    // ...and its next registration is the reserved client, which signs in with no page and writes as the person
+    const reg = (await (await register({ client_name: "Parachute in Chrome on Linux", redirect_uris: [OWN] })).json()) as { client_id: string };
+    expect(reg.client_id).toBe("parachute-web");
+    const t = (await redeem(await ask(p.sessionId, reg.client_id, "account:vaults"))) as unknown as { access_token: string };
+    expect(claims(t.access_token).key).toEqual({ name: "parachute-web", kind: "person" });
+  });
+
+  test("a return dropped from BOUND_ORIGINS gets no code, and the app's other returns keep working with no page", async () => {
+    const p = await person();
+    const dropped = "https://app.parachute.computer/oauth/callback";
+    const { clientId } = await seedOwnWebClient([OWN, dropped]);
+    // deps() binds only the issuer: app. is no longer first party here
+    const gone = await ask(p.sessionId, clientId, "account:vaults", dropped);
+    expect(gone.status).toBe(400);
+    expect(gone.code).toBeNull();
+    const kept = await ask(p.sessionId, clientId, "account:vaults");
+    expect(kept.page).toBe(false);
+    expect(kept.code).toBeTruthy();
+  });
+
+  test("two first registrations on different origins at once both keep their return", async () => {
+    const { ensureWebClient } = await import("../src/clients.ts");
+    const a = `${ISSUER}/oauth/callback`;
+    const b = "https://my.parachute.computer/oauth/callback";
+    await db().prepare("DELETE FROM clients WHERE client_id = 'parachute-web'").run();
+    await Promise.all([ensureWebClient(db(), [a]), ensureWebClient(db(), [b]), ensureWebClient(db(), [a])]);
+    const row = await db().prepare("SELECT redirect_uris FROM clients WHERE client_id = 'parachute-web'").first<{ redirect_uris: string }>();
+    expect((JSON.parse(row!.redirect_uris) as string[]).sort()).toEqual([a, b].sort());
   });
 });
 

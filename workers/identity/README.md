@@ -19,7 +19,7 @@ pinned by the conformance corpus.
 | `GET /.well-known/parachute-revocation.json` | `{generated_at, jtis}`, `Cache-Control: max-age=60` |
 | `GET/POST /oauth/authorize` | PKCE-S256 auth-code flow + login/consent |
 | `POST /oauth/token` | `authorization_code` + `refresh_token` (rotation + grace + family revoke) |
-| `POST /oauth/register` | RFC 7591 DCR (`none` + `client_secret_post`). A return to a Parachute page gets no client of its own: Cloud's own `/oauth/callback` (public) is answered with the reserved `parachute-web`, the only client that skips consent (T-576); any other path on those origins, a mix, or a secret is refused |
+| `POST /oauth/register` | RFC 7591 DCR (`none` + `client_secret_post`). A return to a Parachute page gets no client of its own: Cloud's own `/oauth/callback` (public) is answered with the reserved `parachute-web`, the only client that skips consent (T-576); any other path on those origins, a mix, or a secret is refused; a client registered that way before is refused `invalid_client` at `/oauth/token` so the app registers again |
 | `POST /oauth/revoke` | RFC 7009 (always 200); a live token's `vault:<name>:<verb>` scopes no other live token of that user + client holds leave the grant, so the next ask shows consent |
 
 Token response: `{access_token, token_type:"Bearer", expires_in:900,
