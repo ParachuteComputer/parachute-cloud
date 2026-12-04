@@ -42,9 +42,11 @@ export const VAULT_READ_TOOLS: readonly ListedVaultTool[] = [
 export const VAULT_WRITE_TOOLS: readonly ListedVaultTool[] = [folded("manage-types")];
 
 /**
- * The level a call needs on the vault it names: what the account door checks before the hop, and the level the hop
- * is minted at (never more). The vault then applies its own rules at that level (a write may make a type and add
- * fields; renaming, merging, deleting or pruning types needs admin there, which no hop through this door carries).
+ * The level a call needs on the vault it names: what the account door checks before the hop, and the level a hop to
+ * one of this door's vaults is minted at (never more). A vault on another door gets the member's token there, minted
+ * at the member's level; there a read takes only its listed parameters (account-mcp.ts vaultTool). The vault then
+ * applies its own rules at that level (a write may make a type and add fields; renaming, merging, deleting or pruning
+ * types needs admin there, which no hop through this door carries).
  */
 export function vaultToolNeed(name: string, args: Record<string, unknown>): "read" | "write" {
   if (name === "manage-types") return "write";

@@ -95,6 +95,10 @@ function world(opts: { trust?: boolean; crossDoor?: boolean } = {}) {
         const auth = req.headers.get("authorization") ?? "";
         const body = text ? JSON.parse(text) : null;
         hops.push({ url: req.url, method: req.method, claims: auth.startsWith("Bearer ") ? decodeJwtPayload(auth.slice(7)) : {}, body });
+        // read-attachment answers an image (3 MiB of base64 here): bigger than other forwarded answers may be.
+        if (new URL(req.url).pathname.endsWith("/mcp") && body?.params?.name === "read-attachment") {
+          return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "image", mimeType: "image/jpeg", data: "A".repeat(3 * 1024 * 1024) }] } });
+        }
         if (new URL(req.url).pathname.endsWith("/mcp")) return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "text", text: JSON.stringify({ id: "r1" }) }] } });
         if (new URL(req.url).pathname.endsWith("/api/records")) return Response.json([{ id: "r1", content: "Episode 4 notes (made up)" }]);
         return Response.json({ ok: true });
@@ -490,9 +494,15 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     expect(new URL(w.hops[0]!.url).pathname).toBe(`/vault/${ada.v}/mcp`);
     expect(w.hops[0]!.claims).toMatchObject({ iss: DOOR, client_id: "parachute-member", vault_scope: [ada.v] });
     expect(w.hops[0]!.body.params).toEqual({ name: "list-types", arguments: { name: "episode" } });
+    // An image the size a vault gives (3 MiB as base64) comes back whole.
+    const image = await raw("read-attachment", { attachment_id: "att-1" });
+    expect(image.json.result.content[0].data.length).toBe(3 * 1024 * 1024);
     // A change while Bo's AI may only read there: refused here, nothing sent, and the refusal says where he allows it.
     w.hops.length = 0;
     const wireBefore = w.wire.length;
+    // The member's token there carries the member's level, so a read takes only the parameters it lists.
+    const odd = await w.tool(bo.ai, "doctor", { vault: ref, deep: true, fix: true });
+    expect(odd.data).toMatchObject({ error_type: "invalid_query", field: "fix" });
     const early = await w.tool(bo.ai, "manage-types", { vault: ref, tag: "episode", kind: "type" });
     expect(early.data).toMatchObject({ error_type: "vault_read_only" });
     expect(early.data.allow_at).toContain("/account/door-share?vault=");

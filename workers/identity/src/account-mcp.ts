@@ -762,8 +762,14 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
 
 // --- the vault's own tools, one named vault at a time ---------------------------
 
-/** How long a write hop may take before the door gives up on it. */
-export const WRITE_TIMEOUT_MS = 30_000;
+/** How long a hop to one vault's own tool (a write, or a read like doctor) may take before the door gives up on it. */
+export const VAULT_TOOL_TIMEOUT_MS = 30_000;
+
+/**
+ * The most this door reads of another door's answer to read-attachment: a vault gives an image up to 4 MiB, base64 in
+ * JSON (a third more). Every other answer from another door is held to DOOR_ANSWER_MAX_BYTES.
+ */
+export const DOOR_ATTACHMENT_MAX_BYTES = 6 * 1024 * 1024;
 
 /** "fern (read), bake (write)": the vaults this connection reaches and its level on each, for a refusal. */
 function reachList(coverage: Coverage, grant: AccountConnectionGrant): string {
@@ -867,6 +873,13 @@ function vaultTool(
       const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: rest } };
       const there = ctx.deps.crossDoor && vault.includes("@") ? await doorTarget(ctx, vault.toLowerCase()) : null;
       if (ctx.deps.crossDoor && vault.includes("@") && !there) throw new AccountToolError("vault_not_covered", `Vault "${vault}" is not among the vaults this connection reaches.`);
+      // Another door mints the member's token at the member's level there, whatever the call needs, so a call this door
+      // reads as a read takes only the parameters it lists: nothing another engine might run as a write reaches it.
+      if (there && need === "read" && schema.properties && typeof schema.properties === "object") {
+        const listed = new Set(Object.keys(schema.properties));
+        const other = Object.keys(rest).filter((k) => !listed.has(k));
+        if (other.length) throw new AccountToolError("invalid_query", `${name} on a vault on another door takes only its listed parameters; not ${other.join(", ")}.`, { field: other[0], vault });
+      }
       const res = there
         ? await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, {
             method: "POST",
@@ -874,7 +887,7 @@ function vaultTool(
             need,
             jsonBody: rpc,
             headers: { accept: "application/json, text/event-stream" },
-            timeoutMs: WRITE_TIMEOUT_MS,
+            timeoutMs: VAULT_TOOL_TIMEOUT_MS,
           }).catch((e) => hopRefusal(e, vault))
         : await callVaultApi(ctx.db, ctx.deps, {
             userId: ctx.accountId,
@@ -885,7 +898,7 @@ function vaultTool(
             clientId: ACCOUNT_TOKEN_CLIENT_ID,
             extraHeaders: { accept: "application/json, text/event-stream" },
             jsonBody: rpc,
-            signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+            signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
             ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
             ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
           });
@@ -899,7 +912,7 @@ function vaultTool(
       let body: RpcAnswer | null = null;
       try {
         // Another door's answer is read up to a bound (door-statements.ts readDoorJson); a vault of this door's as before.
-        body = (there ? await readDoorJson(res, DOOR_ANSWER_MAX_BYTES) : await res.json()) as RpcAnswer;
+        body = (there ? await readDoorJson(res, name === "read-attachment" ? DOOR_ATTACHMENT_MAX_BYTES : DOOR_ANSWER_MAX_BYTES) : await res.json()) as RpcAnswer;
       } catch {
         // Not JSON-RPC: refused below.
       }
@@ -918,6 +931,9 @@ function vaultTool(
         const message = typeof body.error.message === "string" ? plainMessage(body.error.message) : refused;
         if (typeof error_type === "string") throw new AccountToolError(error_type, `${vault}: ${message}`, { ...fields, vault });
         throw new AccountToolError("vault_error", `${vault}: ${message}`, { vault });
+      }
+      if (there && res.ok && !body) {
+        throw new AccountToolError("vault_unavailable", `${vault}: the vault's answer was larger than this door reads from another door, or not JSON${need === "write" ? "; nothing is known to be written" : ""}.`, { vault });
       }
       if (!res.ok || !body || body.result === undefined) {
         throw new AccountToolError("vault_unavailable", `${vault}: the vault answered ${res.status}${need === "write" ? "; nothing is known to be written" : ""}.`, { vault });

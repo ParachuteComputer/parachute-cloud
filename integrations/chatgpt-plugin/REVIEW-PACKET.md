@@ -89,8 +89,9 @@ Run these against the reviewer account (section 5) before submitting. Tool names
 (`workers/identity/src/account-mcp.ts`): `list-vaults`, `query-records`, `create-record`, `update-record`,
 `delete-record`, `create-vault`, and a vault's other tools with `vault` named (`list-types`, `vault-info`, `doctor`,
 `read-attachment`, `attachment-url`, `manage-types` for a connection that can write), plus `docs`, which names no vault
-(T-573; plus the old names `query-notes`, `create-note`, `update-note`, `delete-note`, listed until 1.0). **Today `https://my.parachute.computer/mcp` is not that door yet**: it serves one vault, chosen at sign-in,
-with that vault's own tools, and no `list-vaults`. These cases hold once the `/mcp` PR makes `/mcp` the account door.
+(T-573; plus the old names `query-notes`, `create-note`, `update-note`, `delete-note`, listed until 1.0).
+**Production's `https://my.parachute.computer/mcp` is not that door until `door/0.9` deploys** (#496 made it the
+account door there): today it serves one vault, chosen at sign-in, with that vault's own tools, and no `list-vaults`.
 `build-zip.sh` warns until then (the live OAuth metadata lacks the `account:vaults` scope).
 
 **Positive**
@@ -199,7 +200,7 @@ Keep the account and vault; OpenAI re-reviews on updates.
 
 ## 7. Before you upload, check
 
-- **Gate:** the `/mcp` PR has landed and `/mcp` lists the tools in section 3. `build-zip.sh` then ends `0 errors`
+- **Gate:** `door/0.9` (with #496 and T-573) is deployed and live `/mcp` lists the tools in section 3. `build-zip.sh` then ends `0 errors`
   with one warning (the demo recording), not two.
 - **Gate for case 5:** an applet needs the recipe (its tag, file kind and manifest). Once the T-573 PR deploys,
   `/mcp` lists `docs` and case 5 reads `build/make-an-applet` through it (a new account with no vault too). Before
