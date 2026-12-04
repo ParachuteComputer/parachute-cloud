@@ -107,7 +107,7 @@ if (plugin) {
   for (const k of Object.keys(plugin)) if (!PLUGIN_ROOT_KEYS.includes(k)) err(`plugin.json: unknown root key ${k} (the schema is closed)`);
   if (plugin.$schema !== "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json") err("plugin.json: $schema must be the Agent Plugins 1.0.0 schema");
   // Both rules: Agent Plugins' pattern (lowercase, digits, . and -) and OpenAI's (ASCII letters, digits, _ and -).
-  const name = plugin.name ?? "";
+  const name = typeof plugin.name === "string" ? plugin.name : "";
   if (!/^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(name) || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name) || name.length > 64) {
     err("plugin.json: name must be lowercase letters, digits and single hyphens, at most 64");
   }
