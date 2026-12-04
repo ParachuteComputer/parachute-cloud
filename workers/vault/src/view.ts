@@ -105,7 +105,7 @@ ${renderMarkdown(note.content ?? "")}
       // A record can be unpublished at any time: no shared cache keeps serving it.
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
-      // The page can be opened with ?key= and carries outbound links: they never learn the address.
+      // The page carries outbound links: they never learn the address.
       "Referrer-Policy": "no-referrer",
     },
   });

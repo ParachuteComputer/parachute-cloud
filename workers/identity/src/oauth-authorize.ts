@@ -23,7 +23,7 @@ import {
   unnamedVaultVerbs,
   widenUnnamedVaultVerb,
 } from "./audience.ts";
-import { type OAuthClient, approveClient, getClient, redirectsAreFirstParty, requireRegisteredRedirectUri } from "./clients.ts";
+import { type OAuthClient, RESERVED_CLIENT_IDS, approveClient, getClient, isOwnWebClient, isOwnWebReturn, requireRegisteredRedirectUri } from "./clients.ts";
 import {
   earlierSameAppReach,
   findSupersededConnections,
@@ -296,7 +296,7 @@ function denyMixedOrForeignAccountVaults(
 /**
  * Vault-ownership gate: a user may only authorize a vault they OWN, or (T-476, sharing by email) one shared with them,
  * at no more than their level and never admin, and only for Parachute's own web app (`client`: clients.ts
- * redirectsAreFirstParty); another app reaches a shared vault in a later slice. Returns an `invalid_scope` error
+ * isOwnWebClient); another app reaches a shared vault in a later slice. Returns an `invalid_scope` error
  * redirect naming the unreachable vault(s), or null when every named vault in `scopes` is reachable (or none is
  * named). Called before consent for already-named vaults and at consent submit once the pick has been resolved.
  */
@@ -308,7 +308,7 @@ async function denyUnownedVaults(
   client: OAuthClient,
   deps: OAuthDeps,
 ): Promise<Response | null> {
-  const members = redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps));
+  const members = isOwnWebClient(client);
   const unowned = await unreachableNamedVaults(db, userId, scopes, { members });
   if (unowned.length === 0) return null;
   return oauthErrorRedirect(
@@ -438,6 +438,8 @@ async function authorizeCore(
   // 6749 §4.1.2.1 — an unvalidated redirect_uri error is shown, never redirected).
   try {
     requireRegisteredRedirectUri(client, params.redirectUri);
+    // The reserved web client returns only to a page that is first party now (T-576; clients.ts isOwnWebReturn).
+    if (isOwnWebClient(client) && !isOwnWebReturn(params.redirectUri, resolveBoundOrigins(deps))) throw new Error("retired return");
   } catch {
     return htmlError("Redirect mismatch", "The redirect_uri does not match any URI registered for this app.", 400);
   }
@@ -455,6 +457,8 @@ async function authorizeCore(
 
   // Pending client: single-consent — a session auto-approves it, else login.
   if (client.status !== "approved") {
+    // One of Parachute's own clients is never approved by a sign-in: an operator who set it pending stopped it (T-576).
+    if (RESERVED_CLIENT_IDS.has(client.clientId)) return htmlError("Unavailable", "This app is paused. Try again later.", 503);
     if (!session) return renderLoginPage(req, params, undefined, client.clientName);
     await approveClient(db, client.clientId);
   }
@@ -474,12 +478,14 @@ async function authorizeCore(
   if (!session) return renderLoginPage(req, params, undefined, client.clientName);
   // Both consent surfaces below label an app Parachute can't vouch for (T-419).
   const unverified = !isVouchedClient(client, resolveBoundOrigins(deps));
-  // Parachute's own web app (T-476 picks, "fewer Allows"): a client whose EVERY return is Cloud's own
-  // `/oauth/callback` (clients.ts redirectsAreFirstParty, the rule that lets it carry the name Parachute). Its code can
-  // only land on Cloud's own page, which redeems it only with the PKCE secret and state it kept, so the page that asks
-  // "may this app see your vaults?" guards nothing for it. Not the installed app's loopback client (cloud #425): any
-  // program on the device can hold that port. test/own-app-signin.test.ts holds the rule.
-  const ownWebApp = redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps));
+  // Parachute's own web app (T-476 picks, "fewer Allows"): the reserved client `parachute-web` (clients.ts
+  // isOwnWebClient), whose every return is Cloud's own `/oauth/callback`. Its code can only land on Cloud's own page,
+  // which redeems it only with the PKCE secret and state it kept, so the page that asks "may this app see your
+  // vaults?" guards nothing for it. By its id, never by its redirect shape alone (T-576, Mythos 1.1): a client that
+  // registered itself with Cloud's callback before registration stopped minting those gets the page. Not the installed
+  // app's loopback client (cloud #425): any program on the device can hold that port. test/own-app-signin.test.ts
+  // holds the rule.
+  const ownWebApp = isOwnWebClient(client);
 
   // Account-vaults (Wave A) — a wholly separate consent surface from the vault
   // picker. Refuse a mixed/foreign-id request, then ALWAYS render consent (never
@@ -870,6 +876,8 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
   if (!client) return htmlError("Unknown application", "The client is not registered.", 400);
   try {
     requireRegisteredRedirectUri(client, params.redirectUri);
+    // The reserved web client returns only to a page that is first party now (T-576; clients.ts isOwnWebReturn).
+    if (isOwnWebClient(client) && !isOwnWebReturn(params.redirectUri, resolveBoundOrigins(deps))) throw new Error("retired return");
   } catch {
     return htmlError("Redirect mismatch", "The redirect_uri does not match any URI registered for this app.", 400);
   }

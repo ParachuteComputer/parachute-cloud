@@ -12,13 +12,19 @@
  * (`hub:admin`) path and a first-client wizard window. The cloud Identity Worker
  * has no operator token of its own and no install wizard, so those paths are
  * omitted; the session path + single-consent authorize cover approval.
+ *
+ * A return to a Parachute page never gets a client of its own (T-576): it is
+ * answered with the reserved web client, `parachute-web` (clients.ts).
  */
 import {
   type ClientStatus,
   type RegisteredClient,
+  RESERVED_CLIENT_IDS,
+  ensureWebClient,
   isValidRedirectUri,
   redirectsAreFirstParty,
   registerClient,
+  touchesFirstPartyOrigin,
 } from "./clients.ts";
 import { findActiveSession, parseSessionCookie } from "./sessions.ts";
 import { type OAuthDeps, isSameOriginRequest, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
@@ -113,6 +119,7 @@ export function looksLikeParachute(name: string): boolean {
 }
 
 interface RegisterRequestBody {
+  client_id?: unknown;
   redirect_uris?: string[];
   scope?: string;
   client_name?: string;
@@ -153,9 +160,44 @@ export async function handleRegister(db: D1Database, req: Request, deps: OAuthDe
     }
   }
 
+  // A registration never claims one of Parachute's own ids (T-576, Mythos 1.1).
+  if (typeof body.client_id === "string" && RESERVED_CLIENT_IDS.has(body.client_id)) {
+    return invalid("client_id is reserved: a registration can't name one of Parachute's own clients");
+  }
+
+  const boundOrigins = resolveBoundOrigins(deps);
+  // A return to a Parachute page (the issuer, app., my.) belongs to Parachute's own web app alone (T-576, Mythos 1.1):
+  // no registration mints a client of its own that lands there. Cloud's own `/oauth/callback`, public, is answered
+  // with the reserved web client (clients.ts WEB_CLIENT_ID): the app Cloud serves registers once per device and keeps
+  // working, and whoever else sends it gets nothing they could not already name, a client whose code lands only on
+  // Cloud's own page. Any other path on those origins, a mix with another origin, or a secret is refused.
+  if (touchesFirstPartyOrigin(redirectUris, boundOrigins)) {
+    const method = body.token_endpoint_auth_method;
+    if (!redirectsAreFirstParty(redirectUris, boundOrigins) || (method !== undefined && method !== "none")) {
+      return jsonResponse(
+        { error: "invalid_redirect_uri", error_description: "a return to a Parachute page is reserved for Parachute's own app" },
+        400,
+      );
+    }
+    const web = await ensureWebClient(db, redirectUris, deps.now);
+    return jsonResponse(
+      {
+        client_id: web.clientId,
+        redirect_uris: web.redirectUris,
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        client_id_issued_at: Math.floor(new Date(web.registeredAt).getTime() / 1000),
+        status: web.status,
+        same_hub: false,
+        client_name: web.clientName,
+      },
+      201,
+    );
+  }
+
   let status: ClientStatus = "pending";
   let sameHub = false;
-  const boundOrigins = resolveBoundOrigins(deps);
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
   const session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
   if (session && isSameOriginRequest(req, boundOrigins)) {
@@ -164,9 +206,9 @@ export async function handleRegister(db: D1Database, req: Request, deps: OAuthDe
   }
 
   // Reserve Parachute's name (T-419, audit L3-03 F2): a stranger could register
-  // "Parachute Console (official)" and the Allow screen would say so. Only a
-  // registration whose every redirect is a Parachute origin may use it. Not the
-  // auto-approve above: its session + Origin check is a browser fence, and any
+  // "Parachute Console (official)" and the Allow screen would say so. Only
+  // Parachute's own web app, answered above with its reserved client, carries
+  // it. Not the auto-approve above: its session + Origin check is a browser fence, and any
   // account holder can send that Origin header from curl. Clients registered
   // before this rule are not touched.
   const clientName = body.client_name;
@@ -180,8 +222,8 @@ export async function handleRegister(db: D1Database, req: Request, deps: OAuthDe
     if (UNSAFE_NAME_CHARS.test(clientName)) {
       return invalid("client_name must not contain control, format or text-direction characters");
     }
-    const firstParty = redirectsAreFirstParty(redirectUris, boundOrigins);
-    if (!firstParty && looksLikeParachute(clientName) && !SELF_HOSTED_PARACHUTE_NAMES.has(clientName)) {
+    // (Returns to a Parachute page were answered above: no client registered here may carry the name.)
+    if (looksLikeParachute(clientName) && !SELF_HOSTED_PARACHUTE_NAMES.has(clientName)) {
       return invalid("client_name is reserved: an app registered here can't be named Parachute");
     }
   }

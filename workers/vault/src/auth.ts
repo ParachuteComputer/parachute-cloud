@@ -3,8 +3,10 @@
  *
  * Mirrors parachute-vault/src/auth.ts (authenticateVaultRequest) but validates
  * against the Identity Worker instead of the hub:
- *   - credential order: Bearer → X-API-Key → ?key= (auth.ts:287).
- *   - VAULT_AUTH_TOKEN operator bearer → admin (control-plane + test seam).
+ *   - credential order: Bearer → X-API-Key (auth.ts:287). Never `?key=` (T-576, Mythos 1.2): a key in the
+ *     address lands in logs, history and referrers, so a request carrying one is refused 401 ({@link keyInUrl}).
+ *   - VAULT_AUTH_TOKEN operator bearer → admin (test seam), honoured only off production
+ *     ({@link operatorTokenHonoured}) and logged on every use (`event=operator_auth`, the object's id, never the name).
  *   - JWT → @openparachute/scope-guard against ISSUER_ORIGIN's JWKS, `aud`
  *     strict-pinned to `vault.<name>`, broad `vault:<verb>` scopes rejected,
  *     `vault_scope` per-user pin enforced, verb resolved read/write/admin.
@@ -256,13 +258,40 @@ export function isPackApply(method: string, apiPath: string): boolean {
 // BEARER_PREFIX (V1.4/C1.3 contracts-brief parity).
 const BEARER_PREFIX = /^Bearer\s+/i;
 
-/** Bearer → X-API-Key → ?key= (parachute-vault/src/auth.ts:287). */
+/**
+ * Bearer → X-API-Key (parachute-vault/src/auth.ts:287, less its `?key=`). Cloud's credentials are JWTs and the
+ * operator bearer; neither is ever read from the address (T-576, Mythos 1.2): nothing of Parachute's sends one there
+ * (attachment downloads spend their own single-use ticket at `/tickets/<id>`), and a key there lands in logs and
+ * history. {@link keyInUrl} refuses one.
+ */
 export function extractApiKey(req: Request): string | null {
   const authHeader = req.headers.get("authorization");
   if (authHeader && BEARER_PREFIX.test(authHeader)) return authHeader.replace(BEARER_PREFIX, "");
   const xApiKey = req.headers.get("x-api-key");
   if (xApiKey) return xApiKey;
-  return new URL(req.url).searchParams.get("key");
+  return null;
+}
+
+/**
+ * A credential sent in the address (`?key=<anything>`): refused 401 wherever a credential is required (T-576). The
+ * public page of a published record (view.ts) needs none, and reads `?key=` as no credential: it shows what anyone
+ * sees.
+ */
+export function keyInUrl(req: Request): boolean {
+  return !!new URL(req.url).searchParams.get("key");
+}
+
+/** The refusal for {@link keyInUrl}: the same 401 as any other credential this door can't take, saying how to send it. */
+export const KEY_IN_URL_MESSAGE = "a key in the address (?key=) is not accepted: send it as Authorization: Bearer <key>";
+
+/**
+ * Whether this deployment honours the VAULT_AUTH_TOKEN operator bearer: only on test, staging and local development.
+ * Nothing in production uses it (the identity worker reaches a vault's internal routes with its own first-party JWT,
+ * `client_id=parachute-console`), so a server-wide admin key that never expires is refused there even if the secret
+ * is set. An unset ENVIRONMENT counts as production.
+ */
+export function operatorTokenHonoured(env: Pick<Env, "ENVIRONMENT">): boolean {
+  return env.ENVIRONMENT === "test" || env.ENVIRONMENT === "staging" || env.ENVIRONMENT === "development";
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -497,7 +526,7 @@ function unknownPermissionKeys(permissions: Record<string, unknown> | undefined)
 }
 
 /**
- * Authenticate a RAW token against `vaultName` (Bearer/X-API-Key/?key= value,
+ * Authenticate a RAW token against `vaultName` (Bearer/X-API-Key value,
  * or a WS first-message auth token). Transport-agnostic: the request path
  * ({@link authenticateVaultRequest}) and the WS binding both call this and map
  * the result onto their own error surface. Never touches the `Request` — a
@@ -509,9 +538,16 @@ export async function authenticateVaultToken(
   vaultName: string,
 ): Promise<TokenAuthResult> {
   // Server-wide operator bearer (mirrors VAULT_AUTH_TOKEN). No exp — the sweep
-  // treats a null-exp socket as non-expiring (control-plane / test seam).
+  // treats a null-exp socket as non-expiring (test seam). Off production, and every use is logged (T-576).
   const operator = env.VAULT_AUTH_TOKEN?.trim();
   if (operator && operator.length > 0 && constantTimeEquals(token, operator)) {
+    const honoured = operatorTokenHonoured(env);
+    // An audit line per use, in the logs' own `key=value` form (health.ts logServerError): the operator bearer, which
+    // vault's object (its id; the logs never carry a vault's name), whether it was let in, and where.
+    console.log(
+      `event=operator_auth outcome=${honoured ? "allowed" : "refused"} vault_id=${env.VAULT?.idFromName(vaultName).toString() ?? "unknown"} environment=${env.ENVIRONMENT ?? "unset"}`,
+    );
+    if (!honoured) return { ok: false, reason: "unauthorized", message: "Invalid API key" };
     return {
       ok: true,
       auth: {
@@ -738,6 +774,9 @@ export async function authenticateVaultRequest(
   env: Env,
   vaultName: string,
 ): Promise<{ error: Response } | AuthResult> {
+  // A key in the address is refused, even beside a header (T-576): it has already been written to logs on the way in,
+  // and a request that works that way teaches the caller to keep sending it.
+  if (keyInUrl(req)) return unauthorized(KEY_IN_URL_MESSAGE);
   const key = extractApiKey(req);
   if (!key) return unauthorized("API key required");
 
@@ -837,6 +876,7 @@ export type VaultDerivation = { vaultName: string } | { error: "no_bearer" | "no
  * parachute-vault/src/auth.ts's `deriveVaultFromToken`.
  */
 export async function deriveVaultFromToken(req: Request, _env: Env): Promise<VaultDerivation> {
+  if (keyInUrl(req)) return { error: "not_derivable" };
   const key = extractApiKey(req);
   if (!key) return { error: "no_bearer" };
   if (!looksLikeJwt(key)) return { error: "not_derivable" };

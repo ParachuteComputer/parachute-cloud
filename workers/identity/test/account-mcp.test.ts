@@ -157,6 +157,17 @@ describe("account MCP — transport rules", () => {
     expect(body.result.protocolVersion).toBe("2025-11-25");
   });
 
+  test("a batch of more than 20 messages → 400 Invalid Request (-32600), the vault door's cap (T-576); 20 is answered", async () => {
+    const token = await tokenFor("t-batch@example.com");
+    const pings = (n: number) => Array.from({ length: n }, (_, i) => rpc("ping", undefined, i + 1));
+    const over = await handleAccountMcp(db(), mcpReq(token, pings(21), { "mcp-protocol-version": "2025-06-18" }), mcpDeps());
+    expect(over.status).toBe(400);
+    expect(((await over.json()) as any).error.code).toBe(-32600);
+    const at = await handleAccountMcp(db(), mcpReq(token, pings(20), { "mcp-protocol-version": "2025-06-18" }), mcpDeps());
+    expect(at.status).toBe(200);
+    expect(((await at.json()) as unknown[]).length).toBe(20);
+  });
+
   test("Accept missing text/event-stream → 406 (-32000)", async () => {
     const token = await tokenFor("t-accept@example.com");
     const res = await handleAccountMcp(db(), mcpReq(token, initBody, { Accept: "application/json" }), mcpDeps());

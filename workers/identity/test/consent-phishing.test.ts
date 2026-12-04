@@ -156,9 +156,12 @@ describe("F2: /oauth/register reserves Parachute's name for first-party registra
     ]) {
       expect((await register({ client_name: "Parachute Console", redirect_uris: [uri] })).status, uri).toBe(400);
     }
+    // T-576: any other path on a Parachute origin is no return a registration may have, whatever its name.
     const uri = "https://my.parachute.computer/vault/attacker/cb";
-    const reg = (await (await register({ client_name: "Vault Thing", redirect_uris: [uri] })).json()) as { client_id: string };
-    const html = await consentHtml(reg.client_id, uri, "vault-path-user@example.com");
+    expect((await register({ client_name: "Vault Thing", redirect_uris: [uri] })).status).toBe(400);
+    // A row made before that rule still shows as unverified on its page.
+    const { client } = await registerClient(env.DB, { redirectUris: [uri], clientName: "Vault Thing", status: "approved" });
+    const html = await consentHtml(client.clientId, uri, "vault-path-user@example.com");
     expect(html).toContain('data-testid="consent-unverified"');
   });
 

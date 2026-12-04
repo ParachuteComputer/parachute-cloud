@@ -16,7 +16,7 @@ import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { createVault, deleteVaultD1Rows } from "../src/vaults.ts";
-import { ISSUER, decodeJwtPayload, seedApprovedClient, seedSession, seedUser, seedVault } from "./helpers.ts";
+import { ISSUER, decodeJwtPayload, seedApprovedClient, seedOwnWebClient, seedSession, seedUser, seedVault } from "./helpers.ts";
 
 type Hop = { url: string; vault: string; claims: Record<string, any>; body: any };
 
@@ -357,8 +357,8 @@ describe("several vaults: an AI in a vault shared with the person (5b, 5c)", () 
 });
 
 describe("which vaults the person has now, asked by their own Parachute app (GET /account/vaults/:name/listing)", () => {
-  /** Parachute's own web app on Cloud: a client whose every return is Cloud's own page (clients.ts redirectsAreFirstParty). */
-  const webApp = async () => (await seedApprovedClient({ redirectUris: [`${ISSUER}/oauth/callback`], clientName: "Parachute" })).clientId;
+  /** Parachute's own web app on Cloud: the reserved `parachute-web` client (clients.ts isOwnWebClient). */
+  const webApp = async () => (await seedOwnWebClient()).clientId;
 
   test("a token the app holds for one vault lists a vault made later in the console, and the vaults shared with them", async () => {
     const { a, ari, own, podcast, family } = await scene();

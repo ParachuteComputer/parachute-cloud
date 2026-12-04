@@ -527,8 +527,8 @@ async function main() {
     );
 
     // 4b. The URL cannot STEER the dispatch. The root branch matches on pathname
-    //     alone and the credential extractor only ever reads `?key=`, so a
-    //     `?vault=` hint is inert — assert that rather than assume it.
+    //     alone and the credential extractor reads only headers (never the query; `?key=` is
+    //     refused since T-576), so a `?vault=` hint is inert — assert that rather than assume it.
     const steer = await rootMcp(ROOT_INIT, `?vault=${encodeURIComponent(`${VAULT_NAME}-not-mine`)}`);
     assert(
       steer.status === 200 && steer.json?.result?.serverInfo?.name === `parachute-vault/${VAULT_NAME}`,
@@ -540,7 +540,7 @@ async function main() {
     //     token at a foreign `/vault/<other>/mcp` hits that vault's DO, whose
     //     strict `aud=vault.<other>` check refuses it — with the PER-VAULT
     //     challenge, not the root one (the URL is the vault identity there). A
-    //     fixed probe name keeps the staging debris to one DO across runs.
+    //     fixed probe name keeps any staging debris to one DO across runs (an unauthenticated probe of a vault never made writes nothing since T-576).
     const foreignVault = "root-mcp-not-my-vault";
     const foreignRes = await fetch(`${VAULT}/vault/${foreignVault}/mcp`, { method: "POST", headers: MCP_HEADERS, body: JSON.stringify(ROOT_INIT) });
     const foreignChallenge = foreignRes.headers.get("www-authenticate") ?? "";

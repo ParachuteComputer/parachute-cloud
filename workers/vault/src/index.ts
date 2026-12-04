@@ -16,7 +16,7 @@
  */
 import type { Env } from "./env.js";
 import { handleDiscovery, rootMcpWwwAuthenticate } from "./discovery.js";
-import { deriveVaultFromToken, extractApiKey } from "./auth.js";
+import { KEY_IN_URL_MESSAGE, deriveVaultFromToken, extractApiKey, keyInUrl } from "./auth.js";
 import { routerFailureKind } from "./health.js";
 import type { VaultDO } from "./vault-do.js";
 
@@ -47,13 +47,30 @@ function isWebSocketUpgrade(request: Request): boolean {
 /**
  * A top-level browser visit to the bare vault address: GET of exactly the
  * vault root, asking for HTML, carrying no credential in any form auth.ts
- * reads (any Authorization header, X-API-Key, `?key=`). API clients send JSON
+ * reads (any Authorization header, X-API-Key) or that auth.ts refuses (`?key=`, T-576). API clients send JSON
  * or no Accept at all and keep the landing's 401 / JSON answer.
  */
 function isBrowserNavigationToLanding(request: Request, rel: string): boolean {
   if (request.method !== "GET" || (rel !== "" && rel !== "/")) return false;
   if (!(request.headers.get("Accept") ?? "").toLowerCase().includes("text/html")) return false;
-  return !request.headers.has("Authorization") && extractApiKey(request) === null;
+  return !request.headers.has("Authorization") && extractApiKey(request) === null && !keyInUrl(request);
+}
+
+/**
+ * The shape a vault's name can have at the edge (T-576, Mythos 1.6): lowercase letters, digits, `-` and `_`, 1 to 63
+ * characters (a DNS label), starting with a letter or digit. A superset of what identity lets anyone create
+ * (vaults.ts VAULT_SLUG_RE) so every vault ever made stays addressable. Checked BEFORE `idFromName`: any other name
+ * could never be a vault, so it never wakes (or bills) a Durable Object.
+ */
+const VAULT_ADDRESS_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+export function isVaultAddress(name: string): boolean {
+  return VAULT_ADDRESS_RE.test(name);
+}
+
+/** The answer for a name no vault can have: the same 404 as an address that names no vault at all. */
+function notAddressable(): Response {
+  return json({ error: "vault not addressable" }, 404);
 }
 
 /** Subdomains that are NOT tenant vaults (reserved for platform services). */
@@ -73,7 +90,15 @@ const RESERVED_SUBDOMAINS = new Set(["id", "www", "api", "app", "admin", "notes"
  */
 export function resolveVault(url: URL, env: { VAULT_BASE_DOMAIN?: string }): { name: string; rel: string } | null {
   const pathMatch = /^\/vault\/([^/]+)(\/.*|)$/.exec(url.pathname);
-  if (pathMatch) return { name: decodeURIComponent(pathMatch[1]!).toLowerCase(), rel: pathMatch[2] || "" };
+  if (pathMatch) {
+    let name: string;
+    try {
+      name = decodeURIComponent(pathMatch[1]!).toLowerCase();
+    } catch {
+      return { name: "", rel: pathMatch[2] || "" }; // a malformed escape: not a vault name (isVaultAddress refuses it)
+    }
+    return { name, rel: pathMatch[2] || "" };
+  }
 
   // Hostnames are already lowercased by URL parsing; fold again defensively.
   const host = url.hostname.toLowerCase();
@@ -109,7 +134,7 @@ export default {
         totpEnrolled: false,
         hasTokens: null,
         authServer: env.ISSUER_ORIGIN,
-        vaults: resolved ? [resolved.name] : [],
+        vaults: resolved && isVaultAddress(resolved.name) ? [resolved.name] : [],
       });
     }
 
@@ -133,14 +158,16 @@ export default {
       // `/mcp`) is byte-untouched.
       if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
         const derived = await deriveVaultFromToken(request, env);
-        if ("error" in derived) {
+        // A token naming a vault no name can have is as unroutable as one naming none (no DO wakes for it).
+        if ("error" in derived || !isVaultAddress(derived.vaultName)) {
           // No / invalid / unnameable token → 401 whose WWW-Authenticate names
           // the ROOT PRM, so a spec-following MCP client discovers the issuer
           // and requests the un-narrowed scopes its consent picker narrows to a
           // chosen vault.
           return withCors(
             Response.json(
-              { error: "Unauthorized", message: "API key required" },
+              // A key in the address is told so, here as at a vault's own door (T-576).
+              { error: "Unauthorized", message: keyInUrl(request) ? KEY_IN_URL_MESSAGE : "API key required" },
               { status: 401, headers: { "WWW-Authenticate": rootMcpWwwAuthenticate(request) } },
             ),
           );
@@ -171,7 +198,11 @@ export default {
           return json({ error: "Internal server error" }, 500);
         }
       }
-      return json({ error: "vault not addressable" }, 404);
+      return notAddressable();
+    }
+    if (!isVaultAddress(resolved.name)) {
+      await request.body?.cancel().catch(() => {});
+      return notAddressable();
     }
 
     // A person opening a vault's address in a browser (the app showed it as

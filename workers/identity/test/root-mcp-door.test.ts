@@ -169,19 +169,19 @@ describe("POST /mcp dispatches by whom the token was minted for", () => {
     expect(anon.status).toBe(401);
   });
 
-  test("a key sent as X-API-Key or ?key= (the vault worker's other two forms) goes on to the vault worker (review r1)", async () => {
+  test("a key sent as X-API-Key (the vault worker's other form) goes on to the vault worker (review r1); a key in the address goes nowhere (T-576)", async () => {
     const { fetcher, seen } = vaultStub();
     const viaHeader = await worker.fetch(post("/mcp", null, toolsList, { "x-api-key": "pvk_header" }), withVault(fetcher));
+    expect(viaHeader.status).toBe(200);
+    // ?key= is refused by both doors (it lands in logs and history), saying so, and never forwarded
     const viaQuery = await worker.fetch(post("/mcp?key=pvk_query", null, toolsList), withVault(fetcher));
-    expect([viaHeader.status, viaQuery.status]).toEqual([200, 200]);
-    // empty forms carry no key (as the vault's extractApiKey reads them): the account door's challenge
-    const empty = await worker.fetch(post("/mcp?key=", null, toolsList, { "x-api-key": "" }), withVault(fetcher));
+    expect(viaQuery.status).toBe(401);
+    expect(((await viaQuery.json()) as { message: string }).message).toMatch(/\?key=/);
+    // an empty form carries no key (as the vault's extractApiKey reads it): the account door's challenge
+    const empty = await worker.fetch(post("/mcp", null, toolsList, { "x-api-key": "" }), withVault(fetcher));
     expect(empty.status).toBe(401);
     expect(empty.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${ROOT_PRM}"`);
-    expect(seen.map((r) => [r.headers.get("x-api-key"), new URL(r.url).searchParams.get("key")])).toEqual([
-      ["pvk_header", null],
-      [null, "pvk_query"],
-    ]);
+    expect(seen.map((r) => [r.headers.get("x-api-key"), new URL(r.url).searchParams.get("key")])).toEqual([["pvk_header", null]]);
   });
 
   test("a CORS preflight: the vault worker's (every method and header either door takes) when bound, else the account door's", async () => {

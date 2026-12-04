@@ -85,6 +85,9 @@ const MODERN_CACHE_TTL_MS = 300_000;
 // JSON-RPC error codes (SDK types.js ErrorCode).
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
+
+/** The most JSON-RPC messages one POST may carry: the vault door's number (vault mcp.ts MAX_JSONRPC_BATCH, T-576). */
+export const MAX_JSONRPC_BATCH = 20;
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
 const INTERNAL_ERROR = -32603;
@@ -610,13 +613,13 @@ export async function handleAccountMcp(
     return jsonRpcHttpError(400, PARSE_ERROR, "Parse error: Invalid JSON");
   }
 
-  // A JSON-RPC batch (top-level array) is accepted with NO explicit size cap in
-  // v1 — EXACT parity with the vault door's `handleMcp`, whose transport framing
-  // this file transcribes. A batch-size ceiling is a legitimate shared-transport
-  // hardening, but it belongs on BOTH doors at once (a per-door cap would diverge
-  // the wire contract the two conformance suites pin); defer it to the shared
-  // Streamable-HTTP transport work rather than forking it here. Each request in
-  // the batch is still auth-gated (the gate ran above) and answered serially.
+  // A JSON-RPC batch (top-level array) carries at most MAX_JSONRPC_BATCH messages, on BOTH doors at once (T-576,
+  // Mythos 1.6: the vault door's `handleMcp`, whose transport framing this file transcribes, holds the same cap, so
+  // the wire contract the two conformance suites pin stays one). Each request in the batch is still auth-gated (the
+  // gate ran above) and answered serially.
+  if (Array.isArray(raw) && raw.length > MAX_JSONRPC_BATCH) {
+    return jsonRpcHttpError(400, INVALID_REQUEST, `Invalid Request: a batch carries at most ${MAX_JSONRPC_BATCH} messages`);
+  }
   const rawMessages = Array.isArray(raw) ? raw : [raw];
   const messages: JsonRpcMessage[] = [];
   for (const m of rawMessages) {
