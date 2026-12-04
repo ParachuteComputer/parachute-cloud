@@ -713,11 +713,13 @@ export class VaultDO extends DurableObject {
     }
   }
 
-  /** Whether this object's SQLite already holds the vault's tables (it was made, or at least used, before). */
+  /** Whether this object's SQLite already holds the vault's tables (it was made, or at least used, before). The
+   *  runtime's own tables don't count: `_cf_*` (key-value storage), `sqlite_*`, and `__*` (local dev's miniflare
+   *  records each object's name in `__miniflare_do_name`). */
   private sqlHoldsVault(): boolean {
     return (
       this.ctx.storage.sql
-        .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 4) <> '_cf_' AND substr(name, 1, 7) <> 'sqlite_' LIMIT 1")
+        .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 4) <> '_cf_' AND substr(name, 1, 7) <> 'sqlite_' AND substr(name, 1, 2) <> '__' LIMIT 1")
         .toArray().length > 0
     );
   }
