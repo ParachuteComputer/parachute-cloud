@@ -230,7 +230,8 @@ app.get("/.well-known/parachute-account", (c) => accountDescriptor(depsFor(c.env
 // for the `account:vaults` connection scope. Sits under the `/.well-known`
 // ceremony prefix, so it is already run-worker-first (no manifest change).
 app.get("/.well-known/oauth-protected-resource/account/mcp", (c) => accountMcpProtectedResource(depsFor(c.env)));
-// The root `/mcp` is the account door too (T-573, as a box's hub has it): its document names `<front door>/mcp`.
+// The root `/mcp` is the account door too (T-573, as a box's hub has it): its document names `<origin>/mcp`, the origin
+// asked on when it is this worker's own (issuer or bound), else the front door (account-mcp-http.ts resourceOrigin).
 app.get("/.well-known/oauth-protected-resource/mcp", (c) => accountMcpProtectedResource(depsFor(c.env), "/mcp", c.req.raw));
 // OpenAI's app directory proves a domain by fetching this path for a token set in its dashboard (T-573). The token is
 // the deploy's OPENAI_APPS_CHALLENGE var, served as plain text; unset, there is nothing to prove and the path is a 404.
@@ -933,12 +934,16 @@ async function rootMcp(c: { env: Env; req: { raw: Request }; executionCtx: { wai
   // A preflight carries no token, so it can't say which door follows. The vault worker's preflight allows every
   // method and header either door takes (the account door's are a subset), so it answers when bound, as it did here
   // before T-573; unbound, only the account door is here.
-  if (req.method === "OPTIONS") return vault ? forwardToVault(vault, req) : accountMcpPreflight();
+  if (req.method === "OPTIONS") {
+    if (!vault) return accountMcpPreflight();
+    const res = await forwardToVault(vault, req);
+    return res.ok ? res : accountMcpPreflight(); // a vault that can't answer must not leave the account door uncallable
+  }
   const m = /^Bearer\s+(.+)$/i.exec((req.headers.get("authorization") ?? "").trim());
   const bearer = m ? m[1]!.trim() : "";
   // The vault worker also takes its key as X-API-Key or ?key= (vault auth.ts extractApiKey); the account door reads
   // only a bearer. A key sent those ways is a vault connection made before, and goes on unchanged.
-  const otherKey = !bearer && (req.headers.has("x-api-key") || new URL(req.url).searchParams.has("key"));
+  const otherKey = !bearer && !!(req.headers.get("x-api-key") || new URL(req.url).searchParams.get("key"));
   if (!otherKey && (!bearer || (peekAudience(bearer) ?? []).includes(ACCOUNT_TOKEN_AUDIENCE))) return accountDoor(c, "/mcp");
   if (!vault) return mcpRouteMissing();
   return forwardToVault(vault, req);

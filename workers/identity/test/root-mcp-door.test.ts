@@ -174,6 +174,10 @@ describe("POST /mcp dispatches by whom the token was minted for", () => {
     const viaHeader = await worker.fetch(post("/mcp", null, toolsList, { "x-api-key": "pvk_header" }), withVault(fetcher));
     const viaQuery = await worker.fetch(post("/mcp?key=pvk_query", null, toolsList), withVault(fetcher));
     expect([viaHeader.status, viaQuery.status]).toEqual([200, 200]);
+    // empty forms carry no key (as the vault's extractApiKey reads them): the account door's challenge
+    const empty = await worker.fetch(post("/mcp?key=", null, toolsList, { "x-api-key": "" }), withVault(fetcher));
+    expect(empty.status).toBe(401);
+    expect(empty.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${ROOT_PRM}"`);
     expect(seen.map((r) => [r.headers.get("x-api-key"), new URL(r.url).searchParams.get("key")])).toEqual([
       ["pvk_header", null],
       [null, "pvk_query"],
@@ -181,9 +185,23 @@ describe("POST /mcp dispatches by whom the token was minted for", () => {
   });
 
   test("a CORS preflight: the vault worker's (every method and header either door takes) when bound, else the account door's", async () => {
-    const { fetcher, seen } = vaultStub();
-    await worker.fetch(new Request(`${MY}/mcp`, { method: "OPTIONS" }), withVault(fetcher));
-    expect(seen.map((r) => r.method)).toEqual(["OPTIONS"]);
+    const VAULT_HEADERS = "Content-Type, Authorization, X-API-Key, Mcp-Session-Id";
+    const seen: string[] = [];
+    const vaultPreflight = {
+      fetch: async (r: Request) => {
+        seen.push(r.method);
+        return new Response(null, { status: 204, headers: { "access-control-allow-origin": "*", "access-control-allow-headers": VAULT_HEADERS } });
+      },
+    } as unknown as Fetcher;
+    const bound = await worker.fetch(new Request(`${MY}/mcp`, { method: "OPTIONS" }), withVault(vaultPreflight));
+    expect(seen).toEqual(["OPTIONS"]);
+    expect(bound.status).toBe(204);
+    expect(bound.headers.get("access-control-allow-headers")).toBe(VAULT_HEADERS);
+    // a vault that fails its preflight still leaves the account door callable
+    const broken = { fetch: async () => { throw new Error("down"); } } as unknown as Fetcher;
+    const fallback = await worker.fetch(new Request(`${MY}/mcp`, { method: "OPTIONS" }), withVault(broken));
+    expect(fallback.status).toBe(204);
+    expect(fallback.headers.get("access-control-allow-origin")).toBe("*");
     const res = await worker.fetch(new Request(`${MY}/mcp`, { method: "OPTIONS" }), withVault(undefined));
     expect(res.status).toBe(204);
     expect(res.headers.get("access-control-allow-origin")).toBe("*");
