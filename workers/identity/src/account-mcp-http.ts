@@ -86,6 +86,9 @@ const MODERN_CACHE_TTL_MS = 300_000;
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
 
+/** The vault worker's refusal of a key in the address (vault auth.ts KEY_IN_URL_MESSAGE; a test holds them equal). */
+export const KEY_IN_URL_MESSAGE = "a key in the address (?key=) is not accepted: send it as Authorization: Bearer <key>";
+
 /** The most JSON-RPC messages one POST may carry: the vault door's number (vault mcp.ts MAX_JSONRPC_BATCH, T-576). */
 export const MAX_JSONRPC_BATCH = 20;
 const METHOD_NOT_FOUND = -32601;
@@ -576,6 +579,10 @@ export async function handleAccountMcp(
   path: AccountMcpPath = "/account/mcp",
 ): Promise<Response> {
   if (req.method === "OPTIONS") return preflight();
+
+  // A key in the address is refused before anything else (T-576), with the vault door's words and this door's
+  // challenge, so a client still set up with one learns why and can sign in again. Both addresses (/mcp, /account/mcp).
+  if (new URL(req.url).searchParams.get("key")) return authFailure(401, "invalid_request", KEY_IN_URL_MESSAGE, deps, path, req);
 
   // Auth gate — BEFORE any JSON-RPC (or method framing): a bare/invalid/wrong
   // credential gets the RFC 9728 challenge, not a transport-shaped answer.

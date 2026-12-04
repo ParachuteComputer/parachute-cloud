@@ -121,6 +121,19 @@ describe("POST /mcp dispatches by whom the token was minted for", () => {
     expect(seen).toHaveLength(0);
   });
 
+  test("a key in the address is refused beside a good account token, at /mcp and at /account/mcp, each with its own challenge (T-576)", async () => {
+    const { id } = await seedUser(`root-mcp-k-${crypto.randomUUID().slice(0, 6)}@example.com`);
+    const token = await accountToken(id, [`account:${id}:vaults`]);
+    const { fetcher, seen } = vaultStub();
+    for (const [path, prm] of [["/mcp", ROOT_PRM], ["/account/mcp", ROOT_PRM.replace(/\/mcp$/, "/account/mcp")]] as const) {
+      const res = await worker.fetch(post(`${path}?key=x`, token, toolsList), withVault(fetcher));
+      expect(res.status, path).toBe(401);
+      expect(res.headers.get("www-authenticate"), path).toBe(`Bearer resource_metadata="${prm}"`);
+      expect(((await res.json()) as { error_description: string }).error_description, path).toMatch(/\?key=/);
+    }
+    expect(seen).toHaveLength(0);
+  });
+
   test("a refused account token at /mcp is challenged with the root document, not /account/mcp's", async () => {
     const { id } = await seedUser(`root-mcp-b-${crypto.randomUUID().slice(0, 6)}@example.com`);
     const readOnly = await accountToken(id, [`account:${id}:read`]); // an account token that opens no MCP door
@@ -176,7 +189,8 @@ describe("POST /mcp dispatches by whom the token was minted for", () => {
     // ?key= is refused by both doors (it lands in logs and history), saying so, and never forwarded
     const viaQuery = await worker.fetch(post("/mcp?key=pvk_query", null, toolsList), withVault(fetcher));
     expect(viaQuery.status).toBe(401);
-    expect(((await viaQuery.json()) as { message: string }).message).toMatch(/\?key=/);
+    expect(viaQuery.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${ROOT_PRM}"`);
+    expect(((await viaQuery.json()) as { error_description: string }).error_description).toMatch(/\?key=/);
     // an empty form carries no key (as the vault's extractApiKey reads it): the account door's challenge
     const empty = await worker.fetch(post("/mcp", null, toolsList, { "x-api-key": "" }), withVault(fetcher));
     expect(empty.status).toBe(401);
