@@ -502,7 +502,10 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     const wireBefore = w.wire.length;
     // The member's token there carries the member's level, so a read takes only the parameters it lists.
     const odd = await w.tool(bo.ai, "doctor", { vault: ref, deep: true, fix: true });
-    expect(odd.data).toMatchObject({ error_type: "invalid_query", field: "fix" });
+    expect(odd.data).toMatchObject({ error_type: "unknown_parameter", field: "fix" });
+    // An upload in any other spelling of its action is an upload: refused while the AI may only read there.
+    const sneaky = await w.tool(bo.ai, "attachment-url", { vault: ref, action: ["upload"], record: "r1", filename: "a.txt", size_bytes: 1 });
+    expect(sneaky.data).toMatchObject({ error_type: "vault_read_only" });
     const early = await w.tool(bo.ai, "manage-types", { vault: ref, tag: "episode", kind: "type" });
     expect(early.data).toMatchObject({ error_type: "vault_read_only" });
     expect(early.data.allow_at).toContain("/account/door-share?vault=");

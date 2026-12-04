@@ -53,6 +53,7 @@ import { plainMessage, refusalOfError } from "@openparachute/core/src/mcp-refusa
 import { buildDocsTool, type DocsContext } from "@openparachute/core/src/docs-tool.js";
 import { DOCS_TOOL, VAULT_READ_TOOLS, VAULT_WRITE_TOOLS, vaultToolAnnotations, vaultToolNeed, type ListedVaultTool } from "./account-vault-tools.ts";
 import { ACCOUNT_DOCS } from "./docs.ts";
+import { unknownParams } from "@openparachute/core/src/mcp-short.js";
 import { type BriefVault, CREATE_VAULT_RULE, mainOf } from "@openparachute/core/src/account-brief.js";
 import { aiLevelHere, sharedHereByName, sharedHereFor, sharedStates, sharedVaultPage, wordsFor, type SharedHere } from "./vault-words.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
@@ -874,11 +875,14 @@ function vaultTool(
       const there = ctx.deps.crossDoor && vault.includes("@") ? await doorTarget(ctx, vault.toLowerCase()) : null;
       if (ctx.deps.crossDoor && vault.includes("@") && !there) throw new AccountToolError("vault_not_covered", `Vault "${vault}" is not among the vaults this connection reaches.`);
       // Another door mints the member's token at the member's level there, whatever the call needs, so a call this door
-      // reads as a read takes only the parameters it lists: nothing another engine might run as a write reaches it.
+      // reads as a read takes only the parameters this pin's engine lists for it (refused in the engine's own words,
+      // core mcp-short.ts unknownParams: its fix, `_` names allowed): no name another engine might run as a write.
       if (there && need === "read" && schema.properties && typeof schema.properties === "object") {
-        const listed = new Set(Object.keys(schema.properties));
-        const other = Object.keys(rest).filter((k) => !listed.has(k));
-        if (other.length) throw new AccountToolError("invalid_query", `${name} on a vault on another door takes only its listed parameters; not ${other.join(", ")}.`, { field: other[0], vault });
+        const problem = unknownParams(name, rest, Object.keys(schema.properties), true)[0];
+        if (problem) {
+          const { error_type, message, ...fields } = problem;
+          throw new AccountToolError(error_type, message, { ...fields, vault });
+        }
       }
       const res = there
         ? await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, {

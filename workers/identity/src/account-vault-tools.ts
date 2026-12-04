@@ -51,7 +51,9 @@ export const VAULT_WRITE_TOOLS: readonly ListedVaultTool[] = [folded("manage-typ
 export function vaultToolNeed(name: string, args: Record<string, unknown>): "read" | "write" {
   if (name === "manage-types") return "write";
   if (name === "vault-info") return args.description !== undefined ? "write" : "read";
-  if (name === "attachment-url") return args.action === "upload" ? "write" : "read";
+  // Anything but a plain download (or no action, which the vault refuses) counts as the upload: the engine picks its
+  // action by key, so `["upload"]` would run as one.
+  if (name === "attachment-url") return args.action === undefined || args.action === "download" ? "read" : "write";
   return "read";
 }
 
