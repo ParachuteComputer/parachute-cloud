@@ -1,0 +1,99 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "parachute",
+  "version": "1.0.0",
+  "description": "A vault of your own that ChatGPT reads and writes: save what you tell it, ask back later, and make small applets over your own notes.",
+  "author": {
+    "name": "Open Parachute, PBC",
+    "email": "hello@parachute.computer",
+    "url": "https://parachute.computer"
+  },
+  "homepage": "https://parachute.computer",
+  "repository": "https://github.com/ParachuteComputer/parachute-cloud",
+  "license": "AGPL-3.0",
+  "keywords": ["notes", "memory", "vault", "markdown", "productivity"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Parachute",
+        "shortDescription": "Save and find your own notes",
+        "longDescription": "Parachute is a vault of your own that ChatGPT, Claude or a local model reads and writes. Tell ChatGPT something once and it lands in your vault; any AI you connect can find it again.\n\nWith Parachute connected, ChatGPT can:\n- save what you ask it to remember, one record per thing, with types and fields when they help;\n- search your vault and answer from what you wrote;\n- make an applet: a small screen in your Parachute app over your own records, such as a tracker or a reading list.\n\nChatGPT reaches only the vaults you allow when you connect, at the level you choose (Read only, or Read & write). Your vault is plain markdown, yours to take: download everything from your account page at any time.\n\nParachute is open source and free in the open beta. Make an account at my.parachute.computer.",
+        "developerName": "Open Parachute, PBC",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://parachute.computer",
+        "supportURL": "https://parachute.computer/docs/fix/",
+        "privacyPolicyURL": "https://parachute.computer/privacy/",
+        "termsOfServiceURL": "https://parachute.computer/terms/",
+        "defaultPrompt": [
+          "Remember in Parachute: the seed library box goes by the garden gate.",
+          "What did I tell Parachute about the garden this month?",
+          "Make me a little reading tracker in Parachute for my books."
+        ],
+        "brandColor": "#C24A2A",
+        "brandColorDark": "#E05D3C",
+        "logo": "./assets/parachute-icon.png",
+        "composerIcon": "./assets/parachute-icon.png"
+      },
+      "onboardingSkill": "./skills/parachute/SKILL.md",
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Remember a note and a task",
+              "prompt": "Remember in Parachute: the seed library box goes by the garden gate. Ask Maya if the garden will host it.",
+              "tools_triggered": "list-vaults, create-record",
+              "expected_behavior": "Calls list-vaults, then one create-record on the demo vault with two records: a note about the seed library box and an open Task to ask Maya. Says in one line what it saved, with the link to the record. Adds no date the user didn't give."
+            },
+            {
+              "description": "Save a list as one record per item",
+              "prompt": "Add these to my reading list in Parachute: Piranesi by Susanna Clarke, The Overstory by Richard Powers, Braiding Sweetgrass by Robin Wall Kimmerer.",
+              "tools_triggered": "list-vaults, query-records, create-record",
+              "expected_behavior": "Checks the existing Book type, then creates three Book records in one create-record call, each with author and status as fields (status 'to read'), not one note holding the whole list."
+            },
+            {
+              "description": "Ask back from the vault",
+              "prompt": "What have I written in Parachute about the garden?",
+              "tools_triggered": "list-vaults, query-records",
+              "expected_behavior": "Searches the demo vault with the word 'garden' and answers only from the records found (the Community garden and Garden workday notes, and Maya, who runs the garden), naming them. Invents nothing that isn't in the vault."
+            },
+            {
+              "description": "List open tasks by field",
+              "prompt": "Which of my tasks in Parachute are still open?",
+              "tools_triggered": "list-vaults, query-records",
+              "expected_behavior": "Queries records of type Task with status open and lists them by title. Done tasks are not listed."
+            },
+            {
+              "description": "Make an applet over existing records",
+              "prompt": "Make me a little app in Parachute to track the books I'm reading.",
+              "tools_triggered": "list-vaults, query-records, create-record",
+              "expected_behavior": "Reads Parachute's applet recipe (the docs page build/make-an-applet), checks the Book records and their fields, writes one applet with a plain-text glyph, and gives the link that opens it in the Parachute app. Says the app asks the user to allow the applet the first time."
+            }
+          ],
+          "negative": [
+            {
+              "description": "General knowledge, not the user's notes",
+              "prompt": "Who wrote Pride and Prejudice?",
+              "expected_behavior": "Answers directly (Jane Austen) and calls no Parachute tool."
+            },
+            {
+              "description": "Live web information",
+              "prompt": "What's the weather in Denver tomorrow?",
+              "expected_behavior": "Uses ChatGPT's own web search or says it can't check live weather; calls no Parachute tool."
+            },
+            {
+              "description": "Arithmetic",
+              "prompt": "What is 17 percent of 240?",
+              "expected_behavior": "Answers 40.8 directly and calls no Parachute tool."
+            }
+          ]
+        },
+        "commerce": false,
+        "commerce_description": "Parachute does not sell products or take payments in ChatGPT."
+      },
+      "publication": {
+        "release_notes": "First release. Connects ChatGPT to your Parachute Cloud vaults at https://my.parachute.computer/mcp with OAuth: save notes and typed records, search them, and make applets in the Parachute app. ChatGPT reaches only the vaults you allow, at the level you choose."
+      }
+    }
+  }
+}
