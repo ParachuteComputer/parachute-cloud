@@ -49,7 +49,11 @@ import {
   accountVaultsGrant,
   composedAccountGrant,
 } from "@openparachute/door-contract";
-import { plainMessage } from "@openparachute/core/src/mcp-refusal.js";
+import { plainMessage, refusalOfError } from "@openparachute/core/src/mcp-refusal.js";
+import { buildDocsTool, type DocsContext } from "@openparachute/core/src/docs-tool.js";
+import { DOCS_TOOL, VAULT_READ_TOOLS, VAULT_WRITE_TOOLS, vaultToolAnnotations, vaultToolNeed, type ListedVaultTool } from "./account-vault-tools.ts";
+import { ACCOUNT_DOCS } from "./docs.ts";
+import { unknownParams } from "@openparachute/core/src/mcp-short.js";
 import { type BriefVault, CREATE_VAULT_RULE, mainOf } from "@openparachute/core/src/account-brief.js";
 import { aiLevelHere, sharedHereByName, sharedHereFor, sharedStates, sharedVaultPage, wordsFor, type SharedHere } from "./vault-words.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
@@ -283,8 +287,13 @@ export interface AccountMcpTool {
   description: string;
   inputSchema: Record<string, unknown>;
   annotations: AccountToolAnnotations;
+  /** Hints that depend on whether the connection can write somewhere (vault-info, attachment-url): they win over
+   *  `annotations` in {@link toolsFor}. */
+  annotationsFor?: (canWrite: boolean) => AccountToolAnnotations;
   /** The executor returns the vault's own MCP `result` (content blocks), passed through untouched. */
   passThrough?: boolean;
+  /** Listed only to a connection that can write somewhere ({@link grantCanWrite}). */
+  writeOnly?: boolean;
   execute(args: Record<string, unknown>, ctx: AccountToolContext): Promise<unknown>;
 }
 
@@ -752,56 +761,58 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
   return { vaults_queried: targets, results };
 }
 
-// --- writes: the vault's own note tools, one named vault at a time -------------
+// --- the vault's own tools, one named vault at a time ---------------------------
 
-/** How long a write hop may take before the door gives up on it. */
-export const WRITE_TIMEOUT_MS = 30_000;
+/** How long a hop to one vault's own tool (a write, or a read like doctor) may take before the door gives up on it. */
+export const VAULT_TOOL_TIMEOUT_MS = 30_000;
+
+/**
+ * The most this door reads of another door's answer to read-attachment: a vault gives an image up to 4 MiB, base64 in
+ * JSON (a third more). Every other answer from another door is held to DOOR_ANSWER_MAX_BYTES.
+ */
+export const DOOR_ATTACHMENT_MAX_BYTES = 6 * 1024 * 1024;
 
 /** "fern (read), bake (write)": the vaults this connection reaches and its level on each, for a refusal. */
 function reachList(coverage: Coverage, grant: AccountConnectionGrant): string {
   return coverage.names.map((n) => `${n} (${keyLevelOnVault(grant, n)})`).join(", ") || "none";
 }
 
+/** The refusal of a write where this connection can only read: says plainly whether the person can change that, and
+ *  where (they allow it, never this connection). */
+function readOnlyRefusal(tool: string, named: string, ctx: AccountToolContext, m: { can: string; ai_can: string } | null, page: string | null): never {
+  const allow =
+    m && page && m.can === "write" && m.ai_can !== "write" && lowerLevel(ctx.grant.wildcard ?? "read", "write") === "write"
+      ? ` A vault shared with a person starts at read for their AI. Only the person can allow writing there, once: give them this link and do not open it yourself: ${page} . Nothing was written, here or anywhere else.`
+      : "";
+  throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.${allow}`, allow ? { vault: named, allow_at: page } : { vault: named });
+}
+
 /**
- * Resolve the vault a write names: it must be named, be EXACTLY one of the live coverage names (no case folding, no
- * path tricks — the name is compared as a whole string, never parsed; a vault on another door, `<name>@<host>`, is
- * matched lowercased, as the query tools match it), and carry `write` or more at the level seam.
+ * Resolve the vault a call names, for a call that needs `need` there: it must be named, be EXACTLY one of the live
+ * coverage names (no case folding, no path tricks — the name is compared as a whole string, never parsed; a vault on
+ * another door, `<name>@<host>`, is matched lowercased, as the query tools match it, and a vault shared with the
+ * person on this door is reached as {@link sharedTarget} says), and carry `need` or more at the level seam.
  * Every refusal names the vaults the connection reaches and its level on each.
  */
-async function writableVault(tool: string, args: Record<string, unknown>, ctx: AccountToolContext): Promise<string> {
+async function vaultFor(tool: string, args: Record<string, unknown>, ctx: AccountToolContext, need: "read" | "write"): Promise<string> {
   const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
   const named = args.vault;
   if (typeof named !== "string" || named.length === 0) {
     throw new AccountToolError(
       "vault_required",
-      `${tool} needs \`vault\`: the vault to write to. This connection reaches ${reachList(coverage, ctx.grant)}.`,
+      `${tool} needs \`vault\`: the vault to ${need === "write" ? "write to" : "read"}. This connection reaches ${reachList(coverage, ctx.grant)}.`,
       { vaults: Object.fromEntries(coverage.names.map((n) => [n, keyLevelOnVault(ctx.grant, n)])) },
     );
   }
   if (ctx.deps.crossDoor && named.includes("@")) {
     const there = await doorTarget(ctx, named.toLowerCase());
     if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`);
-    if (there.level !== "write") {
-      // Read first: say plainly whether the person can change that, and where (they allow it, never this connection).
-      const allow =
-        there.m.can === "write" && there.m.ai_can !== "write" && lowerLevel(ctx.grant.wildcard ?? "read", "write") === "write"
-          ? ` A vault shared with a person starts at read for their AI. Only the person can allow writing there, once: give them this link and do not open it yourself: ${doorSharePage(ctx.deps, there.m)} . Nothing was written, here or anywhere else.`
-          : "";
-      throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.${allow}`, allow ? { vault: named, allow_at: doorSharePage(ctx.deps, there.m) } : { vault: named });
-    }
+    if (need === "write" && there.level !== "write") readOnlyRefusal(tool, named, ctx, there.m, doorSharePage(ctx.deps, there.m));
     return named;
   }
   const here = coverage.names.includes(named) ? null : await sharedTarget(ctx, named);
   if (here) {
-    if (here.level !== "write") {
-      // Read first (call 5b): say plainly whether the person can change that, and where. They allow it, never this connection.
-      const page = sharedVaultPage(ctx.deps, named);
-      const allow =
-        here.m.can === "write" && here.m.ai_can !== "write" && lowerLevel(ctx.grant.wildcard ?? "read", "write") === "write"
-          ? ` A vault shared with a person starts at read for their AI. Only the person can allow writing there, once: give them this link and do not open it yourself: ${page} . Nothing was written, here or anywhere else.`
-          : "";
-      throw new AccountToolError("vault_read_only", `This connection can only read "${named}", so ${tool} is refused there.${allow}`, allow ? { vault: named, allow_at: page } : { vault: named });
-    }
+    if (need === "write" && here.level !== "write") readOnlyRefusal(tool, named, ctx, here.m, sharedVaultPage(ctx.deps, named));
     return named;
   }
   if (!coverage.names.includes(named)) {
@@ -811,77 +822,102 @@ async function writableVault(tool: string, args: Record<string, unknown>, ctx: A
     );
   }
   const level = keyLevelOnVault(ctx.grant, named);
-  if (level === null || COMPOSED_VERB_RANK[level] < COMPOSED_VERB_RANK.write) {
+  if (level === null || COMPOSED_VERB_RANK[level] < COMPOSED_VERB_RANK[need]) {
     throw new AccountToolError(
-      "vault_read_only",
-      `This connection can only read "${named}", so ${tool} is refused there. It reaches ${reachList(coverage, ctx.grant)}.`,
+      need === "write" ? "vault_read_only" : "vault_not_covered",
+      need === "write"
+        ? `This connection can only read "${named}", so ${tool} is refused there. It reaches ${reachList(coverage, ctx.grant)}.`
+        : `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`,
     );
   }
   return named;
 }
 
+/** What a vault tool's call is called in a refusal: the tool, and its action where the action needs write. */
+function callLabel(name: string, args: Record<string, unknown>): string {
+  if (name === "attachment-url" && args.action !== "download") return 'attachment-url (anything but {action: "download"})';
+  return name === "vault-info" && args.description !== undefined ? "vault-info {description}" : name;
+}
+
+/** The `vault` selector every vault tool takes here (the box's account door's words, parachute-core hub account-mcp-backend.ts). */
+const VAULT_FIELD = { type: "string", description: "Vault name (list-vaults shows them)." } as const;
+
 /**
- * One account-door write tool: the vault's own MCP tool of the same name, reached through one hop at `write`
- * (never the person's role, never admin), stamped with the key. The arguments (less `vault`) go to the vault
- * unchanged, so the engine's own schema and checks decide what a write may be; its answer comes back unchanged.
+ * One account-door vault tool: the vault's own MCP tool of the same name, reached through one hop at the level the call
+ * needs there (`need`: read, or write; never the person's role, never admin), stamped with the key. The arguments (less
+ * `vault`) go to the vault unchanged, so the engine's own schema and checks decide what a call may do; its answer comes
+ * back unchanged. A vault on another door (`there`) is reached the same way with the member's own token.
  */
-function writeTool(name: string, description: string): AccountMcpTool {
+function vaultTool(
+  listed: ListedVaultTool,
+  opts: { need: (args: Record<string, unknown>) => "read" | "write"; annotations: AccountToolAnnotations; annotationsFor?: (canWrite: boolean) => AccountToolAnnotations; writeOnly?: boolean },
+): AccountMcpTool {
+  const { name } = listed;
+  const schema = listed.inputSchema;
+  const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
   return {
     name,
-    description,
-    annotations: name.startsWith("delete-") ? REMOVE : CHANGE,
+    description: listed.description,
+    annotations: opts.annotations,
+    ...(opts.annotationsFor ? { annotationsFor: opts.annotationsFor } : {}),
+    ...(opts.writeOnly ? { writeOnly: true } : {}),
     inputSchema: {
-      type: "object",
-      properties: {
-        vault: {
-          type: "string",
-          description: "The vault to write to, exactly as list-vaults names it. Required: a write always names its vault.",
-        },
-      },
-      required: ["vault"],
-      additionalProperties: true,
+      ...schema,
+      properties: { ...((schema.properties as Record<string, unknown> | undefined) ?? {}), vault: VAULT_FIELD },
+      required: [...required.filter((r) => r !== "vault"), "vault"],
     },
     passThrough: true,
     async execute(args, ctx) {
-      const vault = await writableVault(name, args, ctx);
+      const need = opts.need(args);
+      const vault = await vaultFor(callLabel(name, args), args, ctx, need);
       const { vault: _named, ...rest } = args;
       const attribution = principalAttributionClaims(ctx.principal);
       const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: rest } };
-      // A vault on another door: the same call, sent there with the member's own token (never this account's).
       const there = ctx.deps.crossDoor && vault.includes("@") ? await doorTarget(ctx, vault.toLowerCase()) : null;
       if (ctx.deps.crossDoor && vault.includes("@") && !there) throw new AccountToolError("vault_not_covered", `Vault "${vault}" is not among the vaults this connection reaches.`);
+      // Another door mints the member's token at the member's level there, whatever the call needs, so a call this door
+      // reads as a read takes only the parameters this pin's engine lists for it (refused in the engine's own words,
+      // core mcp-short.ts unknownParams: its fix, `_` names allowed): no name another engine might run as a write.
+      if (there && need === "read" && schema.properties && typeof schema.properties === "object") {
+        const problem = unknownParams(name, rest, Object.keys(schema.properties), true)[0];
+        if (problem) {
+          const { error_type, message, ...fields } = problem;
+          throw new AccountToolError(error_type, message, { ...fields, vault });
+        }
+      }
       const res = there
         ? await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, {
             method: "POST",
             path: "/mcp",
-            need: "write",
+            need,
             jsonBody: rpc,
             headers: { accept: "application/json, text/event-stream" },
-            timeoutMs: WRITE_TIMEOUT_MS,
+            timeoutMs: VAULT_TOOL_TIMEOUT_MS,
           }).catch((e) => hopRefusal(e, vault))
         : await callVaultApi(ctx.db, ctx.deps, {
-        userId: ctx.accountId,
-        vaultName: vault,
-        method: "POST",
-        apiPath: "/mcp",
-        verb: "write",
-        clientId: ACCOUNT_TOKEN_CLIENT_ID,
-        extraHeaders: { accept: "application/json, text/event-stream" },
-        jsonBody: rpc,
-        signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
-        ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
-        ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
-      });
+            userId: ctx.accountId,
+            vaultName: vault,
+            method: "POST",
+            apiPath: "/mcp",
+            verb: need,
+            clientId: ACCOUNT_TOKEN_CLIENT_ID,
+            extraHeaders: { accept: "application/json, text/event-stream" },
+            jsonBody: rpc,
+            signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
+            ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
+            ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
+          });
       type RpcAnswer = {
         result?: { isError?: unknown; structuredContent?: { error_type?: unknown }; content?: { text?: unknown }[] };
         error?: string | { message?: unknown; data?: unknown };
         error_type?: unknown;
         message?: unknown;
       };
+      const refused = need === "write" ? "the vault refused the write" : "the vault refused the call";
       let body: RpcAnswer | null = null;
       try {
         // Another door's answer is read up to a bound (door-statements.ts readDoorJson); a vault of this door's as before.
-        body = (there ? await readDoorJson(res, DOOR_ANSWER_MAX_BYTES) : await res.json()) as RpcAnswer;
+        body = (there ? await readDoorJson(res, name === "read-attachment" ? DOOR_ATTACHMENT_MAX_BYTES : DOOR_ANSWER_MAX_BYTES) : await res.json()) as RpcAnswer;
       } catch {
         // Not JSON-RPC: refused below.
       }
@@ -897,21 +933,32 @@ function writeTool(name: string, description: string): AccountMcpTool {
         // and fields are kept. A new vault's refusal is an isError result, passed through below as the vault said it.
         const data = body.error.data && typeof body.error.data === "object" ? (body.error.data as Record<string, unknown>) : {};
         const { error_type, ...fields } = data;
-        const message = typeof body.error.message === "string" ? plainMessage(body.error.message) : "the vault refused the write";
+        const message = typeof body.error.message === "string" ? plainMessage(body.error.message) : refused;
         if (typeof error_type === "string") throw new AccountToolError(error_type, `${vault}: ${message}`, { ...fields, vault });
         throw new AccountToolError("vault_error", `${vault}: ${message}`, { vault });
       }
+      if (there && res.ok && !body) {
+        throw new AccountToolError("vault_unavailable", `${vault}: the vault's answer was larger than this door reads from another door, or not JSON${need === "write" ? "; nothing is known to be written" : ""}.`, { vault });
+      }
       if (!res.ok || !body || body.result === undefined) {
-        throw new AccountToolError("vault_unavailable", `${vault}: the vault answered ${res.status}; nothing is known to be written.`, { vault });
+        throw new AccountToolError("vault_unavailable", `${vault}: the vault answered ${res.status}${need === "write" ? "; nothing is known to be written" : ""}.`, { vault });
       }
       // An older vault's bare-text isError (an unknown tool, a crash) has no type: it is still one refusal here.
       if (body.result.isError === true && typeof body.result.structuredContent?.error_type !== "string") {
         const text = body.result.content?.find((c) => typeof c?.text === "string")?.text;
-        throw new AccountToolError("vault_error", `${vault}: ${typeof text === "string" ? text : "the vault refused the write"}`, { vault });
+        throw new AccountToolError("vault_error", `${vault}: ${typeof text === "string" ? text : refused}`, { vault });
       }
       return body.result;
     },
   };
+}
+
+/** A record write: the vault's own tool of that name at `write` (described here, its arguments the vault's own). */
+function writeTool(name: string, description: string): AccountMcpTool {
+  return vaultTool(
+    { name, description, inputSchema: { type: "object", properties: {}, additionalProperties: true } },
+    { need: () => "write", annotations: name.startsWith("delete-") ? REMOVE : CHANGE, writeOnly: true },
+  );
 }
 
 const WRITE_TOOLS: readonly AccountMcpTool[] = [
@@ -939,6 +986,58 @@ const OLD_WRITE_TOOLS: readonly AccountMcpTool[] = [
   writeTool("delete-note", oldNameOf("delete-record")),
 ];
 
+/**
+ * The rest of a vault's tools (T-573), so a connection at this one address loses nothing it would have at a single
+ * vault's: list-types, vault-info, doctor, read-attachment and attachment-url for every connection (each at the level
+ * its call needs: vault-info's `description` and attachment-url's upload need write), and manage-types for one that can
+ * write somewhere. Words, schemas and hints are the vault's own (account-vault-tools.ts). `docs` is answered here
+ * ({@link docsTool}); it sits where a vault lists it.
+ */
+function vaultTools(): AccountMcpTool[] {
+  return [
+    ...VAULT_READ_TOOLS.map((t) =>
+      t.name === DOCS_TOOL.name
+        ? docsTool
+        : vaultTool(t, {
+            need: (args) => vaultToolNeed(t.name, args),
+            annotations: vaultToolAnnotations(t.name, false),
+            annotationsFor: (canWrite) => vaultToolAnnotations(t.name, canWrite),
+          }),
+    ),
+    ...VAULT_WRITE_TOOLS.map((t) => vaultTool(t, { need: () => "write", annotations: vaultToolAnnotations(t.name, true), writeOnly: true })),
+  ];
+}
+
+/** Where this door's docs are (env PARACHUTE_DOCS_URL; unset: parachute.computer) and the version it runs. */
+export const docsOf = (deps: OAuthDeps): DocsContext => deps.docs ?? ACCOUNT_DOCS;
+
+/**
+ * `docs` (T-573): Parachute's docs for this version, answered here by the engine's own tool (docs-tool.ts), so it
+ * needs no vault: a connection that reaches none yet (a new account) reads `build/make-an-applet` as well as any. It
+ * reads the docs site and nothing of any vault, so it takes no `vault`.
+ */
+const docsTool: AccountMcpTool = {
+  name: DOCS_TOOL.name,
+  description: DOCS_TOOL.description,
+  inputSchema: DOCS_TOOL.inputSchema,
+  annotations: vaultToolAnnotations(DOCS_TOOL.name, false),
+  passThrough: true,
+  async execute(args, ctx) {
+    const docs = docsOf(ctx.deps);
+    if (!docs.origin) throw new AccountToolError("unknown_tool", "This door serves no docs.");
+    const tool = buildDocsTool({ origin: docs.origin, version: docs.version });
+    try {
+      return { content: tool.resultContent(await tool.execute(args)) };
+    } catch (e) {
+      // The tool's own refusal (invalid_topic, unknown_topic, docs_unreachable), in the one refusal shape.
+      const r = refusalOfError(e);
+      if (!r) throw e;
+      const { error_type, message, ...fields } = r;
+      throw new AccountToolError(error_type, message, fields);
+    }
+  },
+};
+
 /** The account door's old names and the name each is counted against (T-456): 1.0 removes them on these counts. */
 export const ACCOUNT_OLD_NAMES: Readonly<Record<string, string>> = {
   "query-notes": "query-records",
@@ -948,24 +1047,32 @@ export const ACCOUNT_OLD_NAMES: Readonly<Record<string, string>> = {
 };
 
 /** Whether this connection holds write (or more) on any vault — the write tools are listed only then, so a read-only
- *  connection (every Wave A level-less grant among them) sees only the read tools: list-vaults, create-vault, query-records and query-notes. */
+ *  connection (every Wave A level-less grant among them) sees only the tools that read (and create-vault). */
 export function grantCanWrite(grant: AccountConnectionGrant): boolean {
   const atLeastWrite = (v: ComposedVaultVerb | null) => v !== null && COMPOSED_VERB_RANK[v] >= COMPOSED_VERB_RANK.write;
   return atLeastWrite(grant.wildcard) || [...grant.vaults.values()].some(atLeastWrite);
 }
 
-/** The tools this connection is shown: the read tools, plus the record writes (and their old note names) when it can write somewhere. */
-export function toolsFor(grant: AccountConnectionGrant): readonly AccountMcpTool[] {
-  return grantCanWrite(grant) ? ACCOUNT_MCP_TOOLS : ACCOUNT_MCP_TOOLS.filter((t) => !t.passThrough);
+/**
+ * The tools this connection is shown, with the hints that hold for it: everything but the write-only tools, plus
+ * those (the record writes, their old note names, manage-types) when it can write somewhere. `docs` is listed while
+ * this door has docs (`docs.origin`; PARACHUTE_DOCS_URL=off: none).
+ */
+export function toolsFor(grant: AccountConnectionGrant, docs: DocsContext = ACCOUNT_DOCS): readonly AccountMcpTool[] {
+  const canWrite = grantCanWrite(grant);
+  return ACCOUNT_MCP_TOOLS.filter((t) => (canWrite || !t.writeOnly) && (t !== docsTool || docs.origin !== null)).map((t) =>
+    t.annotationsFor ? { ...t, annotations: t.annotationsFor(canWrite) } : t,
+  );
 }
 
-/** The account-MCP tool set: list-vaults, create-vault, the record tools, then their old note names. Order is stable so
- *  `tools/list` is deterministic. */
+/** The account-MCP tool set: list-vaults, create-vault, the record tools, the rest of a vault's tools and docs, then
+ *  the old note names. Order is stable so `tools/list` is deterministic. */
 export const ACCOUNT_MCP_TOOLS: readonly AccountMcpTool[] = [
   listVaultsTool,
   createVaultTool,
   queryRecordsTool,
   ...WRITE_TOOLS,
+  ...vaultTools(),
   queryNotesTool,
   ...OLD_WRITE_TOOLS,
 ];

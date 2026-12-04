@@ -14,6 +14,8 @@ import { VAULT_VERBS } from "./audience.ts";
 import { type BillingMode, billingConfig, billingMode, mockBillingEnabled } from "./billing-config.ts";
 import { randomBase64url } from "./crypto.ts";
 import { doorOrigin } from "./door-statements.ts";
+import { accountDocs } from "./docs.ts";
+import type { DocsContext } from "@openparachute/core/src/docs-tool.js";
 import type { Env } from "./env.ts";
 import { isDevExposureEnv } from "./env-gates.ts";
 import type { RateLimiterNamespace } from "./rate-limit.ts";
@@ -117,6 +119,9 @@ export interface OAuthDeps {
   trustedIssuers?: string[];
   /** Parachute Cloud's side of cross-door sharing is on (env CROSS_DOOR = "on", and no owner key; door-shares.ts). */
   crossDoor?: boolean;
+  /** Where this door's docs are and the version it runs (env PARACHUTE_DOCS_URL, docs.ts accountDocs): the account
+   *  door's `docs` tool and its refusals' `docs` read it. Absent: parachute.computer. */
+  docs?: DocsContext;
   /** How this worker reaches another door (env DOOR_FETCH, tests only); absent, the network. */
   doorFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
@@ -274,6 +279,7 @@ export function depsForEnv(env: Env): OAuthDeps {
       ? { trustedIssuers: parseTrustedIssuers(env.TRUSTED_ISSUERS, isDevExposureEnv(env.ENVIRONMENT), issuer) }
       : {}),
     ...(!parseOwnerPubkey(env.OWNER_PUBKEY) && env.CROSS_DOOR === "on" ? { crossDoor: true } : {}),
+    docs: accountDocs(env),
     // Double-gated like TEST_JWKS: only the test environment takes the seam, whatever is bound.
     ...(env.DOOR_FETCH && env.ENVIRONMENT === "test" ? { doorFetch: env.DOOR_FETCH.fetch.bind(env.DOOR_FETCH) } : {}),
   };

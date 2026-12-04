@@ -37,12 +37,12 @@ import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "@openparachute/core/src/mcp-refusal.js";
 import { withRefusalDocs } from "@openparachute/core/src/docs-tool.js";
 import { accountBrief } from "@openparachute/core/src/account-brief.js";
-import { ACCOUNT_DOCS } from "./docs.ts";
 import { validateAccountToken } from "./account-auth.ts";
 import {
   ACCOUNT_OLD_NAMES,
   toolsFor,
   briefRows,
+  docsOf,
   grantCanWrite,
   type AccountConnectionGrant,
   type AccountToolContext,
@@ -307,7 +307,7 @@ async function handleToolCall(
 ): Promise<JsonRpcMessage> {
   const name = typeof params?.name === "string" ? params.name : "";
   const args = (params?.arguments ?? {}) as Record<string, unknown>;
-  const tool = toolsFor(ctx.grant).find((t) => t.name === name);
+  const tool = toolsFor(ctx.grant, docsOf(ctx.deps)).find((t) => t.name === name);
   // One way to refuse (T-476, the engine's mcp-refusal.ts, as core's hub answers): every refusal is an isError result
   // with structuredContent {error_type, message, ...}, never a JSON-RPC error; a vault's own refusal comes back as the
   // vault said it. Unknown tool → `unknown_tool`, the same as the vault door: "hidden" and "no such tool" look alike.
@@ -355,7 +355,7 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
       }
       case "tools/list":
         return result(id, {
-          tools: toolsFor(ctx.grant).map((t) => ({
+          tools: toolsFor(ctx.grant, docsOf(ctx.deps)).map((t) => ({
             name: t.name,
             description: t.description,
             inputSchema: t.inputSchema,
@@ -370,7 +370,7 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
         // T-476: every refusal names the page with its fix (a vault's own, passed through, already does).
         const answered = await handleToolCall(id, params, ctx);
         const r = answered.result as { isError?: unknown } | undefined;
-        return r && r.isError === true ? { ...answered, result: withRefusalDocs(r as never, ACCOUNT_DOCS) } : answered;
+        return r && r.isError === true ? { ...answered, result: withRefusalDocs(r as never, docsOf(ctx.deps)) } : answered;
       }
       case "ping":
         return result(id, {});

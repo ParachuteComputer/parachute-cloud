@@ -242,13 +242,14 @@ describe("account MCP — transport rules", () => {
 // --- tools/list = exactly the three tools ------------------------------------
 
 describe("account MCP — tools/list", () => {
-  test("a read-only connection lists EXACTLY list-vaults, create-vault, query-records, and query-notes (its old name)", async () => {
+  test("a read-only connection lists EXACTLY the reads (and create-vault): no record write, no manage-types", async () => {
     const id = await seedOwner("tl@example.com");
     const { token } = await mintVaultsToken(id, { blanket: true });
     const res = await handleAccountMcp(db(), mcpReq(token, rpc("tools/list")), mcpDeps());
     const { body } = await callJson(res);
     const names = body.result.tools.map((t: any) => t.name).sort();
-    expect(names).toEqual(["create-vault", "list-vaults", "query-notes", "query-records"]);
+    // T-573: and the rest of a vault's reading tools, so this one address loses nothing a single vault's would give.
+    expect(names).toEqual(["attachment-url", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-notes", "query-records", "read-attachment", "vault-info"]);
     for (const t of body.result.tools) {
       expect(typeof t.description).toBe("string");
       expect(t.inputSchema).toBeTruthy();

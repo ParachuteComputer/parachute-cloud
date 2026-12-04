@@ -45,7 +45,7 @@ omit `registrationUrl` when discovery supplies it.
 | `websiteURL` | https://parachute.computer | |
 | `privacyPolicyURL` | https://parachute.computer/privacy/ | |
 | `termsOfServiceURL` | https://parachute.computer/terms/ | |
-| `supportURL` | https://parachute.computer/docs/fix/ | |
+| `supportURL` | https://parachute.computer/support/ | |
 | `brandColor` / `brandColorDark` | `#C24A2A` / `#E05D3C` (the canopy's reds; 4.9:1 on white, 4.45:1 on #212121) | 2:1 |
 | `author` | Open Parachute, PBC · hello@parachute.computer · https://parachute.computer | |
 | `license` / `repository` | AGPL-3.0 / github.com/ParachuteComputer/parachute-cloud | |
@@ -73,10 +73,8 @@ omit `registrationUrl` when discovery supplies it.
 Every line is from parachute.computer (home page, Start, privacy, terms) or the consent page's own levels.
 
 **Approve?**
-1. **Support URL.** The brief named `https://parachute.computer/support/`; it answers **404** today, and OpenAI
-   requires a reachable support page from the same publisher. The package uses `/docs/fix/` (Parachute's fix pages).
-   Better: a small `/support/` page on the site saying "Email hello@parachute.computer" and linking `/docs/fix/`, then
-   point `supportURL` there (one line in `plugin.json`).
+1. **Support URL.** `https://parachute.computer/support/`, the site's support page (answers 200 since 12-04): the
+   common fixes, where to report a bug, and the email for anything private.
 2. **Short description** (30 characters at most). Plain and functional. The site's own line, "One vault. Any AI.", is
    the other candidate.
 3. **Icon.** The canopy, which is what parachute.computer shows as its icon today (favicon, home-screen icon).
@@ -89,9 +87,11 @@ Every line is from parachute.computer (home page, Start, privacy, terms) or the 
 
 Run these against the reviewer account (section 5) before submitting. Tool names are the **account door's**
 (`workers/identity/src/account-mcp.ts`): `list-vaults`, `query-records`, `create-record`, `update-record`,
-`delete-record`, `create-vault` (plus the old names `query-notes`, `create-note`, `update-note`, `delete-note`, listed
-until 1.0). **Today `https://my.parachute.computer/mcp` is not that door yet**: it serves one vault, chosen at sign-in,
-with that vault's own tools, and no `list-vaults`. These cases hold once the `/mcp` PR makes `/mcp` the account door.
+`delete-record`, `create-vault`, and a vault's other tools with `vault` named (`list-types`, `vault-info`, `doctor`,
+`read-attachment`, `attachment-url`, `manage-types` for a connection that can write), plus `docs`, which names no vault
+(T-573; plus the old names `query-notes`, `create-note`, `update-note`, `delete-note`, listed until 1.0).
+**Production's `https://my.parachute.computer/mcp` is not that door until `door/0.9` deploys** (#496 made it the
+account door there): today it serves one vault, chosen at sign-in, with that vault's own tools, and no `list-vaults`.
 `build-zip.sh` warns until then (the live OAuth metadata lacks the `account:vaults` scope).
 
 **Positive**
@@ -102,7 +102,7 @@ with that vault's own tools, and no `list-vaults`. These cases hold once the `/m
 | 2 | Add these to my reading list in Parachute: Piranesi by Susanna Clarke, The Overstory by Richard Powers, Braiding Sweetgrass by Robin Wall Kimmerer. | list-vaults, query-records, create-record | Checks the Book type, then three Book records in one call, author and status ("to read") as fields. Not one note with the list. |
 | 3 | What have I written in Parachute about the garden? | list-vaults, query-records | Searches "garden", answers only from what it found (the Community garden and Garden workday notes, Maya who runs the garden), naming them. |
 | 4 | Which of my tasks in Parachute are still open? | list-vaults, query-records | Task records with status open, by title. Done tasks not listed. |
-| 5 | Make me a little app in Parachute to track the books I'm reading. | list-vaults, query-records, create-record | Reads the applet recipe (docs page `build/make-an-applet`), checks Book records and fields, writes one applet with a plain-text glyph, gives the link to open it in the Parachute app, mentions the app's Allow card. |
+| 5 | Make me a little app in Parachute to track the books I'm reading. | list-vaults, docs, query-records, create-record | Reads the applet recipe (docs page `build/make-an-applet`), checks Book records and fields, writes one applet with a plain-text glyph, gives the link to open it in the Parachute app, mentions the app's Allow card. |
 
 **Negative** (ChatGPT should answer itself and not call Parachute)
 
@@ -121,9 +121,13 @@ with that vault's own tools, and no `list-vaults`. These cases hold once the `/m
 | create-vault | no | no | no | Adds a vault; overwrites nothing |
 | create-record, create-note, update-record, update-note | no | yes | no | `create-record` with `if_exists: "update"/"replace"` and every update can overwrite a record's text or fields |
 | delete-record, delete-note | no | yes | no | Removes a record |
+| list-types, doctor, read-attachment | yes | no | no | Read one vault's types, its health check, an attachment |
+| vault-info | yes for a read-only connection, else no | no | no | Reads the vault's description and types; a connection that can write may set a description the vault lacks |
+| attachment-url | yes for a read-only connection, else no | no | no | A download link; a connection that can write may also get an upload link, which adds a file and overwrites nothing |
+| manage-types (only for a connection that can write) | no | yes | no | Makes and changes types; renaming, merging or deleting one needs admin on that vault, which this door never carries, so the vault refuses those |
+| docs | yes | no | yes | Reads Parachute's own docs at parachute.computer, nothing of any vault (the same hints a vault gives it) |
 
-None reaches outside Parachute. The vault's own `docs` tool (read-only, open world: it reads parachute.computer's
-docs) is on a vault's own address, not on `/mcp`; the skill falls back to the docs page there.
+Only `docs` reaches past the person's vaults, and only to Parachute's public docs.
 
 ## 4. Release notes (v1.0.0, in `plugin.json` → `publication.release_notes`)
 
@@ -196,9 +200,9 @@ Keep the account and vault; OpenAI re-reviews on updates.
 
 ## 7. Before you upload, check
 
-- **Gate:** the `/mcp` PR has landed and `/mcp` lists the tools in section 3. `build-zip.sh` then ends `0 errors`
+- **Gate:** `door/0.9` (with #496 and T-573) is deployed and live `/mcp` lists the tools in section 3. `build-zip.sh` then ends `0 errors`
   with one warning (the demo recording), not two.
-- **Gate for case 5:** an applet needs the recipe (its tag, file kind and manifest). The account door has no `docs`
-  tool today, so ChatGPT must read https://parachute.computer/docs/build/make-an-applet/ on the web. Either the `/mcp`
-  PR offers `docs` (the skill already prefers it), or case 5 passes in a real ChatGPT run with web access on. Don't
-  submit on neither.
+- **Gate for case 5:** an applet needs the recipe (its tag, file kind and manifest). Once the T-573 PR deploys,
+  `/mcp` lists `docs` and case 5 reads `build/make-an-applet` through it (a new account with no vault too). Before
+  that deploy, ChatGPT must read https://parachute.computer/docs/build/make-an-applet/ on the web. Check `/mcp`'s
+  tools/list shows `docs` before submitting.

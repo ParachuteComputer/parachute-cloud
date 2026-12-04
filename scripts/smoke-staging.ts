@@ -2635,17 +2635,41 @@ async function main() {
       );
 
       // tools/list — EXACTLY the 0.9 account tools for a connection that can write (account-mcp.ts ACCOUNT_MCP_TOOLS):
-      // list-vaults, create-vault, the record tools and their old note names.
+      // list-vaults, create-vault, the record tools, the rest of a vault's tools and docs (T-573), and the old note names.
       const ACCOUNT_TOOLS_09 =
-        "create-note,create-record,create-vault,delete-note,delete-record,list-vaults,query-notes,query-records,update-note,update-record";
+        "attachment-url,create-note,create-record,create-vault,delete-note,delete-record,docs,doctor,list-types,list-vaults," +
+        "manage-types,query-notes,query-records,read-attachment,update-note,update-record,vault-info";
       const listRes = await accountMcpCall(blanket.access, { jsonrpc: "2.0", id: 2, method: "tools/list" });
       const listJson = (await listRes.json()) as any;
       const toolNames = (listJson.result?.tools ?? []).map((t: any) => t.name).sort();
       assert(
         listRes.status === 200 && toolNames.join(",") === ACCOUNT_TOOLS_09,
-        "account-mcp: tools/list → EXACTLY the 10 account tools (vaults, records, old note names)",
+        "account-mcp: tools/list → EXACTLY the 17 account tools (vaults, records, a vault's other tools, docs, old note names)",
         toolNames.join(","),
       );
+
+      // T-573: docs answers at the account door (no vault); a vault's own tool reaches the named vault through one hop.
+      const docsRes = await accountMcpCall(blanket.access, {
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: { name: "docs", arguments: { topic: "build/make-an-applet" } },
+      });
+      const docsJson = (await docsRes.json()) as any;
+      assert(
+        docsRes.status === 200 && !docsJson.result?.isError && /applet/i.test(docsJson.result?.content?.[0]?.text ?? ""),
+        "account-mcp: docs {topic: build/make-an-applet} → the applet recipe, no vault named (T-573)",
+        JSON.stringify(docsJson).slice(0, 200),
+      );
+      for (const [i, name] of ["list-types", "vault-info", "doctor"].entries()) {
+        const r = await accountMcpCall(blanket.access, { jsonrpc: "2.0", id: 22 + i, method: "tools/call", params: { name, arguments: { vault: vaultA } } });
+        const j = (await r.json()) as any;
+        assert(
+          r.status === 200 && j.result && !j.result.isError && Array.isArray(j.result.content),
+          `account-mcp: ${name} {vault} → the vault's own answer through one hop (T-573)`,
+          JSON.stringify(j).slice(0, 200),
+        );
+      }
 
       // query-notes fan-out across BOTH vaults on the shared token → both non-empty.
       const qShared = await accountMcpCall(blanket.access, {

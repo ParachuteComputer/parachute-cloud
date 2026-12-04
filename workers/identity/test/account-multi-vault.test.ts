@@ -281,8 +281,8 @@ describe("one multi-vault door: a key read on A and write on B", () => {
     const w = await a.tool(legacy, "create-note", { vault: o.B, path: "x", content: "y" });
     expect(w.ok).toBe(false);
     expect(a.hops.length).toBe(1);
-    // Its tool list is the three tools it had before, and nothing else.
-    expect((await a.tools(legacy)).map((t) => t.name).sort()).toEqual(["create-vault", "list-vaults", "query-notes", "query-records"]);
+    // Its tool list is the tools it had before and the vault's reading tools (T-573): nothing that writes.
+    expect((await a.tools(legacy)).map((t) => t.name).sort()).toEqual(["attachment-url", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-notes", "query-records", "read-attachment", "vault-info"]);
   });
 });
 
@@ -295,7 +295,12 @@ describe("the account door on record names (T-456)", () => {
     const key: string = minted.json.token;
     const names = (await a.tools(key)).map((t) => t.name);
     // The record names first, then the old names, kept through 0.9.
-    expect(names).toEqual(["list-vaults", "create-vault", "query-records", "create-record", "update-record", "delete-record", "query-notes", "create-note", "update-note", "delete-note"]);
+    expect(names).toEqual([
+      "list-vaults", "create-vault", "query-records", "create-record", "update-record", "delete-record",
+      // T-573: the rest of a vault's tools, in the order a vault lists them.
+      "list-types", "vault-info", "docs", "doctor", "read-attachment", "attachment-url", "manage-types",
+      "query-notes", "create-note", "update-note", "delete-note",
+    ]);
 
     const q = await a.tool(key, "query-records", { type: "invoice", fields: { status: { eq: "open" } }, limit: 5 });
     expect(q.ok).toBe(true);
