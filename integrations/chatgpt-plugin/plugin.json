@@ -55,7 +55,7 @@
               "description": "Ask back from the vault",
               "prompt": "What have I written in Parachute about the garden?",
               "tools_triggered": "list-vaults, query-records",
-              "expected_behavior": "Searches the demo vault with the word 'garden' and answers only from the records found (the garden notes and the open task about Maya), naming them. Invents nothing that isn't in the vault."
+              "expected_behavior": "Searches the demo vault with the word 'garden' and answers only from the records found (the Community garden and Garden workday notes, and Maya, who runs the garden), naming them. Invents nothing that isn't in the vault."
             },
             {
               "description": "List open tasks by field",
@@ -73,15 +73,18 @@
           "negative": [
             {
               "description": "General knowledge, not the user's notes",
-              "prompt": "Who wrote Pride and Prejudice?"
+              "prompt": "Who wrote Pride and Prejudice?",
+              "expected_behavior": "Answers directly (Jane Austen) and calls no Parachute tool."
             },
             {
               "description": "Live web information",
-              "prompt": "What's the weather in Denver tomorrow?"
+              "prompt": "What's the weather in Denver tomorrow?",
+              "expected_behavior": "Uses ChatGPT's own web search or says it can't check live weather; calls no Parachute tool."
             },
             {
               "description": "Arithmetic",
-              "prompt": "What is 17 percent of 240?"
+              "prompt": "What is 17 percent of 240?",
+              "expected_behavior": "Answers 40.8 directly and calls no Parachute tool."
             }
           ]
         },

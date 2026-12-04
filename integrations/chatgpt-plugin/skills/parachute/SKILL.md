@@ -12,6 +12,12 @@ yours to read or write. Everything you write is theirs, in their words.
 Use Parachute when the person asks to remember, save, look up, organise or build over *their own* things. Don't use
 it for general knowledge, the weather, news or arithmetic: answer those yourself.
 
+## First run (setup right after install)
+
+Call `list-vaults`. Tell the person, in a line or two, which vaults you reach and at what level (read or write), and
+which is their main one. Then offer one thing to try: "Tell me something to remember, and I'll save it in
+Parachute." If no vault is listed, send them to https://my.parachute.computer to make one, then reconnect.
+
 ## 1. Start: which vault
 
 - If `list-vaults` is offered, call it first in every new chat, before any read or write. It gives each vault's
@@ -32,8 +38,10 @@ it for general knowledge, the weather, news or arithmetic: answer those yourself
 - **A clear `path`** (the title): short, in the person's words, e.g. `Books/Piranesi`, `Seed library box`.
 - **The `body`** holds what they said, close to their words. Don't rewrite their meaning.
 - **Use types, with real fields.** Before inventing a type, check the vault's existing ones (the instructions name
-  them, or query by `type`). Reuse `Book`, `Task`, `Person` and the like when they exist. A typed record carries its
-  facts as `fields`, a JSON object, not as prose: `{"status": "reading", "author": "Susanna Clarke"}`.
+  them, or query by `type`). Reuse `Book`, `Task`, `Person` and the like when they exist. On `create-record` the
+  type goes in `types`, a list: `types: ["Book"]` (`type` is the name only `query-records` takes). A typed record
+  carries its facts as `fields`, a JSON object, not as prose: `{"status": "reading", "author": "Susanna Clarke"}`.
+- **Labels go in `tags`**, a list of strings, when the person names a label or the vault already uses one.
 - **Never guess.** Don't fill a date, year, weekday, time or amount the person didn't give. "Around 4" stays in the
   body as they said it; the field stays empty. Don't turn an inference into a fact. Unsure? Ask, or keep their
   words in the body.
@@ -87,8 +95,9 @@ reading list. When they ask for "an app" or "a tracker", make an applet, not a n
 ## Short examples
 
 - "Remember: the seed library box goes by the garden gate. Ask Maya if the garden will host it." →
-  `list-vaults`, then one `create-record` with two records: a note `Seed library box`, and a `Task`
-  `Ask Maya about hosting` with `fields: {"status": "open"}`, linked to Maya if a `Person` record for her exists.
+  `list-vaults`, then one `create-record` with `records`: `{path: "Seed library box", body: "..."}` and
+  `{path: "Ask Maya about hosting", types: ["Task"], fields: {"status": "open"}}`, linked to Maya if a `Person`
+  record for her exists.
 - "What did I tell you about the garden?" → `query-records {vault, search: "garden"}`; if empty, `search: "Maya"`,
   then the `Task` type.
 - "Make me a reading tracker." → read `build/make-an-applet`, check the `Book` records and their fields, write the

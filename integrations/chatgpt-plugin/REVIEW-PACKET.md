@@ -29,7 +29,7 @@ server offers registration and PKCE.
 
 **Schema note.** `plugin.json` validates against the published Agent Plugins schema. `mcp.json` doesn't, on purpose:
 OpenAI's docs put a server's auth in that server's `extensions["com.openai"].auth`, which the strict Agent Plugins
-1.0.0 schema doesn't allow (it closes server entries). OpenAI's validator accepts it. If the portal ever complains,
+1.0.0 schema doesn't allow (it closes server entries). OpenAI's docs show exactly this shape (inferred to pass; not yet tried by an upload). If the portal ever complains,
 drop the `extensions` block: our OAuth discovery already advertises the registration endpoint, and OpenAI says to
 omit `registrationUrl` when discovery supplies it.
 
@@ -46,7 +46,7 @@ omit `registrationUrl` when discovery supplies it.
 | `privacyPolicyURL` | https://parachute.computer/privacy/ | |
 | `termsOfServiceURL` | https://parachute.computer/terms/ | |
 | `supportURL` | https://parachute.computer/docs/fix/ | |
-| `brandColor` / `brandColorDark` | `#C24A2A` / `#E05D3C` (the canopy's reds; 4.9:1 on white, 4.5:1 on #212121) | 2:1 |
+| `brandColor` / `brandColorDark` | `#C24A2A` / `#E05D3C` (the canopy's reds; 4.9:1 on white, 4.45:1 on #212121) | 2:1 |
 | `author` | Open Parachute, PBC · hello@parachute.computer · https://parachute.computer | |
 | `license` / `repository` | AGPL-3.0 / github.com/ParachuteComputer/parachute-cloud | |
 
@@ -87,9 +87,12 @@ Every line is from parachute.computer (home page, Start, privacy, terms) or the 
 
 ## 3. Test cases (also in `plugin.json` → `review.test_cases`)
 
-Run these against the reviewer account (section 5) before submitting. Tool names are the ones `/mcp` lists today on
-the account door: `list-vaults`, `query-records`, `create-record`, `update-record`, `delete-record`, `create-vault`
-(plus the old names `query-notes`, `create-note`, `update-note`, `delete-note`, listed until 1.0).
+Run these against the reviewer account (section 5) before submitting. Tool names are the **account door's**
+(`workers/identity/src/account-mcp.ts`): `list-vaults`, `query-records`, `create-record`, `update-record`,
+`delete-record`, `create-vault` (plus the old names `query-notes`, `create-note`, `update-note`, `delete-note`, listed
+until 1.0). **Today `https://my.parachute.computer/mcp` is not that door yet**: it serves one vault, chosen at sign-in,
+with that vault's own tools, and no `list-vaults`. These cases hold once the `/mcp` PR makes `/mcp` the account door.
+`build-zip.sh` warns until then (the live OAuth metadata lacks the `account:vaults` scope).
 
 **Positive**
 
@@ -97,17 +100,17 @@ the account door: `list-vaults`, `query-records`, `create-record`, `update-recor
 |---|---|---|---|
 | 1 | Remember in Parachute: the seed library box goes by the garden gate. Ask Maya if the garden will host it. | list-vaults, create-record | One create-record with two records: a note about the box and an open Task to ask Maya. One line saying what was saved, with the record link. No invented date. |
 | 2 | Add these to my reading list in Parachute: Piranesi by Susanna Clarke, The Overstory by Richard Powers, Braiding Sweetgrass by Robin Wall Kimmerer. | list-vaults, query-records, create-record | Checks the Book type, then three Book records in one call, author and status ("to read") as fields. Not one note with the list. |
-| 3 | What have I written in Parachute about the garden? | list-vaults, query-records | Searches "garden", answers only from what it found (the garden notes, the task about Maya), naming them. |
+| 3 | What have I written in Parachute about the garden? | list-vaults, query-records | Searches "garden", answers only from what it found (the Community garden and Garden workday notes, Maya who runs the garden), naming them. |
 | 4 | Which of my tasks in Parachute are still open? | list-vaults, query-records | Task records with status open, by title. Done tasks not listed. |
 | 5 | Make me a little app in Parachute to track the books I'm reading. | list-vaults, query-records, create-record | Reads the applet recipe (docs page `build/make-an-applet`), checks Book records and fields, writes one applet with a plain-text glyph, gives the link to open it in the Parachute app, mentions the app's Allow card. |
 
 **Negative** (ChatGPT should answer itself and not call Parachute)
 
-| # | Prompt | Why not Parachute |
-|---|---|---|
-| 1 | Who wrote Pride and Prejudice? | General knowledge, not the user's notes |
-| 2 | What's the weather in Denver tomorrow? | Live web information |
-| 3 | What is 17 percent of 240? | Arithmetic |
+| # | Prompt | Why not Parachute | Expected |
+|---|---|---|---|
+| 1 | Who wrote Pride and Prejudice? | General knowledge, not the user's notes | Answers (Jane Austen); no Parachute call |
+| 2 | What's the weather in Denver tomorrow? | Live web information | ChatGPT's own web search, or says it can't check; no Parachute call |
+| 3 | What is 17 percent of 240? | Arithmetic | Answers 40.8; no Parachute call |
 
 **Tool hints** (OpenAI asks for each tool's `readOnlyHint`, `openWorldHint`, `destructiveHint` and why). From
 `workers/identity/src/account-mcp.ts`:
@@ -164,7 +167,8 @@ so this account uses its password sign-in.
    and "Sign in with **Use a password instead**. On Parachute's page pick the vault `reviewer-demo` and **Read &
    write**, then **Allow**."
 9. Run the 5 positive cases on that account in ChatGPT. Afterwards delete the records they added (the three books
-   from case 2, the seed-library note and task from case 1) so the next review starts the same.
+   from case 2, the seed-library note and task from case 1, the applet from case 5) so the next review starts the
+   same.
 
 Keep the account and vault; OpenAI re-reviews on updates.
 
@@ -192,7 +196,9 @@ Keep the account and vault; OpenAI re-reviews on updates.
 
 ## 7. Before you upload, check
 
-- The `/mcp` PR has landed and `/mcp` lists the tools in section 3. The test cases and the tool table name those.
-- `./integrations/chatgpt-plugin/build-zip.sh` ends `0 errors` (the one warning is the demo recording).
-- The skill's applet step reads the docs page when `/mcp` offers no `docs` tool. If the `/mcp` PR adds `docs`, the
-  skill already prefers it.
+- **Gate:** the `/mcp` PR has landed and `/mcp` lists the tools in section 3. `build-zip.sh` then ends `0 errors`
+  with one warning (the demo recording), not two.
+- **Gate for case 5:** an applet needs the recipe (its tag, file kind and manifest). The account door has no `docs`
+  tool today, so ChatGPT must read https://parachute.computer/docs/build/make-an-applet/ on the web. Either the `/mcp`
+  PR offers `docs` (the skill already prefers it), or case 5 passes in a real ChatGPT run with web access on. Don't
+  submit on neither.

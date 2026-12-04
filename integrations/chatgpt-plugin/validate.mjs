@@ -106,10 +106,15 @@ const plugin = readJson("plugin.json");
 if (plugin) {
   for (const k of Object.keys(plugin)) if (!PLUGIN_ROOT_KEYS.includes(k)) err(`plugin.json: unknown root key ${k} (the schema is closed)`);
   if (plugin.$schema !== "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json") err("plugin.json: $schema must be the Agent Plugins 1.0.0 schema");
-  if (!/^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(plugin.name ?? "") || plugin.name.length > 64) err("plugin.json: name doesn't match the schema's pattern");
-  if (!/^\d+\.\d+\.\d+$/.test(plugin.version ?? "")) err("plugin.json: version must be semver");
-  text("plugin.json description", plugin.description, 4000, { line: false });
-  if (plugin.author) {
+  // Both rules: Agent Plugins' pattern (lowercase, digits, . and -) and OpenAI's (ASCII letters, digits, _ and -).
+  const name = plugin.name ?? "";
+  if (!/^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(name) || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name) || name.length > 64) {
+    err("plugin.json: name must be lowercase letters, digits and single hyphens, at most 64");
+  }
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(plugin.version ?? "") || plugin.version.length > 64) err("plugin.json: version must be semver");
+  text("plugin.json description", plugin.description, 1024, { line: false });
+  if (!plugin.author) err("plugin.json: author.name is required");
+  else {
     text("author.name", plugin.author.name, 120);
     if (plugin.author.email && !/^[^@\s]+@[^@\s]+\.[a-z]+$/i.test(plugin.author.email)) err("author.email: not an email");
     if (plugin.author.url) httpsUrl("author.url", plugin.author.url, 2048);
@@ -139,7 +144,8 @@ if (plugin) {
           text(`interface.defaultPrompt[${n}]`, p, 128);
           if (/@\w/.test(p)) err(`interface.defaultPrompt[${n}]: no @mentions`);
         });
-        if (new Set(prompts).size !== prompts.length) err("interface.defaultPrompt: must be unique");
+        const norm = prompts.map((p) => String(p).trim().replace(/\s+/g, " ").toLowerCase());
+        if (new Set(norm).size !== norm.length) err("interface.defaultPrompt: must be unique");
       }
     }
     for (const [k, bg] of [["brandColor", "#FFFFFF"], ["brandColorDark", "#212121"]]) {
@@ -153,13 +159,17 @@ if (plugin) {
     // Onboarding skill: OpenAI's skill rules, plus this package's own (< 200 lines).
     const skillAbs = packagePath("com.openai.onboardingSkill", oai.onboardingSkill);
     if (skillAbs) {
-      const md = readFileSync(skillAbs, "utf8");
+      const md = readFileSync(skillAbs, "utf8").replace(/\r\n/g, "\n");
       const fm = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(md);
       if (!fm) err("SKILL.md: must start with front matter between --- lines");
       else {
         const field = (k) => (new RegExp(`^${k}:\\s*(.+)$`, "m").exec(fm[1]) ?? [])[1]?.trim();
         const name = field("name");
         const description = field("description");
+        // Plain YAML scalars can't hold ": " or start with a quote-less special character; quote them if they must.
+        for (const [k, v] of [["name", name], ["description", description]]) {
+          if (v && !/^["']/.test(v) && (/:\s/.test(v) || /\s#/.test(v) || /^[&*!|>%@`{[]/.test(v))) err(`SKILL.md: ${k} isn't a valid plain YAML value; quote it`);
+        }
         if (!name) err("SKILL.md: name is required");
         if (!description) err("SKILL.md: description is required");
         else if (description.length > 1024) err("SKILL.md: description over 1024 characters");
@@ -181,7 +191,7 @@ if (plugin) {
       });
       if (!Array.isArray(tc.negative) || tc.negative.length !== 3) err("review.test_cases.negative: exactly 3");
       else tc.negative.forEach((c, n) => {
-        for (const k of ["description", "prompt"]) text(`review negative[${n}].${k}`, c[k], 4000, { line: false });
+        for (const k of ["description", "prompt", "expected_behavior"]) text(`review negative[${n}].${k}`, c[k], 4000, { line: false });
       });
     }
     if (!oai.review?.demo_recording_url) warn("review.demo_recording_url: not set (required at submission; add it in the dashboard or here once recorded)");
@@ -288,6 +298,11 @@ if (online && plugin && mcp) {
   else {
     const prm = await (await get(prmUrl))?.json().catch(() => null);
     if (prm?.resource !== MCP_URL) err(`online: ${prmUrl} names resource ${prm?.resource}, want ${MCP_URL}`);
+    // The test cases and the skill start with list-vaults, which only the account door offers (its scope is
+    // account:vaults). Until the /mcp PR makes /mcp that door, this stays a warning: don't submit on it.
+    if (!prm?.scopes_supported?.includes("account:vaults")) {
+      warn(`online: ${MCP_URL} isn't the account door yet (scopes ${JSON.stringify(prm?.scopes_supported)}, no account:vaults): list-vaults, which every positive case calls, isn't there. Don't submit until the /mcp PR is live`);
+    }
     const issuer = prm?.authorization_servers?.[0];
     const as = issuer ? await (await get(`${issuer}/.well-known/oauth-authorization-server`))?.json().catch(() => null) : null;
     if (!as?.registration_endpoint) err("online: the authorization server advertises no registration_endpoint (DCR)");
