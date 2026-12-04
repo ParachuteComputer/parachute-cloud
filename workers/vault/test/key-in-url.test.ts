@@ -6,7 +6,7 @@
  * `/tickets/<id>`), so a request carrying one is refused 401, even a good token, even beside a good header.
  *
  * VAULT_AUTH_TOKEN, a server-wide admin key that never expires, is honoured only on test, staging and development,
- * and every use writes one structured `event=operator_auth` line.
+ * and every use writes one `event=operator_auth outcome=… vault_id=… environment=…` line.
  *
  * Real router, real DO, real JWT validation (the test JWKS); nothing of the vault's is stubbed.
  */
@@ -69,7 +69,10 @@ describe("the operator bearer (VAULT_AUTH_TOKEN) is a test and staging seam only
     vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
     const r = await authenticateVaultToken(OP, env as never, "audit-vault");
     expect(r.ok).toBe(true);
-    expect(lines.map((l) => JSON.parse(l))).toEqual([{ event: "operator_auth", vault: "audit-vault", environment: "test" }]);
+    const id = env.VAULT.idFromName("audit-vault").toString();
+    expect(lines).toEqual([`event=operator_auth outcome=allowed vault_id=${id} environment=test`]);
+    // the object's id, never the vault's name (the logs carry no names)
+    expect(lines.join("\n")).not.toContain("audit-vault");
   });
 
   it("refused on production (and on a deployment that names no environment), and the refusal is logged", async () => {
@@ -79,7 +82,8 @@ describe("the operator bearer (VAULT_AUTH_TOKEN) is a test and staging seam only
     expect(prod.ok).toBe(false);
     const unnamed = await authenticateVaultToken(OP, { ...(env as object), ENVIRONMENT: undefined } as never, "audit-vault");
     expect(unnamed.ok).toBe(false);
-    expect(lines.map((l) => JSON.parse(l).event)).toEqual(["operator_auth_refused", "operator_auth_refused"]);
+    expect(lines.map((l) => l.split(" ").slice(0, 2).join(" "))).toEqual(["event=operator_auth outcome=refused", "event=operator_auth outcome=refused"]);
+    expect(lines[1]).toContain("environment=unset");
   });
 
   it("staging still honours it (staging-bootstrap sets it there)", async () => {

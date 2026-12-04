@@ -105,6 +105,9 @@ export interface WsAttachment {
   connectedAt: number;
   /** Opaque per-socket id (logging / debugging). */
   subId: string;
+  /** The vault the socket was opened on (T-576): a vault not yet made is made by the socket's first good auth message,
+   *  and nothing else in the object knows its name by then. Absent on sockets accepted before. */
+  vault?: string;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -178,7 +181,7 @@ export function urlFromQuery(q: string): URL {
 
 /** Build the initial PENDING attachment from the raw query string, guarding the
  *  serialized size. `tooLarge` → the upgrade is refused with 400. */
-export function buildPendingAttachment(rawQuery: string): { attachment: WsAttachment } | { tooLarge: true } {
+export function buildPendingAttachment(rawQuery: string, vault?: string): { attachment: WsAttachment } | { tooLarge: true } {
   const attachment: WsAttachment = {
     v: WS_ATTACHMENT_VERSION,
     state: "pending",
@@ -191,6 +194,7 @@ export function buildPendingAttachment(rawQuery: string): { attachment: WsAttach
     clientId: null,
     connectedAt: Date.now(),
     subId: crypto.randomUUID(),
+    ...(vault ? { vault } : {}),
   };
   if (attachmentBytes(attachment) > MAX_ATTACHMENT_BYTES) return { tooLarge: true };
   return { attachment };

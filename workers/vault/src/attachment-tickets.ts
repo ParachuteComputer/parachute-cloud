@@ -79,15 +79,21 @@ function rowToTicket(r: TicketRow): AttachmentTicket {
 
 /**
  * DO-backed `AttachmentTicketProvider` — one table (`attachment_tickets`) in
- * the vault's own DO SQLite storage, created idempotently at construction
- * (the `DoSqliteStore`/`initSchema` pattern: a plain `CREATE TABLE IF NOT
- * EXISTS`, safe to re-run every DO wake). Rows are small (a few dozen bytes)
+ * the vault's own DO SQLite storage, created idempotently on first use (a
+ * plain `CREATE TABLE IF NOT EXISTS`, safe to re-run every DO wake). Not at
+ * construction (T-576): an object woken for a name never made must write
+ * nothing, and tickets are only minted and spent on a vault that exists. Rows are small (a few dozen bytes)
  * and short-lived (≤30 min TTL, `computeTicketTtlMs`), so this never
  * competes meaningfully with the vault's own note/tag/attachment data for
  * storage.
  */
 export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
-  constructor(private readonly storage: DurableObjectStorage) {
+  private ready = false;
+
+  constructor(private readonly storage: DurableObjectStorage) {}
+
+  private ensureTable(): void {
+    if (this.ready) return;
     this.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS attachment_tickets (
         id TEXT PRIMARY KEY,
@@ -108,6 +114,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     const cols = new Set(this.storage.sql.exec<{ name: string }>("PRAGMA table_info(attachment_tickets)").toArray().map((c) => c.name));
     if (!cols.has("grant_id")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN grant_id TEXT");
     if (!cols.has("scoped_tags")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN scoped_tags TEXT");
+    this.ready = true;
   }
 
   /**
@@ -126,6 +133,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
    * rarely.
    */
   async put(ticket: AttachmentTicket): Promise<void> {
+    this.ensureTable();
     this.storage.sql.exec(`DELETE FROM attachment_tickets WHERE expires_at < ?`, Date.now());
     this.storage.sql.exec(
       `INSERT INTO attachment_tickets
@@ -158,6 +166,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
    * than merely "true because bun has no concurrent-request model."
    */
   async take(id: string): Promise<AttachmentTicket | null> {
+    this.ensureTable();
     return this.storage.transactionSync(() => {
       const rows = this.storage.sql.exec<TicketRow>(`SELECT * FROM attachment_tickets WHERE id = ?`, id).toArray();
       const row = rows[0];

@@ -536,7 +536,12 @@ function importInProgressResponse(): Response {
 
 export class VaultDO extends DurableObject {
   private shim: DatabaseShim;
-  private store!: DoSqliteStore;
+  /**
+   * The vault's engine over this object's SQLite. Built at construction for a vault whose tables exist; for a name
+   * never made, only when something first uses it, which no unauthenticated request does (T-576, Mythos 1.6): the
+   * engine's boot writes its schema, and an object that has written anything is kept, and billed, for good.
+   */
+  private _store?: DoSqliteStore;
   private bootError: string | null = null;
 
   /**
@@ -658,7 +663,7 @@ export class VaultDO extends DurableObject {
   // registry — the single-writer property (design §3): every mutation and every
   // open stream for the vault co-locate in this object, so there is no
   // cross-process dispatch. `resolveVault` is a constant (one DO === one vault).
-  private subManager!: SubscriptionManager;
+  private _subManager?: SubscriptionManager;
 
   // Live-query WebSocket binding (hibernatable; WS-hibernation migration).
   // `subsRehydrated` guards the once-per-warm-DO rebuild of in-memory subs from
@@ -692,58 +697,9 @@ export class VaultDO extends DurableObject {
     // can delegate to the real DO transaction primitive — the free
     // `transaction(db, fn)` path (incl. boot migrations) prefers it (vault#523).
     this.shim = new DatabaseShim(ctx.storage.sql, ctx.storage);
-    try {
-      // DoSqliteStore's constructor runs initSchema(db) synchronously (idempotent
-      // across DO wakes): SCHEMA v23 + all migrateToVN steps. It also wires the
-      // transaction seam to ctx.storage.transactionSync (design §4) so
-      // Store.transaction blocks are real DO transactions.
-      //
-      // embeddingProvider (semantic search MVP, C2): a LazyEmbeddingProvider
-      // proxy, injected ONLY when EMBEDDINGS_ENABLED isn't explicitly "false"
-      // — mirrors self-host's `buildEmbeddingProvider` returning `undefined`
-      // for the off switch, so a disabled vault's `store.embeddingProvider`
-      // is `undefined` and `semanticSearch` throws the SAME structured
-      // `semantic_unavailable` a not-configured vault throws. The proxy (not
-      // a bare `new WorkersAiEmbeddingProvider(env.AI)`) is what lets tests
-      // swap the concrete provider post-construction via
-      // `__setTestEmbeddingProvider`.
-      this.store = new DoSqliteStore(this.shim, ctx.storage, {
-        ...(embeddingsExplicitlyDisabled(env)
-          ? {}
-          : { embeddingProvider: new LazyEmbeddingProvider(() => this.resolveEmbeddingProvider()) }),
-      });
-      this.subManager = new SubscriptionManager(this.store.hooks, {
-        resolveVault: () => this.config?.name ?? "",
-      });
-      // Embedding-on-write arm (semantic search MVP, C2): any note create/
-      // update arms the embedding alarm — cheap (just maybe-setAlarm, see
-      // scheduleEmbeddingAlarm), so it costs nothing extra on the hot write
-      // path. The ACTUAL provider call is deferred to the alarm (mirrors
-      // cloud's own transcription pattern — the write path never blocks on a
-      // Workers AI round-trip), which then re-scans via
-      // getNotesPendingEmbedding and embeds whatever chunks are genuinely
-      // stale (a no-op edit costs zero provider calls — core's staleness
-      // gate, unchanged here). Resetting `embeddingBackfillDone` to false
-      // in-memory closes the gap if the arm call itself is ever lost (a
-      // scheduling hiccup — the same best-effort posture
-      // scheduleTranscriptionAlarm documents): the NEXT request's
-      // maybeArmEmbeddingBackfill will retry.
-      this.store.hooks.onNote({
-        name: "embedding-alarm-arm",
-        event: ["created", "updated"],
-        handler: async () => {
-          this.embeddingBackfillDone = false;
-          try {
-            await this.scheduleEmbeddingAlarm();
-          } catch (e) {
-            console.warn("[embed-hook]", errText(e));
-          }
-        },
-      });
-    } catch (e) {
-      this.bootError = errText(e);
-      this.noteBootError(e);
-    }
+    // A vault that exists boots its engine now (a boot failure answers every request 500, below); a name never made
+    // waits, so a stranger's request writes nothing here (T-576).
+    if (this.sqlHoldsVault()) this.bootStore();
 
     // Client-driven WS liveness: the runtime answers a literal `ping` with
     // `pong` WITHOUT waking the DO — THIS is what keeps an idle-but-open live
@@ -755,6 +711,91 @@ export class VaultDO extends DurableObject {
     } catch (e) {
       console.warn("[ws] setWebSocketAutoResponse unavailable:", errText(e));
     }
+  }
+
+  /** Whether this object's SQLite already holds the vault's tables (it was made, or at least used, before). */
+  private sqlHoldsVault(): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 4) <> '_cf_' AND substr(name, 1, 7) <> 'sqlite_' LIMIT 1")
+        .toArray().length > 0
+    );
+  }
+
+  /** Build the engine (it writes its schema), or leave the boot failure for every request to answer with. */
+  private bootStore(): void {
+    try {
+      this.buildStore();
+    } catch (e) {
+      this._store = undefined;
+      this.bootError = errText(e);
+      this.noteBootError(e);
+    }
+  }
+
+  private buildStore(): void {
+    // DoSqliteStore's constructor runs initSchema(db) synchronously (idempotent
+    // across DO wakes): SCHEMA v23 + all migrateToVN steps. It also wires the
+    // transaction seam to ctx.storage.transactionSync (design §4) so
+    // Store.transaction blocks are real DO transactions.
+    //
+    // embeddingProvider (semantic search MVP, C2): a LazyEmbeddingProvider
+    // proxy, injected ONLY when EMBEDDINGS_ENABLED isn't explicitly "false"
+    // — mirrors self-host's `buildEmbeddingProvider` returning `undefined`
+    // for the off switch, so a disabled vault's `store.embeddingProvider`
+    // is `undefined` and `semanticSearch` throws the SAME structured
+    // `semantic_unavailable` a not-configured vault throws. The proxy (not
+    // a bare `new WorkersAiEmbeddingProvider(env.AI)`) is what lets tests
+    // swap the concrete provider post-construction via
+    // `__setTestEmbeddingProvider`.
+    this._store = new DoSqliteStore(this.shim, this.ctx.storage, {
+      ...(embeddingsExplicitlyDisabled(this.env)
+        ? {}
+        : { embeddingProvider: new LazyEmbeddingProvider(() => this.resolveEmbeddingProvider()) }),
+    });
+    this._subManager = new SubscriptionManager(this._store.hooks, {
+      resolveVault: () => this.config?.name ?? "",
+    });
+    // Embedding-on-write arm (semantic search MVP, C2): any note create/
+    // update arms the embedding alarm — cheap (just maybe-setAlarm, see
+    // scheduleEmbeddingAlarm), so it costs nothing extra on the hot write
+    // path. The ACTUAL provider call is deferred to the alarm (mirrors
+    // cloud's own transcription pattern — the write path never blocks on a
+    // Workers AI round-trip), which then re-scans via
+    // getNotesPendingEmbedding and embeds whatever chunks are genuinely
+    // stale (a no-op edit costs zero provider calls — core's staleness
+    // gate, unchanged here). Resetting `embeddingBackfillDone` to false
+    // in-memory closes the gap if the arm call itself is ever lost (a
+    // scheduling hiccup — the same best-effort posture
+    // scheduleTranscriptionAlarm documents): the NEXT request's
+    // maybeArmEmbeddingBackfill will retry.
+    this._store.hooks.onNote({
+      name: "embedding-alarm-arm",
+      event: ["created", "updated"],
+      handler: async () => {
+        this.embeddingBackfillDone = false;
+        try {
+          await this.scheduleEmbeddingAlarm();
+        } catch (e) {
+          console.warn("[embed-hook]", errText(e));
+        }
+      },
+    });
+  }
+
+  private get store(): DoSqliteStore {
+    if (!this._store && !this.bootError) this.bootStore();
+    if (!this._store) throw new Error(`vault unavailable: ${this.bootError ?? "no store"}`);
+    return this._store;
+  }
+
+  private get subManager(): SubscriptionManager {
+    void this.store;
+    return this._subManager!;
+  }
+
+  private set subManager(m: SubscriptionManager) {
+    this._subManager = m;
   }
 
   private raw() {
@@ -1170,6 +1211,7 @@ export class VaultDO extends DurableObject {
 
   private async handleLive(request: Request, url: URL, vaultName: string, rest: string): Promise<Response> {
     await this.ensureState(vaultName);
+    await this.materializeIfAuthenticated(request, vaultName);
     if (this.plantedFailures > 0 && !rest.startsWith("/api/internal/")) {
       this.plantedFailures--;
       await request.body?.cancel().catch(() => {});
@@ -1260,8 +1302,9 @@ export class VaultDO extends DurableObject {
       // Closed: every ticket gets the uniform not-found answer an unknown,
       // spent or expired ticket gets (so a guessed id learns nothing), and a
       // real one is refused WITHOUT being consumed (an undo inside its TTL
-      // leaves it spendable).
-      if (closed) {
+      // leaves it spendable). A vault never made holds no ticket: the same
+      // answer, with nothing built or written (T-576).
+      if (closed || !this.stateLoaded) {
         await request.body?.cancel().catch(() => {});
         return ticketNotFound();
       }
@@ -1657,19 +1700,9 @@ export class VaultDO extends DurableObject {
    * write only lands via the config `put` after this, and note/meter state is
    * authoritative in SQLite/the meter row regardless.
    */
-  private async ensureState(vaultName: string): Promise<void> {
-    if (this.stateLoaded) {
-      // A DO id is 1:1 with a name, but keep config.name honest if the first
-      // request arrived before any config existed.
-      if (this.config && this.config.name !== vaultName) {
-        this.config.name = vaultName;
-        void this.ctx.storage.put("config", this.config);
-      }
-      await this.maybeArmEmbeddingBackfill();
-      return;
-    }
-    const stored = (await this.ctx.storage.get<VaultConfigState>("config")) ?? null;
-    this.config = stored ?? {
+  /** The config a vault starts with, the first time it is made. */
+  private defaultConfig(vaultName: string): VaultConfigState {
+    return {
       name: vaultName,
       // A brand-new vault ships with core's DEFAULT_VAULT_DESCRIPTION so a
       // connected AI is oriented from the first session (on cloud the
@@ -1683,6 +1716,43 @@ export class VaultDO extends DurableObject {
       audio_retention: "keep",
       auto_transcribe: { enabled: false },
     };
+  }
+
+  /**
+   * A vault not yet made is made by the first request whose credential authenticates for it (T-576, Mythos 1.6): a
+   * token identity minted for this vault, or the operator bearer where it is honoured. No credential, or a bad one,
+   * leaves it unmade: the route then answers exactly as it would on a vault that exists (its own 401), with nothing
+   * written. The credential is checked again by the route itself.
+   */
+  private async materializeIfAuthenticated(request: Request, vaultName: string): Promise<void> {
+    if (this.stateLoaded) return;
+    if (!request.headers.has("Authorization") && extractApiKey(request) === null) return;
+    const auth = await authenticateVaultRequest(request, this.env, vaultName);
+    if ("error" in auth) return;
+    await this.ensureState(vaultName, true);
+  }
+
+  private async ensureState(vaultName: string, materialize = false): Promise<void> {
+    if (this.stateLoaded) {
+      // A DO id is 1:1 with a name, but keep config.name honest if the first
+      // request arrived before any config existed.
+      if (this.config && this.config.name !== vaultName) {
+        this.config.name = vaultName;
+        void this.ctx.storage.put("config", this.config);
+      }
+      await this.maybeArmEmbeddingBackfill();
+      return;
+    }
+    const stored = (await this.ctx.storage.get<VaultConfigState>("config")) ?? null;
+    // A name never made (T-576, Mythos 1.6): its default config is held in memory only, the engine stays unbuilt and
+    // nothing is written, so a stranger probing names leaves no state behind. `stateLoaded` stays false: nothing is
+    // counted for it, and the next request looks again. The first request that authenticates for this vault
+    // ({@link materializeIfAuthenticated}) calls back with `materialize`, and the vault is made as before.
+    if (!stored && !materialize) {
+      this.config = this.defaultConfig(vaultName);
+      return;
+    }
+    this.config = stored ?? this.defaultConfig(vaultName);
     if (!stored) {
       await this.ctx.storage.put("config", this.config);
       // First-ever materialization of this vault. Since T-476 nothing is seeded (a new vault starts empty; packs
@@ -1691,10 +1761,9 @@ export class VaultDO extends DurableObject {
       // claim ("the DO comes into existence on first access"), so the vault-as-
       // data first exists HERE, and this DO is the single writer for it.
       // Existing vaults are untouched — they all carry a stored config already.
-      // T-414: the seed waits for the first AUTHENTICATED request (`authenticate` → seedIfPending), not this
-      // wake: any request wakes a DO, a stranger's included, and a wake that seeded would let anyone who guesses
-      // a name set it up before its owner's `bare` create could say no (it filled it with the guides until T-476).
-      // Until then it is pending.
+      // T-414: the seed waits for the request to pass `authenticate` (→ seedIfPending). Since T-576 only a request
+      // that authenticates for this vault gets here at all (a stranger's wake writes nothing), but the order stays:
+      // the owner's `bare` create must still be able to say no first. Until then it is pending.
       await this.ctx.storage.put(SEED_PENDING_KEY, true);
     }
     this.r2Bytes = (await this.ctx.storage.get<number>(R2_METER_KEY)) ?? 0;
@@ -3307,7 +3376,7 @@ export class VaultDO extends DurableObject {
       return subscriptionCapResponse();
     }
 
-    const built = buildPendingAttachment(url.search);
+    const built = buildPendingAttachment(url.search, vaultName);
     if ("tooLarge" in built) {
       return json(
         {
@@ -3431,7 +3500,7 @@ export class VaultDO extends DurableObject {
       this.closeWs(ws, WS_CLOSE.UNAVAILABLE, "vault importing, reconnect later");
       return;
     }
-    const vaultName = await this.ensureStateForWake();
+    const vaultName = (await this.ensureStateForWake()) ?? (await this.socketVaultNotYetMade(ws, message));
     if (!vaultName) {
       this.closeWs(ws, WS_CLOSE.PROTOCOL, "vault not initialized");
       return;
@@ -3699,6 +3768,23 @@ export class VaultDO extends DurableObject {
    * its name from its id), then runs the normal `ensureState`. Returns the name,
    * or null if the vault was never materialized (no config → nothing to do).
    */
+  /**
+   * A socket opened on a vault not yet made (T-576): the vault it was opened on. Its first message, when it is an
+   * auth message whose token authenticates for that vault, makes the vault, as a REST request's credential does
+   * ({@link materializeIfAuthenticated}). Anything else leaves it unmade, held in memory only, and the message is
+   * answered as on a vault that exists (a bad token closes 4401), with nothing written.
+   */
+  private async socketVaultNotYetMade(ws: WebSocket, message: string | ArrayBuffer): Promise<string | null> {
+    const att = this.readAttachment(ws);
+    if (!att || att.state !== "pending" || !att.vault) return null;
+    await this.ensureState(att.vault);
+    const parsed = parseClientMessage(message);
+    if (parsed.kind === "auth" && (await authenticateVaultToken(parsed.token, this.env, att.vault)).ok) {
+      await this.ensureState(att.vault, true);
+    }
+    return att.vault;
+  }
+
   private async ensureStateForWake(): Promise<string | null> {
     if (this.stateLoaded && this.config) return this.config.name;
     const cfg = (await this.ctx.storage.get<VaultConfigState>("config")) ?? null;
@@ -4602,7 +4688,7 @@ export class VaultDO extends DurableObject {
 
   /** TEST RPC: the monthly voice-minutes meter (pins metering + soft-cap). */
   async __transcribeMeter(vaultName: string): Promise<{ minutes: number; month: string }> {
-    await this.ensureState(vaultName);
+    await this.ensureState(vaultName, true);
     return { minutes: this.usedMinutesThisMonth(), month: this.transcribeMonth };
   }
 
@@ -4874,7 +4960,7 @@ export class VaultDO extends DurableObject {
     vaultName: string,
     opts: { since?: string; exportedAt?: string } = {},
   ): Promise<{ name: string; text: string }[]> {
-    await this.ensureState(vaultName);
+    await this.ensureState(vaultName, true);
     const { entries } = await collectExportEntries(this.store, this.exportOpts(vaultName, opts));
     const dec = new TextDecoder();
     return entries.map((e) => ({ name: e.name, text: dec.decode(e.bytes) }));
@@ -4886,7 +4972,7 @@ export class VaultDO extends DurableObject {
    * tarball writes/prunes must NOT (exports are excluded from the tenant cap).
    */
   async debugR2MeterBytes(vaultName: string): Promise<number> {
-    await this.ensureState(vaultName);
+    await this.ensureState(vaultName, true);
     return this.r2Bytes;
   }
 
@@ -4906,6 +4992,11 @@ export class VaultDO extends DurableObject {
   // -------------------------------------------------------------------------
   // Phase-0 spike measurement RPC (retained so test/spike.test.ts stays green)
   // -------------------------------------------------------------------------
+
+  /** Spike RPCs read the engine's tables raw: build the engine first, as a vault's first real request would (T-576). */
+  private bootForTest(): void {
+    if (!this._store && !this.bootError) this.bootStore();
+  }
 
   async sqlProbe() {
     const sql = this.raw();
@@ -4936,6 +5027,7 @@ export class VaultDO extends DurableObject {
   }
 
   async boot() {
+    this.bootForTest();
     return {
       ok: this.bootError === null,
       error: this.bootError,
@@ -4953,6 +5045,7 @@ export class VaultDO extends DurableObject {
   }
 
   async introspect(): Promise<IntrospectResult> {
+    this.bootForTest();
     const out: IntrospectResult = {};
     try {
       const tableInfo = this.raw().exec("PRAGMA table_info(notes)").toArray();
@@ -5095,6 +5188,7 @@ export class VaultDO extends DurableObject {
   }
 
   async fts(count: number) {
+    this.bootForTest();
     const sql = this.raw();
     const vocab = [
       "vault", "note", "parachute", "durable", "object", "sqlite", "cloud",

@@ -107,6 +107,14 @@ const MODERN_CACHE_TTL_MS = 300_000;
 // JSON-RPC error codes (SDK types.js ErrorCode).
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
+
+/**
+ * The most JSON-RPC messages one POST may carry (T-576, Mythos 1.6). Each is answered in turn inside the vault's one
+ * Durable Object, so an unbounded batch is unbounded work behind one request. No MCP client batches near this (the
+ * 2025-06-18 spec dropped batching, the 2026-07-28 era refuses it); the account door (identity account-mcp-http.ts)
+ * holds the same number.
+ */
+export const MAX_JSONRPC_BATCH = 20;
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
 const INTERNAL_ERROR = -32603;
@@ -1108,6 +1116,9 @@ export async function handleMcp(
     return jsonRpcHttpError(400, PARSE_ERROR, "Parse error: Invalid JSON");
   }
 
+  if (Array.isArray(raw) && raw.length > MAX_JSONRPC_BATCH) {
+    return jsonRpcHttpError(400, INVALID_REQUEST, `Invalid Request: a batch carries at most ${MAX_JSONRPC_BATCH} messages`);
+  }
   const rawMessages = Array.isArray(raw) ? raw : [raw];
   const messages: JsonRpcMessage[] = [];
   for (const m of rawMessages) {

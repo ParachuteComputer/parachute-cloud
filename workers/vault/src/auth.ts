@@ -6,7 +6,7 @@
  *   - credential order: Bearer → X-API-Key (auth.ts:287). Never `?key=` (T-576, Mythos 1.2): a key in the
  *     address lands in logs, history and referrers, so a request carrying one is refused 401 ({@link keyInUrl}).
  *   - VAULT_AUTH_TOKEN operator bearer → admin (test seam), honoured only off production
- *     ({@link operatorTokenHonoured}) and logged on every use (`event=operator_auth`).
+ *     ({@link operatorTokenHonoured}) and logged on every use (`event=operator_auth`, the object's id, never the name).
  *   - JWT → @openparachute/scope-guard against ISSUER_ORIGIN's JWKS, `aud`
  *     strict-pinned to `vault.<name>`, broad `vault:<verb>` scopes rejected,
  *     `vault_scope` per-user pin enforced, verb resolved read/write/admin.
@@ -538,8 +538,11 @@ export async function authenticateVaultToken(
   const operator = env.VAULT_AUTH_TOKEN?.trim();
   if (operator && operator.length > 0 && constantTimeEquals(token, operator)) {
     const honoured = operatorTokenHonoured(env);
-    // A structured audit line, one per use: who (the operator bearer), which vault, and whether it was let in.
-    console.log(JSON.stringify({ event: honoured ? "operator_auth" : "operator_auth_refused", vault: vaultName, environment: env.ENVIRONMENT ?? null }));
+    // An audit line per use, in the logs' own `key=value` form (health.ts logServerError): the operator bearer, which
+    // vault's object (its id; the logs never carry a vault's name), whether it was let in, and where.
+    console.log(
+      `event=operator_auth outcome=${honoured ? "allowed" : "refused"} vault_id=${env.VAULT.idFromName(vaultName).toString()} environment=${env.ENVIRONMENT ?? "unset"}`,
+    );
     if (!honoured) return { ok: false, reason: "unauthorized", message: "Invalid API key" };
     return {
       ok: true,
