@@ -547,8 +547,8 @@ app.post("/account/billing/portal", (c) => handleAccountBillingPortalPost(c.env,
 app.post("/account/billing/checkout", (c) => handleAccountBillingCheckoutPost(c.env, c.req.raw, depsFor(c.env)));
 
 // --- account-level MCP endpoint (Wave A PR3, my.parachute.computer/account/mcp) ---
-// The account-vaults connection door: list-vaults / create-vault / query-notes,
-// all coverage-resolved by OWNERSHIP at request time (account-mcp.ts). Bearer-
+// The account-vaults connection door: list-vaults / create-vault / the record tools / a vault's other tools and docs
+// (T-573), all coverage-resolved by OWNERSHIP at request time (account-mcp.ts). Bearer-
 // gated by an account token carrying an account-vaults scope (aud="account"),
 // distinct from the /account/* REST surface's admin/read tier. `app.all` so
 // EVERY method is worker-owned (the /mcp-style defensive backstop — the path
