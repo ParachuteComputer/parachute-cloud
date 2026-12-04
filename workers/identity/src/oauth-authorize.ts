@@ -23,7 +23,7 @@ import {
   unnamedVaultVerbs,
   widenUnnamedVaultVerb,
 } from "./audience.ts";
-import { type OAuthClient, approveClient, getClient, isOwnWebClient, isOwnWebReturn, requireRegisteredRedirectUri } from "./clients.ts";
+import { type OAuthClient, RESERVED_CLIENT_IDS, approveClient, getClient, isOwnWebClient, isOwnWebReturn, requireRegisteredRedirectUri } from "./clients.ts";
 import {
   earlierSameAppReach,
   findSupersededConnections,
@@ -457,6 +457,8 @@ async function authorizeCore(
 
   // Pending client: single-consent — a session auto-approves it, else login.
   if (client.status !== "approved") {
+    // One of Parachute's own clients is never approved by a sign-in: an operator who set it pending stopped it (T-576).
+    if (RESERVED_CLIENT_IDS.has(client.clientId)) return htmlError("Unavailable", "This app is paused. Try again later.", 503);
     if (!session) return renderLoginPage(req, params, undefined, client.clientName);
     await approveClient(db, client.clientId);
   }

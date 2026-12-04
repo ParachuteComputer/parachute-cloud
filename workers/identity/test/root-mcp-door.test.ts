@@ -173,10 +173,10 @@ describe("POST /mcp dispatches by whom the token was minted for", () => {
     const { fetcher, seen } = vaultStub();
     const viaHeader = await worker.fetch(post("/mcp", null, toolsList, { "x-api-key": "pvk_header" }), withVault(fetcher));
     expect(viaHeader.status).toBe(200);
-    // ?key= is refused by both doors (it lands in logs and history): the account door's challenge, never forwarded
+    // ?key= is refused by both doors (it lands in logs and history), saying so, and never forwarded
     const viaQuery = await worker.fetch(post("/mcp?key=pvk_query", null, toolsList), withVault(fetcher));
     expect(viaQuery.status).toBe(401);
-    expect(viaQuery.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${ROOT_PRM}"`);
+    expect(((await viaQuery.json()) as { message: string }).message).toMatch(/\?key=/);
     // an empty form carries no key (as the vault's extractApiKey reads it): the account door's challenge
     const empty = await worker.fetch(post("/mcp", null, toolsList, { "x-api-key": "" }), withVault(fetcher));
     expect(empty.status).toBe(401);

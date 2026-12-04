@@ -939,6 +939,13 @@ async function rootMcp(c: { env: Env; req: { raw: Request }; executionCtx: { wai
     const res = await forwardToVault(vault, req);
     return res.ok ? res : accountMcpPreflight(); // a vault that can't answer must not leave the account door uncallable
   }
+  // A key in the address is refused here as at a vault's own door (T-576, vault auth.ts keyInUrl), with its words.
+  if (new URL(req.url).searchParams.get("key")) {
+    return Response.json(
+      { error: "Unauthorized", message: "a key in the address (?key=) is not accepted: send it as Authorization: Bearer <key>" },
+      { status: 401, headers: { "Access-Control-Allow-Origin": "*" } },
+    );
+  }
   const m = /^Bearer\s+(.+)$/i.exec((req.headers.get("authorization") ?? "").trim());
   const bearer = m ? m[1]!.trim() : "";
   // The vault worker also takes its key as X-API-Key (vault auth.ts extractApiKey); the account door reads only a

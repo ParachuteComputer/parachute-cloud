@@ -276,6 +276,12 @@ describe("first party by id, not by redirect shape (T-576, Mythos 1.1)", () => {
     await register({ client_name: "Parachute in Chrome on Linux", redirect_uris: [OWN] });
     const row = await db().prepare("SELECT status FROM clients WHERE client_id = 'parachute-web'").first<{ status: string }>();
     expect(row!.status).toBe("pending");
+    // ...nor does a person's sign-in: the app stays paused until the operator approves it again
+    const p = await person();
+    const paused = await ask(p.sessionId, "parachute-web", "account:vaults");
+    expect(paused.status).toBe(503);
+    expect(paused.code).toBeNull();
+    expect((await db().prepare("SELECT status FROM clients WHERE client_id = 'parachute-web'").first<{ status: string }>())!.status).toBe("pending");
     await db().prepare("UPDATE clients SET status = 'approved' WHERE client_id = 'parachute-web'").run();
   });
 
