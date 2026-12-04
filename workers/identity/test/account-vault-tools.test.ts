@@ -121,6 +121,9 @@ describe("tools/list: a vault's tools at the account door", () => {
 
 describe("docs: answered at the account door, no vault needed", () => {
   afterEach(() => {
+    // Back as it was for the files after this one: the network on, the mock off (a mock left refusing the network
+    // breaks the pool's own storage calls in later files).
+    fetchMock.enableNetConnect();
     fetchMock.deactivate();
   });
 
@@ -144,7 +147,6 @@ describe("docs: answered at the account door, no vault needed", () => {
 
   test("it reads this version's page from the docs site", async () => {
     fetchMock.activate();
-    fetchMock.disableNetConnect();
     fetchMock
       .get("https://docs.example.org")
       .intercept({ path: "/docs/v/0.9/build/make-an-applet.md" })
