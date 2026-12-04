@@ -16,7 +16,7 @@
  */
 import type { Env } from "./env.js";
 import { handleDiscovery, rootMcpWwwAuthenticate } from "./discovery.js";
-import { deriveVaultFromToken, extractApiKey, keyInUrl } from "./auth.js";
+import { KEY_IN_URL_MESSAGE, deriveVaultFromToken, extractApiKey, keyInUrl } from "./auth.js";
 import { routerFailureKind } from "./health.js";
 import type { VaultDO } from "./vault-do.js";
 
@@ -166,7 +166,8 @@ export default {
           // chosen vault.
           return withCors(
             Response.json(
-              { error: "Unauthorized", message: "API key required" },
+              // A key in the address is told so, here as at a vault's own door (T-576).
+              { error: "Unauthorized", message: keyInUrl(request) ? KEY_IN_URL_MESSAGE : "API key required" },
               { status: 401, headers: { "WWW-Authenticate": rootMcpWwwAuthenticate(request) } },
             ),
           );

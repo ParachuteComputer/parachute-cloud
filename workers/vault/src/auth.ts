@@ -545,7 +545,7 @@ export async function authenticateVaultToken(
     // An audit line per use, in the logs' own `key=value` form (health.ts logServerError): the operator bearer, which
     // vault's object (its id; the logs never carry a vault's name), whether it was let in, and where.
     console.log(
-      `event=operator_auth outcome=${honoured ? "allowed" : "refused"} vault_id=${env.VAULT.idFromName(vaultName).toString()} environment=${env.ENVIRONMENT ?? "unset"}`,
+      `event=operator_auth outcome=${honoured ? "allowed" : "refused"} vault_id=${env.VAULT?.idFromName(vaultName).toString() ?? "unknown"} environment=${env.ENVIRONMENT ?? "unset"}`,
     );
     if (!honoured) return { ok: false, reason: "unauthorized", message: "Invalid API key" };
     return {

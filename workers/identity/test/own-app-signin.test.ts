@@ -261,6 +261,35 @@ describe("first party by id, not by redirect shape (T-576, Mythos 1.1)", () => {
     expect(kept.code).toBeTruthy();
   });
 
+  test("the reserved web client's returns are exactly Cloud's callback pages: a query or fragment is refused, so nobody can grow its list", async () => {
+    for (const uri of [`${OWN}?n=1`, `${OWN}#x`, `${OWN}?`]) {
+      const res = await register({ client_name: "Parachute in Chrome on Linux", redirect_uris: [uri] });
+      expect(res.status, uri).toBe(400);
+    }
+    const row = await db().prepare("SELECT redirect_uris FROM clients WHERE client_id = 'parachute-web'").first<{ redirect_uris: string }>();
+    expect((JSON.parse(row?.redirect_uris ?? "[]") as string[]).every((u) => !u.includes("?") && !u.includes("#"))).toBe(true);
+  });
+
+  test("a registration never re-approves the web client an operator suspended", async () => {
+    await seedOwnWebClient([OWN]);
+    await db().prepare("UPDATE clients SET status = 'pending' WHERE client_id = 'parachute-web'").run();
+    await register({ client_name: "Parachute in Chrome on Linux", redirect_uris: [OWN] });
+    const row = await db().prepare("SELECT status FROM clients WHERE client_id = 'parachute-web'").first<{ status: string }>();
+    expect(row!.status).toBe("pending");
+    await db().prepare("UPDATE clients SET status = 'approved' WHERE client_id = 'parachute-web'").run();
+  });
+
+  test("Parachute's other reserved clients are never taken for a retired look-alike, whatever their returns", async () => {
+    const { isRetiredWebLookalike, RESERVED_CLIENT_IDS } = await import("../src/clients.ts");
+    const { APP_CLIENT_ID } = await import("../src/account-descriptor.ts");
+    const { CONSOLE_CLIENT_ID } = await import("../src/drip.ts");
+    const { ACCOUNT_TOKEN_CLIENT_ID } = await import("../src/account-token.ts");
+    const { APP_KEY_CLIENT_ID } = await import("../src/account-keys.ts");
+    expect([...RESERVED_CLIENT_IDS].sort()).toEqual(["parachute-web", APP_CLIENT_ID, CONSOLE_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, APP_KEY_CLIENT_ID].sort());
+    for (const id of RESERVED_CLIENT_IDS) expect(isRetiredWebLookalike({ clientId: id, redirectUris: [OWN] }, [ISSUER]), id).toBe(false);
+    expect(isRetiredWebLookalike({ clientId: "3f1c0c7e-uuid", redirectUris: [OWN] }, [ISSUER])).toBe(true);
+  });
+
   test("two first registrations on different origins at once both keep their return", async () => {
     const { ensureWebClient } = await import("../src/clients.ts");
     const a = `${ISSUER}/oauth/callback`;

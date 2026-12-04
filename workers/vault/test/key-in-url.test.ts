@@ -52,6 +52,7 @@ describe("?key= is refused (T-576)", () => {
     const jwt = await mintToken({ vault: v, scopes: `vault:${v}:read` });
     const res = await SELF.fetch(`https://u.parachute.computer/mcp?key=${jwt}`, { method: "POST", headers: MCP_HEADERS, body: JSON.stringify(INIT) });
     expect(res.status).toBe(401);
+    expect(((await res.json()) as { message: string }).message).toMatch(/\?key=/);
   });
 
   it("the operator bearer in ?key= is refused too", async () => {

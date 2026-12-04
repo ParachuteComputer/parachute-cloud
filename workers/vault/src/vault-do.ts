@@ -3770,12 +3770,6 @@ export class VaultDO extends DurableObject {
   }
 
   /**
-   * Ensure DO state is loaded on a wake that carries no request URL (the WS
-   * handlers). Recovers the vault name from persisted config (the DO can't derive
-   * its name from its id), then runs the normal `ensureState`. Returns the name,
-   * or null if the vault was never materialized (no config → nothing to do).
-   */
-  /**
    * A socket opened on a vault not yet made (T-576): the vault it was opened on. Its first message, when it is an
    * auth message whose token authenticates for that vault, makes the vault, as a REST request's credential does
    * ({@link materializeIfAuthenticated}). Anything else leaves it unmade, held in memory only, and the message is
@@ -3795,6 +3789,12 @@ export class VaultDO extends DurableObject {
     return att.vault;
   }
 
+  /**
+   * Ensure DO state is loaded on a wake that carries no request URL (the WS
+   * handlers). Recovers the vault name from persisted config (the DO can't derive
+   * its name from its id), then runs the normal `ensureState`. Returns the name,
+   * or null if the vault was never materialized (no config → nothing to do).
+   */
   private async ensureStateForWake(): Promise<string | null> {
     if (this.stateLoaded && this.config) return this.config.name;
     const cfg = (await this.ctx.storage.get<VaultConfigState>("config")) ?? null;

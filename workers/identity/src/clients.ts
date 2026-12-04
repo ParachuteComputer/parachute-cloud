@@ -199,7 +199,9 @@ export function redirectsAreFirstParty(redirectUris: readonly string[], firstPar
       return (
         (u.protocol === "https:" || u.protocol === "http:") &&
         firstPartyOrigins.includes(u.origin) &&
-        u.pathname === FIRST_PARTY_CALLBACK_PATH
+        u.pathname === FIRST_PARTY_CALLBACK_PATH &&
+        // exactly the page, nothing after it (T-576): `?n=1`, `?n=2`… would each be a new return to keep
+        uri === `${u.origin}${FIRST_PARTY_CALLBACK_PATH}`
       );
     } catch {
       return false;
@@ -222,6 +224,14 @@ export const WEB_CLIENT_ID = "parachute-web";
 export const WEB_CLIENT_NAME = "Parachute";
 
 /**
+ * Client ids Parachute keeps for itself. A registration may never name one, and none is ever a retired look-alike.
+ * (Kept here as literals so this module imports nothing; test/own-app-signin.test.ts holds them to the constants
+ * account-descriptor.ts APP_CLIENT_ID, drip.ts CONSOLE_CLIENT_ID, account-token.ts ACCOUNT_TOKEN_CLIENT_ID and
+ * account-keys.ts APP_KEY_CLIENT_ID.)
+ */
+export const RESERVED_CLIENT_IDS: ReadonlySet<string> = new Set([WEB_CLIENT_ID, "parachute-app", "parachute-console", "parachute-account", "parachute-app-key"]);
+
+/**
  * True only for {@link WEB_CLIENT_ID}: the id decides, never the redirect shape. Its row holds only first-party
  * callbacks (ensureWebClient), and authorize sends a code only to one that is first party now
  * ({@link isOwnWebReturn}), so a BOUND_ORIGINS entry retired later neither demotes the client nor receives a code.
@@ -242,7 +252,7 @@ export function isOwnWebReturn(redirectUri: string, firstPartyOrigins: readonly 
  * landing on {@link WEB_CLIENT_ID}. So each device moves over once, and no second kind of "own app" client lingers.
  */
 export function isRetiredWebLookalike(client: Pick<OAuthClient, "clientId" | "redirectUris">, firstPartyOrigins: readonly string[]): boolean {
-  return client.clientId !== WEB_CLIENT_ID && redirectsAreFirstParty(client.redirectUris, firstPartyOrigins);
+  return !RESERVED_CLIENT_IDS.has(client.clientId) && redirectsAreFirstParty(client.redirectUris, firstPartyOrigins);
 }
 
 /** True when any http(s) redirect URI is on a first-party origin (the issuer or a BOUND_ORIGINS member), at any path. */
@@ -258,16 +268,17 @@ export function touchesFirstPartyOrigin(redirectUris: readonly string[], firstPa
 }
 
 /**
- * The reserved web client, made if missing and holding every return in `redirectUris` (each already checked to be a
- * first-party callback by the caller). Its row is otherwise fixed: public (no secret), approved, named Parachute.
- * Bounded: only this deployment's first-party callbacks can ever be added.
+ * The reserved web client, made if missing (public, approved, named Parachute) and holding every return in
+ * `redirectUris`, each already checked to be exactly a first-party callback by the caller, so the list is bounded by
+ * this deployment's origins. An existing row's status is left as the operator set it (a registration never
+ * re-approves a client someone suspended).
  */
 export async function ensureWebClient(db: D1Database, redirectUris: readonly string[], now?: () => Date): Promise<OAuthClient> {
   await db
     .prepare(
       `INSERT INTO clients (client_id, client_secret_hash, redirect_uris, scopes, client_name, registered_at, status, same_hub)
        VALUES (?, NULL, '[]', '', ?, ?, 'approved', 0)
-       ON CONFLICT(client_id) DO UPDATE SET client_secret_hash = NULL, client_name = excluded.client_name, status = 'approved'`,
+       ON CONFLICT(client_id) DO NOTHING`,
     )
     .bind(WEB_CLIENT_ID, WEB_CLIENT_NAME, (now?.() ?? new Date()).toISOString())
     .run();

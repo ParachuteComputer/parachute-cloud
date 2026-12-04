@@ -19,17 +19,13 @@
 import {
   type ClientStatus,
   type RegisteredClient,
-  WEB_CLIENT_ID,
+  RESERVED_CLIENT_IDS,
   ensureWebClient,
   isValidRedirectUri,
   redirectsAreFirstParty,
   registerClient,
   touchesFirstPartyOrigin,
 } from "./clients.ts";
-import { APP_CLIENT_ID } from "./account-descriptor.ts";
-import { APP_KEY_CLIENT_ID } from "./account-keys.ts";
-import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
-import { CONSOLE_CLIENT_ID } from "./drip.ts";
 import { findActiveSession, parseSessionCookie } from "./sessions.ts";
 import { type OAuthDeps, isSameOriginRequest, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
 
@@ -122,11 +118,6 @@ export function looksLikeParachute(name: string): boolean {
   return folded.includes("parachute") || nearParachute(Array.from(folded));
 }
 
-/** Client ids Parachute keeps for itself; a registration may never name one (DCR mints its own ids anyway). */
-function reservedClientIds(): ReadonlySet<string> {
-  return new Set([WEB_CLIENT_ID, APP_CLIENT_ID, CONSOLE_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, APP_KEY_CLIENT_ID]);
-}
-
 interface RegisterRequestBody {
   client_id?: unknown;
   redirect_uris?: string[];
@@ -170,7 +161,7 @@ export async function handleRegister(db: D1Database, req: Request, deps: OAuthDe
   }
 
   // A registration never claims one of Parachute's own ids (T-576, Mythos 1.1).
-  if (typeof body.client_id === "string" && reservedClientIds().has(body.client_id)) {
+  if (typeof body.client_id === "string" && RESERVED_CLIENT_IDS.has(body.client_id)) {
     return invalid("client_id is reserved: a registration can't name one of Parachute's own clients");
   }
 
