@@ -497,6 +497,21 @@ async function main() {
       `root ${rootList.status} vs per-vault ${perVaultList.status}`,
     );
 
+    // (3b) T-573: the identity worker's root /mcp is the account door, and a single vault's token sent there (every
+    // connection made before) goes on to the vault worker over identity's VAULT_SERVICE binding. Same token, same
+    // frame as the vault worker's own root /mcp: the forward changes nothing a client can see.
+    {
+      const viaIdentity = await fetch(`${IDENTITY}/mcp`, { method: "POST", headers: MCP_HEADERS, body: JSON.stringify(ROOT_LIST) });
+      const viaText = await viaIdentity.text();
+      let viaJson: unknown = null;
+      try { viaJson = JSON.parse(viaText); } catch { /* the assert fails with the raw text */ }
+      assert(
+        viaIdentity.status === 200 && canon(viaJson) === canon(rootList.json),
+        "root-mcp: a vault token at the IDENTITY /mcp is handed to the vault worker (T-573), frame ≡ the vault's root /mcp",
+        `status ${viaIdentity.status} ${viaText.slice(0, 80)}`,
+      );
+    }
+
     // (4) CONFINEMENT — the token names the vault, so the token is also the
     // CEILING. Three probes, mirroring the workerd matrix's confinement block.
     //
@@ -2567,6 +2582,44 @@ async function main() {
         JSON.stringify(prm.scopes_supported),
       );
 
+      // T-573: the root /mcp is the account door's default address. Its document names `<front door>/mcp` and lists
+      // only account:vaults; an unauthed POST is challenged with it; the same account token is served there.
+      const rootPrm = (await (await fetch(`${IDENTITY}/.well-known/oauth-protected-resource/mcp`)).json()) as {
+        resource?: string;
+        authorization_servers?: string[];
+        scopes_supported?: string[];
+      };
+      assert(
+        rootPrm.resource === `${IDENTITY}/mcp` &&
+          JSON.stringify(rootPrm.scopes_supported) === JSON.stringify(["account:vaults"]) &&
+          (rootPrm.authorization_servers ?? []).includes(IDENTITY),
+        "account-mcp: the root /mcp document names <front door>/mcp, account:vaults only, the issuer (T-573)",
+        JSON.stringify(rootPrm),
+      );
+      const rootAnon = await fetch(`${IDENTITY}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      await rootAnon.text();
+      assert(
+        rootAnon.status === 401 &&
+          (rootAnon.headers.get("www-authenticate") ?? "").includes(`${IDENTITY}/.well-known/oauth-protected-resource/mcp"`),
+        "account-mcp: unauthed POST /mcp → 401 naming the root /mcp document (T-573)",
+        `status ${rootAnon.status} ${rootAnon.headers.get("www-authenticate")}`,
+      );
+      const rootInit = await accountMcpCall(
+        blanket.access,
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "1" } } },
+        "/mcp",
+      );
+      const rootInitJson = (await rootInit.json()) as any;
+      assert(
+        rootInit.status === 200 && rootInitJson.result?.serverInfo?.name === "parachute-account",
+        "account-mcp: POST /mcp with the account token → the account door (T-573)",
+        `status ${rootInit.status}`,
+      );
+
       // initialize.
       const initRes = await accountMcpCall(blanket.access, {
         jsonrpc: "2.0",
@@ -2957,9 +3010,9 @@ async function accountVaultsAuthorize(
   return { access: tok.access_token, refresh: tok.refresh_token, scope: tok.scope, clientId };
 }
 
-/** POST a JSON-RPC body to the account-MCP endpoint with an account bearer. */
-async function accountMcpCall(token: string, body: unknown): Promise<Response> {
-  return fetch(`${IDENTITY}/account/mcp`, {
+/** POST a JSON-RPC body to the account-MCP endpoint with an account bearer (`/account/mcp`, or the root `/mcp`). */
+async function accountMcpCall(token: string, body: unknown, path: "/account/mcp" | "/mcp" = "/account/mcp"): Promise<Response> {
+  return fetch(`${IDENTITY}${path}`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,

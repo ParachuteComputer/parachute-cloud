@@ -49,8 +49,8 @@ ISSUER = "@IDENTITY_ORIGIN@"
 APP_ORIGIN = "@IDENTITY_ORIGIN@"
 VAULT_BASE_DOMAIN = "@VAULT_HOST@"
 VAULT_ORIGIN = "@VAULT_ORIGIN@"
-# One address (T-476): the vaults also answer on this worker's origins (identity hands /vault/* and /mcp to the vault
-# worker over VAULT_SERVICE), and this is the address the door gives out: the issuer's, or the public name when the
+# One address (T-476): the vaults also answer on this worker's origins (identity hands /vault/* to the vault worker
+# over VAULT_SERVICE, and answers /mcp as the account door, T-573), and this is the address the door gives out: the issuer's, or the public name when the
 # profile has one (PUBLIC_DOMAIN, T-335; render.sh). VAULT_ORIGIN stays the vault worker's own, for internal calls.
 VAULT_PUBLIC_ORIGIN = "@PUBLIC_ORIGIN@"
 @BOUND_ORIGINS@

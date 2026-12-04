@@ -80,14 +80,14 @@ describe("a single-owner door answers for its vaults on its own origin (T-476)",
     ]);
   });
 
-  test("the root MCP (every vault an AI may reach) and its document answer on the door too", async () => {
+  test("the root MCP answers on the door: a vault's token goes on to the vault worker; the document is the door's own (T-573)", async () => {
     const { fetcher, seen } = vaultStub();
     const e = singleOwner(fetcher);
-    for (const path of ["/mcp", "/.well-known/oauth-protected-resource/mcp"]) {
-      const res = await worker.fetch(new Request(`${ISSUER}${path}`, { method: path === "/mcp" ? "POST" : "GET", headers: { cookie: "parachute_id_session=s3cret" } }), e);
-      expect(res.status, path).toBe(200);
-    }
-    expect(seen.map((r) => new URL(r.url).pathname)).toEqual(["/mcp", "/.well-known/oauth-protected-resource/mcp"]);
+    const res = await worker.fetch(new Request(`${ISSUER}/mcp`, { method: "POST", headers: { authorization: "Bearer app-key", cookie: "parachute_id_session=s3cret" } }), e);
+    expect(res.status).toBe(200);
+    const prm = await worker.fetch(new Request(`${ISSUER}/.well-known/oauth-protected-resource/mcp`), e);
+    expect(((await prm.json()) as { scopes_supported: string[] }).scopes_supported).toEqual(["account:vaults"]);
+    expect(seen.map((r) => new URL(r.url).pathname)).toEqual(["/mcp"]);
     expect(seen.every((r) => r.headers.get("cookie") === null)).toBe(true);
   });
 
@@ -157,14 +157,13 @@ describe("Parachute Cloud, and a door without the binding, keep the backstop", (
     expect(seen).toHaveLength(0);
   });
 
-  test("no OWNER_PUBKEY: /mcp is the 503 mcp_route_missing and its document a 404, as before", async () => {
+  test("no OWNER_PUBKEY (Parachute Cloud): /mcp is the account door too, and a vault's token goes on over the binding (T-573)", async () => {
     const { fetcher, seen } = vaultStub();
     const e = { ...env, VAULT_SERVICE: fetcher } as Env;
-    const res = await worker.fetch(new Request(`${ISSUER}/mcp`, { method: "POST" }), e);
-    expect(res.status).toBe(503);
-    expect(((await res.json()) as { error_type: string }).error_type).toBe("mcp_route_missing");
-    expect((await worker.fetch(new Request(`${ISSUER}/.well-known/oauth-protected-resource/mcp`), e)).status).toBe(404);
-    expect(seen).toHaveLength(0);
+    const res = await worker.fetch(new Request(`${ISSUER}/mcp`, { method: "POST", headers: { authorization: "Bearer app-key" } }), e);
+    expect(res.status).toBe(200);
+    expect((await worker.fetch(new Request(`${ISSUER}/.well-known/oauth-protected-resource/mcp`), e)).status).toBe(200);
+    expect(seen.map((r) => new URL(r.url).pathname)).toEqual(["/mcp"]);
   });
 
   test("OWNER_PUBKEY but no VAULT_SERVICE binding: the 503 backstop", async () => {

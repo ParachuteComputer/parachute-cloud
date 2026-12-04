@@ -16,8 +16,9 @@ key_ok() { [[ "$1" =~ ^[0-9a-f]{64}$ || "$1" =~ ^npub1[02-9ac-hj-np-z]{58}$ ]]; 
 key_ok "$OWNER_PUBKEY" || { echo "refused: OWNER_PUBKEY is not 64 hex or an npub" >&2; exit 2; }
 for k in ${ADMIN_PUBKEYS//,/ }; do key_ok "$k" || { echo "refused: an ADMIN_PUBKEYS entry is not 64 hex or an npub" >&2; exit 2; }; done
 # One public name (optional, T-335): PUBLIC_DOMAIN, a host on a zone of the same account. The identity worker takes it
-# as a Custom Domain; since #428 that worker hands /vault/*, /mcp and their discovery documents to the vault worker over
-# VAULT_SERVICE, so the whole door answers on the name with no zone route. The issuer stays the workers.dev identity
+# as a Custom Domain; since #428 that worker hands /vault/* and its discovery documents to the vault worker over
+# VAULT_SERVICE, and answers /mcp itself (the account door, T-573; a single vault's token goes on over the same
+# binding), so the whole door answers on the name with no zone route. The issuer stays the workers.dev identity
 # (sign-in and consent happen there, as Cloud's happen at cloud. while people connect at my.), so every token, key and
 # connection made before keeps working at both names. The name is added to the bound origins and becomes the address
 # the door gives out (VAULT_PUBLIC_ORIGIN). test-bun/personal-public-domain.test.ts pins this.

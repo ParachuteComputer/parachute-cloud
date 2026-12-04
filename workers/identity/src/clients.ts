@@ -177,7 +177,8 @@ export function isNativeAppRedirect(uri: string): boolean {
  * The one callback path a Parachute page uses: the Notes app's PKCE return
  * (parachute-app `src/lib/vault/oauth.ts` REDIRECT_PATH, served at the root of
  * app./my.). An allowlist, not a denylist: bound origins also carry the vault
- * worker's tenant routes (my.parachute.computer `/vault/*`, `/mcp*`), and any
+ * worker's tenant routes (my.parachute.computer `/vault/*`) and the MCP door
+ * (`/mcp*`), and any
  * other path — encoded, doubled slashes, a future route — is simply not it.
  */
 const FIRST_PARTY_CALLBACK_PATH = "/oauth/callback";

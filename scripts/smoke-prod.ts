@@ -225,6 +225,60 @@ async function main() {
     );
   }
 
+  // 1b'. The root /mcp is the account door (T-573), on the identity worker. Read-only, state-free.
+  //     Checked on IDENTITY (cloud.), which reaches the identity worker whatever routes my. carries: its document names
+  //     the origin asked on (`${IDENTITY}/mcp`, RFC 9728 §3.3) with account:vaults only, and an unauthed POST is
+  //     challenged with that document. On my. the
+  //     same answers need the vault worker's two retired zone routes (my./mcp*, its document) to be gone: deploy-prod.sh
+  //     drops them (identity, then vault). A release that left them (prod-job.sh's versions deploy never removes a route)
+  //     keeps my./mcp on the vault worker, so this check only reports which worker answers unless EXPECT_MY_MCP=account
+  //     says the routes should be gone (then it must; use it for the T-573 deploy and after).
+  //     And /.well-known/openai-apps-challenge: a 404 while OPENAI_APPS_CHALLENGE is unset, else the token as plain text.
+  {
+    const rootPrm = await fetchPastPropagation(`${IDENTITY}/.well-known/oauth-protected-resource/mcp`);
+    let doc: { resource?: string; scopes_supported?: string[]; authorization_servers?: string[] } = {};
+    try {
+      doc = JSON.parse(rootPrm.body) as typeof doc;
+    } catch {
+      /* the assert below fails with the body prefix */
+    }
+    assert(
+      doc.resource === `${IDENTITY}/mcp` &&
+        JSON.stringify(doc.scopes_supported) === JSON.stringify(["account:vaults"]) &&
+        (doc.authorization_servers ?? []).includes(IDENTITY),
+      "root-mcp (T-573): the identity's /mcp document names its own /mcp, account:vaults only, the issuer",
+      `status ${rootPrm.res.status} ${rootPrm.body.slice(0, 160)}${propagationNote(rootPrm.attempts)}`,
+    );
+    const anon = await fetchPastPropagation(`${IDENTITY}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      redirect: "manual",
+    });
+    const ch = anon.res.headers.get("www-authenticate") ?? "";
+    assert(
+      anon.res.status === 401 && ch.includes(`${IDENTITY}/.well-known/oauth-protected-resource/mcp"`),
+      "root-mcp (T-573): unauthed POST /mcp → 401 naming the root /mcp document",
+      `status ${anon.res.status} www-authenticate=${ch || "(absent)"}${propagationNote(anon.attempts)}`,
+    );
+
+    const myDoc = await fetch(`${FRONT_DOOR}/.well-known/oauth-protected-resource/mcp`);
+    const myBody = await myDoc.text();
+    const myIsAccount = myBody.includes('"account:vaults"');
+    const myLine = `my./mcp is answered by the ${myIsAccount ? "identity worker (the account door)" : "vault worker (its zone routes are still attached)"}`;
+    if (process.env.EXPECT_MY_MCP === "account") assert(myIsAccount, "root-mcp (T-573): my./mcp is the account door", `${myLine}; status ${myDoc.status}`);
+    else console.log(`INFO root-mcp (T-573): ${myLine}`);
+
+    const oc = await fetch(`${FRONT_DOOR}/.well-known/openai-apps-challenge`, { redirect: "manual" });
+    const ocCt = oc.headers.get("content-type") ?? "";
+    const ocBody = await oc.text();
+    assert(
+      oc.status === 404 || (oc.status === 200 && ocCt.startsWith("text/plain") && ocBody.length > 0 && !ocBody.trimStart().startsWith("<")),
+      "openai-apps-challenge (T-573): a 404 while unset, else the token as plain text (never the SPA shell)",
+      `status ${oc.status} content-type=${ocCt}`,
+    );
+  }
+
   // 1c. my.-canonical Phase 1 — the LEGACY cloud. front door 301/302s the HUMAN
   //     ceremony pages to the canonical my. origin, path + query preserved, while
   //     every MACHINE path on cloud. keeps serving (never a 3xx to my.). This is

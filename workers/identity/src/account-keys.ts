@@ -334,7 +334,7 @@ async function mintKey(db: D1Database, req: Request, deps: OAuthDeps, userId: st
 /**
  * `POST /account/keys {name, vaults: {<vault>: "read"|"write"}, expires_in?}` — one key over several vaults, each at
  * its own level (0.9.1 "one multi-vault door", the box's mint shape). The token's audience is the account, so it opens
- * the account door (`/account/mcp`) and no vault directly; its scopes are `account:<id>:vaults:<v>:<level>`, which the
+ * the account door (`/mcp`, or its alias `/account/mcp`) and no vault directly; its scopes are `account:<id>:vaults:<v>:<level>`, which the
  * door reads at {@link keyLevelOnVault}. Never admin; every vault must be the owner's (404 otherwise, as for a
  * one-vault key); not with `vault`/`can`/`on_behalf_of`. Its `key` claim stamps the writes it makes through the door.
  */

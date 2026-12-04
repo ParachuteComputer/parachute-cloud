@@ -159,7 +159,9 @@ export function accountDescriptor(deps: OAuthDeps): Response {
     // the FRONT DOOR origin (`my.` in prod, self-referential in staging), where
     // the endpoint actually lands, NOT `iss` (which stays `cloud.` through Phase
     // 4). Its RFC 9728 PRM sits at `<frontDoor>/.well-known/oauth-protected-
-    // resource/account/mcp`.
+    // resource/account/mcp`. Since T-573 the same door also answers at `<frontDoor>/mcp` (the default address people
+    // are given); this field stays on the alias until the vault worker's my./mcp zone routes are gone in production,
+    // because until then my./mcp is still the vault worker's and refuses an account token.
     account_mcp_endpoint: `${frontDoorOrigin(deps)}/account/mcp`,
     // T-476 several vaults: this door's one address tells an AI which vault is the person's main one, which are
     // shared and what each is for, and carries the record tools. The Parachute app offers "All your vaults" on Cloud

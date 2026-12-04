@@ -113,13 +113,12 @@ export const SUBTREE_ONLY_PREFIXES = ["/account"] as const;
  * the vault worker instead: workers.dev has no zone route, so the identity
  * origin is the door's one address.
  *
- * `/mcp`: on my.parachute.computer, `/mcp*` is meant to be intercepted by a
- * Cloudflare ZONE ROUTE that dispatches straight to the VAULT worker
- * (`workers/vault/wrangler.toml`) — the canonical MCP connector endpoint is
- * normally peeled off at the platform layer before this worker's my. Custom
- * Domain sees it. This entry is the backstop for that route vanishing: the
- * registered handler (index.ts `mcpRouteMissing`) answers `503 route_missing`
- * instead of letting the SPA shell masquerade as the MCP endpoint.
+ * `/mcp`: the root MCP is THIS worker's on every host it serves (T-573): the
+ * account door, every vault a connection reaches, and the hand-off of a single
+ * vault's token to the vault worker over VAULT_SERVICE (index.ts `rootMcp`). The
+ * zone route that once sent my./mcp* to the vault worker is gone. Kept worker-first
+ * so the SPA shell can never masquerade as the MCP endpoint; without the binding,
+ * a vault token there gets `503 route_missing` (index.ts `mcpRouteMissing`).
  */
 export const DEFENSIVE_PREFIXES = ["/vault", "/mcp"] as const;
 

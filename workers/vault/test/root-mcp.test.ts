@@ -38,10 +38,11 @@ const APEX = "https://u.parachute.computer";
 // The my.parachute.computer one-origin door (Phase A). Also an apex host —
 // resolveVault() returns null for it (not a `<name>.u.parachute.computer`
 // subdomain, `/mcp` names no vault by URL) — so the root /mcp branch fires
-// identically to u. The my./mcp* + root-PRM zone routes that put this worker
-// in front of that host live in workers/vault/wrangler.toml (pinned in
-// test-bun/my-topology-routes.test.ts); this constant drives the CODE-level
-// proof that the handling is host-agnostic once a request arrives.
+// identically to u. Since T-573 no zone route puts this worker in front of
+// my./mcp: the identity worker answers it (the account door) and hands a single
+// vault's token here over its VAULT_SERVICE binding, with the my. URL intact
+// (pinned in test-bun/my-topology-routes.test.ts); this constant drives the
+// CODE-level proof that the handling is host-agnostic once a request arrives.
 const MY_APEX = "https://my.parachute.computer";
 
 const BOTH_ACCEPT = "application/json, text/event-stream";
@@ -220,10 +221,10 @@ describe("root /mcp — PRM + 401 challenge (U1)", () => {
 // router treats the my. apex EXACTLY like the u. apex: resolveVault() returns
 // null (my. is not a `<name>.u.parachute.computer` subdomain and `/mcp` names no
 // vault by URL), so the root branch fires and the root PRM + 401 challenge are
-// origin-derived. These pin the CODE-level host-agnosticism; the wrangler.toml
-// my./mcp* + root-PRM zone routes that put this worker in front of that host are
-// pinned separately in test-bun/my-topology-routes.test.ts (SELF.fetch bypasses
-// CF routing, so routing config can't be exercised here).
+// origin-derived. These pin the CODE-level host-agnosticism. On my. a request
+// reaches this worker only through the identity worker's binding (T-573), and the
+// root PRM there is the identity worker's own (account:vaults); the routing is
+// pinned in test-bun/my-topology-routes.test.ts (SELF.fetch bypasses CF routing).
 // ---------------------------------------------------------------------------
 describe("root /mcp — host-agnostic on my.parachute.computer (Phase A one-origin door)", () => {
   it("the root PRM on my. names the my. root resource (origin-derived, un-narrowed scopes)", async () => {

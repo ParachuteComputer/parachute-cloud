@@ -224,8 +224,10 @@ export async function checkVaultHealth(vaultOrigin: string, fetchFn: typeof fetc
 
 /**
  * The canary vault, through the vault worker the way a client reaches it
- * (ops-canary.ts). Transport: the VAULT_SERVICE binding when bound (staging),
- * else `fetchFn`, else global fetch to VAULT_ORIGIN (production). Never
+ * (ops-canary.ts). Transport: the VAULT_SERVICE binding when bound (staging, and
+ * production since T-573, so the canary checks the vault worker but no longer its
+ * public Custom Domain; the /health probe above still fetches VAULT_ORIGIN), else
+ * `fetchFn`, else global fetch to VAULT_ORIGIN. Never
  * throws: a broken canary is a failure to report, not a lost health tick.
  */
 export async function checkVaultCanary(env: Env, cfg: CanaryConfig, deps: OpsDeps = {}): Promise<HealthFailure | null> {

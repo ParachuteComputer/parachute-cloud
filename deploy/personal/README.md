@@ -18,10 +18,12 @@ pilot (`arcade-parachute-*`, T-335).
   no account but yours and a guest's you invited (below). Billing is off (no Stripe), the owner starts on
   `OWNER_PLAN` (default `power`: 10 vaults, 50 GiB of attachments).
 - **One address**: `https://<PREFIX>-identity.<sub>.workers.dev` (and `PUBLIC_DOMAIN`, when set) is your Parachute. Sign-in, the account, every
-  vault (`/vault/<name>`, its REST and `/mcp`) and the root `/mcp` (every vault an AI may reach) answer there; the
-  identity worker hands `/vault/*` and `/mcp` to the vault worker over their service binding. The vault worker's own address still works for anything already pointed at it.
+  vault (`/vault/<name>`, its REST and `/mcp`) and the root `/mcp` answer there. The root `/mcp` is the address to
+  give an AI: one connection for every vault you let it reach (the account door; `/account/mcp` is its older alias and
+  keeps working). A single vault's token sent to `/mcp` still works: the identity worker hands it, and `/vault/*`, to
+  the vault worker over their service binding. The vault worker's own address still works for anything already pointed at it.
 - **workers.dev** always; one public name is optional (`PUBLIC_DOMAIN`, a host on a zone of the same account). The
-  identity worker takes it as a Custom Domain, so the whole door answers there too (`/mcp`, `/account/mcp`,
+  identity worker takes it as a Custom Domain, so the whole door answers there too (`/mcp`, its alias `/account/mcp`,
   `/vault/<name>/…`), and it becomes the address the door gives out for vaults. The issuer stays the workers.dev
   identity (sign-in and consent happen there, as Cloud's happen at `cloud.` while people connect at `my.`), so every
   token, key and connection made before keeps working at both names. The Parachute app takes the issuer's address
@@ -93,8 +95,8 @@ The app keeps that key (a year, one vault, read or write, never admin) and calls
 `https://<PREFIX>-identity.<sub>.workers.dev/vault/podcast/api/records` or `/mcp`. Its writes are named
 (`createdVia: key:podcast-studio`). `DELETE /account/keys/podcast-studio` stops it on its next request.
 One key can also cover several vaults, each at its own level (0.9.1): send `"vaults": {"podcast": "write", "notes":
-"read"}` instead of `vault` and `can`. That key opens the account door (`https://<identity>/account/mcp`), not a
-vault directly.
+"read"}` instead of `vault` and `can`. That key opens the account door (`https://<identity>/mcp`, or its alias
+`/account/mcp`), not a vault directly.
 
 An app that writes for other people (a client portal) can be let say whom each write is for: mint its key with
 `"on_behalf_of": true` (its name is then lowercase letters, digits, `.` and `-`, e.g. `fernhill-portal`). Its writes

@@ -9,13 +9,17 @@
  *   - my. is a CUSTOM DOMAIN on the IDENTITY worker (browser → SPA shell, plus
  *     the cookie-authed ceremonies), NEVER a zone route there and NEVER a custom
  *     domain on the vault worker.
- *   - my./vault/* + my./mcp* + the two root-discovery `.well-known` forms are
- *     ZONE ROUTES on the VAULT worker. A zone route beats a Custom Domain on the
- *     SAME hostname (CF "Interaction with Routes"), so these peel the data plane
- *     off identity's my. Custom Domain at the platform layer — the whole design.
+ *   - my./vault/* + its two path-inserted `.well-known` forms are ZONE ROUTES on
+ *     the VAULT worker. A zone route beats a Custom Domain on the SAME hostname
+ *     (CF "Interaction with Routes"), so these peel the vault data plane off
+ *     identity's my. Custom Domain at the platform layer.
+ *   - the ROOT my./mcp and its document are the IDENTITY worker's (T-573): the
+ *     account door. NO zone route sends them to the vault worker any more; a
+ *     single vault's token there reaches the vault worker over identity's
+ *     VAULT_SERVICE binding instead, which this test also pins.
  *
- * If either half drifts (a route deleted, a custom_domain/zone_name flipped, the
- * U1 /mcp pair dropped), the platform-layer dispatch silently breaks in a way no
+ * If either half drifts (a route deleted or put back, a custom_domain/zone_name
+ * flipped, the binding dropped), the platform-layer dispatch silently breaks in a way no
  * unit test that SELF.fetches a worker can see (SELF.fetch bypasses CF routing).
  * This is the ONLY guard that the committed route DECLARATIONS are intact —
  * sibling to run-worker-first.test.ts, which pins the same wrangler.tomls'
@@ -35,10 +39,15 @@ interface Route {
   custom_domain?: boolean;
   zone_name?: string;
 }
+interface Service {
+  binding: string;
+  service: string;
+}
 interface WranglerShape {
   routes?: Route[];
+  services?: Service[];
   vars?: Record<string, string>;
-  env?: { staging?: { routes?: Route[] } };
+  env?: { staging?: { routes?: Route[]; services?: Service[] } };
 }
 
 const identity = identityWrangler as WranglerShape;
@@ -47,13 +56,15 @@ const vault = vaultWrangler as WranglerShape;
 const patternsOf = (routes: Route[] | undefined) => (routes ?? []).map((r) => r.pattern);
 const routeFor = (routes: Route[] | undefined, pattern: string) => (routes ?? []).find((r) => r.pattern === pattern);
 
-// The five vault zone routes that make up the my. data plane.
+// The three vault zone routes that make up the my. vault data plane.
 const MY_VAULT_ZONE_ROUTES = [
   // Phase A1 — the /vault-scoped surface (REST/MCP/SSE + both RFC discovery forms).
   "my.parachute.computer/vault/*",
   "my.parachute.computer/.well-known/oauth-protected-resource/vault/*",
   "my.parachute.computer/.well-known/oauth-authorization-server/vault/*",
-  // The U1 root /mcp extension (#192 shipped the handler, left my. unrouted).
+];
+// The two routes T-573 removed: my./mcp and its document are the identity worker's (the account door).
+const RETIRED_MCP_ZONE_ROUTES = [
   "my.parachute.computer/mcp*",
   "my.parachute.computer/.well-known/oauth-protected-resource/mcp*",
 ];
@@ -68,10 +79,10 @@ describe("my.parachute.computer topology — the identity Custom Domain (Phase A
     }
   });
 
-  it("identity does NOT claim my./vault/* or my./mcp — the data plane is the vault worker's", () => {
+  it("identity does NOT claim my./vault/* or my./mcp as zone routes — its my. Custom Domain already covers /mcp", () => {
     // A zone route here would fight the vault worker's zone routes; the whole
-    // precedence design is that ONLY the vault worker claims these paths.
-    for (const p of MY_VAULT_ZONE_ROUTES) {
+    // precedence design is that ONLY the vault worker claims /vault paths.
+    for (const p of [...MY_VAULT_ZONE_ROUTES, ...RETIRED_MCP_ZONE_ROUTES]) {
       expect(patternsOf(identity.routes), `identity must not declare ${p}`).not.toContain(p);
     }
   });
@@ -79,10 +90,16 @@ describe("my.parachute.computer topology — the identity Custom Domain (Phase A
   it("staging identity declares NO routes (workers.dev only — never detaches a prod Custom Domain)", () => {
     expect(identity.env?.staging?.routes).toEqual([]);
   });
+
+  it("identity binds the vault worker in production and in staging (T-573: the root /mcp hands a vault token to it)", () => {
+    // Bindings are not inherited by named envs, so each scope names its own vault worker.
+    expect(identity.services).toEqual([{ binding: "VAULT_SERVICE", service: "parachute-vault-do" }]);
+    expect(identity.env?.staging?.services).toEqual([{ binding: "VAULT_SERVICE", service: "parachute-vault-do-staging" }]);
+  });
 });
 
-describe("my.parachute.computer topology — the vault worker zone routes (Phase A + U1)", () => {
-  it("vault declares all five my. zone routes, each zone-scoped to parachute.computer", () => {
+describe("my.parachute.computer topology — the vault worker zone routes (Phase A; /mcp moved to identity in T-573)", () => {
+  it("vault declares the three my. /vault zone routes, each zone-scoped to parachute.computer", () => {
     for (const p of MY_VAULT_ZONE_ROUTES) {
       const route = routeFor(vault.routes, p);
       expect(route, `vault is missing the ${p} zone route`).toBeDefined();
@@ -91,13 +108,11 @@ describe("my.parachute.computer topology — the vault worker zone routes (Phase
     }
   });
 
-  it("the U1 root /mcp pair is present (the extension #192 deferred to Phase A)", () => {
-    // Called out on its own: this pair is what makes the canonical root /mcp +
-    // its root PRM reachable on my. The trailing `*` is load-bearing (CF matches
-    // the full URL incl. query string; `*` matches zero-or-more chars) — a bare
-    // `/mcp` would miss `/mcp?…` and the `/mcp/` sub-paths the handler serves.
-    expect(patternsOf(vault.routes)).toContain("my.parachute.computer/mcp*");
-    expect(patternsOf(vault.routes)).toContain("my.parachute.computer/.well-known/oauth-protected-resource/mcp*");
+  it("vault does NOT claim my./mcp or its document any more: those are the identity worker's account door", () => {
+    // Put back, either route would send every my./mcp request (account connections included) past the account door
+    // to the vault worker, which refuses an account token.
+    for (const p of RETIRED_MCP_ZONE_ROUTES) expect(patternsOf(vault.routes), `vault must not declare ${p}`).not.toContain(p);
+    expect(patternsOf(vault.routes).filter((p) => p.startsWith("my.parachute.computer/") && !MY_VAULT_ZONE_ROUTES.includes(p))).toEqual([]);
   });
 
   it("vault keeps its u. Custom Domain and does NOT claim my. as a whole-host Custom Domain", () => {
@@ -226,21 +241,22 @@ describe("my.parachute.computer topology — committed routes vs the paths disco
     expect(serve(prmUrl.pathname)?.status, `${prmUrl.pathname} is routed but not served`).toBe(200);
   });
 
-  it("the root /mcp (U1) challenge points at a path my. actually routes", async () => {
+  it("the root /mcp is NOT routed to the vault worker on my. (T-573): its challenge's document is the identity worker's", async () => {
+    // A single vault's token reaches the vault's root /mcp over identity's binding; if the vault refuses it, its
+    // challenge names the root document on my., which the identity worker serves (the account door's, same
+    // `resource`: my./mcp). So neither path may be routed here.
     const req = new Request(`https://${MY_HOST}/mcp`);
     const prmUrl = resourceMetadataUrl(rootMcpWwwAuthenticate(req));
     expect(prmUrl.host).toBe(MY_HOST);
-    expect(
-      matchingPatterns(prmUrl),
-      `rootMcpWwwAuthenticate() emits ${prmUrl.pathname}, which NO committed my. route covers`,
-    ).not.toEqual([]);
-    expect(serve(prmUrl.pathname)?.status, `${prmUrl.pathname} is routed but not served`).toBe(200);
+    expect(prmUrl.pathname).toBe("/.well-known/oauth-protected-resource/mcp");
+    expect(matchingPatterns(prmUrl), `${prmUrl.pathname} must reach the identity worker, not the vault worker`).toEqual([]);
+    expect(matchingPatterns(new URL(`https://${MY_HOST}/mcp`))).toEqual([]);
+    expect((await resourceOf(prmUrl.pathname)).href, "the vault's root resource and the account door's are the same address").toBe(`https://${MY_HOST}/mcp`);
   });
 
   it("every `resource` a my. discovery doc advertises is itself a routed path", async () => {
     const perVault = resourceMetadataUrl(mcpWwwAuthenticate(new Request(`https://${MY_HOST}/vault/demo/mcp`), "demo"));
-    const root = resourceMetadataUrl(rootMcpWwwAuthenticate(new Request(`https://${MY_HOST}/mcp`)));
-    for (const prm of [perVault, root]) {
+    for (const prm of [perVault]) {
       const resource = await resourceOf(prm.pathname);
       expect(resource.host, `the doc at ${prm.pathname} advertises an off-origin resource`).toBe(MY_HOST);
       expect(
@@ -256,10 +272,8 @@ describe("my.parachute.computer topology — committed routes vs the paths disco
     // REAL handleDiscovery whether it serves each, and require exactly the
     // served ones to be routed. (A 404'd form needs no route — but we assert it
     // is 404, so nothing is skipped silently.)
-    const prms = [
-      resourceMetadataUrl(mcpWwwAuthenticate(new Request(`https://${MY_HOST}/vault/demo/mcp`), "demo")).pathname,
-      resourceMetadataUrl(rootMcpWwwAuthenticate(new Request(`https://${MY_HOST}/mcp`))).pathname,
-    ];
+    // Per-vault only: the root /mcp's forms are the identity worker's on my. (T-573; pinned above).
+    const prms = [resourceMetadataUrl(mcpWwwAuthenticate(new Request(`https://${MY_HOST}/vault/demo/mcp`), "demo")).pathname];
     const probes = new Set(prms);
     for (const prm of prms) for (const p of insertionProbes(await resourceOf(prm))) probes.add(p);
 
@@ -291,9 +305,8 @@ describe("my.parachute.computer topology — committed routes vs the paths disco
     const perVaultPrm = resourceMetadataUrl(
       mcpWwwAuthenticate(new Request(`https://${MY_HOST}/vault/demo/mcp`), "demo"),
     ).pathname;
-    const rootPrm = resourceMetadataUrl(rootMcpWwwAuthenticate(new Request(`https://${MY_HOST}/mcp`))).pathname;
-    const live = new Set([perVaultPrm, rootPrm]);
-    for (const prm of [perVaultPrm, rootPrm]) {
+    const live = new Set([perVaultPrm]);
+    for (const prm of [perVaultPrm]) {
       const resource = await resourceOf(prm);
       live.add(resource.pathname);
       for (const p of insertionProbes(resource)) if (serve(p)?.status === 200) live.add(p);
