@@ -227,7 +227,8 @@ async function main() {
 
   // 1b'. The root /mcp is the account door (T-573), on the identity worker. Read-only, state-free.
   //     Checked on IDENTITY (cloud.), which reaches the identity worker whatever routes my. carries: its document names
-  //     `<front door>/mcp` with account:vaults only, and an unauthed POST is challenged with that document. On my. the
+  //     the origin asked on (`${IDENTITY}/mcp`, RFC 9728 §3.3) with account:vaults only, and an unauthed POST is
+  //     challenged with that document. On my. the
   //     same answers need the vault worker's two retired zone routes (my./mcp*, its document) to be gone: the deploy
   //     card removes them after this release (see the T-573 PR). Until then my./mcp is still the vault worker's, so that
   //     check only reports which worker answers, unless EXPECT_MY_MCP=account says the routes are gone (then it must).
@@ -241,10 +242,10 @@ async function main() {
       /* the assert below fails with the body prefix */
     }
     assert(
-      doc.resource === `${FRONT_DOOR}/mcp` &&
+      doc.resource === `${IDENTITY}/mcp` &&
         JSON.stringify(doc.scopes_supported) === JSON.stringify(["account:vaults"]) &&
         (doc.authorization_servers ?? []).includes(IDENTITY),
-      "root-mcp (T-573): the identity's /mcp document names <front door>/mcp, account:vaults only, the issuer",
+      "root-mcp (T-573): the identity's /mcp document names its own /mcp, account:vaults only, the issuer",
       `status ${rootPrm.res.status} ${rootPrm.body.slice(0, 160)}${propagationNote(rootPrm.attempts)}`,
     );
     const anon = await fetchPastPropagation(`${IDENTITY}/mcp`, {
@@ -255,7 +256,7 @@ async function main() {
     });
     const ch = anon.res.headers.get("www-authenticate") ?? "";
     assert(
-      anon.res.status === 401 && ch.includes(`${FRONT_DOOR}/.well-known/oauth-protected-resource/mcp"`),
+      anon.res.status === 401 && ch.includes(`${IDENTITY}/.well-known/oauth-protected-resource/mcp"`),
       "root-mcp (T-573): unauthed POST /mcp → 401 naming the root /mcp document",
       `status ${anon.res.status} www-authenticate=${ch || "(absent)"}${propagationNote(anon.attempts)}`,
     );

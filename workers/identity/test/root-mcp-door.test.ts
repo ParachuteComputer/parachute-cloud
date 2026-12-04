@@ -169,11 +169,35 @@ describe("POST /mcp dispatches by whom the token was minted for", () => {
     expect(anon.status).toBe(401);
   });
 
-  test("a CORS preflight is answered without a token", async () => {
-    const res = await worker.fetch(new Request(`${MY}/mcp`, { method: "OPTIONS" }), withVault(vaultStub().fetcher));
+  test("a key sent as X-API-Key or ?key= (the vault worker's other two forms) goes on to the vault worker (review r1)", async () => {
+    const { fetcher, seen } = vaultStub();
+    const viaHeader = await worker.fetch(post("/mcp", null, toolsList, { "x-api-key": "pvk_header" }), withVault(fetcher));
+    const viaQuery = await worker.fetch(post("/mcp?key=pvk_query", null, toolsList), withVault(fetcher));
+    expect([viaHeader.status, viaQuery.status]).toEqual([200, 200]);
+    expect(seen.map((r) => [r.headers.get("x-api-key"), new URL(r.url).searchParams.get("key")])).toEqual([
+      ["pvk_header", null],
+      [null, "pvk_query"],
+    ]);
+  });
+
+  test("a CORS preflight: the vault worker's (every method and header either door takes) when bound, else the account door's", async () => {
+    const { fetcher, seen } = vaultStub();
+    await worker.fetch(new Request(`${MY}/mcp`, { method: "OPTIONS" }), withVault(fetcher));
+    expect(seen.map((r) => r.method)).toEqual(["OPTIONS"]);
+    const res = await worker.fetch(new Request(`${MY}/mcp`, { method: "OPTIONS" }), withVault(undefined));
     expect(res.status).toBe(204);
     expect(res.headers.get("access-control-allow-origin")).toBe("*");
     expect(res.headers.get("access-control-allow-headers")).toContain("Authorization");
+  });
+
+  test("the document and challenge name the origin asked on when it is this worker's own (RFC 9728 §3.3), else the front door", async () => {
+    const e = withVault(vaultStub().fetcher);
+    const atIssuer = (await (await worker.fetch(new Request(`${CLOUD}/.well-known/oauth-protected-resource/mcp`), e)).json()) as { resource: string };
+    expect(atIssuer.resource).toBe(`${CLOUD}/mcp`);
+    const anon = await worker.fetch(new Request(`${CLOUD}/mcp`, { method: "POST" }), e);
+    expect(anon.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${CLOUD}/.well-known/oauth-protected-resource/mcp"`);
+    const elsewhere = (await (await worker.fetch(new Request("https://not-ours.example/.well-known/oauth-protected-resource/mcp"), e)).json()) as { resource: string };
+    expect(elsewhere.resource).toBe(`${MY}/mcp`);
   });
 });
 

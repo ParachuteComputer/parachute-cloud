@@ -67,8 +67,11 @@ custom_domain = true
 # (/.well-known/oauth-protected-resource/mcp, account:vaults) is identity's too.
 # The two zone routes that used to send my./mcp* and that document here were
 # removed in T-573. DEPLOY ORDER: identity first (with VAULT_SERVICE and /mcp),
-# then this worker (dropping the routes); the other way round, my./mcp falls on
-# the identity worker's old 503 backstop until identity lands.
+# then the two routes deleted; the other way round, my./mcp falls on the identity
+# worker's old 503 backstop until identity lands. A `versions upload`/`versions
+# deploy` release (scripts/release/prod-job.sh) never removes a zone route, and
+# check-triggers.sh refuses a release whose routes differ: the deletion is its own
+# step with a key that may edit routes (`wrangler deploy` here, or the API).
 # u.parachute.computer/mcp (whole-host Custom Domain above) still reaches this
 # worker's own root /mcp, unchanged.
 [[routes]]

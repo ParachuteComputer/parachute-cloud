@@ -49,7 +49,7 @@ import {
   AccountToolError,
   buildAccountConnectionGrant,
 } from "./account-mcp.ts";
-import { type OAuthDeps, frontDoorOrigin, jsonResponse } from "./oauth-shared.ts";
+import { type OAuthDeps, frontDoorOrigin, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
 import { type User, getUserById } from "./users.ts";
 import { getClient } from "./clients.ts";
 import type { Env } from "./env.ts";
@@ -159,19 +159,24 @@ function jsonRpcHttpError(status: number, code: number, message: string): Respon
 export type AccountMcpPath = "/mcp" | "/account/mcp";
 
 /**
- * The advertised canonical resource — the FRONT DOOR origin (`my.` in prod, the
- * self-referential origin in staging), NOT `deps.issuer` (which stays `cloud.`
- * through Phase 4). Its PRM `resource` + the challenge point there; the
- * authorization SERVER is still the issuer.
+ * The origin this door names as its resource. `/account/mcp` always names the FRONT DOOR origin (`my.` in prod, the
+ * self-referential origin in staging), NOT `deps.issuer` (which stays `cloud.` through Phase 4). The root `/mcp`
+ * names the origin it was asked on when that is one of this worker's own serving origins (the issuer or a bound
+ * origin), as the vault worker's root document did (discovery.ts, origin-derived): RFC 9728 §3.3 has a client check
+ * that the document's `resource` is the URL it connected to, and a single-owner door answers at both its workers.dev
+ * name and its public name. Any other host falls back to the front door. The authorization SERVER is the issuer.
  */
-function accountMcpResource(deps: OAuthDeps, path: AccountMcpPath): string {
-  return `${frontDoorOrigin(deps)}${path}`;
+function resourceOrigin(deps: OAuthDeps, path: AccountMcpPath, req?: Request): string {
+  const front = frontDoorOrigin(deps);
+  if (path !== "/mcp" || !req) return front;
+  const asked = new URL(req.url).origin;
+  return asked === front || resolveBoundOrigins(deps).includes(asked) ? asked : front;
 }
 
 /** The RFC 9728 `WWW-Authenticate` challenge value for an account-MCP 401/403.
  *  Points at THIS resource's PRM so a bare 401 walks the client to discovery. */
-export function accountMcpChallenge(deps: OAuthDeps, path: AccountMcpPath = "/account/mcp"): string {
-  return `Bearer resource_metadata="${frontDoorOrigin(deps)}/.well-known/oauth-protected-resource${path}"`;
+export function accountMcpChallenge(deps: OAuthDeps, path: AccountMcpPath = "/account/mcp", req?: Request): string {
+  return `Bearer resource_metadata="${resourceOrigin(deps, path, req)}/.well-known/oauth-protected-resource${path}"`;
 }
 
 /**
@@ -185,10 +190,10 @@ export function accountMcpChallenge(deps: OAuthDeps, path: AccountMcpPath = "/ac
  * the list into its request asks for something authorize grants (it refuses
  * account:vaults mixed with vault scopes; parachute-cloud#274).
  */
-export function accountMcpProtectedResource(deps: OAuthDeps, path: AccountMcpPath = "/account/mcp"): Response {
+export function accountMcpProtectedResource(deps: OAuthDeps, path: AccountMcpPath = "/account/mcp", req?: Request): Response {
   return jsonResponse(
     {
-      resource: accountMcpResource(deps, path),
+      resource: `${resourceOrigin(deps, path, req)}${path}`,
       authorization_servers: [deps.issuer],
       scopes_supported: [ACCOUNT_VAULTS_UNNARROWED],
       bearer_methods_supported: ["header"],
@@ -284,11 +289,11 @@ function keyClaimOf(payload: Record<string, unknown>): { key?: AccountToolContex
 
 /** An auth-failure Response: `{error, error_description}` JSON + the RFC 9728
  *  challenge, wrapped in wildcard CORS (so the browser client can read it). */
-function authFailure(status: 401 | 403, error: string, message: string, deps: OAuthDeps, path: AccountMcpPath): Response {
+function authFailure(status: 401 | 403, error: string, message: string, deps: OAuthDeps, path: AccountMcpPath, req: Request): Response {
   return withMcpCors(
     jsonResponse({ error, error_description: message }, status, {
       "cache-control": "no-store",
-      "WWW-Authenticate": accountMcpChallenge(deps, path),
+      "WWW-Authenticate": accountMcpChallenge(deps, path, req),
     }),
   );
 }
@@ -572,7 +577,7 @@ export async function handleAccountMcp(
   // Auth gate — BEFORE any JSON-RPC (or method framing): a bare/invalid/wrong
   // credential gets the RFC 9728 challenge, not a transport-shaped answer.
   const auth = await authenticate(db, req, deps);
-  if (!auth.ok) return authFailure(auth.status, auth.error, auth.message, deps, path);
+  if (!auth.ok) return authFailure(auth.status, auth.error, auth.message, deps, path, req);
 
   if (req.method === "DELETE") return withMcpCors(new Response(null, { status: 200 }));
   if (req.method !== "POST") {

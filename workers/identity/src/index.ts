@@ -231,7 +231,7 @@ app.get("/.well-known/parachute-account", (c) => accountDescriptor(depsFor(c.env
 // ceremony prefix, so it is already run-worker-first (no manifest change).
 app.get("/.well-known/oauth-protected-resource/account/mcp", (c) => accountMcpProtectedResource(depsFor(c.env)));
 // The root `/mcp` is the account door too (T-573, as a box's hub has it): its document names `<front door>/mcp`.
-app.get("/.well-known/oauth-protected-resource/mcp", (c) => accountMcpProtectedResource(depsFor(c.env), "/mcp"));
+app.get("/.well-known/oauth-protected-resource/mcp", (c) => accountMcpProtectedResource(depsFor(c.env), "/mcp", c.req.raw));
 // OpenAI's app directory proves a domain by fetching this path for a token set in its dashboard (T-573). The token is
 // the deploy's OPENAI_APPS_CHALLENGE var, served as plain text; unset, there is nothing to prove and the path is a 404.
 app.get("/.well-known/openai-apps-challenge", (c) => {
@@ -929,12 +929,19 @@ function peekAudience(token: string): string[] | null {
  */
 async function rootMcp(c: { env: Env; req: { raw: Request }; executionCtx: { waitUntil(p: Promise<unknown>): void } }): Promise<Response> {
   const req = c.req.raw;
-  if (req.method === "OPTIONS") return accountMcpPreflight();
+  const vault = c.env.VAULT_SERVICE;
+  // A preflight carries no token, so it can't say which door follows. The vault worker's preflight allows every
+  // method and header either door takes (the account door's are a subset), so it answers when bound, as it did here
+  // before T-573; unbound, only the account door is here.
+  if (req.method === "OPTIONS") return vault ? forwardToVault(vault, req) : accountMcpPreflight();
   const m = /^Bearer\s+(.+)$/i.exec((req.headers.get("authorization") ?? "").trim());
-  const token = m ? m[1]!.trim() : "";
-  if (!token || (peekAudience(token) ?? []).includes(ACCOUNT_TOKEN_AUDIENCE)) return accountDoor(c, "/mcp");
-  if (!c.env.VAULT_SERVICE) return mcpRouteMissing();
-  return forwardToVault(c.env.VAULT_SERVICE, req);
+  const bearer = m ? m[1]!.trim() : "";
+  // The vault worker also takes its key as X-API-Key or ?key= (vault auth.ts extractApiKey); the account door reads
+  // only a bearer. A key sent those ways is a vault connection made before, and goes on unchanged.
+  const otherKey = !bearer && (req.headers.has("x-api-key") || new URL(req.url).searchParams.has("key"));
+  if (!otherKey && (!bearer || (peekAudience(bearer) ?? []).includes(ACCOUNT_TOKEN_AUDIENCE))) return accountDoor(c, "/mcp");
+  if (!vault) return mcpRouteMissing();
+  return forwardToVault(vault, req);
 }
 app.all("/mcp", (c) => rootMcp(c));
 app.all("/mcp/*", (c) => rootMcp(c));
@@ -1023,13 +1030,16 @@ app.get("/", (c) => {
 
 /**
  * Whether a 5xx counts toward the error-rate signal. Everything ≥ 500 does,
- * EXCEPT the by-design `route_missing` 503 backstops for /vault and /mcp on a
- * host where no vault zone route is meant to exist (cloud., app., workers.dev):
- * MCP/vault scanners hit those all day and would page the operator for
- * nothing. On the canonical vault host (VAULT_PUBLIC_ORIGIN, my. in
- * production) the same 503 means the zone route broke — that one counts. On a
- * single-owner door, which hands /vault/* and /mcp to the vault worker itself
- * (vaultOrBackstop, T-476), every 5xx there is the vault's and counts.
+ * EXCEPT the by-design `route_missing` 503 backstop for /vault on a host where
+ * no vault zone route is meant to exist (cloud., app., workers.dev): vault
+ * scanners hit it all day and would page the operator for nothing. On the
+ * canonical vault host (VAULT_PUBLIC_ORIGIN, my. in production) the same 503
+ * means the zone route broke — that one counts. On a single-owner door, which
+ * hands /vault/* to the vault worker itself (vaultOrBackstop, T-476), every 5xx
+ * there is the vault's and counts. /mcp is this worker's own door (T-573): with
+ * the VAULT_SERVICE binding (production, staging, a personal door) every 5xx on
+ * it counts, a forwarded vault's 502 included; only an unbound deploy's
+ * `mcp_route_missing` 503 is still read by the old host rule.
  */
 export function countsAs5xx(req: Request, status: number, env: Partial<Env>): boolean {
   if (status < 500) return false;
