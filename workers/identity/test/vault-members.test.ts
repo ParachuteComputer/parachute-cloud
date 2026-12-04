@@ -21,7 +21,7 @@ import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
 import { handleToken } from "../src/oauth-token.ts";
 import { issueAuthCode } from "../src/auth-codes.ts";
 import { signAccessToken } from "../src/tokens.ts";
-import { ISSUER, authorizeGetReq, bridgeTarget, db, decodeJwtPayload, deps, makePkce, seedApprovedClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
+import { ISSUER, authorizeGetReq, bridgeTarget, db, decodeJwtPayload, deps, makePkce, seedApprovedClient, seedOwnWebClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
 
 type Call = { url: string; body: any; sub: string | null };
 const OWN = `${ISSUER}/oauth/callback`;
@@ -115,7 +115,7 @@ async function letIn(a: ReturnType<typeof app>, ownerAuth: string, v: string, em
 
 /** Parachute's own web app signing a person in to `scope` (the account ask first, as the app does), redeemed. */
 async function ownAppToken(userId: string, scope: string, clientId?: string, opts: { fresh?: boolean } = {}) {
-  const client = clientId ?? (await seedApprovedClient({ redirectUris: [OWN], clientName: "Parachute in Chrome on Linux" })).clientId;
+  const client = clientId ?? (await seedOwnWebClient([OWN])).clientId;
   const session = await seedSession(userId);
   const ask = async (s: string) => {
     const { verifier, challenge } = await makePkce();

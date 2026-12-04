@@ -6,7 +6,7 @@
 import { env } from "cloudflare:test";
 import { expect } from "vitest";
 import { randomBase64url, sha256Base64url, sha256Hex } from "../src/crypto.ts";
-import { registerClient } from "../src/clients.ts";
+import { ensureWebClient, registerClient } from "../src/clients.ts";
 import { issueAuthCode } from "../src/auth-codes.ts";
 import { createUser } from "../src/users.ts";
 import { namedVaultsInScopes } from "../src/vaults.ts";
@@ -205,6 +205,15 @@ export async function seedApprovedClient(
     clientName: opts.clientName,
   });
   return { clientId: reg.client.clientId, clientSecret: reg.clientSecret };
+}
+
+/**
+ * Parachute's own web app: the reserved `parachute-web` client (clients.ts WEB_CLIENT_ID), holding `redirectUris`
+ * (default: the issuer's own `/oauth/callback`). The only client that skips the consent page (T-576).
+ */
+export async function seedOwnWebClient(redirectUris: string[] = [`${ISSUER}/oauth/callback`]): Promise<{ clientId: string }> {
+  const c = await ensureWebClient(env.DB, redirectUris);
+  return { clientId: c.clientId };
 }
 
 export async function seedSession(userId: string): Promise<string> {

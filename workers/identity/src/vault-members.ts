@@ -41,7 +41,7 @@
 import { requireAccount, readJsonBody } from "./account-api.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { VAULT_ADMIN_CLIENTS, withAnyOrigin } from "./account-keys.ts";
-import { getClient, redirectsAreFirstParty } from "./clients.ts";
+import { getClient, isOwnWebClient } from "./clients.ts";
 import { resolveVerifiedUser } from "./auth-handlers.ts";
 import { randomBase64url, sha256Hex } from "./crypto.ts";
 import type { EmailSender } from "./email.ts";
@@ -121,8 +121,8 @@ const readableDate = (iso: string) =>
 /**
  * A token the person's own Parachute holds for this vault: `aud=vault.<v>`, minted for one of Parachute's own clients
  * at write or admin (account-keys.ts VAULT_ADMIN_CLIENTS: the account's own mint, the installed app's reserved client,
- * the console), or at any level for Parachute's own web app (a client whose every return is Cloud's own `/oauth/callback`, clients.ts
- * redirectsAreFirstParty: the rule that lets it skip the consent page), narrowed by nothing, not minted before the
+ * the console), or at any level for Parachute's own web app (the reserved `parachute-web`, clients.ts isOwnWebClient: the rule that
+ * lets it skip the consent page), narrowed by nothing, not minted before the
  * address was proven. Its subject, or null. Never an app the person connected, never an app key.
  */
 export async function ownParachuteSubject(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<string | null> {
@@ -151,7 +151,7 @@ export async function ownParachuteSubject(db: D1Database, req: Request, deps: OA
   }
   // Parachute's own web app: its code lands only on Cloud's own page, so any level it holds is the person's own
   const client = await getClient(db, clientId);
-  if (!client || !redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps))) return null;
+  if (!client || !isOwnWebClient(client, resolveBoundOrigins(deps))) return null;
   return payload.sub;
 }
 

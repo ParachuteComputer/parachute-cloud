@@ -38,21 +38,23 @@ import { parseComposedAccountScope } from "@openparachute/door-contract";
 import { requireAccount } from "./account-api.ts";
 import { APP_CLIENT_ID } from "./account-descriptor.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
-import { type OAuthClient, redirectsAreFirstParty } from "./clients.ts";
+import { type OAuthClient, WEB_CLIENT_ID, redirectsAreFirstParty } from "./clients.ts";
 import { CONSOLE_CLIENT_ID } from "./drip.ts";
 import { type OAuthDeps, jsonResponse } from "./oauth-shared.ts";
 import { prepareRevokeClientTokens } from "./tokens.ts";
 import { userOwnsVault } from "./vaults.ts";
 
-/** Parachute's own clients — never shown as a "connected app". */
-const FIRST_PARTY_CLIENTS = new Set([CONSOLE_CLIENT_ID, APP_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID]);
+/** Parachute's own clients — never shown as a "connected app" (the web app's reserved client too, T-576). */
+const FIRST_PARTY_CLIENTS = new Set([CONSOLE_CLIENT_ID, APP_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, WEB_CLIENT_ID]);
 
 /**
  * Whether Parachute can vouch for this client on the Allow screen (T-419,
  * audit L3-03 F2): one of Parachute's own reserved client ids (operator-
  * seeded, e.g. the native app's pinned `parachute-app`; DCR always mints a
  * random UUID, so no registration can claim one), or a client that can only
- * send you back to Parachute's own pages. Everything else registered itself
+ * send you back to Parachute's own pages (a label only: such a client gets no
+ * other privilege unless it is the reserved web client, clients.ts
+ * isOwnWebClient, and registration no longer mints new ones, T-576). Everything else registered itself
  * (RFC 7591 DCR) and is labelled unverified. NOT `sameHub`: that flag only
  * proves "some signed-in account sent an Origin header naming a bound
  * origin", and outside a browser anyone with an account can send that header.

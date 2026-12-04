@@ -23,7 +23,7 @@ import {
   unnamedVaultVerbs,
   widenUnnamedVaultVerb,
 } from "./audience.ts";
-import { type OAuthClient, approveClient, getClient, redirectsAreFirstParty, requireRegisteredRedirectUri } from "./clients.ts";
+import { type OAuthClient, approveClient, getClient, isOwnWebClient, requireRegisteredRedirectUri } from "./clients.ts";
 import {
   earlierSameAppReach,
   findSupersededConnections,
@@ -296,7 +296,7 @@ function denyMixedOrForeignAccountVaults(
 /**
  * Vault-ownership gate: a user may only authorize a vault they OWN, or (T-476, sharing by email) one shared with them,
  * at no more than their level and never admin, and only for Parachute's own web app (`client`: clients.ts
- * redirectsAreFirstParty); another app reaches a shared vault in a later slice. Returns an `invalid_scope` error
+ * isOwnWebClient); another app reaches a shared vault in a later slice. Returns an `invalid_scope` error
  * redirect naming the unreachable vault(s), or null when every named vault in `scopes` is reachable (or none is
  * named). Called before consent for already-named vaults and at consent submit once the pick has been resolved.
  */
@@ -308,7 +308,7 @@ async function denyUnownedVaults(
   client: OAuthClient,
   deps: OAuthDeps,
 ): Promise<Response | null> {
-  const members = redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps));
+  const members = isOwnWebClient(client, resolveBoundOrigins(deps));
   const unowned = await unreachableNamedVaults(db, userId, scopes, { members });
   if (unowned.length === 0) return null;
   return oauthErrorRedirect(
@@ -474,12 +474,14 @@ async function authorizeCore(
   if (!session) return renderLoginPage(req, params, undefined, client.clientName);
   // Both consent surfaces below label an app Parachute can't vouch for (T-419).
   const unverified = !isVouchedClient(client, resolveBoundOrigins(deps));
-  // Parachute's own web app (T-476 picks, "fewer Allows"): a client whose EVERY return is Cloud's own
-  // `/oauth/callback` (clients.ts redirectsAreFirstParty, the rule that lets it carry the name Parachute). Its code can
-  // only land on Cloud's own page, which redeems it only with the PKCE secret and state it kept, so the page that asks
-  // "may this app see your vaults?" guards nothing for it. Not the installed app's loopback client (cloud #425): any
-  // program on the device can hold that port. test/own-app-signin.test.ts holds the rule.
-  const ownWebApp = redirectsAreFirstParty(client.redirectUris, resolveBoundOrigins(deps));
+  // Parachute's own web app (T-476 picks, "fewer Allows"): the reserved client `parachute-web` (clients.ts
+  // isOwnWebClient), whose every return is Cloud's own `/oauth/callback`. Its code can only land on Cloud's own page,
+  // which redeems it only with the PKCE secret and state it kept, so the page that asks "may this app see your
+  // vaults?" guards nothing for it. By its id, never by its redirect shape alone (T-576, Mythos 1.1): a client that
+  // registered itself with Cloud's callback before registration stopped minting those gets the page. Not the installed
+  // app's loopback client (cloud #425): any program on the device can hold that port. test/own-app-signin.test.ts
+  // holds the rule.
+  const ownWebApp = isOwnWebClient(client, resolveBoundOrigins(deps));
 
   // Account-vaults (Wave A) — a wholly separate consent surface from the vault
   // picker. Refuse a mixed/foreign-id request, then ALWAYS render consent (never

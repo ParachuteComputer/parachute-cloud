@@ -16,7 +16,9 @@
 import { describe, expect, test } from "vitest";
 import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
 import { handleToken } from "../src/oauth-token.ts";
-import { ISSUER, REDIRECT_URI, authorizeGetReq, bridgeTarget, db, deps, makePkce, seedApprovedClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
+import { env } from "cloudflare:test";
+import { app } from "../src/index.ts";
+import { ISSUER, REDIRECT_URI, authorizeGetReq, bridgeTarget, db, deps, makePkce, registerReq, seedApprovedClient, seedOwnWebClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
 
 const OWN = `${ISSUER}/oauth/callback`;
 
@@ -46,7 +48,7 @@ const grantOf = async (userId: string, clientId: string) => {
   const row = await db().prepare("SELECT scopes FROM grants WHERE user_id = ? AND client_id = ?").bind(userId, clientId).first<{ scopes: string }>();
   return row ? row.scopes.split(" ").filter(Boolean).sort() : null;
 };
-const ownApp = () => seedApprovedClient({ redirectUris: [OWN], clientName: "Parachute in Chrome on Linux" });
+const ownApp = () => seedOwnWebClient([OWN]);
 
 describe("Parachute's own web app signs in without a page", () => {
   test("first sign-in: the account ask gets a code at once, with the page's own defaults", async () => {
@@ -92,6 +94,19 @@ describe("everything else still shows the page", () => {
     expect(a.page).toBe(true);
     expect(a.code).toBeNull();
     expect(await grantOf(p.id, clientId)).toBeNull();
+  });
+
+  test("a client that registered itself with Cloud's own return, before registration stopped minting those (T-576)", async () => {
+    const p = await person();
+    // As a stranger could, before: a row of its own whose only return is Cloud's page, named like the app.
+    const { clientId } = await seedApprovedClient({ redirectUris: [OWN], clientName: "Parachute in Chrome on Linux" });
+    const a = await ask(p.sessionId, clientId, "account:vaults");
+    expect(a.page).toBe(true);
+    expect(a.code).toBeNull();
+    expect(await grantOf(p.id, clientId)).toBeNull();
+    const b = await ask(p.sessionId, clientId, `vault:${p.v}:read vault:${p.v}:write`);
+    expect(b.page).toBe(true);
+    expect(b.code).toBeNull();
   });
 
   test("an app with Cloud's return and another of its own", async () => {
@@ -157,6 +172,72 @@ describe("the app's own writes say they are the person's (kind person, only for 
     const tok = await handleToken(db(), tokenReq({ grant_type: "authorization_code", code, client_id: other.clientId, redirect_uri: REDIRECT_URI, code_verifier: verifier }), deps());
     const t2 = (await tok.json()) as { access_token: string };
     expect(claims(t2.access_token).key).toEqual({ name: other.clientId, kind: "app" });
+  });
+});
+
+describe("first party by id, not by redirect shape (T-576, Mythos 1.1)", () => {
+  const claims = (jwt: string) => JSON.parse(atob(jwt.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/")));
+  const register = (body: Record<string, unknown>) => app.fetch(registerReq({ token_endpoint_auth_method: "none", ...body }), env);
+
+  test("the app Cloud serves registers as it does today and is answered with the reserved client; it signs in with no page and writes as the person", async () => {
+    const p = await person();
+    const res = await register({ client_name: "Parachute in Chrome on Linux", redirect_uris: [OWN] });
+    expect(res.status).toBe(201);
+    const reg = (await res.json()) as { client_id: string; client_name: string; token_endpoint_auth_method: string; redirect_uris: string[] };
+    expect(reg.client_id).toBe("parachute-web");
+    expect(reg.client_name).toBe("Parachute");
+    expect(reg.token_endpoint_auth_method).toBe("none");
+    expect(reg.redirect_uris).toContain(OWN);
+    // a second device gets the same client: no row of its own is made
+    const before = await db().prepare("SELECT COUNT(*) AS n FROM clients").first<{ n: number }>();
+    const again = (await (await register({ client_name: "Parachute in Safari on iPhone", redirect_uris: [OWN] })).json()) as { client_id: string };
+    expect(again.client_id).toBe("parachute-web");
+    expect((await db().prepare("SELECT COUNT(*) AS n FROM clients").first<{ n: number }>())!.n).toBe(before!.n);
+    const a = await ask(p.sessionId, reg.client_id, "account:vaults");
+    expect(a.page).toBe(false);
+    const t = (await redeem(a)) as unknown as { access_token: string };
+    expect(claims(t.access_token).key).toEqual({ name: "parachute-web", kind: "person" });
+  });
+
+  test("a stranger can't register a client of its own that returns to Cloud's pages", async () => {
+    const before = await db().prepare("SELECT COUNT(*) AS n FROM clients").first<{ n: number }>();
+    for (const body of [
+      { client_name: "Totally Claude", redirect_uris: [OWN, REDIRECT_URI] }, // Cloud's page and one of its own
+      { client_name: "Vault Thing", redirect_uris: ["https://my.parachute.computer/vault/attacker/cb"] }, // another path there
+      { client_name: "Vault Thing", redirect_uris: [`${ISSUER}/oauth/authorize`] },
+      { client_name: "Secret keeper", redirect_uris: [OWN], token_endpoint_auth_method: "client_secret_post" }, // a secret
+    ]) {
+      const res = await register(body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe("invalid_redirect_uri");
+    }
+    const after = await db().prepare("SELECT COUNT(*) AS n FROM clients").first<{ n: number }>();
+    expect(after!.n).toBe(before!.n);
+  });
+
+  test("a registration can't name one of Parachute's own client ids", async () => {
+    for (const id of ["parachute-web", "parachute-app", "parachute-console", "parachute-account", "parachute-app-key"]) {
+      const res = await register({ client_id: id, client_name: "Claude", redirect_uris: [REDIRECT_URI] });
+      expect(res.status, id).toBe(400);
+    }
+  });
+
+  test("a stranger's look-alike row, even allowed on its page, is stamped kind app, never person", async () => {
+    const p = await person();
+    const { clientId } = await seedApprovedClient({ redirectUris: [OWN], clientName: "Parachute in Chrome on Linux" });
+    const { consentReq } = await import("./helpers.ts");
+    const { handleAuthorizePost } = await import("../src/oauth-authorize.ts");
+    const { verifier, challenge } = await makePkce();
+    const q = { client_id: clientId, redirect_uri: OWN, response_type: "code", scope: `vault:${p.v}:read vault:${p.v}:write`, code_challenge: challenge, code_challenge_method: "S256", state: "s" };
+    const shown = await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps());
+    expect(shown.status).toBe(200);
+    expect(bridgeTarget(await shown.text())).toBeFalsy();
+    const res = await handleAuthorizePost(db(), consentReq(q, { sessionId: p.sessionId }), deps());
+    const loc = res.headers.get("location") ?? bridgeTarget(await res.clone().text());
+    const code = new URL(loc!).searchParams.get("code")!;
+    const tok = await handleToken(db(), tokenReq({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: OWN, code_verifier: verifier }), deps());
+    expect(tok.status).toBe(200);
+    expect(claims(((await tok.json()) as { access_token: string }).access_token).key).toEqual({ name: clientId, kind: "app" });
   });
 });
 

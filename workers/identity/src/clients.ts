@@ -208,6 +208,68 @@ export function redirectsAreFirstParty(redirectUris: readonly string[], firstPar
 }
 
 /**
+ * Parachute's own web app (the app Cloud serves at my./app.), by its reserved client id (T-576, Mythos 1.1). It is the
+ * one client that skips the consent page, is stamped `kind: "person"` and may reach a vault shared with the person.
+ * That used to follow from the redirect shape alone ({@link redirectsAreFirstParty}); but registration is open, so a
+ * stranger could register a client with Cloud's own callback and be treated as Parachute. Now the id decides, and
+ * registration never mints another client that returns to a Parachute page: such a registration is answered with this
+ * client (oauth-register.ts), whose only returns are Cloud's own `/oauth/callback` pages. The app registers one per
+ * device today, so this keeps its sign-in working without a change to it.
+ */
+export const WEB_CLIENT_ID = "parachute-web";
+
+/** The name every Parachute page shows for {@link WEB_CLIENT_ID}. */
+export const WEB_CLIENT_NAME = "Parachute";
+
+/**
+ * True only for {@link WEB_CLIENT_ID}, and only while its every return is still one of this deployment's first-party
+ * callbacks (a BOUND_ORIGINS entry that was later removed stops counting). The redirect shape alone never makes a
+ * client first-party.
+ */
+export function isOwnWebClient(client: Pick<OAuthClient, "clientId" | "redirectUris">, firstPartyOrigins: readonly string[]): boolean {
+  return client.clientId === WEB_CLIENT_ID && redirectsAreFirstParty(client.redirectUris, firstPartyOrigins);
+}
+
+/** True when any http(s) redirect URI is on a first-party origin (the issuer or a BOUND_ORIGINS member), at any path. */
+export function touchesFirstPartyOrigin(redirectUris: readonly string[], firstPartyOrigins: readonly string[]): boolean {
+  return redirectUris.some((uri) => {
+    try {
+      const u = new URL(uri);
+      return (u.protocol === "https:" || u.protocol === "http:") && firstPartyOrigins.includes(u.origin);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The reserved web client, made if missing and holding every return in `redirectUris` (each already checked to be a
+ * first-party callback by the caller). Its row is otherwise fixed: public (no secret), approved, named Parachute.
+ * Bounded: only this deployment's first-party callbacks can ever be added.
+ */
+export async function ensureWebClient(db: D1Database, redirectUris: readonly string[], now?: () => Date): Promise<OAuthClient> {
+  let current = await getClient(db, WEB_CLIENT_ID);
+  // Two first registrations on different origins can race the read-merge-write; a lost return is put back here.
+  for (let i = 0; i < 3; i++) {
+    const have = current?.redirectUris ?? [];
+    if (current && current.status === "approved" && !current.clientSecretHash && redirectUris.every((u) => have.includes(u))) return current;
+    const merged = [...have, ...redirectUris.filter((u) => !have.includes(u))];
+    await db
+      .prepare(
+        `INSERT INTO clients (client_id, client_secret_hash, redirect_uris, scopes, client_name, registered_at, status, same_hub)
+         VALUES (?, NULL, ?, '', ?, ?, 'approved', 0)
+         ON CONFLICT(client_id) DO UPDATE SET redirect_uris = excluded.redirect_uris, client_secret_hash = NULL,
+           client_name = excluded.client_name, status = 'approved'`,
+      )
+      .bind(WEB_CLIENT_ID, JSON.stringify(merged), WEB_CLIENT_NAME, (now?.() ?? new Date()).toISOString())
+      .run();
+    current = await getClient(db, WEB_CLIENT_ID);
+  }
+  if (!current || !redirectUris.every((u) => current!.redirectUris.includes(u))) throw new Error("ensureWebClient: could not record the return address");
+  return current;
+}
+
+/**
  * Light validation — refuses obviously-wrong shapes (relative paths,
  * javascript:/data: URIs, embedded control chars, userinfo). http(s), or a
  * native app's private-use scheme ({@link isPrivateUseRedirect}).
