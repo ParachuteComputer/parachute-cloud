@@ -229,9 +229,10 @@ async function main() {
   //     Checked on IDENTITY (cloud.), which reaches the identity worker whatever routes my. carries: its document names
   //     the origin asked on (`${IDENTITY}/mcp`, RFC 9728 §3.3) with account:vaults only, and an unauthed POST is
   //     challenged with that document. On my. the
-  //     same answers need the vault worker's two retired zone routes (my./mcp*, its document) to be gone: the deploy
-  //     card removes them after this release (see the T-573 PR). Until then my./mcp is still the vault worker's, so that
-  //     check only reports which worker answers, unless EXPECT_MY_MCP=account says the routes are gone (then it must).
+  //     same answers need the vault worker's two retired zone routes (my./mcp*, its document) to be gone: deploy-prod.sh
+  //     drops them (identity, then vault). A release that left them (prod-job.sh's versions deploy never removes a route)
+  //     keeps my./mcp on the vault worker, so this check only reports which worker answers unless EXPECT_MY_MCP=account
+  //     says the routes should be gone (then it must; use it for the T-573 deploy and after).
   //     And /.well-known/openai-apps-challenge: a 404 while OPENAI_APPS_CHALLENGE is unset, else the token as plain text.
   {
     const rootPrm = await fetchPastPropagation(`${IDENTITY}/.well-known/oauth-protected-resource/mcp`);
