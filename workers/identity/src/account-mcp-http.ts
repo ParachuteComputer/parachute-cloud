@@ -1,12 +1,13 @@
 /**
- * The account-level MCP endpoint (Wave A PR3) — `my.parachute.computer/account/mcp`.
+ * The account-level MCP endpoint (Wave A PR3) — `my.parachute.computer/mcp`, the default address since T-573 (index.ts
+ * rootMcp sends an account token here and a single vault's token on to the vault worker), and its older alias
+ * `my.parachute.computer/account/mcp`, kept so the clients and keys already pointed at it keep working.
  *
  * A stateless Streamable-HTTP MCP server, POST-only JSON-response mode, run
  * IN-PROCESS in the identity worker (everything the tools need — the account-token
  * validator, D1 ownership, the plan cap, the `vault-call.ts` mint bridge — is
- * already wired here; zero new service bindings, one trust domain). The vault
- * worker's root/per-vault `/mcp` is untouched: an account token derives no vault
- * and 401s there.
+ * already wired here; one trust domain). The vault worker's root/per-vault
+ * `/mcp` is untouched: an account token derives no vault and 401s there.
  *
  * ## Transport framing is TRANSCRIBED from `workers/vault/src/mcp.ts`
  * The Accept-both 406 / Content-Type 415 / parse-error 400 / notifications-202 /
@@ -150,34 +151,44 @@ function jsonRpcHttpError(status: number, code: number, message: string): Respon
 // --- discovery: the RFC 9728 PRM + challenge for this resource ---------------
 
 /**
+ * Where the account door answers (T-573). `/mcp` is the default: one address for every vault a connection reaches, as
+ * a box's hub serves it (parachute-hub 0.9.0). `/account/mcp` is the older address, kept as a quiet alias so the
+ * clients and keys already pointed at it keep working. Each answers with its own resource and challenge, so a client
+ * that connected at one is never walked to the other.
+ */
+export type AccountMcpPath = "/mcp" | "/account/mcp";
+
+/**
  * The advertised canonical resource — the FRONT DOOR origin (`my.` in prod, the
  * self-referential origin in staging), NOT `deps.issuer` (which stays `cloud.`
- * through Phase 4). The account-MCP endpoint lands on `my./account/mcp`, so its
- * PRM `resource` + the challenge point there; the authorization SERVER is still
- * the issuer.
+ * through Phase 4). Its PRM `resource` + the challenge point there; the
+ * authorization SERVER is still the issuer.
  */
-function accountMcpResource(deps: OAuthDeps): string {
-  return `${frontDoorOrigin(deps)}/account/mcp`;
+function accountMcpResource(deps: OAuthDeps, path: AccountMcpPath): string {
+  return `${frontDoorOrigin(deps)}${path}`;
 }
 
 /** The RFC 9728 `WWW-Authenticate` challenge value for an account-MCP 401/403.
  *  Points at THIS resource's PRM so a bare 401 walks the client to discovery. */
-function accountMcpChallenge(deps: OAuthDeps): string {
-  return `Bearer resource_metadata="${frontDoorOrigin(deps)}/.well-known/oauth-protected-resource/account/mcp"`;
+export function accountMcpChallenge(deps: OAuthDeps, path: AccountMcpPath = "/account/mcp"): string {
+  return `Bearer resource_metadata="${frontDoorOrigin(deps)}/.well-known/oauth-protected-resource${path}"`;
 }
 
 /**
- * `GET /.well-known/oauth-protected-resource/account/mcp` — the RFC 9728 PRM for
- * the account-MCP resource. Public + wildcard-CORS. The PRM (not the AS metadata
- * doc — ADVERTISED_SCOPES stays unchanged) is the discovery carrier for the
- * account-vaults connection scope: a spec-following client reads
+ * `GET /.well-known/oauth-protected-resource/mcp` (and `/account/mcp`) — the RFC
+ * 9728 PRM for the account-MCP resource. Public + wildcard-CORS. The PRM (not the
+ * AS metadata doc — ADVERTISED_SCOPES stays unchanged) is the discovery carrier for
+ * the account-vaults connection scope: a spec-following client reads
  * `scopes_supported: ["account:vaults"]` (the un-narrowed request form) and asks
  * for it; the issuer's consent step binds the id + narrows to the chosen vaults.
+ * Only `account:vaults` is listed, never beside a vault scope: a client that copies
+ * the list into its request asks for something authorize grants (it refuses
+ * account:vaults mixed with vault scopes; parachute-cloud#274).
  */
-export function accountMcpProtectedResource(deps: OAuthDeps): Response {
+export function accountMcpProtectedResource(deps: OAuthDeps, path: AccountMcpPath = "/account/mcp"): Response {
   return jsonResponse(
     {
-      resource: accountMcpResource(deps),
+      resource: accountMcpResource(deps, path),
       authorization_servers: [deps.issuer],
       scopes_supported: [ACCOUNT_VAULTS_UNNARROWED],
       bearer_methods_supported: ["header"],
@@ -273,11 +284,11 @@ function keyClaimOf(payload: Record<string, unknown>): { key?: AccountToolContex
 
 /** An auth-failure Response: `{error, error_description}` JSON + the RFC 9728
  *  challenge, wrapped in wildcard CORS (so the browser client can read it). */
-function authFailure(status: 401 | 403, error: string, message: string, deps: OAuthDeps): Response {
+function authFailure(status: 401 | 403, error: string, message: string, deps: OAuthDeps, path: AccountMcpPath): Response {
   return withMcpCors(
     jsonResponse({ error, error_description: message }, status, {
       "cache-control": "no-store",
-      "WWW-Authenticate": accountMcpChallenge(deps),
+      "WWW-Authenticate": accountMcpChallenge(deps, path),
     }),
   );
 }
@@ -546,13 +557,22 @@ export interface AccountMcpCounting {
   waitUntil: (p: Promise<unknown>) => void;
 }
 
-export async function handleAccountMcp(db: D1Database, req: Request, deps: OAuthDeps, counting?: AccountMcpCounting): Promise<Response> {
+/** The CORS preflight every account-MCP address answers (the root `/mcp` dispatcher answers it too, before any token). */
+export const accountMcpPreflight = preflight;
+
+export async function handleAccountMcp(
+  db: D1Database,
+  req: Request,
+  deps: OAuthDeps,
+  counting?: AccountMcpCounting,
+  path: AccountMcpPath = "/account/mcp",
+): Promise<Response> {
   if (req.method === "OPTIONS") return preflight();
 
   // Auth gate — BEFORE any JSON-RPC (or method framing): a bare/invalid/wrong
   // credential gets the RFC 9728 challenge, not a transport-shaped answer.
   const auth = await authenticate(db, req, deps);
-  if (!auth.ok) return authFailure(auth.status, auth.error, auth.message, deps);
+  if (!auth.ok) return authFailure(auth.status, auth.error, auth.message, deps, path);
 
   if (req.method === "DELETE") return withMcpCors(new Response(null, { status: 200 }));
   if (req.method !== "POST") {

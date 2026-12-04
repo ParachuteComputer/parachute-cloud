@@ -123,7 +123,7 @@ export async function handleDoorJoinPost(db: D1Database, req: Request, deps: OAu
     shell(
       "Joined",
       `<h1>You're in ${esc(m.vault)}</h1>
-       <p>It stays on ${esc(new URL(m.door).host)}. An AI connected to all your vaults at <code>${esc(frontDoorOrigin(deps))}/account/mcp</code> now lists it as <code>${esc(doorVaultRef(m))}</code> and can read it as you.</p>
+       <p>It stays on ${esc(new URL(m.door).host)}. An AI connected to all your vaults at <code>${esc(frontDoorOrigin(deps))}/mcp</code> now lists it as <code>${esc(doorVaultRef(m))}</code> and can read it as you.</p>
        ${m.can === "write" ? `<p>A shared notebook starts at read for your AI. <a href="${esc(doorSharePage(deps, m))}">Let it write there too</a>, when you want.</p>` : ""}
        <p><a href="/">Open Parachute</a></p>`,
     );

@@ -8,7 +8,7 @@
 #   3 R2 bucket <PREFIX>-vault (attachments and the nightly snapshots), created if missing
 #   4 D1 <PREFIX>-identity, created if missing; render the two wrangler configs
 #   5 vault worker; identity's D1 migrations; identity worker; its OPS_RUN_TOKEN (a random one, kept in PRIVATE)
-#   6 both /health answer 200; with PUBLIC_DOMAIN, the name answers too: /health is identity's, /mcp the vault's
+#   6 both /health answer 200; with PUBLIC_DOMAIN, the name answers too: /health and /mcp (the account door) are identity's
 # PRIVATE (default: <profile dir>/private, 0700) holds what must not be printed: the OPS token, and for a rehearsal
 # profile (OWNER_PUBKEY=rehearsal) made-up owner and admin keys. Nothing secret is printed.
 set -uo pipefail
@@ -108,8 +108,9 @@ printf 'IDENTITY=%s\nVAULT=%s\nPREFIX=%s\nD1_ID=%s\nCLOUD_SHA=%s\nPUBLIC=%s\n' "
   "${PUBLIC_DOMAIN:+https://$PUBLIC_DOMAIN}" > "$EVID/deployed.env"
 [ "$a" = 200 ] && [ "$b" = 200 ] || fail "health: identity $a, vault $b"
 step "health: identity 200, vault 200 ($ID_ORIGIN, $V_ORIGIN)"
-# The public name: its certificate can take a minute or two. /health there is the identity's (the Custom Domain); /mcp
-# is the vault's, handed over by the identity (#428), whose 401 names the name's own discovery document.
+# The public name: its certificate can take a minute or two. /health there is the identity's (the Custom Domain), and so
+# is /mcp (the account door, T-573; a single vault's token goes on to the vault worker), whose 401 names the name's own
+# discovery document.
 if [ -n "${PUBLIC_DOMAIN:-}" ]; then
   # At most PUBLIC_WAIT_S (150 s): the card's key window must still hold a rollback after this.
   P="https://$PUBLIC_DOMAIN"; want="resource_metadata=\"$P/.well-known/oauth-protected-resource/mcp\""
@@ -120,6 +121,6 @@ if [ -n "${PUBLIC_DOMAIN:-}" ]; then
     [ $(( $(date +%s) + 14 )) -le "$end" ] || break; sleep 4   # another round (4 s + two 5 s curls) must end in time
   done
   [[ "$h" == *'"service":"identity"'* ]] || fail "public name: $P/health is not the identity worker's"
-  [[ "$m" == *"$want"* ]] || fail "public name: $P/mcp is not the vault worker's"
-  step "public name: $P/health is identity's, $P/mcp is the vault's"
+  [[ "$m" == *"$want"* ]] || fail "public name: $P/mcp does not challenge with the name's own document"
+  step "public name: $P/health and $P/mcp (the account door) answer"
 fi

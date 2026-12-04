@@ -58,7 +58,9 @@ custom_domain = true
 # request. This worker needs ONE piece of defensive code for it: the
 # `/vault`+`/vault/*` run_worker_first backstop below (route-manifest.ts
 # DEFENSIVE_PREFIXES) — a loud 503 if that zone route is ever misconfigured,
-# never a silent SPA-shell 200. See the cutover choreography in PR #<this PR>'s
+# never a silent SPA-shell 200. The ROOT `/mcp` on my. is THIS worker's (T-573):
+# the account door, every vault a connection reaches; a single vault's token goes
+# on to the vault worker over VAULT_SERVICE (below). No zone route claims it. See the cutover choreography in PR #<this PR>'s
 # description before flipping DNS — deploy order matters (the vault worker's
 # zone route must attach, and the placeholder my. redirect worker must be
 # retired, BEFORE this Custom Domain attaches).
@@ -405,6 +407,22 @@ name = "EMAIL"
 # deterministic way smoke-staging.ts completes the flow.
 # Deploy via scripts/deploy-staging.sh; smoke via bun scripts/smoke-staging.ts.
 # =============================================================================
+
+# Service binding to the vault worker (T-573). The root `/mcp` is the account door
+# here, and a single vault's token that arrives there (aud=vault.<name>, every
+# connection made before T-573) goes on to the vault worker through this binding,
+# unchanged but for the Cookie header (index.ts rootMcp). Bound, the server-side
+# vault calls (vault-call.ts) and the canary use it too, as staging always has; the
+# scheduled /health probe stays a plain fetch to VAULT_ORIGIN, so the public path
+# is still watched. Deploy order: the vault worker must exist before an identity
+# deploy that references it (it does in production). vitest.config.ts drops this
+# binding for the test pool (a binding there needs an auxiliary worker under
+# miniflare, and the suite stubs global fetch for vault calls); tests that want a
+# vault worker pass a stub VAULT_SERVICE in their env.
+[[services]]
+binding = "VAULT_SERVICE"
+service = "parachute-vault-do"
+
 [env.staging]
 # Staging runs on its OWN Cloudflare account, "Parachute Staging" (T-432), never on production's: an env-level
 # account_id beats CLOUDFLARE_ACCOUNT_ID in wrangler, so `-e staging` can only reach this account, and a key minted for
@@ -441,16 +459,14 @@ binding = "CF_VERSION_METADATA"
 name = "RATE_LIMITER"
 class_name = "RateLimiterDO"
 
-# STAGING-ONLY service binding to the vault worker. Staging's VAULT_ORIGIN is a
-# workers.dev URL, which is NOT a valid subrequest target from inside a Worker
-# (the platform answers 404 without routing — the standing vault-health cron
-# alert on staging is the same restriction). Server-side vault calls
-# (POST /console/packs) dispatch through this binding here; PRODUCTION stays on
-# plain fetch to its custom-domain VAULT_ORIGIN (a proven subrequest target —
-# the health cron passes there), so no top-level binding: the vitest config
-# reads this file's top level and a service binding would need an auxiliary
-# worker under miniflare. Deploy order: the vault worker must exist before an
-# identity deploy referencing it (deploy-staging.sh deploys vault first).
+# Staging's service binding to its own vault worker (bindings are not inherited
+# by named envs, so it is restated here; the top level binds production's).
+# Staging's VAULT_ORIGIN is a workers.dev URL, which is NOT a valid subrequest
+# target from inside a Worker (the platform answers 404 without routing — the
+# standing vault-health cron alert on staging is the same restriction), so every
+# server-side vault call and the root `/mcp` forward dispatch through it. Deploy
+# order: the vault worker must exist before an identity deploy referencing it
+# (deploy-staging.sh deploys vault first).
 [[env.staging.services]]
 binding = "VAULT_SERVICE"
 service = "parachute-vault-do-staging"

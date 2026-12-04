@@ -304,7 +304,7 @@ describe("5xx counter and error-rate alert", () => {
     const ok = await worker.fetch(new Request(`${ISSUER}/health`), env, ctx);
     expect(ok.status).toBe(200);
     // On any other host the same backstop is scanner noise: not counted.
-    const noise = await worker.fetch(new Request(`${ISSUER}/mcp`), env, ctx);
+    const noise = await worker.fetch(new Request(`${ISSUER}/vault/anything`), env, ctx);
     expect(noise.status).toBe(503);
     await waitOnExecutionContext(ctx);
     const rows = await env.DB.prepare("SELECT name, count FROM ops_counters").all();

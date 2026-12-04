@@ -28,6 +28,25 @@ function ensureAssetsDir(): void {
 ensureAssetsDir();
 
 /**
+ * The config the test pool reads: wrangler.toml without its top-level `[[services]]` VAULT_SERVICE binding (T-573,
+ * production's binding to the vault worker). Under miniflare a service binding needs an auxiliary worker, and bound,
+ * every vault call would go through it instead of the global fetch the suite stubs; the tests that want a vault worker
+ * pass a stub VAULT_SERVICE in their own env. Everything else is byte for byte the committed file (main, assets and
+ * migrations resolve from this directory, as they do for wrangler.toml). Fails loudly if the block is not exactly
+ * where expected, so a reshaped wrangler.toml can't quietly test with or without the binding.
+ */
+function testWranglerConfig(): string {
+  const src = fs.readFileSync(path.join(__dirname, "wrangler.toml"), "utf8");
+  const block = /^\[\[services\]\]\nbinding = "VAULT_SERVICE"\nservice = "parachute-vault-do"\n/m;
+  const blocks = src.match(new RegExp(block.source, "gm")) ?? [];
+  if (blocks.length !== 1) throw new Error(`vitest.config.ts: expected one top-level VAULT_SERVICE [[services]] block in wrangler.toml, found ${blocks.length}`);
+  const out = path.join(__dirname, "wrangler.test.gen.toml");
+  fs.writeFileSync(out, src.replace(block, ""));
+  return out;
+}
+const TEST_WRANGLER = testWranglerConfig();
+
+/**
  * The conformance corpus runs the Identity Worker inside workerd (real D1, real
  * WebCrypto, real jose) via `@cloudflare/vitest-pool-workers`. Migrations are
  * read at config time and handed to the worker as a `TEST_MIGRATIONS` binding;
@@ -55,7 +74,7 @@ export default defineConfig(async () => {
         setupFiles: ["./test/apply-migrations.ts"],
         poolOptions: {
           workers: {
-            wrangler: { configPath: "./wrangler.toml" },
+            wrangler: { configPath: TEST_WRANGLER },
             miniflare: {
               // Surfaced to `test/apply-migrations.ts` via `env.TEST_MIGRATIONS`.
               // ENVIRONMENT is PINNED here (overrides the wrangler.toml [vars],

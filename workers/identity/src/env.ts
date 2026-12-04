@@ -263,17 +263,19 @@ export interface Env {
    */
   MOCK_BILLING?: string;
   /**
-   * Service binding to the vault worker — STAGING ONLY today. Staging's
-   * VAULT_ORIGIN is a workers.dev URL, which is not a valid subrequest target
-   * from inside a Worker (the platform answers 404 without ever routing to the
-   * worker — the same reason staging's vault-health cron check can't pass).
-   * When bound, server-side vault calls (POST /console/packs) dispatch through
-   * it; unbound (production, whose custom-domain VAULT_ORIGIN is a proven
-   * subrequest target via the health cron; and vitest, where fetchMock
-   * intercepts global fetch) they use plain `fetch`. The REQUEST is identical
-   * either way — full public URL + Bearer JWT through the vault router.
+   * Service binding to the vault worker. Bound in production and staging since T-573: the root `/mcp` hands a single
+   * vault's token to the vault worker through it (index.ts rootMcp). Staging bound it first because its VAULT_ORIGIN
+   * is a workers.dev URL, which is not a valid subrequest target from inside a Worker. When bound, server-side vault
+   * calls (vault-call.ts, the canary) dispatch through it too; unbound (vitest, where fetchMock intercepts global
+   * fetch; vitest.config.ts drops the binding) they use plain `fetch`. The REQUEST is identical either way — full
+   * public URL + Bearer JWT through the vault router. The scheduled /health probe stays a plain fetch to VAULT_ORIGIN.
    */
   VAULT_SERVICE?: Fetcher;
+  /**
+   * OpenAI's app directory domain check (T-573): the token its dashboard gives, served as plain text at
+   * GET /.well-known/openai-apps-challenge. Unset or empty: that path is a 404. Not a secret (anyone can fetch it).
+   */
+  OPENAI_APPS_CHALLENGE?: string;
   /**
    * Single-owner deploys only (deploy/personal, T-476): "Let people sign in with Parachute Cloud". The issuers whose
    * signed sign-in statements this door takes for an invited member (door-statements.ts), comma- or space-separated

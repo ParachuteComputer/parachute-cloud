@@ -1,6 +1,6 @@
 /**
  * The personal door's public name (deploy/personal, PUBLIC_DOMAIN, T-335). Since #428 the identity worker of a
- * single-owner door hands /vault/*, /mcp and their discovery documents to the vault worker over VAULT_SERVICE, so one
+ * single-owner door hands /vault/* and its discovery documents to the vault worker over VAULT_SERVICE (and answers /mcp as the account door, T-573), so one
  * Custom Domain on the identity carries the whole door. This renders real configs from a profile and pins:
  *
  *   - the identity worker takes the name as a Custom Domain, the vault worker no route at all, and the identity keeps

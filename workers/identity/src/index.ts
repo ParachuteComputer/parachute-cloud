@@ -124,7 +124,8 @@ import {
 } from "./billing.ts";
 import { handleStripeWebhookPost } from "./billing-webhook.ts";
 import { handlePromoRedeemPost } from "./promo.ts";
-import { handleAccountMcp, accountMcpProtectedResource } from "./account-mcp-http.ts";
+import { ACCOUNT_TOKEN_AUDIENCE } from "./account-auth.ts";
+import { handleAccountMcp, accountMcpProtectedResource, accountMcpPreflight, type AccountMcpPath } from "./account-mcp-http.ts";
 import { handleVaultConnectionDelete, handleVaultConnectionsList } from "./oauth-connections.ts";
 import { anyOriginPreflight, routeVaultGrants } from "./vault-grants.ts";
 import { routeVaultMembers } from "./vault-members.ts";
@@ -229,9 +230,17 @@ app.get("/.well-known/parachute-account", (c) => accountDescriptor(depsFor(c.env
 // for the `account:vaults` connection scope. Sits under the `/.well-known`
 // ceremony prefix, so it is already run-worker-first (no manifest change).
 app.get("/.well-known/oauth-protected-resource/account/mcp", (c) => accountMcpProtectedResource(depsFor(c.env)));
+// The root `/mcp` is the account door too (T-573, as a box's hub has it): its document names `<front door>/mcp`.
+app.get("/.well-known/oauth-protected-resource/mcp", (c) => accountMcpProtectedResource(depsFor(c.env), "/mcp"));
+// OpenAI's app directory proves a domain by fetching this path for a token set in its dashboard (T-573). The token is
+// the deploy's OPENAI_APPS_CHALLENGE var, served as plain text; unset, there is nothing to prove and the path is a 404.
+app.get("/.well-known/openai-apps-challenge", (c) => {
+  const token = (c.env.OPENAI_APPS_CHALLENGE ?? "").trim();
+  if (!token) return c.notFound();
+  return new Response(token, { status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+});
 // A single-owner door's vaults answer on this origin (vaultOrBackstop, below), and so do their RFC 9728 documents.
 app.get("/.well-known/oauth-protected-resource/vault/*", (c) => (forwardsVaults(c.env) ? vaultOrBackstop(c) : c.notFound()));
-app.get("/.well-known/oauth-protected-resource/mcp", (c) => (forwardsVaults(c.env) ? vaultOrBackstop(c) : c.notFound()));
 app.get("/.well-known/oauth-authorization-server/vault/*", (c) => (forwardsVaults(c.env) ? vaultOrBackstop(c) : c.notFound()));
 
 // --- OAuth ---
@@ -546,17 +555,22 @@ app.post("/account/billing/checkout", (c) => handleAccountBillingCheckoutPost(c.
 // what answers, so it can never fall through to the SPA shell); the handler
 // itself does the POST-only JSON-RPC framing (GET→405, DELETE→200, OPTIONS
 // preflight). Wildcard CORS + WWW-Authenticate exposed live inside the handler.
-app.all("/account/mcp", (c) => handleAccountMcp(c.env.DB, c.req.raw, depsFor(c.env), {
-  env: c.env,
-  // No ExecutionContext (a direct app.request in tests): the count still runs, unheld.
-  waitUntil: (p) => {
-    try {
-      c.executionCtx.waitUntil(p);
-    } catch {
-      void p;
-    }
-  },
-}));
+// Since T-573 the same door answers at the root `/mcp` (rootMcp, below); `/account/mcp` stays as a quiet alias, so
+// the clients and keys already pointed here keep working, each address with its own challenge.
+function accountDoor(c: { env: Env; req: { raw: Request }; executionCtx: { waitUntil(p: Promise<unknown>): void } }, path: AccountMcpPath, req: Request = c.req.raw): Promise<Response> {
+  return handleAccountMcp(c.env.DB, req, depsFor(c.env), {
+    env: c.env,
+    // No ExecutionContext (a direct app.request in tests): the count still runs, unheld.
+    waitUntil: (p) => {
+      try {
+        c.executionCtx.waitUntil(p);
+      } catch {
+        void p;
+      }
+    },
+  }, path);
+}
+app.all("/account/mcp", (c) => accountDoor(c, "/account/mcp"));
 
 // --- operator admin console (Wave 4c) ---
 // EVERY route (GET and POST) resolves the session and requires role='operator'
@@ -843,10 +857,14 @@ function vaultRouteMissing(): Response {
 function forwardsVaults(env: Partial<Env>): Fetcher | null {
   return env.VAULT_SERVICE && parseOwnerPubkey(env.OWNER_PUBKEY) ? env.VAULT_SERVICE : null;
 }
-async function vaultOrBackstop(c: { env: Env; req: { raw: Request } }, backstop: () => Response = vaultRouteMissing): Promise<Response> {
+async function vaultOrBackstop(c: { env: Env; req: { raw: Request } }): Promise<Response> {
   const vault = forwardsVaults(c.env);
-  if (!vault) return backstop();
-  const req = new Request(c.req.raw);
+  if (!vault) return vaultRouteMissing();
+  return forwardToVault(vault, c.req.raw);
+}
+/** Hand a request to the vault worker over its binding, without this origin's session cookie. */
+async function forwardToVault(vault: Fetcher, raw: Request): Promise<Response> {
+  const req = new Request(raw);
   req.headers.delete("cookie");
   try {
     // Returned as is: a WebSocket upgrade's 101 keeps its socket (the live-query binding).
@@ -861,24 +879,9 @@ app.all("/vault", (c) => vaultOrBackstop(c));
 app.all("/vault/*", (c) => vaultOrBackstop(c));
 
 /**
- * The /mcp defensive backstop (route-manifest.ts DEFENSIVE_PREFIXES),
- * primarily for the my.parachute.computer one-origin door (parachute-cloud#196):
- * a Cloudflare zone route on my.parachute.computer/mcp* is meant to dispatch
- * the canonical MCP connector endpoint straight to the VAULT worker at the
- * platform layer, ahead of this worker's my. Custom Domain, so in normal
- * operation THIS worker never answers a my./mcp* request. If that zone route
- * is ever deleted or misconfigured, this is the fallback — and it must never
- * silently serve the SPA shell as a 200 (which would make the canonical MCP
- * connector URL look reachable while hiding the routing failure). A loud 503
- * is the honest answer: "the MCP route is unreachable here," not "here is an
- * MCP endpoint."
- *
- * This handler goes live on EVERY host this worker serves (cloud., app.,
- * staging) the moment this PR deploys — not just my., and not only once the
- * my. cutover happens. That's deliberate, not incidental: the identity
- * worker's Static Assets fallback could otherwise silently serve the SPA shell
- * at `/mcp` on any serving host. The my.-specific zone-route rationale above
- * just explains why the pattern needed a name.
+ * What `/mcp` answers when a vault's own token arrives and this worker has no vault worker to hand it to (no
+ * VAULT_SERVICE binding). Production and staging both bind it, so this is a misconfigured deploy: a loud 503, never
+ * the SPA shell as a 200 (route-manifest.ts DEFENSIVE_PREFIXES keeps `/mcp` worker-first).
  */
 function mcpRouteMissing(): Response {
   return Response.json(
@@ -886,15 +889,55 @@ function mcpRouteMissing(): Response {
       error: "route_missing",
       error_type: "mcp_route_missing",
       message:
-        "This identity worker never serves /mcp directly — /mcp is the canonical MCP connector endpoint, and requests are meant to be intercepted by a platform-layer route (a Cloudflare zone route) pointed at the vault worker before they reach here. If you expected the MCP connector at this URL, that route is missing or misconfigured on this origin.",
+        "This door answers /mcp for an account connection, but a single vault's token goes on to the vault worker, and this deploy has no binding to it. If you expected a vault's MCP at this URL, the VAULT_SERVICE binding is missing.",
     },
     { status: 503 },
   );
 }
-// A single-owner door's one address carries the vault worker's root MCP too (every vault the person lets an AI reach;
-// T-476), the way my. does on Cloud; anywhere else this stays the backstop.
-app.all("/mcp", (c) => vaultOrBackstop(c, mcpRouteMissing));
-app.all("/mcp/*", (c) => vaultOrBackstop(c, mcpRouteMissing));
+
+/**
+ * Whom a bearer token was minted for, read WITHOUT verifying it: routing only. The door it is routed to verifies it
+ * (the account door: validateAccountToken; the vault worker: its own check), so a forged audience reaches a door that
+ * refuses it. Not a JWT (an opaque key) → null.
+ */
+function peekAudience(token: string): string[] | null {
+  const part = token.split(".")[1];
+  if (!part || token.split(".").length !== 3) return null;
+  try {
+    const json = atob(part.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(part.length / 4) * 4, "="));
+    const aud = (JSON.parse(json) as { aud?: unknown }).aud;
+    if (typeof aud === "string") return [aud];
+    if (Array.isArray(aud)) return aud.filter((a): a is string => typeof a === "string");
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The root `/mcp` (T-573): one address for every vault a connection reaches, the default on Parachute Cloud as on a
+ * box (parachute-hub 0.9.0 dispatches the same way):
+ *   - no bearer → the account door's 401, whose challenge names `/.well-known/oauth-protected-resource/mcp`
+ *     (`account:vaults`), so a new connection is a multi-vault one;
+ *   - a token minted for the account (`aud=account`: an `account:vaults` connection or a multi-vault key) → the
+ *     account door, answering as `/mcp`;
+ *   - anything else (a single vault's token, `aud=vault.<name>`, from a connection made before this, or an opaque key)
+ *     → the vault worker over VAULT_SERVICE, unchanged but for the Cookie header, so every connection already made
+ *     keeps working. The vault worker derives the vault from the token, as it always has at the root `/mcp`.
+ * Before T-573 a Cloudflare zone route sent my.parachute.computer/mcp* to the vault worker and this worker kept a 503
+ * backstop; the deploy order that retires that route is in the PR (identity first, then the vault worker).
+ */
+async function rootMcp(c: { env: Env; req: { raw: Request }; executionCtx: { waitUntil(p: Promise<unknown>): void } }): Promise<Response> {
+  const req = c.req.raw;
+  if (req.method === "OPTIONS") return accountMcpPreflight();
+  const m = /^Bearer\s+(.+)$/i.exec((req.headers.get("authorization") ?? "").trim());
+  const token = m ? m[1]!.trim() : "";
+  if (!token || (peekAudience(token) ?? []).includes(ACCOUNT_TOKEN_AUDIENCE)) return accountDoor(c, "/mcp");
+  if (!c.env.VAULT_SERVICE) return mcpRouteMissing();
+  return forwardToVault(c.env.VAULT_SERVICE, req);
+}
+app.all("/mcp", (c) => rootMcp(c));
+app.all("/mcp/*", (c) => rootMcp(c));
 
 /**
  * Serve the SPA shell (index.html) through the Static Assets binding (P1.1),
@@ -995,6 +1038,8 @@ export function countsAs5xx(req: Request, status: number, env: Partial<Env>): bo
   if (!backstop) return true;
   // A single-owner door hands /vault/* and /mcp to its vault worker (vaultOrBackstop): a 5xx there is the vault's.
   if (forwardsVaults(env)) return true;
+  // The root /mcp is this worker's own door (T-573) wherever the vault worker is bound: a 5xx there is a real one.
+  if (env.VAULT_SERVICE && /^\/mcp(\/|$)/.test(url.pathname)) return true;
   try {
     return env.VAULT_PUBLIC_ORIGIN ? new URL(env.VAULT_PUBLIC_ORIGIN).host === url.host : false;
   } catch {

@@ -77,7 +77,7 @@ const GENERIC_OIDC_SCOPES = new Set(["openid", "profile", "email", "offline_acce
 
 /**
  * Which default (/code-review of #382): the account MCP door's own scope when
- * `resource` is that door (it refuses a vault token), else the scope the app
+ * `resource` is that door (`/mcp` or `/account/mcp`; T-573), else the scope the app
  * registered at DCR (RFC 7591 `scope`: what it means to ask for), else
  * {@link DEFAULT_CONNECT_SCOPES}; narrowed to the `resource` vault when bound.
  */
@@ -88,8 +88,16 @@ function applyDefaultScope(
   deps: OAuthDeps,
 ): void {
   const requested = params.scope.split(" ").filter((s) => s.length > 0);
+  const accountDoor = !boundVault && isAccountMcpResource(params.resource, deps);
+  // At the account door, `account:vaults` beside generic OIDC scopes (a connector that adds `openid offline_access`
+  // to what the door's document lists) is the account request: the OIDC words ask Parachute for nothing, and kept they
+  // would trip the "account:vaults cannot be combined" refusal (parachute-hub narrowRootMcpScopes keeps only it too).
+  if (accountDoor && requested.includes(ACCOUNT_VAULTS_UNNARROWED) && requested.every((s) => s === ACCOUNT_VAULTS_UNNARROWED || GENERIC_OIDC_SCOPES.has(s))) {
+    params.scope = ACCOUNT_VAULTS_UNNARROWED;
+    return;
+  }
   if (requested.some((s) => !GENERIC_OIDC_SCOPES.has(s))) return;
-  if (!boundVault && isAccountMcpResource(params.resource, deps)) {
+  if (accountDoor) {
     params.scope = ACCOUNT_VAULTS_UNNARROWED;
     return;
   }
@@ -112,7 +120,11 @@ function applyDefaultScope(
   params.scope = (boundVault ? narrowResourceVaultScopes(base, boundVault) : base).join(" ");
 }
 
-/** `resource` names the account MCP door (`<front door or a bound origin>/account/mcp`). */
+/**
+ * `resource` names the account MCP door: `<front door or a bound origin>/mcp` (the default since T-573, every vault a
+ * connection reaches) or its older alias `/account/mcp`. A vault-specific resource (`/vault/<name>/mcp`) is never
+ * this: it binds a vault (resolveResourceVault) before this is asked.
+ */
 function isAccountMcpResource(resource: string | null, deps: OAuthDeps): boolean {
   if (!resource) return false;
   let u: URL;
@@ -121,7 +133,8 @@ function isAccountMcpResource(resource: string | null, deps: OAuthDeps): boolean
   } catch {
     return false;
   }
-  if (u.pathname.replace(/\/$/, "") !== "/account/mcp") return false;
+  const path = u.pathname.replace(/\/$/, "");
+  if (path !== "/mcp" && path !== "/account/mcp") return false;
   return u.origin === frontDoorOrigin(deps) || resolveBoundOrigins(deps).includes(u.origin);
 }
 
