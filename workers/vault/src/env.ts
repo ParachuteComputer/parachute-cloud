@@ -95,8 +95,10 @@ export interface Env {
   /**
    * Server-wide operator bearer (optional). Mirrors bun-vault's
    * VAULT_AUTH_TOKEN: a matching bearer authenticates as admin against any
-   * vault. Used by the control plane and by conformance tests that exercise the
-   * REST shape without standing up the Identity Worker's JWKS.
+   * vault. Used by conformance tests that exercise the REST shape without
+   * standing up the Identity Worker's JWKS. Honoured only when ENVIRONMENT is
+   * test, staging or development, and logged on every use (auth.ts
+   * operatorTokenHonoured, T-576): production refuses it even if set.
    */
   VAULT_AUTH_TOKEN?: string;
 

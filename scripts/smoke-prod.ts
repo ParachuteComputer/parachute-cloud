@@ -559,6 +559,18 @@ async function main() {
     const unauthed = await fetch(`${VAULT}/vault/${VAULT_NAME}/api/notes`);
     assert(unauthed.status === 401, "unauthenticated vault API request is refused (401)", `status ${unauthed.status}`);
 
+    // T-576 (Mythos 1.2): a key in the address (`?key=<jwt>`) is refused for what it is, not merely for a bad
+    // signature: the 401 names `?key=` (an unsigned JWT-shaped key, so this holds no credential and writes nothing).
+    const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+    const fakeJwt = `${b64({ alg: "RS256", typ: "JWT" })}.${b64({ aud: `vault.${VAULT_NAME}`, scope: `vault:${VAULT_NAME}:read` })}.c21va2U`;
+    const keyInUrl = await fetch(`${VAULT}/vault/${VAULT_NAME}/api/notes?key=${fakeJwt}`);
+    const keyInUrlBody = (await keyInUrl.json().catch(() => ({}))) as { message?: string };
+    assert(
+      keyInUrl.status === 401 && /\?key=/.test(keyInUrlBody.message ?? ""),
+      "PRODUCTION: ?key=<jwt> is refused as a key in the address (401)",
+      `status ${keyInUrl.status} message=${String(keyInUrlBody.message).slice(0, 80)}`,
+    );
+
     // Voice transcription (cloud#56): the staging-only drain hook must NOT exist
     // in production (ENVIRONMENT="production" → 404, the __test posture).
     const txRun = await fetch(`${VAULT}/vault/${VAULT_NAME}/__test/transcribe-run`, { method: "POST" });

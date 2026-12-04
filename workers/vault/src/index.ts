@@ -16,7 +16,7 @@
  */
 import type { Env } from "./env.js";
 import { handleDiscovery, rootMcpWwwAuthenticate } from "./discovery.js";
-import { deriveVaultFromToken, extractApiKey } from "./auth.js";
+import { deriveVaultFromToken, extractApiKey, keyInUrl } from "./auth.js";
 import { routerFailureKind } from "./health.js";
 import type { VaultDO } from "./vault-do.js";
 
@@ -47,13 +47,13 @@ function isWebSocketUpgrade(request: Request): boolean {
 /**
  * A top-level browser visit to the bare vault address: GET of exactly the
  * vault root, asking for HTML, carrying no credential in any form auth.ts
- * reads (any Authorization header, X-API-Key, `?key=`). API clients send JSON
+ * reads (any Authorization header, X-API-Key) or that auth.ts refuses (`?key=`, T-576). API clients send JSON
  * or no Accept at all and keep the landing's 401 / JSON answer.
  */
 function isBrowserNavigationToLanding(request: Request, rel: string): boolean {
   if (request.method !== "GET" || (rel !== "" && rel !== "/")) return false;
   if (!(request.headers.get("Accept") ?? "").toLowerCase().includes("text/html")) return false;
-  return !request.headers.has("Authorization") && extractApiKey(request) === null;
+  return !request.headers.has("Authorization") && extractApiKey(request) === null && !keyInUrl(request);
 }
 
 /** Subdomains that are NOT tenant vaults (reserved for platform services). */

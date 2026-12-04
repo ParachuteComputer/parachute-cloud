@@ -941,9 +941,10 @@ async function rootMcp(c: { env: Env; req: { raw: Request }; executionCtx: { wai
   }
   const m = /^Bearer\s+(.+)$/i.exec((req.headers.get("authorization") ?? "").trim());
   const bearer = m ? m[1]!.trim() : "";
-  // The vault worker also takes its key as X-API-Key or ?key= (vault auth.ts extractApiKey); the account door reads
-  // only a bearer. A key sent those ways is a vault connection made before, and goes on unchanged.
-  const otherKey = !bearer && !!(req.headers.get("x-api-key") || new URL(req.url).searchParams.get("key"));
+  // The vault worker also takes its key as X-API-Key (vault auth.ts extractApiKey); the account door reads only a
+  // bearer. A key sent that way is a vault connection made before, and goes on unchanged. A key in the address
+  // (`?key=`) is refused by both doors since T-576 (it lands in logs and history), so it is no vault connection here.
+  const otherKey = !bearer && !!req.headers.get("x-api-key");
   if (!otherKey && (!bearer || (peekAudience(bearer) ?? []).includes(ACCOUNT_TOKEN_AUDIENCE))) return accountDoor(c, "/mcp");
   if (!vault) return mcpRouteMissing();
   return forwardToVault(vault, req);

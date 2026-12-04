@@ -1282,7 +1282,7 @@ export class VaultDO extends DurableObject {
     }
 
     // MCP endpoint — /vault/<name>/mcp[/*] (the "connect your AI" moment). Auth
-    // like REST (Bearer → X-API-Key → ?key=); a 401 carries the RFC 9728
+    // like REST (Bearer → X-API-Key; never ?key=, T-576); a 401 carries the RFC 9728
     // WWW-Authenticate challenge so a bare 401 walks the client to discovery
     // (design §3.1). Dispatched before the `/api/` gate — MCP is a sibling of it.
     if (rest === "/mcp" || rest.startsWith("/mcp/")) {
