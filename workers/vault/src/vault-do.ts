@@ -1523,10 +1523,11 @@ export class VaultDO extends DurableObject {
             writeMaySetVaultDescription(this.config!.description, (b as { description?: unknown }).description, { member: auth.member === true })),
         () => false,
       );
-    // T-476 (core #139, docs/contracts/write-defines-types.md "REST"): `PUT /api/types/:name`, the record door's, takes
-    // the rule MCP's manage-types has: a write credential without admin may define a new type, or add fields to one it
-    // made; the handler judges the change (core type-write.ts). `PUT /api/tags/:name` stays admin, as on a box.
-    const typeWriteOnly = TYPES_REQUESTS.has(request) && request.method === "PUT" && /^\/tags\/[^/]+$/.test(apiPath) &&
+    // T-476 / T-581 (docs/contracts/write-defines-types.md, "REST"): `/api/types/*` (the record door) takes the rule
+    // MCP's manage-types has: an unscoped owner write credential without admin may perform lossless schema evolution
+    // (update, rename, merge, migrate, empty delete). The handler judges each change (core type-write.ts).
+    // `/api/tags/*` stays admin, as on a box.
+    const typeWriteOnly = TYPES_REQUESTS.has(request) && isTagSchemaMutation(request.method, apiPath) &&
       !hasScopeForVault(auth.scopes, vaultName, "admin") && hasScopeForVault(auth.scopes, vaultName, "write");
     const requiredVerb = typeWriteOnly
       ? "write"

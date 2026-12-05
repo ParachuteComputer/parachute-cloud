@@ -5,7 +5,19 @@
  * no-ops (cloud tokens live in the Identity Worker, not the vault DB — see
  * ./shims.ts). Everything else is the shared wire contract.
  */
-import { MEMBER_HINT, stampTypeCreator, typeIsUndefined, writeTypeProblem, type TypeChange } from "@openparachute/core/src/type-write.js";
+import {
+  MEMBER_HINT,
+  stampTypeCreator,
+  typeIsUndefined,
+  writeDeleteProblem,
+  writeMergeProblem,
+  writeMigrateProblem,
+  writeRenameProblem,
+  writeTypeProblem,
+  type TypeChange,
+  type TypeRefusal,
+} from "@openparachute/core/src/type-write.js";
+import { MigrateRequestError, runMigrateRequest } from "@openparachute/core/src/migrate-tag-field.js";
 import type { Store } from "@openparachute/core/src/types.js";
 import { stripTagHash, suggestSimilarTag } from "@openparachute/core/src/tag-hierarchy.js";
 import * as tagSchemaOps from "@openparachute/core/src/tag-schemas.js";
@@ -26,17 +38,44 @@ import {
   NO_TAG_SCOPE,
 } from "./parse.js";
 import { noteWithinTagScope, tagScopeForbidden } from "./tag-scope.js";
-import { findTokensReferencingTag } from "./shims.js";
+import { findTokensReferencingTag, logStrictBypass } from "./shims.js";
+import { HINT_SCHEMA_VALIDATION } from "./refusal-hints.js";
+import { parentsChange, writeTagFenceHit, type TagFenceHit } from "../tag-change-guard.js";
+
+function typeWriteRefusal(problem: TypeRefusal): Response {
+  if (problem.member) {
+    return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
+  }
+  return problem.needsAdmin
+    ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin" }, 403)
+    : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
+}
+
+function tagFenceRefusal(hit: TagFenceHit): Response {
+  return json(
+    {
+      error: "Forbidden",
+      error_type: "insufficient_scope",
+      required_scope: "vault:admin",
+      message: `This change needs admin. ${hit.message}`,
+      keys: hit.keys,
+      ...(hit.published_tag ? { published_tag: hit.published_tag } : {}),
+    },
+    403,
+  );
+}
 
 export async function handleTags(
   req: Request,
   store: Store,
   subpath = "",
   tagScope: TagScopeCtx = NO_TAG_SCOPE,
-  /** `typeWriteOnly`: a write credential without admin on `PUT /api/types/:name` (vault-do.ts, T-476). */
+  /** `typeWriteOnly`: a write credential without admin on `/api/types/*` (vault-do.ts, T-476/T-581). */
   writeCtx: { actor: string | null; via: string | null; typeWriteOnly?: boolean; member?: boolean } = { actor: null, via: null },
 ): Promise<Response> {
   const url = new URL(req.url);
+  const typeDb = store.db as unknown as Parameters<typeof typeIsUndefined>[0];
+  const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
 
   // GET /tags — list all, or single tag detail via ?tag=
   if (req.method === "GET" && subpath === "") {
@@ -125,6 +164,10 @@ export async function handleTags(
     if (typeof target !== "string" || target.length === 0) {
       return json({ error: "target must be a non-empty string", error_type: "invalid_request", field: "target" }, 400);
     }
+    if (writeCtx.typeWriteOnly) {
+      const problem = writeMergeProblem(typeDb, sources, target, typeWriter, tagScope.allowed !== null);
+      if (problem) return typeWriteRefusal(problem);
+    }
     if (tagScope.allowed) {
       for (const t of [...sources, target]) {
         if (!tagScope.allowed.has(t)) return tagScopeForbidden(tagScope.raw ?? []);
@@ -147,6 +190,10 @@ export async function handleTags(
         409,
       );
     }
+    if (writeCtx.typeWriteOnly) {
+      const fence = writeTagFenceHit(store, { kind: "merge", sources: sources as string[], target });
+      if (fence) return tagFenceRefusal(fence);
+    }
     // T-476: never a type's records into skills (core skills.ts skillRelabel), as on a box (routes.ts).
     const mergeRelabel = skillRelabel.refusal(() => skillRelabel.merge(store.db, sources, target));
     if (mergeRelabel) return json(mergeRelabel, 409);
@@ -165,8 +212,16 @@ export async function handleTags(
     if (typeof newName !== "string" || newName.length === 0) {
       return json({ error: "new_name must be a non-empty string", error_type: "invalid_request", field: "new_name" }, 400);
     }
+    if (writeCtx.typeWriteOnly) {
+      const problem = writeRenameProblem(typeDb, oldName, newName, typeWriter, tagScope.allowed !== null);
+      if (problem) return typeWriteRefusal(problem);
+    }
     if (tagScope.allowed && (!tagScope.allowed.has(oldName) || !tagScope.allowed.has(newName))) {
       return tagScopeForbidden(tagScope.raw ?? []);
+    }
+    if (writeCtx.typeWriteOnly) {
+      const fence = writeTagFenceHit(store, { kind: "rename", from: oldName, to: newName });
+      if (fence) return tagFenceRefusal(fence);
     }
     // A rename rewrites notes: they carry the write stamp, as on the box (routes.ts).
     const renameRelabel = skillRelabel.refusal(() => skillRelabel.rename(store.db, oldName, newName)); // T-476 (core skills.ts)
@@ -189,6 +244,46 @@ export async function handleTags(
       }
     }
     return json(result);
+  }
+
+  // POST /tags/:name/migrate — change a field's values on every record carrying the type (or a subtype):
+  // dry run unless `apply: true`. Admin on /api/tags; owner write may run lossless migrations on /api/types (T-581).
+  const migrateMatch = subpath.match(/^\/([^/]+)\/migrate$/);
+  if (migrateMatch) {
+    if (req.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    const mTag = decodeURIComponent(migrateMatch[1]!);
+    if (tagScope.allowed) return tagScopeForbidden(tagScope.raw ?? []);
+    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    }
+    if (writeCtx.typeWriteOnly) {
+      const problem = writeMigrateProblem(typeDb, mTag, body, typeWriter, tagScope.allowed !== null);
+      if (problem) return typeWriteRefusal(problem);
+    }
+    try {
+      const plan = await runMigrateRequest(store, mTag, body, {
+        actor: writeCtx.actor ?? null,
+        via: writeCtx.via ?? null,
+        onStrictBypass: (info) => logStrictBypass({ ...info, path: info.path ?? null }),
+        ...(writeCtx.typeWriteOnly ? { asWrite: true } : {}),
+      });
+      return json(plan);
+    } catch (e: any) {
+      if (e instanceof MigrateRequestError) {
+        return json({ error: e.message, error_type: "invalid_request", field: e.field }, 400);
+      }
+      if (e?.code === "SKILL_NEEDS_ADMIN") {
+        return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+      }
+      if (e?.code === "SCHEMA_VALIDATION") {
+        return json(
+          { error_type: "schema_validation", error: "schema_validation", violations: e.violations ?? [], message: e.message, hint: HINT_SCHEMA_VALIDATION },
+          422,
+        );
+      }
+      throw e;
+    }
   }
 
   // POST /tags/:name/conformance
@@ -288,24 +383,16 @@ export async function handleTags(
     };
     const replaceFields = body.replace_fields === true;
 
-    // T-476 (core #134/#139, docs/contracts/write-defines-types.md): a type defined here records who defined it, and a
-    // write credential without admin (only on `PUT /api/types/:name`, vault-do.ts) may make only what write may: a new
-    // type, or new fields on a type it made. The rule is the engine's (type-write.ts), as on a box and on MCP.
-    const typeDb = store.db as unknown as Parameters<typeof typeIsUndefined>[0];
-    const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
+    // T-476 / T-581 (docs/contracts/write-defines-types.md): a type defined here records who defined it, and an
+    // unscoped owner write credential without admin on `/api/types/:name` may perform lossless schema evolution.
+    // The rule is the engine's (type-write.ts), as on a box and on MCP.
     if (writeCtx.typeWriteOnly) {
       const change: TypeChange = {};
       for (const k of ["description", "fields", "relationships", "parent_names", "kind", "replace_fields"] as const) {
         if ((body as Record<string, unknown>)[k] !== undefined) change[k] = (body as Record<string, unknown>)[k];
       }
       const problem = writeTypeProblem(typeDb, putTagName, change, typeWriter, tagScope.allowed !== null);
-      if (problem) {
-        // A member (T-476): the vault's shape is its owner's, as on a box (core packages/vault/src/routes.ts).
-        if (problem.member) return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
-        return problem.needsAdmin
-          ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin" }, 403)
-          : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
-      }
+      if (problem) return typeWriteRefusal(problem);
     }
     const typeWasUndefined = typeIsUndefined(typeDb, putTagName);
 
@@ -337,6 +424,10 @@ export async function handleTags(
       }
       const cleaned = (body.parent_names as unknown[]).filter((p): p is string => typeof p === "string" && p.length > 0);
       parentNamesPatch = cleaned.length > 0 ? cleaned : null;
+    }
+    if (writeCtx.typeWriteOnly && parentNamesPatch !== undefined && parentsChange(store, putTagName, parentNamesPatch)) {
+      const fence = writeTagFenceHit(store, { kind: "reparent", tag: putTagName, parents: parentNamesPatch });
+      if (fence) return tagFenceRefusal(fence);
     }
 
     let fieldsPatch: Record<string, tagSchemaOps.TagFieldSchema> | null | undefined;
@@ -475,6 +566,10 @@ export async function handleTags(
 
   // DELETE /tags/:name
   if (req.method === "DELETE") {
+    if (writeCtx.typeWriteOnly) {
+      const problem = writeDeleteProblem(typeDb, tagName, typeWriter, tagScope.allowed !== null);
+      if (problem) return typeWriteRefusal(problem);
+    }
     if (tagScope.allowed && !tagScope.allowed.has(tagName)) return tagScopeForbidden(tagScope.raw ?? []);
     const referenced_by = findTokensReferencingTag(store.db, tagName);
     if (referenced_by.length > 0) {
@@ -488,6 +583,10 @@ export async function handleTags(
         },
         409,
       );
+    }
+    if (writeCtx.typeWriteOnly) {
+      const fence = writeTagFenceHit(store, { kind: "delete", tag: tagName });
+      if (fence) return tagFenceRefusal(fence);
     }
     // `?cascade=true` / `?detach=true` (synonyms — see DeleteTagOpts):
     // required to delete a tag another tag's parent_names still references

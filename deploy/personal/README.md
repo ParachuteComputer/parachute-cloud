@@ -158,8 +158,10 @@ key reads the public page as a stranger, which is stricter than a hub):
   changes only those types, at REST, MCP, the live socket and files, and nothing that acts on the whole vault.
 - **One list of who reaches a vault**, and End: `GET /account/vaults/<vault>/statements` (every key and connected app),
   `DELETE …/statements/<id>` (refused on its next request, or within a minute if the vault couldn't be told at once).
-- **Add a pack** with write access: write may make a type and add fields to a type it made (`PUT /api/types/<name>`,
-  MCP `manage-types`).
+- **Add a pack** with write access: the owner's write key may make and evolve types without losing anything: add
+  fields, set parents, rename, merge, migrate values, delete a type no record carries (`/api/types/*`, MCP
+  `manage-types`). A change that could lose or bind records, or change what a key or the published tag reaches, needs
+  admin; `/api/tags/*` stays admin.
 - **Changes lists deletes**: write access reads `GET /api/history/deleted` and puts a record back.
 - **A public page for published records**: `https://<identity>/vault/<vault>/view/<id or path>`, published records only,
   for anyone with the link.

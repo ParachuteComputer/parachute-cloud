@@ -12,7 +12,7 @@
  *   ?type=<name>                         the engine's query-records `type` (foldTypeFilter, in rest/notes.ts):
  *                                         a type and its subtypes; with ?tag, records carrying all of them
  *   ?include_body / ?include_fields      → ?include_content / ?include_metadata
- *   /api/types[/<name>]                  → /api/tags…     (writes need admin, as /api/tags)
+ *   /api/types[/<name>]                  → /api/tags…     (owner write may evolve types losslessly; /api/tags stays admin)
  *
  * Every `/api/notes` response carries `Deprecation: true` and a `Link` to its `/api/records` successor (SPEC §5.1:
  * the alias is counted and stays through 0.9, gone at 1.0).
