@@ -970,9 +970,11 @@ describe("a door that can't mail: a link and a code, accepted with a key", { tim
     // the owner's own key is not a guest, nor is an admin's (it signs in as the owner); and their tries with the right
     // code, however many, take none of the invitee's five
     for (let n = 0; n < 6; n++) expect((await accept(w.owner, { code, pass_code: made.json.code })).status).toBe(409);
-    expect((await accept(w.admin, { code, pass_code: made.json.code })).status).toBe(409);
+    const hyphenPass = `${String(made.json.code).slice(0, 3)}-${String(made.json.code).slice(3)}`;
+    expect((await accept(w.admin, { code, pass_code: hyphenPass })).status).toBe(409);
     expect(await env.DB_DOOR.prepare("SELECT COUNT(*) AS n FROM users").first<number>("n")).toBe(1);
-    const ok = await accept(dee, { code, pass_code: made.json.code });
+    const spacedPass = `${String(made.json.code).slice(0, 3)} ${String(made.json.code).slice(3)}`;
+    const ok = await accept(dee, { code, pass_code: spacedPass });
     expect(ok.status, ok.text).toBe(200);
     expect(ok.json).toMatchObject({ vault: ada.v, name: "Dee", can: "write" });
     expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toEqual([expect.objectContaining({ name: "Dee", signs_in: "key" })]);

@@ -527,7 +527,7 @@ export async function handleCodeVerifyPost(db: D1Database, req: Request, deps: O
     return codeError(req, authorizeParams, "Your session expired. Please try again.", "");
   }
   const email = normalizeEmail(String(form.get("email") ?? ""));
-  const code = String(form.get("code") ?? "").trim();
+  const code = String(form.get("code") ?? ""); // verifyMagicCode strips spaces and hyphens
   const now = deps.now?.() ?? new Date();
   const neutralMsg = "That code didn't work — request a fresh link.";
 

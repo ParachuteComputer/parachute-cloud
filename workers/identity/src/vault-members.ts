@@ -624,7 +624,7 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
     const email = found.invite.to_email;
     const key = loginKey(clientIp(req), `code:${email}`);
     if ((await attemptLogin(deps.rateLimiter, key, now)).locked) return err(429, "too_many_tries", "Too many tries. Wait a few minutes, then ask for a new code.");
-    const consumed = await verifyMagicCode(db, email, body.signin_code.trim(), now);
+    const consumed = await verifyMagicCode(db, email, body.signin_code, now);
     const resolved = consumed ? await resolveVerifiedUser(db, consumed, now, deps, req) : null;
     if (!resolved) return err(401, "bad_code", "That code didn't work. Ask for a new one.");
     await clearLoginFailures(deps.rateLimiter, key);
