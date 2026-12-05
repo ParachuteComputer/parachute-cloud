@@ -209,7 +209,9 @@ export async function consumeMagicLink(
  *
  * Returns null for every failure shape (unknown email, no live row,
  * wrong/expired code, a code already past its attempt cap) — deliberately
- * undifferentiated, so the caller's response carries no oracle.
+ * undifferentiated, so the caller's response carries no oracle. Whitespace and
+ * hyphens are stripped before hashing so a pasted code formatted by
+ * `formatCode` (`"481 227"`) or hyphenated (`"481-227"`) verifies cleanly.
  */
 export async function verifyMagicCode(
   db: D1Database,
@@ -219,7 +221,8 @@ export async function verifyMagicCode(
 ): Promise<ConsumedMagicLink | null> {
   const normalized = email.trim().toLowerCase();
   const nowIso = now.toISOString();
-  const codeHash = await sha256Hex(code);
+  const cleaned = code.replace(/[\s-]+/g, "");
+  const codeHash = await sha256Hex(cleaned);
   // ONE statement checks the guess, counts it and spends it (T-419, audit
   // L3-03 F5). It used to be three (match, then count, then null-out), and a
   // parallel burst slipped extra guesses in between: ~10 per link instead of 5.

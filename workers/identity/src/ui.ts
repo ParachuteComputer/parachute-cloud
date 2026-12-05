@@ -893,7 +893,7 @@ function codeForm(csrfToken: string, email: string | undefined, error: string | 
        <label for="code-email">Email</label>
        <input id="code-email" name="email" type="email" autocomplete="email" value="${esc(email ?? "")}" required>
        <label for="code">6-digit code</label>
-       <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required>
+       <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123 456" required>
        ${error ? `<div class="err">${esc(error)}</div>` : ""}
        <button class="secondary" type="submit">Verify code</button>
      </form>`;

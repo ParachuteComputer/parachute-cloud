@@ -23,7 +23,9 @@ import {
 import { claimHandle, getOwnerHandle } from "../src/handles.ts";
 import { handleLoginPost } from "../src/console.ts";
 import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
-import { totpCodeAt } from "../src/totp.ts";
+import { formatCode } from "../src/email-templates.ts";
+import { totpCodeAt, verifyTotp } from "../src/totp.ts";
+import { renderConsoleLogin, renderLogin, renderMagicSent } from "../src/ui.ts";
 import { getTotpState, isTotpEnrolled } from "../src/two-factor.ts";
 import { createUser, getUserByEmail, setUserSuspended } from "../src/users.ts";
 import { MAGIC_MAX_PER_WINDOW } from "../src/rate-limit.ts";
@@ -911,9 +913,156 @@ describe("sign-in code — verify by CODE instead of the link", () => {
     expect(prodRes.status).toBe(200);
     expect(prodRes.headers.get("x-parachute-dev-magic-code")).toBeNull();
   });
+
+  test("through the real router: POST /auth/magic renders space-friendly codeForm and POST /auth/code accepts the formatted code", async () => {
+    const email = "router-spaced-code@example.com";
+    const ip = "10.8.8.30";
+    const sent = await app.fetch(magicReq(email, ip), env);
+    expect(sent.status).toBe(200);
+    const devCode = sent.headers.get("x-parachute-dev-magic-code")!;
+    expect(devCode).toMatch(/^\d{6}$/);
+    const html = await sent.text();
+    expect(html).toContain('placeholder="123 456"');
+    expect(html).not.toContain('maxlength="6"');
+    expect(html).not.toContain('pattern="[0-9]{6}"');
+
+    const verified = await app.fetch(codeVerifyReq(email, formatCode(devCode), {}, ip), env);
+    expect(verified.status).toBe(302);
+    expect(verified.headers.get("location")).toBe("/console");
+    expect(cookieVal(verified, "parachute_id_session")).toBeTruthy();
+  });
+
+  test("POST /auth/code accepts pasted spaced, hyphenated, padded, and plain 6-digit codes", async () => {
+    const now = new Date("2026-07-16T12:00:00Z");
+    const variants: Array<{ label: string; format: (c: string) => string }> = [
+      { label: "spaced", format: (c) => formatCode(c) }, // "481 227" — exact email format
+      { label: "hyphenated", format: (c) => `${c.slice(0, 3)}-${c.slice(3)}` },
+      { label: "padded", format: (c) => `  ${c.slice(0, 3)} ${c.slice(3)}  ` },
+      { label: "plain", format: (c) => c },
+    ];
+    for (const [i, { label, format }] of variants.entries()) {
+      const sender = captureSender();
+      const email = `code-format-${label}@example.com`;
+      const ip = `10.8.8.${i + 1}`;
+      await handleMagicRequestPost(env.DB, magicReq(email, ip), deps(() => now), sender);
+      const { code } = sender.sent[0]!;
+      const res = await handleCodeVerifyPost(env.DB, codeVerifyReq(email, format(code), {}, ip), deps(() => now));
+      expect(res.status, label).toBe(302);
+      expect(res.headers.get("location"), label).toBe("/console");
+      expect(cookieVal(res, "parachute_id_session"), label).toBeTruthy();
+      const user = await getUserByEmail(env.DB, email);
+      expect(user?.emailVerified, label).toBe(true);
+    }
+  });
+
+  test("POST /auth/code with wrong spaced or hyphenated code increments attempts and returns neutral failure", async () => {
+    const sender = captureSender();
+    const now = new Date("2026-07-16T12:00:00Z");
+    const email = "wrong-spaced-post@example.com";
+    const ip = "10.8.8.20";
+    await handleMagicRequestPost(env.DB, magicReq(email, ip), deps(() => now), sender);
+    const { code } = sender.sent[0]!;
+    const wrongBase = code === "000000" ? "111111" : "000000";
+    const wrongSpaced = `${wrongBase.slice(0, 3)} ${wrongBase.slice(3)}`;
+    const wrongHyphen = `${wrongBase.slice(0, 3)}-${wrongBase.slice(3)}`;
+
+    for (const bad of [wrongSpaced, wrongHyphen]) {
+      const res = await handleCodeVerifyPost(env.DB, codeVerifyReq(email, bad, {}, ip), deps(() => now));
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("request a fresh link");
+      expect(cookieVal(res, "parachute_id_session")).toBeNull();
+    }
+    const row = await env.DB
+      .prepare("SELECT code_attempts FROM magic_links WHERE email = ?")
+      .bind(email)
+      .first<{ code_attempts: number }>();
+    expect(row?.code_attempts).toBe(2);
+  });
+
+  test("rendered codeForm HTML accepts pasted spaced codes (no maxlength=6 or space-blocking pattern)", () => {
+    const pages = [
+      { label: "console login", html: renderConsoleLogin({ csrfToken: CSRF, email: "a@example.com", showCode: true }) },
+      { label: "magic sent", html: renderMagicSent({ csrfToken: CSRF, email: "a@example.com" }) },
+      {
+        label: "authorize login",
+        html: renderLogin({
+          params: {
+            clientId: "c1",
+            redirectUri: REDIRECT_URI,
+            responseType: "code",
+            scope: "vault:read",
+            codeChallenge: "x",
+            codeChallengeMethod: "S256",
+            state: null,
+            resource: null,
+            vault: null,
+          },
+          csrfToken: CSRF,
+          showCode: true,
+        }),
+      },
+    ];
+    for (const { label, html } of pages) {
+      const formMatch = /<form[^>]*action="\/auth\/code"[^>]*>([\s\S]*?)<\/form>/.exec(html);
+      expect(formMatch, label).not.toBeNull();
+      const inputMatch = /<input\b[^>]*\bname="code"[^>]*>/.exec(formMatch![1]!);
+      expect(inputMatch, label).not.toBeNull();
+      const input = inputMatch![0]!;
+      expect(input, label).not.toMatch(/\bmaxlength\s*=\s*["']?6["']?/i);
+      expect(input, label).not.toContain('pattern="[0-9]{6}"');
+      expect(input, label).not.toMatch(/\bpattern=/i);
+      expect(input, label).toContain('placeholder="123 456"');
+      expect(input, label).toContain('inputmode="numeric"');
+      expect(input, label).toContain('autocomplete="one-time-code"');
+    }
+  });
 });
 
 describe("verifyMagicCode — the per-row attempt cap (independent of the DO fence)", () => {
+  test("verifyMagicCode accepts spaced, hyphenated, padded, and plain codes", async () => {
+    const now = new Date("2026-07-16T12:00:00Z");
+    const cases: Array<{ label: string; format: (c: string) => string }> = [
+      { label: "spaced", format: (c) => formatCode(c) },
+      { label: "hyphenated", format: (c) => `${c.slice(0, 3)}-${c.slice(3)}` },
+      { label: "padded", format: (c) => `  ${c.slice(0, 3)} ${c.slice(3)}  ` },
+      { label: "plain", format: (c) => c },
+    ];
+    for (const { label, format } of cases) {
+      const email = `verify-norm-${label}@example.com`;
+      const { code } = await createMagicLink(env.DB, email, null, now);
+      const consumed = await verifyMagicCode(env.DB, email, format(code), now);
+      expect(consumed, label).not.toBeNull();
+      expect(consumed!.email, label).toBe(email);
+    }
+  });
+
+  test(`after ${MAGIC_CODE_MAX_ATTEMPTS} wrong spaced/hyphenated codes, attempts cap trips and returns neutral null`, async () => {
+    const now = new Date("2026-07-16T12:00:00Z");
+    const email = "cap-spaced@example.com";
+    const { rawToken, code } = await createMagicLink(env.DB, email, null, now);
+    const wrongBase = code === "000000" ? "111111" : "000000";
+    const wrongGuesses = [
+      `${wrongBase.slice(0, 3)} ${wrongBase.slice(3)}`,
+      `${wrongBase.slice(0, 3)}-${wrongBase.slice(3)}`,
+      `  ${wrongBase.slice(0, 3)} ${wrongBase.slice(3)}  `,
+      `${wrongBase.slice(0, 3)}  ${wrongBase.slice(3)}`,
+      `${wrongBase.slice(0, 3)}--${wrongBase.slice(3)}`,
+    ];
+    for (let i = 0; i < MAGIC_CODE_MAX_ATTEMPTS; i++) {
+      expect(await verifyMagicCode(env.DB, email, wrongGuesses[i]!, now)).toBeNull();
+    }
+    const row = await env.DB
+      .prepare("SELECT code_attempts, code_hash FROM magic_links WHERE email = ?")
+      .bind(email)
+      .first<{ code_attempts: number; code_hash: string | null }>();
+    expect(row).toEqual({ code_attempts: MAGIC_CODE_MAX_ATTEMPTS, code_hash: null });
+    // Even the right code (plain or spaced) is refused after the cap trips.
+    expect(await verifyMagicCode(env.DB, email, formatCode(code), now)).toBeNull();
+    expect(await verifyMagicCode(env.DB, email, code, now)).toBeNull();
+    // Link on the same row stays valid.
+    expect((await consumeMagicLink(env.DB, rawToken, now))?.email).toBe(email);
+  });
+
   test(`after ${MAGIC_CODE_MAX_ATTEMPTS} wrong codes, the CODE stops verifying but the LINK on the same row stays valid`, async () => {
     const now = new Date("2026-07-16T12:00:00Z");
     const { rawToken, code } = await createMagicLink(env.DB, "cap-row@example.com", null, now);
@@ -1003,6 +1152,17 @@ describe("TOTP 2FA — enroll, login gate, backup codes, disable", () => {
     const pending2 = cookieVal(login2, "parachute_id_pending")!;
     const replay = await handleLogin2faPost(env.DB, login2faReq(code, pending2), deps(() => T_LOGIN));
     expect(await replay.text()).toContain("match");
+  });
+
+  test("verifyTotp accepts spaced and hyphenated 6-digit codes", async () => {
+    const { id } = await seedUser("totp-fmt@example.com", "correct horse");
+    const sessionId = await seedSession(id);
+    const { secret } = await enroll(sessionId);
+    const code = await totpCodeAt(secret, T_LOGIN);
+    for (const variant of [formatCode(code), `${code.slice(0, 3)}-${code.slice(3)}`, `  ${code.slice(0, 3)} ${code.slice(3)}  `]) {
+      const res = await verifyTotp(secret, variant, T_LOGIN);
+      expect(res.ok, variant).toBe(true);
+    }
   });
 
   // A-1 (migration 0023): the account is deleted BETWEEN the password step

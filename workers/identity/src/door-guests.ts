@@ -278,7 +278,7 @@ async function accept(db: D1Database, req: Request, deps: OAuthDeps): Promise<Re
     .bind(found.invite.id, PASS_CODE_MAX_TRIES)
     .first<{ pass_hash: string; tries: number }>();
   if (!pass) return noInvite();
-  const given = typeof body.pass_code === "string" ? body.pass_code.trim() : "";
+  const given = typeof body.pass_code === "string" ? body.pass_code.replace(/[\s-]+/g, "") : "";
   if (!/^\d{6}$/.test(given) || !timingSafeEqualString(await sha256Hex(`${found.invite.id}:${given}`), pass.pass_hash)) {
     if (pass.tries >= PASS_CODE_MAX_TRIES) {
       await db.prepare("UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE id = ? AND state = 'open'").bind(nowIso, found.invite.id).run();

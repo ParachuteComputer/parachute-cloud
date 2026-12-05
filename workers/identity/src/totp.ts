@@ -134,7 +134,7 @@ export async function verifyTotp(
   code: string,
   now: Date = new Date(),
 ): Promise<TotpVerifyResult> {
-  const trimmed = code.trim().replace(/\s+/g, "");
+  const trimmed = code.replace(/[\s-]+/g, "");
   if (!/^\d{6}$/.test(trimmed)) return { ok: false };
   let secret: Uint8Array;
   try {

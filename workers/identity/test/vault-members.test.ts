@@ -156,7 +156,8 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     expect(signin).toMatch(/^\d{6}$/);
     const wrong = signin === "000000" ? "111111" : "000000";
     expect((await a.call("/account/invites/accept", { method: "POST", body: { code, signin_code: wrong }, origin: ISSUER })).status).toBe(401);
-    const ok = await a.call("/account/invites/accept", { method: "POST", body: { code, signin_code: signin }, origin: ISSUER });
+    const formattedSignin = `${signin.slice(0, 3)} ${signin.slice(3)}`;
+    const ok = await a.call("/account/invites/accept", { method: "POST", body: { code, signin_code: formattedSignin }, origin: ISSUER });
     expect(ok.status).toBe(200);
     expect(ok.json).toMatchObject({ vault: v, name: "Bo", can: "write", from: "Aaron", signed_in: true });
     expect(ok.headers.get("set-cookie")).toMatch(/^parachute_id_session=/);
