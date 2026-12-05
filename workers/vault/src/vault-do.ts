@@ -1484,7 +1484,7 @@ export class VaultDO extends DurableObject {
     // REST scope gate — mirrors bun's routing.ts: GET/HEAD/OPTIONS → read,
     // other methods → write, EXCEPT the enumerated tag-schema mutations
     // (isTagSchemaMutation: PUT/DELETE /tags/:name, POST /tags/merge, POST
-    // /tags/:name/rename) AND seed-pack application (isPackApply: POST
+    // /tags/:name/rename, POST /tags/:name/migrate) AND seed-pack application (isPackApply: POST
     // /packs/:name — applySeedPack reaches the SAME upsertTagRecord core call
     // as PUT /tags/:name, so it carries the identical tag-schema-mutation risk
     // and MUST be gated identically; adversarial review of cloud#134 A.1 found
