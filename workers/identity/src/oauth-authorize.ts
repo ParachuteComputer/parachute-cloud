@@ -501,8 +501,10 @@ async function authorizeCore(
     if (ownWebApp) {
       const defaults = [composedWildcardVaultsScope(session.userId, "write"), composedVaultCreateScope(session.userId)];
       const prior = await findGrant(db, session.userId, client.clientId);
-      // Only the account family counts: the vault scopes a later sign-in added beside it (below) narrow nothing.
-      if (!prior || sameScopes(prior.scopes.filter((s) => s.startsWith(`account:${session.userId}:`)), defaults)) {
+      // Only the account family counts: a single-vault grant with no account scopes yet (or vault scopes a later
+      // sign-in added beside it below) narrows nothing; a narrowed account grant still shows the page.
+      const priorAccount = prior?.scopes.filter((s) => s.startsWith(`account:${session.userId}:`)) ?? [];
+      if (priorAccount.length === 0 || sameScopes(priorAccount, defaults)) {
         return recordGrantAndRedirect(db, params, defaults, session.userId, client, session.id, deps, false);
       }
     }

@@ -743,4 +743,58 @@ describe("MCP — docs for this version (T-476)", () => {
     expect(warning.docs).toBe("http://127.0.0.1:9/docs/v/0.9/fix/unknown-type/#no-type-by-that-name");
     expect(refused(await call(v, token, "list-types", { name: "no-such-type" }), "tag_not_found").docs).toBe(warning.docs);
   });
+
+  it("core #229: no per-vault tool description points at vault-info {help:}, applet extension inference/repair works, and invalid_applet_access links build/make-an-applet", async () => {
+    const v = freshVault();
+    for (const verb of ["read", "write", "admin"] as const) {
+      const token = await mintToken({ vault: v, scopes: `vault:${v}:${verb}` });
+      const list = (await (await mcpPost(v, token, { jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as any;
+      expect(list.result.tools.length).toBeGreaterThan(0);
+      for (const t of list.result.tools) {
+        expect(JSON.stringify({ description: t.description, inputSchema: t.inputSchema }), `${verb}:${t.name}`).not.toMatch(/vault-info\s*\{\s*help\s*:|every parameter\s*:\s*vault-info/i);
+      }
+    }
+    const writeToken = await mintToken({ vault: v, scopes: `vault:${v}:write` });
+    const bad = await call(v, writeToken, "create-record", {
+      path: "Applets/bad-access",
+      tags: ["applet"],
+      body: "export default function App() { return null; }\n",
+      fields: { applet: { contract: 2, id: "bad-access", name: "Bad", access: [{ path: "Seeds/", verbs: ["read"] }] } },
+    });
+    const r = refused(bad, "invalid_applet_access");
+    expect(r.field).toBe("fields.applet.access");
+    expect(r.docs).toBe("http://127.0.0.1:9/docs/v/0.9/build/make-an-applet/");
+
+    // Extension inference (.tsx / .html) and .md rename repair
+    const inferredTsx = JSON.parse((await call(v, writeToken, "create-record", {
+      path: "Applets/infer-tsx",
+      tags: ["applet"],
+      body: "export default function App() { return null; }\n",
+      fields: { applet: { contract: 2, id: "infer-tsx", name: "Infer TSX" } },
+    })).result.content[0].text);
+    expect([inferredTsx.path, inferredTsx.extension]).toEqual(["Applets/infer-tsx", "tsx"]);
+
+    const inferredHtml = JSON.parse((await call(v, writeToken, "create-record", {
+      path: "Applets/infer-html",
+      tags: ["applet"],
+      body: "<!DOCTYPE html><html><body>Hi</body></html>\n",
+      fields: { applet: { contract: 2, id: "infer-html", name: "Infer HTML" } },
+    })).result.content[0].text);
+    expect([inferredHtml.path, inferredHtml.extension]).toEqual(["Applets/infer-html", "html"]);
+
+    const mdApplet = JSON.parse((await call(v, writeToken, "create-record", {
+      path: "Applets/repair-me",
+      extension: "md",
+      tags: ["applet"],
+      body: "export default function App() { return null; }\n",
+      fields: { applet: { contract: 2, id: "repair-me", name: "Repair Me" } },
+    })).result.content[0].text);
+    expect(mdApplet.extension).toBe("md");
+    const repaired = JSON.parse((await call(v, writeToken, "update-record", {
+      id: mdApplet.id,
+      if_updated_at: mdApplet.updatedAt,
+      path: "Applets/repair-me.tsx",
+    })).result.content[0].text);
+    expect([repaired.path, repaired.extension]).toEqual(["Applets/repair-me", "tsx"]);
+  });
 });
