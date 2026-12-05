@@ -133,4 +133,64 @@ describe("GET /api/writers names an approved app's writes", () => {
     expect(r.status).toBe(200);
     expect(r.body).toEqual({ writers: [] });
   });
+
+  it("owner and collaborator writing via parachute-web keep distinct person writers (T-576)", async () => {
+    const v = freshVault("writersweb");
+    const ada = crypto.randomUUID();
+    const bo = crypto.randomUUID();
+    const ownerTok = await mintToken({
+      vault: v,
+      sub: ada,
+      scopes: `vault:${v}:read vault:${v}:write`,
+      clientId: "parachute-web",
+      key: { name: "parachute-web", kind: "person" },
+      keyLabel: "Parachute",
+    });
+    const boTok = await mintToken({
+      vault: v,
+      sub: bo,
+      scopes: `vault:${v}:read vault:${v}:write`,
+      clientId: "parachute-web",
+      member: true,
+      key: { name: bo, kind: "person" },
+      keyLabel: "Parachute",
+    });
+    const rAda = await SELF.fetch(`${base(v)}/api/notes`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerTok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "Supper/Ada", content: "soup" }),
+    });
+    expect(rAda.status).toBe(201);
+    const rBo = await SELF.fetch(`${base(v)}/api/notes`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${boTok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "Supper/Bo", content: "dal" }),
+    });
+    expect(rBo.status).toBe(201);
+    const boNote = (await rBo.json()) as { id: string; createdBy: string; createdVia: string; updatedAt: string };
+    expect(boNote.createdBy).toBe(bo);
+    expect(boNote.createdVia).toBe(`key:${bo}`);
+    expect(boNote.createdVia).not.toBe("key:parachute-web");
+
+    const adaNote = (await rAda.json()) as { id: string; createdBy: string; createdVia: string };
+    expect(adaNote.createdBy).toBe(ada);
+    expect(adaNote.createdVia).toBe("key:parachute-web");
+
+    // Bo's edit also records a version with actor=bo, via=key:<bo>, via_kind=person.
+    const rBoEdit = await SELF.fetch(`${base(v)}/api/notes/${boNote.id}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${boTok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "dal with cumin", if_updated_at: boNote.updatedAt }),
+    });
+    expect(rBoEdit.status).toBe(200);
+    const vers = (await (await SELF.fetch(`${base(v)}/api/notes/${boNote.id}/versions`, {
+      headers: { Authorization: `Bearer ${ownerTok}` },
+    })).json()) as { versions: Array<{ actor: string; via: string; via_kind: string }> };
+    expect(vers.versions[0]).toMatchObject({ actor: bo, via: `key:${bo}`, via_kind: "person" });
+
+    // GET /api/writers keeps owner and collaborator as distinct kind="person" writers.
+    const w = (await writers(v, ownerTok)).body.writers;
+    expect(w.find((x) => x.via === "key:parachute-web")).toMatchObject({ name: "Parachute", kind: "person" });
+    expect(w.find((x) => x.via === `key:${bo}`)).toMatchObject({ name: "Parachute", kind: "person" });
+  });
 });

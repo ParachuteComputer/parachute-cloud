@@ -1,6 +1,6 @@
 # Parachute Cloud
 
-The managed cloud offering from **Open Parachute PBC**. Pay us, get a working Parachute stack — your own URL at `<you>.parachute.computer`, your hub running, your vault waiting, your transcription pipeline attached. Sixty seconds from sign-up to writing.
+The managed cloud offering from **Unforced Development LLC**. Pay us, get a working Parachute stack — your own URL at `<you>.parachute.computer`, your hub running, your vault waiting, your transcription pipeline attached. Sixty seconds from sign-up to writing.
 
 > **Status:** Phase 0 scaffold. Nothing is deployed yet. The product surface lives at [`parachute.computer/cloud`](https://parachute.computer/cloud) (when it exists); this repo is the control plane that provisions and bills.
 

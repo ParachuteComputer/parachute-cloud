@@ -359,9 +359,14 @@ export class NameCounts extends HealthSink {
 /**
  * The client a request's names are counted under (see {@link NameCounts}): an app key's name, else the User-Agent's
  * product. An approved OAuth app's key is named for its client id (T-476 picks), so it is counted by its User-Agent,
- * as before it had a key: one row per connector, not one per registration.
+ * as before it had a key: one row per connector, not one per registration. A key of kind person (Parachute's web app)
+ * is counted as `key:parachute-web`, whoever holds it.
  */
-export function clientOf(req: Request, via: string | null | undefined, clientId?: string | null): string {
+export function clientOf(req: Request, via: string | null | undefined, clientId?: string | null, keyKind?: string | null): string {
+  // A key of kind person is Parachute's own web app (identity oauth-token.ts oauthAppKey); a member's carries their own
+  // user id as its name (identity tokens.ts, T-576), also through an account-door hop, whose client id is the door's.
+  // Count it as the web app, never by a person's id.
+  if (keyKind === "person" && typeof via === "string" && via.startsWith("key:")) return "key:parachute-web";
   if (typeof via === "string" && via.startsWith("key:") && !(clientId && via === `key:${clientId}`)) return clean(via, 32);
   const product = (req.headers.get("user-agent") ?? "").trim().split(/[\s/;(]/)[0] ?? "";
   return product ? clean(`ua:${product}`, 32) : "unknown";

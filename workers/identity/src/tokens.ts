@@ -11,6 +11,8 @@
  */
 import { SignJWT, decodeProtectedHeader, importPKCS8, importSPKI, jwtVerify } from "jose";
 import type { JWTPayload } from "jose";
+import { KEY_NAME_RE } from "@openparachute/core/src/write-stamp.js";
+import { WEB_CLIENT_ID } from "./clients.ts";
 import { randomBase64url, randomUUID, sha256Hex } from "./crypto.ts";
 import { SIGNING_ALGORITHM, getActiveSigningKey, getAllPublicKeys } from "./signing-keys.ts";
 
@@ -131,6 +133,21 @@ async function subjectIsMember(db: D1Database, sub: string, audience: string): P
   return !row || row.owner !== sub;
 }
 
+/**
+ * Key name for a non-owner member's `parachute-web` token (T-576). Every hosted web app browser shares the reserved
+ * `parachute-web` client id (clients.ts WEB_CLIENT_ID, PR #498); if a member's vault writes also carried
+ * `via = key:parachute-web`, the owner's web app would match `isSelf("parachute-web", via)` and attribute the
+ * member's edits to "You, here" instead of the member's name from `/account/vaults/<v>/names`. Every Cloud user id
+ * is a UUID (users.ts randomUUID()), which fits KEY_NAME_RE, never collides with `parachute-web` or an owner's app
+ * key (account-keys.ts forbids UUID names), keeps one stable writer per collaborator across refreshes, and matches
+ * the app's UUID fallback even if `/api/writers` is unavailable.
+ */
+function memberWebKeyName(sub: string): string {
+  if (sub !== WEB_CLIENT_ID && !/^parachute-web-\d+$/.test(sub) && KEY_NAME_RE.test(sub)) return sub;
+  const safe = sub.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 60);
+  return `${WEB_CLIENT_ID}-m-${safe || "user"}`;
+}
+
 export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts): Promise<SignedAccessToken> {
   const key = await getActiveSigningKey(db);
   const priv = await importPKCS8(key.privateKeyPem, SIGNING_ALGORITHM);
@@ -139,6 +156,11 @@ export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts)
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + (opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS);
   const member = await subjectIsMember(db, opts.sub, opts.audience);
+  const stampKey =
+    // keyed on the key, not the client: an account-door hop carries the caller's parachute-web key under its own client id
+    member && opts.key?.name === WEB_CLIENT_ID
+      ? { ...opts.key, name: memberWebKeyName(opts.sub) }
+      : opts.key;
   const token = await new SignJWT({
     scope: opts.scopes.join(" "),
     client_id: opts.clientId,
@@ -146,8 +168,8 @@ export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts)
     ...(member ? { member: true } : {}),
     ...(opts.permissions !== undefined ? { permissions: opts.permissions } : {}),
     ...(opts.emailVerified !== undefined ? { email_verified: opts.emailVerified } : {}),
-    ...(opts.key !== undefined ? { key: opts.key } : {}),
-    ...(opts.key !== undefined && opts.keyLabel ? { key_label: opts.keyLabel } : {}),
+    ...(stampKey !== undefined ? { key: stampKey } : {}),
+    ...(stampKey !== undefined && opts.keyLabel ? { key_label: opts.keyLabel } : {}),
   })
     .setProtectedHeader({ alg: SIGNING_ALGORITHM, kid: key.kid })
     .setSubject(opts.sub)

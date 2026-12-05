@@ -39,7 +39,7 @@ omit `registrationUrl` when discovery supplies it.
 |---|---|---|
 | `displayName` | Parachute | 30 |
 | `shortDescription` | Save and find your own notes | 30 |
-| `developerName` | Open Parachute, PBC (OpenAI replaces it with the verified developer identity) | 80 |
+| `developerName` | Unforced Development LLC (OpenAI replaces it with the verified developer identity) | 80 |
 | `category` | Productivity | list |
 | `capabilities` | Read, Write | |
 | `websiteURL` | https://parachute.computer | |
@@ -47,7 +47,7 @@ omit `registrationUrl` when discovery supplies it.
 | `termsOfServiceURL` | https://parachute.computer/terms/ | |
 | `supportURL` | https://parachute.computer/support/ | |
 | `brandColor` / `brandColorDark` | `#C24A2A` / `#E05D3C` (the canopy's reds; 4.9:1 on white, 4.45:1 on #212121) | 2:1 |
-| `author` | Open Parachute, PBC · hello@parachute.computer · https://parachute.computer | |
+| `author` | Unforced Development LLC · hello@parachute.computer · https://parachute.computer | |
 | `license` / `repository` | AGPL-3.0 / github.com/ParachuteComputer/parachute-cloud | |
 
 **`defaultPrompt`** (at most 3, 128 characters each):
@@ -80,7 +80,7 @@ Every line is from parachute.computer (home page, Start, privacy, terms) or the 
 3. **Icon.** The canopy, which is what parachute.computer shows as its icon today (favicon, home-screen icon).
    The dot mark in `assets/parachute-logo.svg` isn't used anywhere on the site, so it isn't used here. Same art for
    `logo` and `composerIcon`; no dark variant (the icon has its own light background).
-4. **Developer name**: "Open Parachute, PBC", as on the privacy and terms pages.
+4. **Developer name**: "Unforced Development LLC", as on the privacy and terms pages.
 5. **Release countries and translations**: none set (OpenAI's default availability). Say if you want a list.
 
 ## 3. Test cases (also in `plugin.json` → `review.test_cases`)
