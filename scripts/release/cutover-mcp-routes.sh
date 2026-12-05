@@ -242,7 +242,14 @@ with open(tmp, \"w\", encoding=\"utf-8\") as f:
     f.write(\"\n\")
 os.replace(tmp, path)
 " "$state_file" "$zone_id" "$rid" "$pat" "$scr"
-  cf_api DELETE "${api_base}/zones/${zone_id}/workers/routes/${rid}" > /dev/null
+  if ! cf_api DELETE "${api_base}/zones/${zone_id}/workers/routes/${rid}" > /dev/null; then
+    # a delete Cloudflare committed whose answer was lost reads as failure on retry (404): ask the zone instead
+    gone="$(cf_api GET "${api_base}/zones/${zone_id}/workers/routes" | python3 -I -c "
+import json, sys
+print(\"no\" if any(r.get(\"id\") == sys.argv[1] for r in json.load(sys.stdin).get(\"result\") or []) else \"yes\")
+" "$rid")" || gone=no
+    [ "$gone" = yes ] || { echo "cutover: delete of $pat (id=$rid) failed" >&2; exit 1; }
+  fi
   echo "cutover: deleted route $pat (id=$rid, script=$scr)"
 done <<< "$targets"
 '

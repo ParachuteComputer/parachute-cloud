@@ -939,9 +939,9 @@ export class VaultDO extends DurableObject {
   // client class (identity health counters), here under `name:mcp …`/`name:rest …` and this hop's client. The client
   // id alone can't tell a hop from a direct call (POST /account/vaults/:name/token mints the same id), so neither is
   // dropped; read the two sinks apart.
-  private async countNameUse(name: string, kind: "old" | "new", request: Request, auth: { via: string | null; clientId?: string | null }): Promise<void> {
+  private async countNameUse(name: string, kind: "old" | "new", request: Request, auth: { via: string | null; clientId?: string | null; writer?: { key: { kind?: string | null } } | null }): Promise<void> {
     if (!this.stateLoaded || this.destroyed) return;
-    await this.names.count(name, kind, clientOf(request, auth.via, auth.clientId));
+    await this.names.count(name, kind, clientOf(request, auth.via, auth.clientId, auth.writer?.key.kind));
   }
 
   /** What every server-side error line names (error-log.ts): the worker version and the DO's id, never the vault's name. */

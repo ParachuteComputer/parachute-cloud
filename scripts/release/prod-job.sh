@@ -139,7 +139,8 @@ rollback() {
   # identity/vault so my./mcp never falls through to an older identity worker without /mcp.
   if [ -s "$DELETED_ROUTES_FILE" ]; then
     step "!! restoring deleted T-573 /mcp* zone routes FIRST before worker rollback"
-    if bash "$R/cutover-mcp-routes.sh" restore "$DELETED_ROUTES_FILE" >> "$EVID/rollback.txt" 2>&1; then
+    # bounded, so the workers' own rollback still has its key time when Cloudflare or the routes key is slow
+    if timeout -k 5 120 bash "$R/cutover-mcp-routes.sh" restore "$DELETED_ROUTES_FILE" >> "$EVID/rollback.txt" 2>&1; then
       echo "T-573 /mcp* routes restored" | tee -a "$EVID/rollback.txt"
     else
       routes_ok=0

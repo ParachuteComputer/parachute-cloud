@@ -666,14 +666,15 @@ describe("cutover-mcp-routes.sh delete/restore hygiene and safety", () => {
 });
 
 describe("cutover-mcp-routes.sh delete whose answer is lost", () => {
-  it("a delete Cloudflare committed but never answered is still recorded, and restore brings the route back", () => {
+  it("a delete Cloudflare committed but never answered counts as done, is recorded, and restore brings the route back", () => {
     const fx = makeRehearsal("lost-del", { lostDeletePattern: ROUTE_1 });
     const stateFile = join(fx.evid, "deleted.json");
     const rDel = Bun.spawnSync(["bash", CUTOVER, "delete", stateFile], { env: fx.env, stdout: "pipe", stderr: "pipe" });
-    expect(rDel.exitCode).not.toBe(0);
+    expect(rDel.exitCode, rDel.stderr.toString()).toBe(0);
     expect(fx.routes().map((r) => r.pattern)).not.toContain(ROUTE_1);
+    expect(fx.routes().map((r) => r.pattern)).not.toContain(ROUTE_2);
     const recorded = JSON.parse(readFileSync(stateFile, "utf8"));
-    expect(recorded.map((r: { pattern: string }) => r.pattern)).toEqual([ROUTE_1]);
+    expect(recorded.map((r: { pattern: string }) => r.pattern)).toEqual([ROUTE_1, ROUTE_2]);
     const rRest = Bun.spawnSync(["bash", CUTOVER, "restore", stateFile], { env: fx.env, stdout: "pipe", stderr: "pipe" });
     expect(rRest.exitCode, rRest.stderr.toString()).toBe(0);
     expect(fx.routes().map((r) => r.pattern)).toContain(ROUTE_1);

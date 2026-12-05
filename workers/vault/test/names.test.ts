@@ -83,7 +83,12 @@ describe("an approved OAuth app is counted by its connector, not its key (T-476 
     expect(clientOf(req, `key:${client}`, client)).toBe("ua:claude-user");
     expect(clientOf(req, "key:fernhill-sync", "parachute-app-key")).toBe("key:fernhill-sync");
     // a member's web-app writes are keyed by their user id (T-576): counted as the web app, never by that id
-    expect(clientOf(req, "key:6f1c2a9e-0b7d-4c3e-9a51-2d8e4f7b1c30", "parachute-web")).toBe("key:parachute-web");
-    expect(clientOf(req, "key:parachute-web", "parachute-web")).toBe("key:parachute-web");
+    const member = "key:6f1c2a9e-0b7d-4c3e-9a51-2d8e4f7b1c30";
+    expect(clientOf(req, member, "parachute-web", "person")).toBe("key:parachute-web");
+    expect(clientOf(req, "key:parachute-web", "parachute-web", "person")).toBe("key:parachute-web");
+    // the same member through an account-door hop (the door's client id)
+    expect(clientOf(req, member, "parachute-account", "person")).toBe("key:parachute-web");
+    // an OAuth app's hop keeps its own key, as before
+    expect(clientOf(req, `key:${client}`, "parachute-account", "app")).toBe(`key:${client}`.slice(0, 32));
   });
 });
