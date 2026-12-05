@@ -12,7 +12,10 @@
  *     same answer as a missing one; under a grant no version is visible (spec §4.1); a tag it can't see named in the
  *     query matches nothing; results keep only visible records, each with its hidden tags scrubbed; a rollup counts
  *     only visible records (the engine's own `aggregateVisibility`) and names only visible tag groups; warnings are
- *     dropped (core's did_you_mean reads the whole vault's names).
+ *     dropped (core's did_you_mean reads the whole vault's names) but the box's scope-safe ones ({@link SCOPE_SAFE}).
+ *     A plain search's any-word fallback (core #227) is decided on visible records, as the box's `visible` does: the
+ *     search ran over the whole vault, so a hidden record holding every word must not keep it from falling back, and
+ *     `search_any_word` is said only when a visible record holds some of the words.
  *   - list-tags: only visible names; a hidden one asked for by name is "not found".
  *   - create-note: every record must carry a type in scope, and every type it names must be in scope (create on all).
  *   - update-note: the record must be visible; the tags it ends with keep one in scope, and every tag attached or
@@ -22,6 +25,8 @@
 import type { McpToolDef } from "@openparachute/core/src/mcp.js";
 import { resolveNote } from "@openparachute/core/src/mcp.js";
 import { getNoteTags, type NoteVisible } from "@openparachute/core/src/notes.js";
+import { anyWordFallbackQuery } from "@openparachute/core/src/hybrid.js";
+import { searchAnyWordWarning } from "@openparachute/core/src/query-warnings.js";
 import { mergeTypesIntoTags } from "@openparachute/core/src/tag-kind.js";
 import type { Note, Store } from "@openparachute/core/src/types.js";
 import {
@@ -41,6 +46,11 @@ export const NARROWED_TOOLS: ReadonlySet<string> = new Set([
   "query-notes", "create-note", "update-note", "delete-note", "list-tags",
   "attachment-url", "read-attachment", "request-attachment-upload", "request-attachment-download",
 ]);
+
+/** The warnings a narrowed session may see (the box's scopeSafeWarnings, mcp-tools.ts): they say how the query ran
+ * and carry only the caller's own words. `search_any_word` is decided here, on visible records (see the module note). */
+const SCOPE_SAFE = ["scan", "search_auto", "semantic_unavailable"];
+const warningCode = (w: unknown): unknown => (w as { code?: unknown } | null)?.code;
 
 /** A query tag the key can't see becomes this: a name no record carries (the box's rule, vault#675). */
 const OUT_OF_SCOPE_QUERY_TAG = "\u0000out-of-scope";
@@ -154,9 +164,34 @@ export function applyScopeWrappers(
       return p.aggregate?.group_by === "tag" ? result.filter((r: any) => typeof r.group === "string" && tagVisibleInScope(r.group, allowed, raw)) : result;
     }
     if (result && typeof result === "object" && "versions" in result && Array.isArray(result.versions)) return { versions: [], total: 0 };
-    if (Array.isArray(result)) return result.filter(visible).map(scrub);
-    if (result && typeof result === "object" && Array.isArray(result.notes)) {
-      return { notes: result.notes.filter(visible).map(scrub), ...("next_cursor" in result ? { next_cursor: result.next_cursor } : {}) };
+    const isList = Array.isArray(result);
+    if (isList || (result && typeof result === "object" && Array.isArray(result.notes))) {
+      const engineWarnings: unknown[] = !isList && Array.isArray(result.warnings) ? result.warnings : [];
+      const raws: any[] = isList ? result : result.notes;
+      let notes: any[] = raws.filter(visible);
+      // In the engine's order (search_any_word before scan, as on a box); search_any_word only over visible records.
+      const warnings = engineWarnings.filter((w) => SCOPE_SAFE.includes(warningCode(w) as string) || (warningCode(w) === "search_any_word" && notes.length > 0));
+      const fellBack = engineWarnings.some((w) => warningCode(w) === "search_any_word");
+      const literal = p?.search_mode === undefined || p?.search_mode === "literal";
+      // Only when the page wasn't full: a full page of hidden records may have crowded out a visible one holding every
+      // word, and then "no record holds every word" would be false (the limit counts before the scope on this door);
+      // the key gets what it got before the fallback existed. 50 is the engine's query-notes default (core mcp.ts).
+      const limit = typeof p?.limit === "number" ? p.limit : 50;
+      const pageFull = limit >= 0 && raws.length >= limit;
+      if (!fellBack && notes.length === 0 && !pageFull && typeof p?.search === "string" && literal && !warnings.some((w) => warningCode(w) === "search_auto")) {
+        const anyWord = anyWordFallbackQuery(p.search);
+        if (anyWord) {
+          const again: any = await (searchQuery ?? orig)({ ...next, search: anyWord, search_mode: "advanced" });
+          const partial = (Array.isArray(again) ? again : Array.isArray(again?.notes) ? again.notes : []).filter(visible);
+          if (partial.length > 0) {
+            notes = partial;
+            warnings.unshift(searchAnyWordWarning(p.search, p.sort !== undefined));
+          }
+        }
+      }
+      notes = notes.map(scrub);
+      if (isList && warnings.length === 0) return notes;
+      return { notes, ...(!isList && "next_cursor" in result ? { next_cursor: result.next_cursor } : {}), ...(warnings.length > 0 ? { warnings } : {}) };
     }
     if (result && typeof result === "object" && "id" in result && "tags" in result) {
       return visible(result) ? scrub(result) : notFound(p?.id);

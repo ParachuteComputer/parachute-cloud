@@ -55,7 +55,8 @@ import * as tagSchemaOps from "@openparachute/core/src/tag-schemas.js";
 import { foldTypeFilter, holdTypes, markTypes, prepareCallTypes, refreshTypes, refuseTypesInTags } from "@openparachute/core/src/tag-kind.js";
 import { RECORDS_REFUSALS, RECORDS_REQUESTS } from "./records.js";
 import type { ValidationWarning } from "@openparachute/core/src/schema-defaults.js";
-import { embeddingsPendingWarning, ignoredParamWarning, collectUnknownTagWarnings, computeSearchDidYouMean, searchDidYouMeanWarning, truncatedResultsWarning, type QueryWarning } from "@openparachute/core/src/query-warnings.js";
+import { anyWordFallbackQuery } from "@openparachute/core/src/hybrid.js";
+import { embeddingsPendingWarning, ignoredParamWarning, collectUnknownTagWarnings, computeSearchDidYouMean, searchDidYouMeanWarning, searchAnyWordWarning, truncatedResultsWarning, type QueryWarning } from "@openparachute/core/src/query-warnings.js";
 import {
   json,
   jsonWithWarnings,
@@ -703,9 +704,26 @@ async function handleNotesInner(
         try {
           // A typed key's search runs as any search, and its results are filtered to its types below. Not the engine's
           // `visible` option: that ranks inside a temporary FTS table, which a Durable Object's SQLite refuses
-          // (SQLITE_AUTH), so every search with a visible match failed (T-476 review r3). The limit counts before
-          // the scope, as the box's REST does.
+          // (SQLITE_AUTH), so every search with a visible match failed (T-476 review r3). So here, unlike the box
+          // (which ranks under `visible`), the limit counts before the scope.
           rawResults = await store.searchNotes(search, { tags: searchTags, limit, expand: tagExpand.expand });
+          // The box's any-word fallback (core #227, routes.ts): a search of 2+ words no record holds all of answers with
+          // the records holding some, and says so. Search here is always literal and ranked by relevance (sort is
+          // warned above). Both steps are decided on what a typed key can see, as the box's `visible` does: it falls
+          // back when no record it can see holds every word, and hears so only when one it can see holds some. Not
+          // after a typed key's full page: hidden records may have crowded out a visible one holding every word (the
+          // limit counts before the scope here), and then "no record holds every word" would be false; the key gets
+          // what it got before the fallback existed. Ranking under the scope needs core (searchVisibleOnly's temporary
+          // FTS table, which a DO refuses).
+          const pageFull = tagScope.raw !== null && limit >= 0 && rawResults.length >= limit;
+          const anyWord = !pageFull && filterNotesByTagScope(rawResults, tagScope.allowed, tagScope.raw).length === 0 ? anyWordFallbackQuery(search) : "";
+          if (anyWord) {
+            const partial = await store.searchNotes(anyWord, { tags: searchTags, limit, expand: tagExpand.expand, mode: "advanced" });
+            if (filterNotesByTagScope(partial, tagScope.allowed, tagScope.raw).length > 0) {
+              rawResults = partial;
+              searchWarnings.push(searchAnyWordWarning(search, false));
+            }
+          }
         } catch (e: any) {
           if (e && e.name === "QueryError") {
             return json(
