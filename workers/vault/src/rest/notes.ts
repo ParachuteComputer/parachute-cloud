@@ -704,14 +704,14 @@ async function handleNotesInner(
         try {
           // A typed key's search runs as any search, and its results are filtered to its types below. Not the engine's
           // `visible` option: that ranks inside a temporary FTS table, which a Durable Object's SQLite refuses
-          // (SQLITE_AUTH), so every search with a visible match failed (T-476 review r3). The limit counts before
-          // the scope, as the box's REST does.
+          // (SQLITE_AUTH), so every search with a visible match failed (T-476 review r3). So here, unlike the box
+          // (which ranks under `visible`), the limit counts before the scope.
           rawResults = await store.searchNotes(search, { tags: searchTags, limit, expand: tagExpand.expand });
           // The box's any-word fallback (core #227, routes.ts): a search of 2+ words no record holds all of answers with
           // the records holding some, and says so. Search here is always literal and ranked by relevance (sort is
-          // warned above). A typed key's results are filtered after, so it falls back, and hears so, only when a
-          // record it can see holds some of the words.
-          const anyWord = rawResults.length === 0 ? anyWordFallbackQuery(search) : "";
+          // warned above). Both steps are decided on what a typed key can see, as the box's `visible` does: it falls
+          // back when no record it can see holds every word, and hears so only when one it can see holds some.
+          const anyWord = filterNotesByTagScope(rawResults, tagScope.allowed, tagScope.raw).length === 0 ? anyWordFallbackQuery(search) : "";
           if (anyWord) {
             const partial = await store.searchNotes(anyWord, { tags: searchTags, limit, expand: tagExpand.expand, mode: "advanced" });
             if (filterNotesByTagScope(partial, tagScope.allowed, tagScope.raw).length > 0) {
