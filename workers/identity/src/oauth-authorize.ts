@@ -496,8 +496,8 @@ async function authorizeCore(
     const refused = denyMixedOrForeignAccountVaults(accountVaultsScopes, requestedScopes, session.userId, params);
     if (refused) return refused;
     // Its first sign-in on a device, or a later one: the account page's own defaults (any vault, read & write, may
-    // create vaults), without the page, when it holds no grant yet or exactly those. A grant the person narrowed on an
-    // earlier page is never widened silently: they see the page. No earlier connection is replaced.
+    // create vaults), without the page, when it holds no account grant yet or exactly those. An account grant the person
+    // narrowed on an earlier account page is never widened silently: they see the page. No earlier connection is replaced.
     if (ownWebApp) {
       const defaults = [composedWildcardVaultsScope(session.userId, "write"), composedVaultCreateScope(session.userId)];
       const prior = await findGrant(db, session.userId, client.clientId);
