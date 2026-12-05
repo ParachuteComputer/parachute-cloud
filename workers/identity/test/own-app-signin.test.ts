@@ -84,6 +84,19 @@ describe("Parachute's own web app signs in without a page", () => {
     expect(again.page).toBe(false);
     expect(again.code).toBeTruthy();
   });
+
+  test("holding a single-vault grant with no account scopes yet still skips the page for account:vaults", async () => {
+    const p = await person();
+    const { clientId } = await ownApp();
+    await db().prepare("INSERT INTO grants (user_id, client_id, scopes, granted_at) VALUES (?, ?, ?, ?)")
+      .bind(p.id, clientId, `vault:${p.v}:write`, new Date().toISOString()).run();
+    const a = await ask(p.sessionId, clientId, "account:vaults");
+    expect(a.page).toBe(false);
+    expect(a.code).toBeTruthy();
+    const defaults = [`account:${p.id}:vault-create`, `account:${p.id}:vaults:*:write`];
+    expect((await redeem(a)).scope.split(" ").sort()).toEqual(defaults.sort());
+    expect(await grantOf(p.id, clientId)).toEqual([...defaults, `vault:${p.v}:write`].sort());
+  });
 });
 
 describe("everything else still shows the page", () => {
@@ -132,6 +145,11 @@ describe("everything else still shows the page", () => {
     expect(await grantOf(p.id, clientId)).toEqual([`account:${p.id}:vaults:${p.v}:read`]);
     // and its per-vault ask for write isn't covered either
     expect((await ask(p.sessionId, clientId, `vault:${p.v}:read vault:${p.v}:write`)).page).toBe(true);
+    // even when a single-vault scope sits beside the narrowed account grant, consent is still shown
+    await db().prepare("UPDATE grants SET scopes = ? WHERE user_id = ? AND client_id = ?")
+      .bind(`vault:${p.v}:write account:${p.id}:vaults:${p.v}:read`, p.id, clientId).run();
+    expect((await ask(p.sessionId, clientId, "account:vaults")).page).toBe(true);
+    expect(await grantOf(p.id, clientId)).toEqual([`account:${p.id}:vaults:${p.v}:read`, `vault:${p.v}:write`].sort());
   });
 
   test("admin, or a vault the person doesn't own", async () => {

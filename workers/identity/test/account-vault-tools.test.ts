@@ -117,6 +117,18 @@ describe("tools/list: a vault's tools at the account door", () => {
     const forModel = listed.map(({ annotations: _hints, ...t }) => t);
     expect(Math.ceil(JSON.stringify(forModel).length / 4)).toBeLessThanOrEqual(5000);
   });
+
+  test("core #229: no root /mcp tool or parameter description points at vault-info {help:}", async () => {
+    const a = app();
+    const p = await person(1);
+    for (const verb of ["read", "write"] as const) {
+      const listed = await a.tools(await p.sign([`account:${p.id}:vaults:*:${verb}`]));
+      expect(listed.length).toBeGreaterThan(0);
+      for (const t of listed) {
+        expect(JSON.stringify({ description: t.description, inputSchema: t.inputSchema }), `${verb}:${t.name}`).not.toMatch(/vault-info\s*\{\s*help\s*:|every parameter\s*:\s*vault-info/i);
+      }
+    }
+  });
 });
 
 describe("docs: answered at the account door, no vault needed", () => {
