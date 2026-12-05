@@ -492,6 +492,23 @@ describe("review round 3 (#439): a typed key searches, and can't unpublish by re
     expect(mNone.text).not.toContain("zqword entry");
   });
 
+  it("after a full page of hidden matches there is no any-word fallback: no false 'no record holds every word'", async () => {
+    const { v } = await world("tkanyfull");
+    // The hidden record holds both words; the visible one holds one, in its path (ranked high in an any-word search).
+    await createNote(v, { path: "diary/dinner", content: `${"a long day of nothing much. ".repeat(20)}qalpha qbeta`, tags: ["journal"] });
+    await createNote(v, { path: "food/qalpha", content: "qalpha stew", tags: ["recipe"] });
+    // qbeta is common (in hidden records), so a record holding only qalpha, in its title, ranks first among any-word matches.
+    for (let i = 0; i < 8; i++) await createNote(v, { path: `diary/day-${i}`, content: `qbeta ${i}`, tags: ["journal"] });
+    await fileGrant(v, "claude-af", { recipe: ALL });
+    const k = await typedKey(v, "claude-af");
+    const r = await rest(v, k, "/notes?search=qalpha%20qbeta&limit=1");
+    expect(await r.clone().json()).toEqual([]);
+    expect(r.headers.get("X-Parachute-Warnings") ?? "").not.toContain("search_any_word");
+    const m = await tool(v, k, "query-notes", { search: "qalpha qbeta", limit: 1 });
+    expect(m.text).not.toContain("search_any_word");
+    expect(m.text).not.toContain("food/qalpha");
+  });
+
   it("an MCP cursor walk never names a hidden record, and a search with a cursor is refused", async () => {
     const { v } = await world("tkmcpcursor");
     await fileGrant(v, "claude-mc", { recipe: ALL });

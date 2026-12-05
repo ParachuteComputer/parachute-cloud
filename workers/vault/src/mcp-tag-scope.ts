@@ -174,9 +174,11 @@ export function applyScopeWrappers(
       const fellBack = engineWarnings.some((w) => warningCode(w) === "search_any_word");
       const literal = p?.search_mode === undefined || p?.search_mode === "literal";
       // Only when the page wasn't full: a full page of hidden records may have crowded out a visible one holding every
-      // word, and then "no record holds every word" would be false (the limit counts before the scope on this door).
+      // word, and then "no record holds every word" would be false (the limit counts before the scope on this door);
+      // the key gets what it got before the fallback existed. 50 is the engine's query-notes default (core mcp.ts).
       const limit = typeof p?.limit === "number" ? p.limit : 50;
-      if (!fellBack && notes.length === 0 && raws.length < limit && typeof p?.search === "string" && literal && !warnings.some((w) => warningCode(w) === "search_auto")) {
+      const pageFull = limit >= 0 && raws.length >= limit;
+      if (!fellBack && notes.length === 0 && !pageFull && typeof p?.search === "string" && literal && !warnings.some((w) => warningCode(w) === "search_auto")) {
         const anyWord = anyWordFallbackQuery(p.search);
         if (anyWord) {
           const again: any = await (searchQuery ?? orig)({ ...next, search: anyWord, search_mode: "advanced" });

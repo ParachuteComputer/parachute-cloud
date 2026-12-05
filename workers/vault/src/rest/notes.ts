@@ -711,9 +711,12 @@ async function handleNotesInner(
           // the records holding some, and says so. Search here is always literal and ranked by relevance (sort is
           // warned above). Both steps are decided on what a typed key can see, as the box's `visible` does: it falls
           // back when no record it can see holds every word, and hears so only when one it can see holds some. Not
-          // after a full page: hidden records may have crowded out a visible one holding every word (the limit counts
-          // before the scope here), and then "no record holds every word" would be false.
-          const anyWord = rawResults.length < limit && filterNotesByTagScope(rawResults, tagScope.allowed, tagScope.raw).length === 0 ? anyWordFallbackQuery(search) : "";
+          // after a typed key's full page: hidden records may have crowded out a visible one holding every word (the
+          // limit counts before the scope here), and then "no record holds every word" would be false; the key gets
+          // what it got before the fallback existed. Ranking under the scope needs core (searchVisibleOnly's temporary
+          // FTS table, which a DO refuses).
+          const pageFull = tagScope.raw !== null && limit >= 0 && rawResults.length >= limit;
+          const anyWord = !pageFull && filterNotesByTagScope(rawResults, tagScope.allowed, tagScope.raw).length === 0 ? anyWordFallbackQuery(search) : "";
           if (anyWord) {
             const partial = await store.searchNotes(anyWord, { tags: searchTags, limit, expand: tagExpand.expand, mode: "advanced" });
             if (filterNotesByTagScope(partial, tagScope.allowed, tagScope.raw).length > 0) {
