@@ -81,6 +81,8 @@ function oauthAppKey(client: OAuthClient, deps: OAuthDeps): { key?: { name: stri
   // lets it skip the consent page, oauth-authorize.ts ownWebApp) writes as the person: kind "person". Only here: account keys are app or agent
   // (account-keys.ts), so on this door kind "person" means the person's own Parachute app and nothing else, and the
   // app may trust a record whose last write says so (an applet's Allow kept for the person's other devices).
+  // For a non-owner member's vault token, tokens.ts signAccessToken swaps `key.name` from `parachute-web` to the
+  // member's subject id so the owner's web app never misattributes a collaborator's writes as "You, here" (T-576).
   const kind = isOwnWebClient(client) ? "person" : "app";
   return { key: { name: client.clientId, kind }, ...(label ? { keyLabel: label } : {}) };
 }

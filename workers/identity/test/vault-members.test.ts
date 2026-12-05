@@ -543,3 +543,66 @@ describe("a member's token says member", { timeout: 60_000 }, () => {
     expect("member" in decodeJwtPayload(acct.token)).toBe(false);
   });
 });
+
+// T-576: PR #498 moved all hosted web app browsers onto the shared reserved `parachute-web` client id.
+// If a collaborator's token also stamps `key.name = "parachute-web"`, the owner's web app sees
+// `isSelf("parachute-web", "key:parachute-web") === true` and misattributes the collaborator's edits to "You, here".
+describe("a member's parachute-web writes stay attributed to the member, never the owner's 'You, here' (T-576)", { timeout: 60_000 }, () => {
+  test("a non-owner collaborator signing in through parachute-web gets a distinct person key (not parachute-web), while the owner keeps parachute-web", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const cy = await person("cy");
+    await letIn(a, aaron.auth, v, bo.email, "write", "Bo");
+    await letIn(a, aaron.auth, v, cy.email, "write", "Cy");
+
+    // Owner signing in via parachute-web keeps key.name = "parachute-web", kind = "person" ("You, here" in owner's app).
+    const ownerTok = await ownAppToken(aaron.id, `vault:${v}:read vault:${v}:write`);
+    expect(ownerTok.status).toBe(200);
+    const ownerClaims = decodeJwtPayload(ownerTok.access);
+    expect(ownerClaims.client_id).toBe("parachute-web");
+    expect(ownerClaims.key).toEqual({ name: "parachute-web", kind: "person" });
+    expect(ownerClaims.key_label).toBe("Parachute");
+    expect("member" in ownerClaims).toBe(false);
+
+    // Collaborator Bo signing in via parachute-web keeps client_id "parachute-web" and kind "person",
+    // but gets his own key name (never "parachute-web"), so the owner's Changes attributes his edits to "Bo".
+    const boTok = await ownAppToken(bo.id, `vault:${v}:read vault:${v}:write`);
+    expect(boTok.status).toBe(200);
+    const boClaims = decodeJwtPayload(boTok.access);
+    expect(boClaims.client_id).toBe("parachute-web");
+    expect(boClaims.member).toBe(true);
+    expect(boClaims.key).toEqual({ name: bo.id, kind: "person" });
+    expect(boClaims.key_label).toBe("Parachute");
+
+    // Refresh keeps the exact same member key stamp.
+    const boRefreshRes = await refresh(boTok.client, boTok.refresh);
+    expect(boRefreshRes.status).toBe(200);
+    const boFresh = decodeJwtPayload(((await boRefreshRes.json()) as { access_token: string }).access_token);
+    expect(boFresh.client_id).toBe("parachute-web");
+    expect(boFresh.member).toBe(true);
+    expect(boFresh.key).toEqual({ name: bo.id, kind: "person" });
+    expect(boFresh.key_label).toBe("Parachute");
+
+    // Second collaborator Cy gets her own distinct person key (never colliding with owner or Bo).
+    const cyTok = await ownAppToken(cy.id, `vault:${v}:read vault:${v}:write`);
+    expect(cyTok.status).toBe(200);
+    const cyClaims = decodeJwtPayload(cyTok.access);
+    expect(cyClaims.key).toEqual({ name: cy.id, kind: "person" });
+    expect((cyClaims.key as { name: string }).name).not.toBe((boClaims.key as { name: string }).name);
+
+    // Owner reading /names resolves Bo to "Bo" (you: false) and self to you: true.
+    const names = await a.call(`/account/vaults/${v}/names?by=${bo.id}&by=${aaron.id}`, { auth: `Bearer ${ownerTok.access}` });
+    expect(names.json.names).toEqual({
+      [bo.id]: { name: "Bo", you: false },
+      [aaron.id]: { name: "Aaron", you: true },
+    });
+
+    // Bo signing into his OWN vault via parachute-web still gets key.name = "parachute-web" ("You, here" in his own vault).
+    const boVault = uniq("bohome");
+    await seedVault(boVault, bo.id);
+    const boOwnTok = await ownAppToken(bo.id, `vault:${boVault}:read vault:${boVault}:write`);
+    expect(boOwnTok.status).toBe(200);
+    const boOwnClaims = decodeJwtPayload(boOwnTok.access);
+    expect(boOwnClaims.key).toEqual({ name: "parachute-web", kind: "person" });
+    expect("member" in boOwnClaims).toBe(false);
+  });
+});

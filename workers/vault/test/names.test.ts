@@ -82,5 +82,8 @@ describe("an approved OAuth app is counted by its connector, not its key (T-476 
     const client = "3f2a0c1e-0000-4000-8000-000000000000";
     expect(clientOf(req, `key:${client}`, client)).toBe("ua:claude-user");
     expect(clientOf(req, "key:fernhill-sync", "parachute-app-key")).toBe("key:fernhill-sync");
+    // a member's web-app writes are keyed by their user id (T-576): counted as the web app, never by that id
+    expect(clientOf(req, "key:6f1c2a9e-0b7d-4c3e-9a51-2d8e4f7b1c30", "parachute-web")).toBe("key:parachute-web");
+    expect(clientOf(req, "key:parachute-web", "parachute-web")).toBe("key:parachute-web");
   });
 });

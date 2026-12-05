@@ -20,6 +20,12 @@
 # printed. Rehearsed by T-413's harness (fake wrangler, curl, sealed CLI; the real deploy-prod.sh).
 # Inputs by env, each checked against production before anything changes: EXPECT_LIVE_VAULT / EXPECT_LIVE_IDENTITY (the
 # versions production runs, the rollback targets) and PROD_LIVE (the commit they were built from, for check-triggers.sh);
+# CUTOVER_DROP_MCP_ROUTES=1: one-shot T-573 route-cutover mode (or call scripts/release/cutover-mcp-routes.sh run ...);
+# verifies the sole trigger diff from PROD_LIVE is the two removed my.parachute.computer /mcp* routes on vault, deploys
+# identity first, deletes those two exact routes under sealed workers-routes-write, deploys vault, runs smoke-prod with
+# EXPECT_MY_MCP=account, and restores those two routes FIRST before worker rollback if anything fails. Its card's
+# payload must also allow the workers-routes-write template (Zone Workers Routes edit on parachute.computer; set
+# CF_ZONE_ID on the card, or the key also needs Zone read to find the zone), and its rollback keeps 270 s.
 # HEALTH_GATE_ACK: worse findings someone has already looked at and judged not to be this deploy's business, one
 # "who|subject|kind" per line, "|reason" added when the finding has one (the full report's --json fields). The gate
 # then passes only if every worse finding is one of them, and deploy-prod.sh gets HEALTH_GATE=ack for its own read of
@@ -39,6 +45,9 @@ WINDOW_S="${WINDOW_S:-600}"
 # The broker refuses a mint with under 60 s left and revokes every key 30 s before the window ends; a mint can take
 # up to 30 s to go live. KEY_MARGIN_S keeps the last 180 s for the rollback alone (one key, both workers: ~60 s).
 KEY_MARGIN_S=180
+# The T-573 cutover's rollback mints a second key (workers-routes-write) and makes up to four route calls before the
+# workers roll back, so it keeps 270 s.
+[ "${CUTOVER_DROP_MCP_ROUTES:-0}" = "1" ] && KEY_MARGIN_S=270
 export PY="${PY:-$HOME/REPOS/hermes-agent/.venv/bin/python}"
 export TMPDIR="${TMPDIR:-$HOME/.cache/parachute-release-tmp}"; export WRANGLER_LOG_PATH="$TMPDIR/wrangler-logs-prod"
 export PATH="$R:$HOME/.bun/bin:$PATH" CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT" WRANGLER_SEND_METRICS=false WRANGLER_LOG_SANITIZE=true
@@ -51,7 +60,9 @@ trap 'echo "$?" > "$EVID/exit-code.txt"' EXIT   # launch-card.sh runs the job de
 step() { echo "== $(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s $*" | tee -a "$EVID/log.txt"; }
 refuse() { echo "refused: $*" | tee -a "$EVID/log.txt" >&2; exit 2; }
 left() { echo $(( T0 + WINDOW_S - KEY_MARGIN_S - $(date +%s) )); }   # seconds left for anything but a rollback
-SEALED="${SEALED:-$HOME/Code/uni-ops/sealed/cli.py}"; RBX="${REAL_BUNX:-$HOME/.bun/bin/bunx}"
+export SEALED="${SEALED:-$HOME/Code/uni-ops/sealed/cli.py}"
+RBX="${REAL_BUNX:-$HOME/.bun/bin/bunx}"
+DELETED_ROUTES_FILE="$EVID/deleted-mcp-routes.json"; rm -f "$DELETED_ROUTES_FILE"   # never restore an earlier run's routes
 edge() { curl -s --max-time 10 "$ISSUER/health" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("version") or "")' 2>/dev/null || true; }
 # lives: "<vault> <identity>", the version at 100% of each, both read under ONE key (two tries each); "-" when
 # unreadable or split. One mint, not two: mints are what the window's time goes on.
@@ -79,7 +90,13 @@ SPA_REF="$(. "$CLOUD/scripts/spa-source.env"; echo "$SPA_APP_REF")"; SPA_WANT="$
 # the older app's build rewrites its meta.json; build-spa.sh would refuse the checkout (the Parachute app has no such file)
 if git -C "$APP" ls-files --error-unmatch meta.json >/dev/null 2>&1; then git -C "$APP" checkout -- meta.json; fi
 git -C "$CLOUD" cat-file -e "$PROD_LIVE^{commit}" 2>/dev/null || refuse "PROD_LIVE $PROD_LIVE is no commit this checkout has"
-bash "$R/check-triggers.sh" "$CLOUD" "$PROD_LIVE" "$WANT" > "$EVID/check-triggers.txt" || refuse "routes/crons/DO migrations changed since $PROD_LIVE"
+if [ "${CUTOVER_DROP_MCP_ROUTES:-0}" = "1" ]; then
+  bash "$R/cutover-mcp-routes.sh" verify-diff "$CLOUD" "$PROD_LIVE" "$WANT" > "$EVID/check-triggers.txt" \
+    || refuse "routes/crons/DO migrations diff is not solely the two T-573 my./mcp* routes"
+else
+  bash "$R/check-triggers.sh" "$CLOUD" "$PROD_LIVE" "$WANT" > "$EVID/check-triggers.txt" \
+    || refuse "routes/crons/DO migrations changed since $PROD_LIVE"
+fi
 # Staging proved this code: every suite passed on a deploy of a commit whose difference from this one is only the
 # smoke scripts and the package version line (nothing that reaches a worker bundle).
 S="$STG/SUMMARY.txt"; [ -f "$S" ] || refuse "no staging SUMMARY.txt in $STG"
@@ -116,8 +133,19 @@ echo "before: parachute-vault-do ${LV:-?}, parachute-identity ${LI:-?}, edge ${E
 # no reads before it (rolling back a worker that never moved is a harmless new deployment of the same version), then
 # proof: the edge serves the old identity and the vault reads back old. Exit 1 when proven, 4 when not.
 rollback() {
-  local why="$1" out
-  step "!! $why -> rolling back both workers to ${PROD_LIVE}'s versions"; echo "why: $why" >> "$EVID/rollback.txt"
+  local why="$1" out routes_ok=1
+  step "!! $why -> rolling back to ${PROD_LIVE}'s state"; echo "why: $why" >> "$EVID/rollback.txt"
+  # T-573 route cutover: if any my./mcp* zone routes were deleted, re-create them FIRST before rolling back
+  # identity/vault so my./mcp never falls through to an older identity worker without /mcp.
+  if [ -s "$DELETED_ROUTES_FILE" ]; then
+    step "!! restoring deleted T-573 /mcp* zone routes FIRST before worker rollback"
+    if bash "$R/cutover-mcp-routes.sh" restore "$DELETED_ROUTES_FILE" >> "$EVID/rollback.txt" 2>&1; then
+      echo "T-573 /mcp* routes restored" | tee -a "$EVID/rollback.txt"
+    else
+      routes_ok=0
+      echo "!! ROUTE RESTORE FAILED: by hand re-create the routes in $DELETED_ROUTES_FILE on zone parachute.computer" | tee -a "$EVID/rollback.txt"
+    fi
+  fi
   out="$(cd "$HOME/Code/uni-ops" && "$PY" -I "$SEALED" job-child workers-scripts-write -- bash -c '
     cd "$0"; export CLOUDFLARE_API_TOKEN="$(cat <&"$UNI_SEALED_FD")"; rb="$1"; shift
     for pair in "$@"; do
@@ -135,14 +163,15 @@ rollback() {
   local e="" v
   for i in $(seq 1 30); do e="$(edge)"; [ "$e" = "$OLD_ID" ] && break; sleep 3; done
   read -r v i <<<"$(lives)"
-  echo "after rollback: edge ${e:-?}, vault $v, identity $i (- = unreadable)" | tee -a "$EVID/rollback.txt"
-  # Proven only if both commands succeeded AND what we can read says old: the edge alone can still show the old
-  # identity when the new one never propagated, while the worker itself is on the new version.
-  if grep -q "parachute-vault-do rolled back" <<<"$out" && grep -q "parachute-identity rolled back" <<<"$out" \
+  echo "after rollback: edge ${e:-?}, vault $v, identity $i, routes_ok=$routes_ok (- = unreadable)" | tee -a "$EVID/rollback.txt"
+  # Proven only if route restore (when needed) and both worker rollbacks succeeded AND what we can read says old:
+  # the edge alone can still show the old identity when the new one never propagated, while the worker itself is on the new version.
+  if [ "$routes_ok" = 1 ] && grep -q "parachute-vault-do rolled back" <<<"$out" && grep -q "parachute-identity rolled back" <<<"$out" \
      && [ "$e" = "$OLD_ID" ] && { [ "$v" = "$OLD_VAULT" ] || [ "$v" = - ]; } && { [ "$i" = "$OLD_ID" ] || [ "$i" = - ]; }; then
     step "rolled back: production is on ${PROD_LIVE}'s versions again"; exit 1
   fi
-  step "!! PRODUCTION NOT ROLLED BACK (edge ${e:-?}, vault ${v:-?}, identity ${i:-?}): check and roll back by hand:"
+  step "!! PRODUCTION NOT ROLLED BACK (edge ${e:-?}, vault ${v:-?}, identity ${i:-?}, routes_ok=$routes_ok): check and roll back by hand:"
+  [ "$routes_ok" = 1 ] || step "!!   restore the routes in $DELETED_ROUTES_FILE first"
   step "!!   wrangler rollback $OLD_VAULT --name parachute-vault-do ; wrangler rollback $OLD_ID --name parachute-identity"; exit 4
 }
 # wait_edge <version> <max s>: poll the identity edge until it serves <version>, never past the key budget.
@@ -178,39 +207,72 @@ case $G in
   *) refuse "the health report could not be read (exit $G): not deploying without the gate" ;;
 esac
 
-# --- deploy-prod.sh, unchanged (its own gate again, migrations, identity, vault, propagation) ---
+# --- deploy ---
 [ "$(left)" -ge 240 ] || refuse "only $(left) s left before the rollback reserve: not starting a deploy that may not finish"
-step "2. scripts/deploy-prod.sh"
-(cd "$CLOUD" && timeout -k 10 $(( $(left) > 60 ? $(left) : 60 )) bash scripts/deploy-prod.sh) > "$EVID/deploy-prod.txt" 2>&1; DEP=$?
-grep -E "^health|STOP|WARNING|Migrat|No migrations|Uploaded|Deployed|New version live|ERROR|shim:" "$EVID/deploy-prod.txt" | cut -c1-160 | tee -a "$EVID/log.txt"
-if [ $DEP != 0 ] && grep -q '^STOP: the health report' "$EVID/deploy-prod.txt" && ! grep -q '^Uploaded ' "$EVID/deploy-prod.txt"; then
-  step "deploy-prod.sh's own gate stopped it before any change: nothing deployed"; exit 3
-fi
-# Killed by its timeout, or no time left: roll back now, without spending the reserve on reads.
-if [ $DEP != 0 ] && { [ $DEP = 124 ] || [ $DEP = 137 ] || [ "$(left)" -le 0 ]; }; then
-  grep -q '^Uploaded ' "$EVID/deploy-prod.txt" || { step "deploy-prod.sh stopped (exit $DEP) before any upload: nothing to roll back"; exit 1; }
-  rollback "deploy-prod.sh was stopped (exit $DEP) with $(( $(left) + KEY_MARGIN_S )) s of the window left"
-fi
-read -r NV NI <<<"$(lives)"; [ "$NV" = - ] && NV=""; [ "$NI" = - ] && NI=""
-echo "after deploy-prod.sh (exit $DEP): vault ${NV:-?}, identity ${NI:-?}" | tee -a "$EVID/log.txt"
-if [ $DEP != 0 ]; then
-  if [ "$NV" = "$OLD_VAULT" ] && [ "$NI" = "$OLD_ID" ] && ! grep -q '^Uploaded ' "$EVID/deploy-prod.txt"; then
-    step "deploy-prod.sh failed before any worker changed (D1 migrations may have applied: additive). Nothing to roll back"; exit 1
+if [ "${CUTOVER_DROP_MCP_ROUTES:-0}" = "1" ]; then
+  step "2. T-573 route-cutover deploy (identity -> delete 2 /mcp* routes -> vault)"
+  case "$(. "$CLOUD/scripts/core-source.env"; echo "$PARACHUTE_CORE_VERSION")" in
+    0.8.* | 0.9.*) ;;
+    *) refuse "this checkout pins an engine production doesn't take (0.8 or 0.9 only)" ;;
+  esac
+  tmo() { timeout -k 10 $(( $(left) > 60 ? $(left) : 60 )) "$@"; }   # no cutover step may eat the rollback's reserve
+  (cd "$CLOUD" && tmo bash -c 'bash scripts/materialize-vault-core.sh && bash scripts/materialize-door-contract.sh && bun install && bash scripts/build-spa.sh') > "$EVID/deploy-prod.txt" 2>&1 \
+    || { tail -10 "$EVID/deploy-prod.txt" | tee -a "$EVID/log.txt"; step "cutover prep failed before any Cloudflare change: nothing to roll back"; exit 1; }
+  (cd "$CLOUD/workers/identity" && tmo bunx wrangler d1 migrations apply parachute-identity --remote --env="") >> "$EVID/deploy-prod.txt" 2>&1 \
+    || { tail -10 "$EVID/deploy-prod.txt" | tee -a "$EVID/log.txt"; step "D1 migrations failed before any worker changed: nothing to roll back"; exit 1; }
+  step "2a. deploy parachute-identity first (with /mcp + VAULT_SERVICE)"
+  (cd "$CLOUD/workers/identity" && tmo bunx wrangler deploy --env="") >> "$EVID/deploy-prod.txt" 2>&1 \
+    || rollback "parachute-identity deploy failed during T-573 cutover"
+  DI="$(awk '$1=="parachute-identity"{v=$2} END{print v}' "$DEPLOYED_LOG")"
+  [ -n "$DI" ] || rollback "parachute-identity deploy recorded no version id"
+  wait_edge "$DI" 90 || rollback "parachute-identity $DI did not propagate to the edge before route cutover"
+  [ "$(left)" -ge 60 ] || rollback "only $(left) s left before rollback reserve: stopping before deleting T-573 routes"
+  step "2b. delete the two T-573 my.parachute.computer /mcp* zone routes"
+  tmo bash "$R/cutover-mcp-routes.sh" delete "$DELETED_ROUTES_FILE" >> "$EVID/deploy-prod.txt" 2>&1 \
+    || rollback "failed to delete T-573 /mcp* zone routes"
+  [ "$(left)" -ge 90 ] || rollback "only $(left) s left: not starting the vault deploy after T-573 route deletion"
+  step "2c. deploy parachute-vault-do"
+  (cd "$CLOUD/workers/vault" && tmo bunx wrangler deploy --env="") >> "$EVID/deploy-prod.txt" 2>&1 \
+    || rollback "parachute-vault-do deploy failed after T-573 route deletion"
+  grep -E "^cutover:|^Uploaded |^Deployed |^Migrat|^No migrations|^ERROR|^shim:" "$EVID/deploy-prod.txt" | cut -c1-160 | tee -a "$EVID/log.txt"
+  read -r NV NI <<<"$(lives)"; [ "$NV" = - ] && NV=""; [ "$NI" = - ] && NI=""
+  DV="$(awk '$1=="parachute-vault-do"{v=$2} END{print v}' "$DEPLOYED_LOG")"
+  [ -n "$NV" ] && [ "$NV" = "$DV" ] || rollback "vault is on ${NV:-?}, not the version this job uploaded (${DV:-none})"
+  [ -n "$NI" ] && [ "$NI" = "$DI" ] || rollback "identity is on ${NI:-?}, not the version this job uploaded (${DI:-none})"
+  echo "deployed: parachute-vault-do $NV, parachute-identity $NI (edge $NI)" | tee "$EVID/versions-after.txt"
+else
+  step "2. scripts/deploy-prod.sh"
+  (cd "$CLOUD" && timeout -k 10 $(( $(left) > 60 ? $(left) : 60 )) bash scripts/deploy-prod.sh) > "$EVID/deploy-prod.txt" 2>&1; DEP=$?
+  grep -E "^health|STOP|WARNING|Migrat|No migrations|Uploaded|Deployed|New version live|ERROR|shim:" "$EVID/deploy-prod.txt" | cut -c1-160 | tee -a "$EVID/log.txt"
+  if [ $DEP != 0 ] && grep -q '^STOP: the health report' "$EVID/deploy-prod.txt" && ! grep -q '^Uploaded ' "$EVID/deploy-prod.txt"; then
+    step "deploy-prod.sh's own gate stopped it before any change: nothing deployed"; exit 3
   fi
-  # Only "the edge has not moved yet" earns more time: both workers new, and the edge still serving the OLD version.
-  if [ -n "$NV" ] && [ -n "$NI" ] && [ "$NV" != "$OLD_VAULT" ] && [ "$NI" != "$OLD_ID" ] && { E1="$(edge)"; [ "$E1" = "$OLD_ID" ] || [ "$E1" = "$NI" ]; } \
-     && grep -q 'still reports the PRE-deploy version' "$EVID/deploy-prod.txt"; then
-    step "both workers are on new versions; only the edge wait ran out (edge now ${E1:-?}). Waiting up to 120 s more"
-    wait_edge "$NI" 120 || rollback "the edge does not serve $NI after the extra wait"
-  else
-    rollback "deploy-prod.sh failed (exit $DEP) with vault ${NV:-?} / identity ${NI:-?}"
+  # Killed by its timeout, or no time left: roll back now, without spending the reserve on reads.
+  if [ $DEP != 0 ] && { [ $DEP = 124 ] || [ $DEP = 137 ] || [ "$(left)" -le 0 ]; }; then
+    grep -q '^Uploaded ' "$EVID/deploy-prod.txt" || { step "deploy-prod.sh stopped (exit $DEP) before any upload: nothing to roll back"; exit 1; }
+    rollback "deploy-prod.sh was stopped (exit $DEP) with $(( $(left) + KEY_MARGIN_S )) s of the window left"
   fi
+  read -r NV NI <<<"$(lives)"; [ "$NV" = - ] && NV=""; [ "$NI" = - ] && NI=""
+  echo "after deploy-prod.sh (exit $DEP): vault ${NV:-?}, identity ${NI:-?}" | tee -a "$EVID/log.txt"
+  if [ $DEP != 0 ]; then
+    if [ "$NV" = "$OLD_VAULT" ] && [ "$NI" = "$OLD_ID" ] && ! grep -q '^Uploaded ' "$EVID/deploy-prod.txt"; then
+      step "deploy-prod.sh failed before any worker changed (D1 migrations may have applied: additive). Nothing to roll back"; exit 1
+    fi
+    # Only "the edge has not moved yet" earns more time: both workers new, and the edge still serving the OLD version.
+    if [ -n "$NV" ] && [ -n "$NI" ] && [ "$NV" != "$OLD_VAULT" ] && [ "$NI" != "$OLD_ID" ] && { E1="$(edge)"; [ "$E1" = "$OLD_ID" ] || [ "$E1" = "$NI" ]; } \
+       && grep -q 'still reports the PRE-deploy version' "$EVID/deploy-prod.txt"; then
+      step "both workers are on new versions; only the edge wait ran out (edge now ${E1:-?}). Waiting up to 120 s more"
+      wait_edge "$NI" 120 || rollback "the edge does not serve $NI after the extra wait"
+    else
+      rollback "deploy-prod.sh failed (exit $DEP) with vault ${NV:-?} / identity ${NI:-?}"
+    fi
+  fi
+  DV="$(awk '$1=="parachute-vault-do"{v=$2} END{print v}' "$DEPLOYED_LOG")"; DI="$(awk '$1=="parachute-identity"{v=$2} END{print v}' "$DEPLOYED_LOG")"
+  [ -n "$NV" ] && [ "$NV" = "$DV" ] || rollback "vault is on ${NV:-?}, not the version this job uploaded (${DV:-none})"
+  [ -n "$NI" ] && [ "$NI" = "$DI" ] || rollback "identity is on ${NI:-?}, not the version this job uploaded (${DI:-none})"
+  wait_edge "$NI" 90 || rollback "the edge does not serve $NI"
+  echo "deployed: parachute-vault-do $NV, parachute-identity $NI (edge $NI)" | tee "$EVID/versions-after.txt"
 fi
-DV="$(awk '$1=="parachute-vault-do"{v=$2} END{print v}' "$DEPLOYED_LOG")"; DI="$(awk '$1=="parachute-identity"{v=$2} END{print v}' "$DEPLOYED_LOG")"
-[ -n "$NV" ] && [ "$NV" = "$DV" ] || rollback "vault is on ${NV:-?}, not the version this job uploaded (${DV:-none})"
-[ -n "$NI" ] && [ "$NI" = "$DI" ] || rollback "identity is on ${NI:-?}, not the version this job uploaded (${DI:-none})"
-wait_edge "$NI" 90 || rollback "the edge does not serve $NI"
-echo "deployed: parachute-vault-do $NV, parachute-identity $NI (edge $NI)" | tee "$EVID/versions-after.txt"
 
 # --- read-only checks, then smoke-prod ---
 step "3. read-only checks"
@@ -239,7 +301,9 @@ chk "POST /__test/health-collect" "$(curl -s --max-time 10 -o /dev/null -w '%{ht
 chk "my. /.parachute/info app version" "$(curl -s --max-time 10 "$MY/.parachute/info" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>/dev/null)" "$SPA_WANT"
 L=$(left); step "4. smoke-prod.ts (up to $(( L < 240 ? L : 240 )) s; $L s before only the rollback's time is left)"
 [ "$L" -ge 45 ] || rollback "no time left to run smoke-prod inside the key window"
-(cd "$CLOUD" && timeout -k 10 "$(( L < 240 ? L : 240 ))" bun scripts/smoke-prod.ts) > "$EVID/smoke-prod.txt" 2>&1 || { tail -4 "$EVID/smoke-prod.txt"; rollback "smoke-prod failed or ran out of time"; }
+SMOKE_ENV=()
+[ "${CUTOVER_DROP_MCP_ROUTES:-0}" = "1" ] && SMOKE_ENV=(EXPECT_MY_MCP=account)
+(cd "$CLOUD" && timeout -k 10 "$(( L < 240 ? L : 240 ))" env "${SMOKE_ENV[@]}" bun scripts/smoke-prod.ts) > "$EVID/smoke-prod.txt" 2>&1 || { tail -4 "$EVID/smoke-prod.txt"; rollback "smoke-prod failed or ran out of time"; }
 tail -1 "$EVID/smoke-prod.txt" | tee -a "$C"
 echo "rollback targets if needed later: vault $OLD_VAULT / identity $OLD_ID (wrangler rollback <id> --name <worker>)" | tee -a "$C"
 step "shipped: cloud ${WANT:0:7} on production, checks + smoke-prod passed"

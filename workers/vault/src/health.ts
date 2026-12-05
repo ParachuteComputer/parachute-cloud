@@ -362,6 +362,9 @@ export class NameCounts extends HealthSink {
  * as before it had a key: one row per connector, not one per registration.
  */
 export function clientOf(req: Request, via: string | null | undefined, clientId?: string | null): string {
+  // Parachute's web app (the reserved client id): a member's writes carry their own user id as the key name (identity
+  // tokens.ts, T-576), so name them by the client, never by a person's id.
+  if (clientId === "parachute-web" && typeof via === "string" && via.startsWith("key:")) return "key:parachute-web";
   if (typeof via === "string" && via.startsWith("key:") && !(clientId && via === `key:${clientId}`)) return clean(via, 32);
   const product = (req.headers.get("user-agent") ?? "").trim().split(/[\s/;(]/)[0] ?? "";
   return product ? clean(`ua:${product}`, 32) : "unknown";

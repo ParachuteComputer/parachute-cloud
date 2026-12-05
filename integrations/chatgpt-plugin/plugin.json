@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "A vault of your own that ChatGPT reads and writes: save what you tell it, ask back later, and make small applets over your own notes.",
   "author": {
-    "name": "Open Parachute, PBC",
+    "name": "Unforced Development LLC",
     "email": "hello@parachute.computer",
     "url": "https://parachute.computer"
   },
@@ -18,7 +18,7 @@
         "displayName": "Parachute",
         "shortDescription": "Save and find your own notes",
         "longDescription": "Parachute is a vault of your own that ChatGPT, Claude or a local model reads and writes. Tell ChatGPT something once and it lands in your vault; any AI you connect can find it again.\n\nWith Parachute connected, ChatGPT can:\n- save what you ask it to remember, one record per thing, with types and fields when they help;\n- search your vault and answer from what you wrote;\n- make an applet: a small screen in your Parachute app over your own records, such as a tracker or a reading list.\n\nChatGPT reaches only the vaults you allow when you connect, at the level you choose (Read only, or Read & write). Your vault is plain markdown, yours to take: download everything from your account page at any time.\n\nParachute is open source and free in the open beta. Make an account at my.parachute.computer.",
-        "developerName": "Open Parachute, PBC",
+        "developerName": "Unforced Development LLC",
         "category": "Productivity",
         "capabilities": ["Read", "Write"],
         "websiteURL": "https://parachute.computer",
