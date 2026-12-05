@@ -118,7 +118,7 @@ describe("tools/list: a vault's tools at the account door", () => {
     expect(Math.ceil(JSON.stringify(forModel).length / 4)).toBeLessThanOrEqual(5000);
   });
 
-  test("core #229: no root /mcp tool or parameter description points at vault-info {help:}", async () => {
+  test("core #229 / #230: no root /mcp tool description points at vault-info {help:}, and manage-types exposes name + batch types with factual words", async () => {
     const a = app();
     const p = await person(1);
     for (const verb of ["read", "write"] as const) {
@@ -126,6 +126,13 @@ describe("tools/list: a vault's tools at the account door", () => {
       expect(listed.length).toBeGreaterThan(0);
       for (const t of listed) {
         expect(JSON.stringify({ description: t.description, inputSchema: t.inputSchema }), `${verb}:${t.name}`).not.toMatch(/vault-info\s*\{\s*help\s*:|every parameter\s*:\s*vault-info/i);
+      }
+      if (verb === "write") {
+        const mt = listed.find((t) => t.name === "manage-types")!;
+        expect(mt.inputSchema.properties.name).toBeTruthy();
+        expect(mt.inputSchema.properties.types).toBeTruthy();
+        expect(mt.description).toContain("`tag`/`name`");
+        expect(mt.description).toContain("batch `types`");
       }
     }
   });
@@ -227,6 +234,13 @@ describe("a vault's tools: one named vault, at the level the call needs there", 
     const { a, A, B, key } = await setup();
     const changes: [string, Record<string, unknown>][] = [
       ["manage-types", { action: "update", tag: "book", kind: "type", fields: { title: { type: "string" } } }],
+      // T-581 / core #230: `name` alias, batch `types: [...]`, rename, merge, migrate, and empty delete forward intact at write scope.
+      ["manage-types", { name: "invoice", description: "Client invoices" }],
+      ["manage-types", { types: [{ name: "client", description: "People" }, { name: "project", fields: { status: { type: "string" } } }] }],
+      ["manage-types", { action: "rename", old_name: "invoice", new_name: "bill" }],
+      ["manage-types", { action: "merge", sources: ["receipt"], target: "bill" }],
+      ["manage-types", { action: "migrate", name: "bill", field: "amount", transform: { kind: "to_int" }, apply: true }],
+      ["manage-types", { action: "delete", name: "unused_draft" }],
       ["vault-info", { description: "A made-up vault." }],
       ["attachment-url", { action: "upload", record: "r1", filename: "a.txt", size_bytes: 3 }],
       // No action at all is not a read: only a plain download is.
@@ -280,19 +294,19 @@ describe("a vault's tools: one named vault, at the level the call needs there", 
       ...env,
       VAULT_SERVICE: {
         fetch: async () =>
-          Response.json({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "needs admin" }], structuredContent: { error_type: "insufficient_scope", message: "Renaming a type needs admin." } } }),
+          Response.json({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "needs admin" }], structuredContent: { error_type: "insufficient_scope", message: "Pruning unused columns needs admin." } } }),
       },
     };
     const res = await worker.fetch(
       new Request(`${ISSUER}/mcp`, {
         method: "POST",
         headers: { authorization: await p.sign([`account:${p.id}:vaults:*:write`]), "content-type": "application/json", accept: "application/json, text/event-stream" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "manage-types", arguments: { vault: p.names[0], action: "rename", old_name: "a", new_name: "b" } } }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "manage-types", arguments: { vault: p.names[0], action: "prune" } } }),
       }),
       e as never,
     );
     const r = ((await res.json()) as any).result;
     expect(r.isError).toBe(true);
-    expect(r.structuredContent).toMatchObject({ error_type: "insufficient_scope", message: "Renaming a type needs admin." });
+    expect(r.structuredContent).toMatchObject({ error_type: "insufficient_scope", message: "Pruning unused columns needs admin." });
   });
 });

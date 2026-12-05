@@ -217,6 +217,7 @@ export function verbForMethod(method: string): VaultVerb {
  *   - DELETE /tags/:name          (delete-tag)
  *   - POST   /tags/merge          (merge-tags)
  *   - POST   /tags/:name/rename   (rename-tag)
+ *   - POST   /tags/:name/migrate  (migrate-field)
  *
  * Deliberately does NOT match POST /tags/:name/conformance (2 path segments,
  * not 1 — a read-only preview, see bun's `isReadOnlyPost`) or plain
@@ -229,7 +230,7 @@ export function isTagSchemaMutation(method: string, apiPath: string): boolean {
   const m = method.toUpperCase();
   return (
     ((m === "PUT" || m === "DELETE") && /^\/tags\/[^/]+$/.test(apiPath)) ||
-    (m === "POST" && (apiPath === "/tags/merge" || /^\/tags\/[^/]+\/rename$/.test(apiPath)))
+    (m === "POST" && (apiPath === "/tags/merge" || /^\/tags\/[^/]+\/(rename|migrate)$/.test(apiPath)))
   );
 }
 
