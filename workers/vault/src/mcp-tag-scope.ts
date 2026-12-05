@@ -47,12 +47,12 @@ export const NARROWED_TOOLS: ReadonlySet<string> = new Set([
   "attachment-url", "read-attachment", "request-attachment-upload", "request-attachment-download",
 ]);
 
-/** A query tag the key can't see becomes this: a name no record carries (the box's rule, vault#675). */
 /** The warnings a narrowed session may see (the box's scopeSafeWarnings, mcp-tools.ts): they say how the query ran
  * and carry only the caller's own words. `search_any_word` is decided here, on visible records (see the module note). */
 const SCOPE_SAFE = ["scan", "search_auto", "semantic_unavailable"];
 const warningCode = (w: unknown): unknown => (w as { code?: unknown } | null)?.code;
 
+/** A query tag the key can't see becomes this: a name no record carries (the box's rule, vault#675). */
 const OUT_OF_SCOPE_QUERY_TAG = "\u0000out-of-scope";
 
 type Db = Parameters<typeof resolveNote>[0];
@@ -167,19 +167,23 @@ export function applyScopeWrappers(
     const isList = Array.isArray(result);
     if (isList || (result && typeof result === "object" && Array.isArray(result.notes))) {
       const engineWarnings: unknown[] = !isList && Array.isArray(result.warnings) ? result.warnings : [];
-      const warnings = engineWarnings.filter((w) => SCOPE_SAFE.includes(warningCode(w) as string));
-      let notes: any[] = (isList ? result : result.notes).filter(visible);
-      const fellBack = engineWarnings.find((w) => warningCode(w) === "search_any_word");
-      if (fellBack && notes.length > 0) warnings.push(fellBack);
+      const raws: any[] = isList ? result : result.notes;
+      let notes: any[] = raws.filter(visible);
+      // In the engine's order (search_any_word before scan, as on a box); search_any_word only over visible records.
+      const warnings = engineWarnings.filter((w) => SCOPE_SAFE.includes(warningCode(w) as string) || (warningCode(w) === "search_any_word" && notes.length > 0));
+      const fellBack = engineWarnings.some((w) => warningCode(w) === "search_any_word");
       const literal = p?.search_mode === undefined || p?.search_mode === "literal";
-      if (!fellBack && notes.length === 0 && typeof p?.search === "string" && literal && !warnings.some((w) => warningCode(w) === "search_auto")) {
+      // Only when the page wasn't full: a full page of hidden records may have crowded out a visible one holding every
+      // word, and then "no record holds every word" would be false (the limit counts before the scope on this door).
+      const limit = typeof p?.limit === "number" ? p.limit : 50;
+      if (!fellBack && notes.length === 0 && raws.length < limit && typeof p?.search === "string" && literal && !warnings.some((w) => warningCode(w) === "search_auto")) {
         const anyWord = anyWordFallbackQuery(p.search);
         if (anyWord) {
           const again: any = await (searchQuery ?? orig)({ ...next, search: anyWord, search_mode: "advanced" });
           const partial = (Array.isArray(again) ? again : Array.isArray(again?.notes) ? again.notes : []).filter(visible);
           if (partial.length > 0) {
             notes = partial;
-            warnings.push(searchAnyWordWarning(p.search, p.sort !== undefined));
+            warnings.unshift(searchAnyWordWarning(p.search, p.sort !== undefined));
           }
         }
       }
