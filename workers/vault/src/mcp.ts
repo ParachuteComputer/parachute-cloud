@@ -700,7 +700,7 @@ function applyTagChangeGuard(tools: McpToolDef[], store: Store, vaultName: strin
 function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth: AuthResult, countName?: NameCount, docs?: DocsContext): McpToolDef[] {
   applyTagChangeGuard(tools, store, vaultName, {
     admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
-    scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0),
+    scoped: auth.scoped_tags != null, // as REST: any typed key (vault-do.ts scopeOf)
   });
   const shaped = shapeRecordSurface(tools, {
     // T-476: the engine's `docs` tool, for this door's version and docs origin (none when the door has no docs).
