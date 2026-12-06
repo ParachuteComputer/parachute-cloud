@@ -18,7 +18,8 @@ import { env } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
 import { app } from "../src/index.ts";
 import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
-import { registerClient } from "../src/clients.ts";
+import { RESERVED_CLIENT_IDS, registerClient } from "../src/clients.ts";
+import { isVouchedClient } from "../src/oauth-connections.ts";
 import type { OAuthDeps } from "../src/oauth-shared.ts";
 import { SESSION_COOKIE } from "../src/sessions.ts";
 import { authorizeGetReq, db, deps, makePkce, registerReq, seedSession, seedUser, seedVault } from "./helpers.ts";
@@ -234,6 +235,23 @@ describe("F2: /oauth/register reserves Parachute's name for first-party registra
     const html = await consentHtml("parachute-app", uri, "native-first-party@example.com");
     expect(html).not.toContain('data-testid="consent-unverified"');
     expect(returnsTo(html)).toContain("an app on this device");
+  });
+
+  // T-576 (Mythos phase 2): vouched for by the reserved id alone, never by where it returns. Registration is open, so a
+  // row that returns only to Parachute's own callback (each device of the app once registered one) registered itself.
+  test("vouched for by reserved id, never by redirect shape", () => {
+    const own = [`${APP_ORIGIN}/oauth/callback`];
+    for (const clientId of RESERVED_CLIENT_IDS) expect(isVouchedClient({ clientId }), clientId).toBe(true);
+    expect(isVouchedClient({ clientId: crypto.randomUUID() })).toBe(false);
+    expect(isVouchedClient({ clientId: "Parachute" })).toBe(false);
+    expect(isVouchedClient({ clientId: crypto.randomUUID(), redirectUris: own } as never)).toBe(false);
+  });
+
+  test("a self-registered row returning to Parachute's callback is labelled unverified on its page", async () => {
+    const uri = `${APP_ORIGIN}/oauth/callback`;
+    const { client } = await registerClient(env.DB, { redirectUris: [uri], clientName: "Parachute in Chrome on Linux", status: "approved" });
+    const html = await consentHtml(client.clientId, uri, "lookalike-user@example.com");
+    expect(html).toContain('data-testid="consent-unverified"');
   });
 
   test("clients already registered under a Parachute-like name are untouched", async () => {

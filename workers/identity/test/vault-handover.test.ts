@@ -63,7 +63,10 @@ function app(opts: { ownerPubkey?: string } = {}) {
 let seq = 0;
 const uniq = (p: string) => `${p}${Date.now().toString(36)}${seq++}`;
 
-/** The account token /account/token hands a signed-in owner (client parachute-account, aud account). */
+/**
+ * The account token /account/token hands an owner who just signed in (client parachute-account, aud account,
+ * `auth_time` now: an offer takes a recent sign-in, test/step-up.test.ts).
+ */
 async function accountBearer(userId: string, clientId = ACCOUNT_TOKEN_CLIENT_ID) {
   const s = await signAccessToken(env.DB, {
     sub: userId,
@@ -73,6 +76,7 @@ async function accountBearer(userId: string, clientId = ACCOUNT_TOKEN_CLIENT_ID)
     issuer: ISSUER,
     vaultScope: [],
     ttlSeconds: 600,
+    authTime: new Date(),
   });
   return `Bearer ${s.token}`;
 }

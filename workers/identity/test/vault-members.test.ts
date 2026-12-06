@@ -72,7 +72,8 @@ let seq = 0;
 const uniq = (p: string) => `${p}${Date.now().toString(36)}${seq++}`;
 
 async function accountBearer(userId: string, clientId = ACCOUNT_TOKEN_CLIENT_ID) {
-  const s = await signAccessToken(env.DB, { sub: userId, scopes: [`account:${userId}:admin`], audience: ACCOUNT_TOKEN_AUDIENCE, clientId, issuer: ISSUER, vaultScope: [], ttlSeconds: 600, emailVerified: true });
+  // auth_time now: an owner who just signed in (a handover offer takes a recent sign-in, test/step-up.test.ts).
+  const s = await signAccessToken(env.DB, { sub: userId, scopes: [`account:${userId}:admin`], audience: ACCOUNT_TOKEN_AUDIENCE, clientId, issuer: ISSUER, vaultScope: [], ttlSeconds: 600, emailVerified: true, authTime: new Date() });
   return `Bearer ${s.token}`;
 }
 /** A vault token as the owner's own Parachute holds it (client parachute-app), or as another app would. */

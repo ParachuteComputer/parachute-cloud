@@ -12,11 +12,13 @@
  * Linking needs both halves: the account's own bearer (`requireAccount(…, "admin")`), and proof of the key — `event`
  * is a NIP-98 event signed by the key for THIS request (`u` = this URL, `method` POST, no `payload`) that also names
  * the account it links to (`["account", <id>]`), checked by the same verifier as sign-in (signature, kind, ±60 s,
- * single-use id). Only the account's own first-party token, on a verified account. So a stolen account token can't link a key its
- * holder doesn't have, and a signature captured elsewhere can't link a key to the wrong account.
+ * single-use id). Only the account's own first-party token, on a verified account, minted from a sign-in at most ten
+ * minutes old (`403 step_up_required` otherwise: sign in again; a key's own NIP-98 sign-in is always recent). So a stolen
+ * account token can't link a key its holder doesn't have, a signature captured elsewhere can't link a key to the wrong
+ * account, and a session cookie left signed in for weeks can't add a standing way in.
  * A key already linked to another account is refused (409): one key signs in as one account.
  */
-import { requireAccount, readJsonBody } from "./account-api.ts";
+import { requireAccount, requireRecentSignIn, readJsonBody } from "./account-api.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { NostrAuthError, isPlaceholderAddress, isUniqueViolation, parseNostrEvent, verifyNostrRequest } from "./nostr-auth.ts";
 import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
@@ -56,6 +58,10 @@ export async function handleAccountPubkeyLink(db: D1Database, req: Request, deps
   // An unverified account may be claimed later by its address's owner (auth-handlers.ts claimUnverifiedAccount);
   // a key linked before that would be a way back in. Link after proving the address.
   if (!auth.user.emailVerified) return err(403, "unverified_account", "verify your address before linking a sign-in key");
+  // A linked key signs in on its own, through logout and a password change: a live session alone doesn't link one,
+  // a recent sign-in does (T-576; account-api.ts requireRecentSignIn).
+  const stale = requireRecentSignIn(auth, deps, "linking a sign-in key");
+  if (stale) return stale;
   const body = await readJsonBody(req);
   const event = parseNostrEvent(body.event);
   if (!event) return err(400, "invalid_request", "event: a NIP-98 event (kind 27235) signed by the key, for this request");

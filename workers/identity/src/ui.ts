@@ -357,8 +357,8 @@ export interface ConsentProps {
   email: string;
   /**
    * The app registered itself (RFC 7591) and Parachute can't vouch for it: not
-   * a reserved Parachute client id and not returning only to Parachute's own
-   * pages (oauth-connections.ts `isVouchedClient`). Shows the "Self-registered" label.
+   * a reserved Parachute client id, whatever its return addresses
+   * (oauth-connections.ts `isVouchedClient`). Shows the "Self-registered" label.
    */
   unverified: boolean;
   /**

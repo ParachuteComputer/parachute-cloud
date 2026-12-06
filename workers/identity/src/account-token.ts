@@ -127,6 +127,8 @@ async function handleNostrAccountToken(db: D1Database, req: Request, deps: OAuth
     ttlSeconds: ACCOUNT_TOKEN_TTL_SECONDS,
     now: deps.now,
     emailVerified: user.emailVerified,
+    // The key signed this very request: a sign-in made now (account-api.ts requireRecentSignIn).
+    authTime: deps.now?.() ?? new Date(),
     ...(viaAdmin ? { permissions: { admin_pubkey: pubkey } } : {}),
   });
   return jsonResponse(
@@ -189,11 +191,13 @@ export async function handleAccountToken(db: D1Database, req: Request, deps: OAu
   // /account/* gate accepts. Joined: either the claim already deleted the
   // session (no row → 401) or the flag predates the claim (stamped false →
   // refused once the account is verified).
-  const verified = await db
-    .prepare("SELECT u.email_verified AS v FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND u.id = ?")
+  // The session's own sign-in time rides along as `auth_time` (a slide moves only expires_at, sessions.ts), so the
+  // actions that need a recent sign-in can tell a fresh one from a cookie months old (account-api.ts requireRecentSignIn).
+  const row = await db
+    .prepare("SELECT u.email_verified AS v, s.created_at AS signed_in FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND u.id = ?")
     .bind(parseSessionCookie(req.headers.get("cookie")), user.id)
-    .first<number>("v");
-  if (verified === null) {
+    .first<{ v: number; signed_in: string }>();
+  if (!row) {
     return jsonError(401, "unauthenticated", "no active session — sign in first");
   }
 
@@ -212,7 +216,8 @@ export async function handleAccountToken(db: D1Database, req: Request, deps: OAu
     now: deps.now,
     // Stateless, so a legacy-account claim can't revoke it; the /account/*
     // gate refuses a token minted unverified once the account is verified.
-    emailVerified: verified === 1,
+    emailVerified: row.v === 1,
+    authTime: new Date(row.signed_in),
   });
 
   return jsonResponse(

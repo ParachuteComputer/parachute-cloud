@@ -77,11 +77,20 @@ export function revokeReq(fields: Record<string, string>): Request {
   });
 }
 
-/** GET /oauth/authorize with query params + an optional session cookie. */
-export function authorizeGetReq(query: Record<string, string>, sessionId?: string): Request {
+/**
+ * The Fetch Metadata a browser sends on a page it opens itself (a typed address, a link, a redirect, a form): what the
+ * authorize page reads before Parachute's own web app is let in without a page (oauth-authorize.ts documentNavigation).
+ */
+export const NAVIGATION: Record<string, string> = { "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
+
+/**
+ * GET /oauth/authorize with query params + an optional session cookie, as a browser's page load
+ * ({@link NAVIGATION}); pass `fetchMeta` to send other Fetch Metadata, or `{}` for none.
+ */
+export function authorizeGetReq(query: Record<string, string>, sessionId?: string, fetchMeta: Record<string, string> = NAVIGATION): Request {
   const url = new URL(`${ISSUER}/oauth/authorize`);
   for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...fetchMeta };
   if (sessionId) headers.cookie = `${SESSION_COOKIE}=${sessionId}`;
   return new Request(url.toString(), { headers });
 }
@@ -101,6 +110,7 @@ export function consentReq(
     method: "POST",
     body,
     headers: {
+      ...NAVIGATION,
       "content-type": "application/x-www-form-urlencoded",
       origin: ISSUER,
       cookie: `${SESSION_COOKIE}=${opts.sessionId}; parachute_id_csrf=${CSRF}`,
@@ -115,6 +125,7 @@ export function loginReq(fields: Record<string, string>, opts: { email: string; 
     method: "POST",
     body,
     headers: {
+      ...NAVIGATION,
       "content-type": "application/x-www-form-urlencoded",
       origin: ISSUER,
       cookie: `parachute_id_csrf=${CSRF}`,
