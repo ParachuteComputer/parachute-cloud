@@ -12,7 +12,8 @@
  *     NEVER a vault_token (a token in model context is a credential leak).
  *   - `query-records` (and its old name `query-notes`) — the vault's own query tool, every argument passed on: an
  *     optional `vault` targets one vault; omitted → every vault of the person's own the connection covers, per-vault
- *     attribution, no cross-vault ranking (a hybrid search, `aggregate` and `near` need `vault`; see runQuery).
+ *     attribution, no cross-vault ranking (a semantic or hybrid search, `aggregate`, `cursor` and the like need `vault`;
+ *     see runQuery).
  *   - `create-record` / `update-record` / `delete-record` (and the old note names) — the vault's own tools, forwarded through
  *     one hop at write to the ONE vault the call names in `vault` (required), only where this connection's level on
  *     that vault ({@link keyLevelOnVault}, THE LEVEL SEAM) is write or more, stamped with the key that made it.
@@ -539,7 +540,11 @@ type VaultQueryEntry =
 
 /** The query tools' `vault`: optional, unlike every other vault tool's (parachute-core hub account-mcp-backend.ts
  *  VAULT_FIELD_FAN_OUT), and a fan-out reads only the person's own vaults (a shared one is reached when named). */
-const VAULT_FIELD_FAN_OUT = { type: "string", description: "Vault name (list-vaults shows them). Omit to query every vault of your own." } as const;
+const VAULT_FIELD_FAN_OUT = {
+  type: "string",
+  description:
+    "Vault name (list-vaults shows them). Omit to ask every vault of your own, answers grouped per vault; a semantic or hybrid search, aggregate, near, versions or cursor needs one vault named.",
+} as const;
 
 /** A vault's answer to `tools/call`, as much of it as a query row needs. */
 type QueryRpcAnswer = {
@@ -589,7 +594,6 @@ async function queryOneVault(
   there: DoorMembership | null,
   args: Record<string, unknown>,
   door: "notes" | "records",
-  fannedOut = false,
 ): Promise<VaultQueryEntry> {
   const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: door === "records" ? "query-records" : "query-notes", arguments: args } };
   const accept = { accept: "application/json, text/event-stream" };
@@ -619,18 +623,9 @@ async function queryOneVault(
     ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
     ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
   });
-  if (fannedOut) {
-    // A fan-out holds each vault's answer to a bound, so many vaults' bodies can't fill this worker's memory.
-    const body = (await readDoorJson(res, DOOR_ANSWER_MAX_BYTES)) as QueryRpcAnswer | null;
-    if (res.ok && body === null) return { vault, error: `this vault's answer was larger than a query across vaults reads; name the vault (vault: "${vault}") or ask for less` };
-    return queryRow(vault, res.status, body, door);
-  }
-  let body: QueryRpcAnswer | null = null;
-  try {
-    body = (await res.json()) as QueryRpcAnswer;
-  } catch {
-    // Not JSON: the status says it.
-  }
+  // Each answer is read up to a bound, so a large one (or many vaults' bodies) can't fill this worker's memory.
+  const body = (await readDoorJson(res, DOOR_ANSWER_MAX_BYTES)) as QueryRpcAnswer | null;
+  if (res.ok && body === null) return { vault, error: "the vault's answer was larger than this door reads; ask for less (a smaller limit, or without bodies)" };
   return queryRow(vault, res.status, body, door);
 }
 
@@ -639,15 +634,15 @@ async function queryOneVault(
  * queryNotesOverlay): the vault's own query tool, with every argument but `vault` passed to it unchanged. `vault`
  * names one vault this connection reaches (anything else is refused before any hop, never silently reached);
  * omitted, the call goes to every vault of the person's own that the connection covers, concurrently, grouped per
- * vault (not ranked across vaults), with `limit` clamped to {@link MAX_NOTES_LIMIT} per vault and each answer read to a
- * bound. A question that costs a vault an embed or a whole scan ({@link oneVaultQuery}) needs `vault` named: across
+ * vault (not ranked across vaults), with `limit` clamped to {@link MAX_NOTES_LIMIT} per vault. Every answer is read
+ * to a bound. A question that costs a vault an embed or a whole scan ({@link oneVaultQuery}) needs `vault` named: across
  * every vault it would multiply that cost by the vault count.
  */
 async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, door: "notes" | "records") {
   const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
   const { vault: named, ...rest } = args;
   if (named !== undefined && named !== null && named !== "" && typeof named !== "string") {
-    throw new AccountToolError("vault_not_covered", `\`vault\` is a vault's name. This connection reaches ${reachList(coverage, ctx.grant)}.`);
+    throw new AccountToolError("vault_required", `\`vault\` is one vault's name, as a string. This connection reaches ${reachList(coverage, ctx.grant)}.`, { field: "vault" });
   }
   if (typeof named === "string" && named.length > 0) {
     // A vault on another door is queried only when named: the fan-out stays among the account's own vaults.
@@ -671,7 +666,8 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
     }
     return { vaults_queried: [wanted], results: [await settle(wanted, queryOneVault(ctx, wanted, null, rest, door))] };
   }
-  const oneVault = Object.keys(rest).filter((k) => rest[k] !== undefined && oneVaultQuery(k, rest[k]));
+  // A connection that reaches one vault asks it whatever it asks: nothing is multiplied.
+  const oneVault = coverage.names.length > 1 ? Object.keys(rest).filter((k) => rest[k] !== undefined && oneVaultQuery(k, rest[k])) : [];
   if (oneVault.length > 0) {
     throw new AccountToolError(
       "vault_required",
@@ -680,20 +676,22 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
     );
   }
   // A limit as a numeric string ("10") is taken as the number it says, as the REST fan-out took it.
-  const asked = typeof rest.limit === "string" && /^\d+$/.test(rest.limit.trim()) ? Number(rest.limit.trim()) : rest.limit;
+  const asked = typeof rest.limit === "string" && rest.limit.trim() !== "" && Number.isFinite(Number(rest.limit)) ? Number(rest.limit) : rest.limit;
   const limit = typeof asked === "number" && Number.isFinite(asked) ? Math.min(Math.max(1, Math.floor(asked)), MAX_NOTES_LIMIT) : asked;
   const fanned = limit === undefined ? rest : { ...rest, limit };
-  const results = await Promise.all(coverage.names.map((name) => settle(name, queryOneVault(ctx, name, null, fanned, door, true))));
+  const results = await Promise.all(coverage.names.map((name) => settle(name, queryOneVault(ctx, name, null, fanned, door))));
   return { vaults_queried: coverage.names, results };
 }
 
 /**
- * What a query may ask only of one named vault: a hybrid search (a Workers AI embed and a vector scan per vault, which
- * Cloud keeps off by default for its cost), an aggregate (a scan of the whole vault), and `near` (anchored to one
- * vault's record).
+ * What a query may ask only of one named vault: a semantic or hybrid search (a Workers AI embed and a vector scan per
+ * vault, which Cloud keeps off by default for its cost), an aggregate (a scan of the whole vault), `near` and
+ * `versions` (anchored to one vault's record), and `cursor` (one vault's place in its own list: a fan-out would hand
+ * back one per vault, and any vault takes another's).
  */
 function oneVaultQuery(key: string, value: unknown): boolean {
-  return key === "aggregate" || key === "near" || (key === "search_mode" && value === "hybrid");
+  if (key === "aggregate" || key === "near" || key === "near_text" || key === "versions" || key === "cursor") return true;
+  return (key === "semantic" && value === true) || (key === "search_mode" && value === "hybrid");
 }
 
 /** A vault that couldn't be reached (a timeout, a transport error) is its own row, never the whole call's failure. */

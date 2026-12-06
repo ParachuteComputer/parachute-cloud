@@ -346,7 +346,14 @@ describe("T-592: query-records single-vault MCP hop vs multi-vault fan-out", () 
   test("query-records without vault refuses a hybrid search, aggregate and near (an embed or a scan per vault) before any hop", async () => {
     const a = app();
     const s = await setup();
-    for (const args of [{ search: "x", search_mode: "hybrid" }, { aggregate: { op: "count" } }, { near: { note_id: "n1" } }]) {
+    for (const args of [
+      { search: "x", search_mode: "hybrid" },
+      { semantic: true, near_text: "that idea about remixes" },
+      { aggregate: { op: "count" } },
+      { near: { note_id: "n1" } },
+      { versions: { note_id: "n1" } },
+      { cursor: "" },
+    ]) {
       const r = await a.call(s.mixed, "query-records", args);
       expect(r.isError, JSON.stringify(args)).toBe(true);
       expect(r.structuredContent.error_type).toBe("vault_required");
@@ -356,6 +363,10 @@ describe("T-592: query-records single-vault MCP hop vs multi-vault fan-out", () 
     // named, the same question goes to that vault
     expect((await a.call(s.mixed, "query-records", { vault: s.A, search: "x", search_mode: "hybrid" })).isError).toBeFalsy();
     expect(a.hops).toHaveLength(1);
+    // a connection that reaches one vault asks it: nothing is multiplied
+    expect((await a.call(s.reader, "query-records", { aggregate: { op: "count" } })).isError).toBeFalsy();
+    expect(a.hops).toHaveLength(2);
+    expect(a.hops[1]!.vault).toBe(s.A);
   });
 
   test("query-records targeting an uncovered vault or traversal spelling is refused before any hop", async () => {
