@@ -19,6 +19,7 @@
  */
 import { docsPageUrl, refusalTopic } from "@openparachute/core/src/docs-tool.js";
 import { ACCOUNT_DOCS } from "../src/docs.ts";
+import { PARACHUTE_VERSION } from "../src/docs.ts";
 import { env } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
 import { handleAccountMcp } from "../src/account-mcp-http.ts";
@@ -146,7 +147,7 @@ describe("account MCP — transport rules", () => {
     const { body } = await callJson(res);
     expect(body.result.protocolVersion).toBe("2025-06-18");
     expect(body.result.capabilities).toHaveProperty("tools");
-    expect(body.result.serverInfo.name).toBe("parachute-account");
+    expect(body.result.serverInfo).toEqual({ name: "parachute-account", version: PARACHUTE_VERSION });
     expect(typeof body.result.instructions).toBe("string");
   });
 

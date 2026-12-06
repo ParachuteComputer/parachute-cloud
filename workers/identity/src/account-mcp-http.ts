@@ -54,6 +54,7 @@ import { type User, getUserById } from "./users.ts";
 import { getClient } from "./clients.ts";
 import type { Env } from "./env.ts";
 import { bufferHealth, connectorClass } from "./health-counters.ts";
+import { PARACHUTE_VERSION } from "./parachute-version.js";
 
 // --- transport constants (transcribed from workers/vault/src/mcp.ts) ---------
 
@@ -355,7 +356,7 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
         return result(id, {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: "parachute-account", version: "0.1.0" },
+          serverInfo: { name: "parachute-account", version: PARACHUTE_VERSION },
           instructions: await instructions(ctx),
         });
       }
@@ -518,7 +519,7 @@ async function handleModern(m: JsonRpcMessage, ctx: AccountToolContext): Promise
     const meta = r._meta && typeof r._meta === "object" ? (r._meta as Record<string, unknown>) : {};
     reply = {
       ...reply,
-      result: { resultType: "complete", ...r, _meta: { ...meta, [META_SERVER_INFO]: { name: "parachute-account", version: "0.1.0" } } },
+      result: { resultType: "complete", ...r, _meta: { ...meta, [META_SERVER_INFO]: { name: "parachute-account", version: PARACHUTE_VERSION } } },
     };
   }
   return withMcpCors(new Response(JSON.stringify(reply), { status: 200, headers: { "Content-Type": "application/json" } }));

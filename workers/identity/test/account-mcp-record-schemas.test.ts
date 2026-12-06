@@ -137,8 +137,8 @@ describe("T-592: /mcp tools/list serves real core schemas for record tools", () 
     const by = new Map(listed.map((t) => [t.name, t]));
 
     const expectedWrites: [string, string, string[]][] = [
-      ["create-record", "create-note", ["path", "body", "types", "tags", "fields", "links", "created_at", "if_exists", "records", "vault"]],
-      ["update-record", "update-note", ["id", "body", "append", "prepend", "body_edit", "fields", "tags", "types", "links", "path", "if_updated_at", "if_body_rev", "force", "if_missing", "records", "vault"]],
+      ["create-record", "create-note", ["path", "body", "types", "tags", "fields", "links", "created_at", "if_exists", "extension", "records", "vault"]],
+      ["update-record", "update-note", ["id", "body", "append", "prepend", "body_edit", "fields", "tags", "types", "links", "path", "if_updated_at", "if_body_rev", "force", "if_missing", "extension", "records", "vault"]],
       ["delete-record", "delete-note", ["id", "ids", "erase_history", "vault"]],
     ];
 

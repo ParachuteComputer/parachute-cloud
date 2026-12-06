@@ -161,7 +161,8 @@ key reads the public page as a stranger, which is stricter than a hub):
 - **Add a pack** with write access: the owner's write key may make and evolve types without losing anything: add
   fields, set parents, rename, merge, migrate values, delete a type no record carries (`/api/types/*`, MCP
   `manage-types`). A change that could lose or bind records, or change what a key or the published tag reaches, needs
-  admin; `/api/tags/*` stays admin.
+  admin; `/api/tags/*` stays admin. Admin's own change that reaches a key or the published tag is refused 409
+  `tag_in_use`, naming what it touches, until it is repeated with `force` (as on a box).
 - **Changes lists deletes**: write access reads `GET /api/history/deleted` and puts a record back.
 - **A public page for published records**: `https://<identity>/vault/<vault>/view/<id or path>`, published records only,
   for anyone with the link.

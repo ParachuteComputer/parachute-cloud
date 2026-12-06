@@ -1630,7 +1630,7 @@ export class VaultDO extends DurableObject {
       return handleHistoryCompact(request, this.store);
     }
     if (apiPath.startsWith("/tags")) {
-      return handleTags(request, this.store, apiPath.slice(5), scope, { ...writeCtx, ...(typeWriteOnly ? { typeWriteOnly: true } : {}) });
+      return handleTags(request, this.store, apiPath.slice(5), scope, { ...writeCtx, vaultName, ...(typeWriteOnly ? { typeWriteOnly: true } : {}) });
     }
     if (apiPath === "/find-path") {
       return handleFindPath(request, this.store, NO_TAG_SCOPE);

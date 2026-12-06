@@ -131,8 +131,7 @@ describe("tools/list: a vault's tools at the account door", () => {
         const mt = listed.find((t) => t.name === "manage-types")!;
         expect(mt.inputSchema.properties.name).toBeTruthy();
         expect(mt.inputSchema.properties.types).toBeTruthy();
-        expect(mt.description).toContain("`tag`/`name`");
-        expect(mt.description).toContain("batch `types`");
+        expect(mt.description).toContain("`name` or batch `types`");
       }
     }
   });

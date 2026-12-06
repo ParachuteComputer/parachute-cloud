@@ -1,17 +1,16 @@
-// The version both workers say (T-476: the brief's Docs line, the docs tool's pages, every refusal's `docs` address)
-// is the pinned parachute-core's: a pin move that changes core's version must change both constants with it.
+// The version both workers say (MCP serverInfo.version; T-476: the brief's Docs line, the docs tool's pages, every
+// refusal's `docs` address) is the engine's own PARACHUTE_VERSION (core version.ts, core #232), read here from the pinned
+// checkout beside this repository (scripts/materialize-vault-core.sh). A pin that moves the version fails here until both
+// workers' src/parachute-version.ts move with it.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { PARACHUTE_VERSION as core } from "../../parachute-core/packages/vault/core/src/version.ts";
+import { PARACHUTE_VERSION as vault } from "../workers/vault/src/parachute-version.ts";
+import { PARACHUTE_VERSION as identity } from "../workers/identity/src/parachute-version.ts";
 
-const root = resolve(import.meta.dir, "..");
-const read = (p: string) => readFileSync(resolve(root, p), "utf8");
-
-test("both workers' PARACHUTE_VERSION is scripts/core-source.env's PARACHUTE_CORE_VERSION", () => {
-  const pinned = read("scripts/core-source.env").match(/^PARACHUTE_CORE_VERSION="([^"]+)"/m)?.[1];
-  expect(pinned).toBeString();
-  for (const file of ["workers/vault/src/docs.ts", "workers/identity/src/docs.ts"]) {
-    const said = read(file).match(/export const PARACHUTE_VERSION = "([^"]+)";/)?.[1];
-    expect({ file, version: said }).toEqual({ file, version: pinned });
-  }
+test("both workers' PARACHUTE_VERSION is the pinned engine's PARACHUTE_VERSION", () => {
+  const pinned = readFileSync(resolve(import.meta.dir, "../scripts/core-source.env"), "utf8").match(/^PARACHUTE_CORE_VERSION="([^"]+)"/m)?.[1];
+  expect(core).toBe(pinned!);
+  expect({ vault, identity }).toEqual({ vault: core, identity: core });
 });

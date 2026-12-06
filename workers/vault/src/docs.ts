@@ -5,12 +5,9 @@
  */
 import { docsOrigin, type DocsContext } from "@openparachute/core/src/docs-tool.js";
 
-/**
- * The Parachute version this door runs: the pinned parachute-core's (`PARACHUTE_CORE_VERSION` in
- * scripts/core-source.env; test-bun/core-version.test.ts holds the two equal, so a pin move that changes the version
- * changes this too). The engine package itself is 0.1.0 and never moves, so it can't say.
- */
-export const PARACHUTE_VERSION = "0.9.0";
+import { PARACHUTE_VERSION } from "./parachute-version.js";
+
+export { PARACHUTE_VERSION };
 
 /** This door's docs, from the worker's env (empty: parachute.computer). */
 export function cloudDocs(env: { PARACHUTE_DOCS_URL?: string } | undefined): DocsContext {
