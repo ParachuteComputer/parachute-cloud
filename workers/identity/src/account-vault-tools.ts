@@ -12,7 +12,8 @@
  */
 import { DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA } from "@openparachute/core/src/docs-tool.js";
 import { toolAnnotations, type McpToolAnnotations } from "@openparachute/core/src/mcp-annotations.js";
-import { RECORD_DESCRIPTIONS, recordSchema } from "@openparachute/core/src/mcp-records.js";
+import { acceptedParams } from "@openparachute/core/src/mcp-manifest.js";
+import { RECORD_DESCRIPTIONS, noteAliasDescription, noteAliasSchema, recordParamNames, recordSchema } from "@openparachute/core/src/mcp-records.js";
 import { NEW_TOOLS, SHORT_TOOLS } from "@openparachute/core/src/mcp-short.js";
 
 /** One vault tool as a vault lists it: no `vault` selector yet. */
@@ -24,13 +25,47 @@ export interface ListedVaultTool {
 
 const short = (name: string): ListedVaultTool => ({ name, description: SHORT_TOOLS[name]!.description, inputSchema: SHORT_TOOLS[name]!.inputSchema as Record<string, unknown> });
 const folded = (name: string): ListedVaultTool => ({ name, description: NEW_TOOLS[name]!.description, inputSchema: NEW_TOOLS[name]!.inputSchema as Record<string, unknown> });
+const record = (name: string, noteTool: string): ListedVaultTool => ({
+  name,
+  description: RECORD_DESCRIPTIONS[name]!,
+  inputSchema: recordSchema(noteTool, SHORT_TOOLS[noteTool]!.inputSchema as Record<string, unknown>),
+});
+const noteAlias = (noteTool: string): ListedVaultTool => ({
+  name: noteTool,
+  description: noteAliasDescription(noteTool),
+  inputSchema: noteAliasSchema(SHORT_TOOLS[noteTool]!.inputSchema),
+});
 
 /** `docs`, as a vault lists it. */
 export const DOCS_TOOL: ListedVaultTool = { name: "docs", description: DOCS_DESCRIPTION, inputSchema: DOCS_INPUT_SCHEMA as unknown as Record<string, unknown> };
 
+/** `query-records`, as a vault lists it (the account door adds an optional `vault` selector). */
+export const RECORD_QUERY_TOOL: ListedVaultTool = record("query-records", "query-notes");
+
+/** The record write tools, as a vault lists them (the account door adds a required `vault` selector). */
+export const RECORD_WRITE_TOOLS: readonly ListedVaultTool[] = [
+  record("create-record", "create-note"),
+  record("update-record", "update-note"),
+  record("delete-record", "delete-note"),
+];
+
+/** The deprecated 0.8 note-named query and write aliases, as a vault lists them through 0.9. */
+export const OLD_QUERY_TOOL: ListedVaultTool = noteAlias("query-notes");
+export const OLD_WRITE_TOOLS: readonly ListedVaultTool[] = [
+  noteAlias("create-note"),
+  noteAlias("update-note"),
+  noteAlias("delete-note"),
+];
+
+const QUERY_NOTES_SHORT_KEYS = Object.keys((SHORT_TOOLS["query-notes"]!.inputSchema as { properties?: object }).properties ?? {});
+/** Every parameter `query-notes` accepts in core's full reference + short schema. */
+export const QUERY_NOTES_ACCEPTED: readonly string[] = [...new Set([...(acceptedParams("query-notes") ?? []), ...QUERY_NOTES_SHORT_KEYS])];
+/** Every parameter `query-records` accepts in core (record words plus deprecated note aliases). */
+export const QUERY_RECORDS_ACCEPTED: readonly string[] = recordParamNames("query-records", QUERY_NOTES_ACCEPTED);
+
 /** The vault tools a connection that can only read is shown, in the order a vault lists them. */
 export const VAULT_READ_TOOLS: readonly ListedVaultTool[] = [
-  { name: "list-types", description: RECORD_DESCRIPTIONS["list-types"]!, inputSchema: recordSchema("list-tags", SHORT_TOOLS["list-tags"]!.inputSchema as Record<string, unknown>) },
+  record("list-types", "list-tags"),
   short("vault-info"),
   DOCS_TOOL,
   short("doctor"),

@@ -51,7 +51,20 @@ import {
 } from "@openparachute/door-contract";
 import { plainMessage, refusalOfError } from "@openparachute/core/src/mcp-refusal.js";
 import { buildDocsTool, type DocsContext } from "@openparachute/core/src/docs-tool.js";
-import { DOCS_TOOL, VAULT_READ_TOOLS, VAULT_WRITE_TOOLS, vaultToolAnnotations, vaultToolNeed, type ListedVaultTool } from "./account-vault-tools.ts";
+import {
+  DOCS_TOOL,
+  OLD_QUERY_TOOL,
+  OLD_WRITE_TOOLS as OLD_VAULT_WRITE_TOOLS,
+  QUERY_NOTES_ACCEPTED,
+  QUERY_RECORDS_ACCEPTED,
+  RECORD_QUERY_TOOL,
+  RECORD_WRITE_TOOLS,
+  VAULT_READ_TOOLS,
+  VAULT_WRITE_TOOLS,
+  vaultToolAnnotations,
+  vaultToolNeed,
+  type ListedVaultTool,
+} from "./account-vault-tools.ts";
 import { ACCOUNT_DOCS } from "./docs.ts";
 import { unknownParams } from "@openparachute/core/src/mcp-short.js";
 import { type BriefVault, CREATE_VAULT_RULE, mainOf } from "@openparachute/core/src/account-brief.js";
@@ -82,7 +95,7 @@ import { latestUsageForVaults } from "./usage.ts";
 export const FANOUT_TIMEOUT_MS = 10_000;
 
 /** The per-vault `limit` ceiling on a fan-out query. Clamped at this seam
- *  (`buildNotesQuery`) as defense-in-depth: the vault RS enforces its own cap,
+ *  (runQuery) as defense-in-depth: the vault RS enforces its own cap,
  *  but a fan-out multiplies per-call cost across every covered vault, so an
  *  unbounded `limit` is capped BEFORE the mint. */
 export const MAX_NOTES_LIMIT = 100;
@@ -272,13 +285,6 @@ export interface AccountToolAnnotations {
   openWorldHint: boolean;
 }
 const READ_ONLY: AccountToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-/**
- * A write tool's hints are the vault's own for that tool at `write` (the level the hop runs at): parachute-core
- * mcp-annotations.ts, where create-* and update-* can overwrite and delete-* removes. This worker doesn't build
- * against the engine, so they are restated here; account-door-hints.test.ts holds them to the engine's table.
- */
-const CHANGE: AccountToolAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
-const REMOVE: AccountToolAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
 
 /** A single account-MCP tool: a pure definition + an executor that throws
  *  {@link AccountToolError} on a business failure. */
@@ -523,243 +529,167 @@ const createVaultTool: AccountMcpTool = {
   },
 };
 
-// --- query-notes (the ownership-resolved fan-out) ----------------------------
+// --- query-records and query-notes (one named vault, or a fan-out across the person's own) ----------------------
 
-/** One vault's contribution to a fan-out — either its notes payload or an
- *  isolated error (a failed vault never fails the whole call). */
+/** One vault's row in a query's answer: its records (its notes, under the old name), or its own refusal. A failed
+ *  vault never fails the whole call. */
 type VaultQueryEntry =
   | { vault: string; notes: unknown }
   | { vault: string; records: unknown }
   | { vault: string; error: string; error_type?: string };
 
-/**
- * Build the vault REST `/api/notes` query string from the Wave A common subset
- * (`search` + `tag` + `metadata` + `limit`). `metadata` rides the JSON `metadata=`
- * param the vault REST accepts (mutually exclusive with the bracket form, which
- * we never emit). Under full-text `search` the vault honors only `tag` + `limit`
- * (metadata is inert there) — the documented common-subset boundary; full
- * per-param parity across vaults is Wave B.
- */
-function buildNotesQuery(args: Record<string, unknown>): string {
-  const p = new URLSearchParams();
-  if (typeof args.search === "string" && args.search.length > 0) p.set("search", args.search);
-  const rawTags = Array.isArray(args.tag) ? args.tag : typeof args.tag === "string" ? [args.tag] : [];
-  for (const t of rawTags) if (typeof t === "string" && t.length > 0) p.append("tag", t);
-  if (args.metadata && typeof args.metadata === "object") p.set("metadata", JSON.stringify(args.metadata));
-  const rawLimit =
-    typeof args.limit === "number"
-      ? args.limit
-      : typeof args.limit === "string"
-        ? Number.parseInt(args.limit, 10)
-        : undefined;
-  if (rawLimit !== undefined && Number.isFinite(rawLimit)) {
-    // Defense-in-depth clamp to [1, MAX_NOTES_LIMIT]. A fan-out multiplies each
-    // vault's per-call cost by the number of covered vaults, so an unbounded
-    // `limit` passed straight through is a cheap way to amplify a cross-vault
-    // read. The vault RS also enforces its own ceiling; we clamp here too so the
-    // amplification is capped at THIS seam, before the mint fans out.
-    const clamped = Math.min(Math.max(1, Math.floor(rawLimit)), MAX_NOTES_LIMIT);
-    p.set("limit", String(clamped));
+/** The query tools' `vault`: optional, unlike every other vault tool's (parachute-core hub account-mcp-backend.ts
+ *  VAULT_FIELD_FAN_OUT), and a fan-out reads only the person's own vaults (a shared one is reached when named). */
+const VAULT_FIELD_FAN_OUT = { type: "string", description: "Vault name (list-vaults shows them). Omit to query every vault of your own." } as const;
+
+/** A vault's answer to `tools/call`, as much of it as a query row needs. */
+type QueryRpcAnswer = {
+  result?: { isError?: unknown; structuredContent?: { error_type?: unknown; message?: unknown }; content?: { type?: unknown; text?: unknown }[] };
+  error?: string | { message?: unknown; data?: unknown };
+  error_type?: unknown;
+  message?: unknown;
+};
+
+/** A vault's answer to a query, as its row: what it found, parsed from its text, or its refusal in its own words and
+ *  type (as the box's fan-out row carries them, account-mcp-backend.ts notesFromMcpResult). */
+function queryRow(vault: string, status: number, body: QueryRpcAnswer | null, door: "notes" | "records"): VaultQueryEntry {
+  const refusal = (error: string, type: unknown): VaultQueryEntry => ({ vault, error, ...(typeof type === "string" ? { error_type: type } : {}) });
+  // The vault's router refused before MCP (busy, importing, signed out): a REST body.
+  if (typeof body?.error === "string") return refusal(typeof body.message === "string" ? body.message : body.error, body.error_type);
+  // A vault from before one way to refuse said a tool's refusal as a JSON-RPC error.
+  if (body?.error) {
+    const data = body.error.data && typeof body.error.data === "object" ? (body.error.data as Record<string, unknown>) : {};
+    return refusal(typeof body.error.message === "string" ? plainMessage(body.error.message) : "query failed", data.error_type);
   }
-  return p.toString();
+  const result = body?.result;
+  if (!result) return refusal(`vault responded ${status}`, undefined);
+  const text = result.content?.find((c) => c?.type === "text" && typeof c.text === "string")?.text as string | undefined;
+  if (result.isError === true) {
+    const sc = result.structuredContent;
+    return refusal(typeof sc?.message === "string" ? sc.message : (text ?? "query failed"), sc?.error_type);
+  }
+  if (text === undefined) return refusal("vault MCP result had no text content", undefined);
+  let found: unknown;
+  try {
+    found = JSON.parse(text);
+  } catch {
+    return refusal("vault MCP result was not JSON", undefined);
+  }
+  return door === "records" ? { vault, records: found } : { vault, notes: found };
 }
 
 /**
- * The `/api/records` query string for query-records, in record words (the vault's records door, rest/records.ts):
- * `search`, `type` (a type and its subtypes), `tag` (plain labels), `fields` (field filters, the notes door's
- * `metadata`), and `limit`, clamped as {@link buildNotesQuery} clamps it.
- */
-function buildRecordsQuery(args: Record<string, unknown>): string {
-  const p = new URLSearchParams(buildNotesQuery({ ...args, metadata: args.fields }));
-  const types = Array.isArray(args.type) ? args.type : typeof args.type === "string" ? [args.type] : [];
-  for (const t of types) if (typeof t === "string" && t.length > 0) p.append("type", t);
-  return p.toString();
-}
-
-/**
- * Query ONE vault through the bridge mint. Throws on transport/timeout (the
- * caller's `Promise.allSettled` converts that to an isolated `{ vault, error }`);
- * returns a `{ vault, error }` for a non-2xx (the vault answered, unhappily) and
- * `{ vault, notes }` on success. The mint is a 60s `vault:<name>:read` token
- * stamped `client_id="parachute-account"`, aborted at {@link FANOUT_TIMEOUT_MS}.
+ * Ask ONE vault its own query tool, at read (never the person's role, never admin): a vault of this door through the
+ * bridge mint (`client_id` "parachute-account", a 60s `vault:<name>:read` token), a vault on another door with the
+ * member's token there. Any argument the vault takes (`id`, `path_prefix`, `include_body`, `lines`, `aggregate`, …) is
+ * answered exactly as that vault's own address answers it. Aborted at {@link FANOUT_TIMEOUT_MS}.
  */
 async function queryOneVault(
-  db: D1Database,
-  deps: OAuthDeps,
-  accountId: string,
-  vaultName: string,
+  ctx: AccountToolContext,
+  vault: string,
+  there: DoorMembership | null,
   args: Record<string, unknown>,
-  permissions?: Record<string, unknown>,
-  door: "notes" | "records" = "notes",
+  door: "notes" | "records",
 ): Promise<VaultQueryEntry> {
-  const qs = door === "records" ? buildRecordsQuery(args) : buildNotesQuery(args);
-  const res = await callVaultApi(db, deps, {
-    userId: accountId,
-    vaultName,
-    method: "GET",
-    apiPath: qs ? `/api/${door}?${qs}` : `/api/${door}`,
-    verb: "read",
-    clientId: ACCOUNT_TOKEN_CLIENT_ID,
-    signal: AbortSignal.timeout(FANOUT_TIMEOUT_MS),
-    ...(permissions !== undefined ? { permissions } : {}),
-  });
-  if (!res.ok) {
-    let detail = `vault responded ${res.status}`;
-    let errorType: string | undefined;
+  const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: door === "records" ? "query-records" : "query-notes", arguments: args } };
+  const accept = { accept: "application/json, text/event-stream" };
+  if (there) {
+    const ref = doorVaultRef(there);
     try {
-      const body = (await res.json()) as Record<string, unknown>;
-      if (typeof body.error === "string") detail = body.error;
-      // The vault's own word for the refusal rides beside it (T-476, as a box's fan-out row carries it).
-      if (typeof body.error_type === "string") errorType = body.error_type;
-    } catch {
-      // Non-JSON error body — keep the status-only detail.
-    }
-    return { vault: vaultName, error: detail, ...(errorType !== undefined ? { error_type: errorType } : {}) };
-  }
-  const answer = await res.json();
-  return door === "records" ? { vault: vaultName, records: answer } : { vault: vaultName, notes: answer };
-}
-
-/**
- * Fan a keyword/structured query out across `targets`, concurrently. Uses
- * `Promise.allSettled` so a rejection (timeout / transport error) on one vault
- * becomes that vault's `{ vault, error }` entry — never a whole-call failure —
- * and results stay GROUPED per vault with attribution (no cross-vault ranking).
- */
-async function fanOut(
-  db: D1Database,
-  deps: OAuthDeps,
-  accountId: string,
-  targets: string[],
-  args: Record<string, unknown>,
-  permissions?: Record<string, unknown>,
-  door: "notes" | "records" = "notes",
-): Promise<VaultQueryEntry[]> {
-  const settled = await Promise.allSettled(
-    targets.map((name) => queryOneVault(db, deps, accountId, name, args, permissions, door)),
-  );
-  return settled.map((s, i) =>
-    s.status === "fulfilled"
-      ? s.value
-      : { vault: targets[i]!, error: s.reason instanceof Error ? s.reason.message : "query failed" },
-  );
-}
-
-const queryNotesTool: AccountMcpTool = {
-  name: "query-notes",
-  annotations: READ_ONLY,
-  description: oldNameOf("query-records"),
-  inputSchema: {
-    type: "object",
-    properties: {
-      vault: {
-        type: "string",
-        description:
-          "Target a single vault by name: one of the vaults this connection reaches (list-vaults), a vault shared with the person included. Omit to query all of their own.",
-      },
-      search: { type: "string", description: "Full-text keyword query." },
-      tag: {
-        type: ["string", "array"],
-        items: { type: "string" },
-        description: "Restrict to notes carrying this tag (or any of these tags).",
-      },
-      metadata: {
-        type: "object",
-        description:
-          "Structured metadata filters, e.g. {\"status\":{\"eq\":\"open\"}} (applies to non-search queries).",
-      },
-      limit: { type: "number", description: "Maximum notes per vault (default 50)." },
-    },
-    additionalProperties: false,
-  },
-  async execute(args, ctx) {
-    return { ...(await runQuery(args, ctx, "notes")), deprecation: { tool: "query-notes", use: "query-records", removed_in: "1.0" } };
-  },
-};
-
-/** The account door's tools under their 0.9 names; the old note names stay listed through 0.9 (gone in 1.0). */
-function oldNameOf(use: string): string {
-  return `Old name of ${use}: the same tool, under the name 0.8 used. Use ${use}. Works until 1.0.`;
-}
-
-const queryRecordsTool: AccountMcpTool = {
-  name: "query-records",
-  annotations: READ_ONLY,
-  description:
-    "Search records across the account's vaults. Omit `vault` to fan the query out across every reachable vault " +
-    "(results are grouped per vault, not ranked across vaults); pass `vault` to target one. Takes keyword " +
-    "`search`, a `type` (and its subtypes), `tag` labels, `fields` filters and `limit` (meaning search is per vault, " +
-    "not fanned out).",
-  inputSchema: {
-    type: "object",
-    properties: {
-      vault: {
-        type: "string",
-        description:
-          "Target a single vault by name: one of the vaults this connection reaches (list-vaults), a vault shared with the person included. Omit to query all of their own.",
-      },
-      search: { type: "string", description: "Full-text keyword query." },
-      type: {
-        type: ["string", "array"],
-        items: { type: "string" },
-        description: "Records of this type (and its subtypes).",
-      },
-      tag: {
-        type: ["string", "array"],
-        items: { type: "string" },
-        description: "Restrict to records carrying this tag (or any of these tags).",
-      },
-      fields: {
-        type: "object",
-        description: "Field filters, e.g. {\"status\":{\"eq\":\"open\"}} (applies to non-search queries).",
-      },
-      limit: { type: "number", description: "Maximum records per vault (default 50)." },
-    },
-    additionalProperties: false,
-  },
-  async execute(args, ctx) {
-    return runQuery(args, ctx, "records");
-  },
-};
-
-/**
- * query-records and query-notes (its old name): the live coverage set, or the one covered vault `vault` names
- * (anything else is refused, never silently reached), fanned out through the bridge mint, grouped per vault.
- */
-async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, door: "notes" | "records") {
-  const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
-  let targets = coverage.names;
-  // A vault on another door is queried only when named: the fan-out stays among the account's own vaults.
-  if (ctx.deps.crossDoor && typeof args.vault === "string" && args.vault.includes("@")) {
-    const there = await doorTarget(ctx, args.vault.toLowerCase());
-    if (!there) throw new AccountToolError("vault_not_covered", `Vault "${args.vault}" is not among the vaults this connection reaches.`);
-    const ref = doorVaultRef(there.m);
-    const qs = door === "records" ? buildRecordsQuery(args) : buildNotesQuery(args);
-    let entry: VaultQueryEntry;
-    try {
-      const res = await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, { method: "GET", path: qs ? `/api/${door}?${qs}` : `/api/${door}`, need: "read", timeoutMs: FANOUT_TIMEOUT_MS });
-      const answer = (await readDoorJson(res, DOOR_ANSWER_MAX_BYTES)) as Record<string, unknown> | unknown[] | null;
-      if (!res.ok || answer === null) {
-        const b = (answer ?? {}) as Record<string, unknown>;
-        entry = { vault: ref, error: typeof b.error === "string" ? b.error : `vault responded ${res.status}`, ...(typeof b.error_type === "string" ? { error_type: b.error_type } : {}) };
-      } else entry = door === "records" ? { vault: ref, records: answer } : { vault: ref, notes: answer };
+      const res = await callDoorVault(ctx.db, ctx.deps, ctx.user, there, { method: "POST", path: "/mcp", need: "read", jsonBody: rpc, headers: accept, timeoutMs: FANOUT_TIMEOUT_MS });
+      // Another door's answer is read up to a bound (door-statements.ts readDoorJson).
+      const body = (await readDoorJson(res, DOOR_ANSWER_MAX_BYTES)) as QueryRpcAnswer | null;
+      if (res.ok && body === null) return { vault: ref, error: "the vault's answer was larger than this door reads from another door, or not JSON" };
+      return queryRow(ref, res.status, body, door);
     } catch (e) {
       hopRefusal(e, ref);
     }
-    return { vaults_queried: [ref], results: [entry] };
-  }
-  if (typeof args.vault === "string" && args.vault.length > 0) {
-    const wanted = args.vault.toLowerCase();
-    // A vault shared with the person is queried only when named (sharedTarget): the fan-out stays among their own.
-    if (!coverage.names.includes(wanted) && !(await sharedTarget(ctx, wanted))) {
-      throw new AccountToolError("vault_not_covered", `Vault "${args.vault}" is not among the vaults this connection reaches (list-vaults names them).`);
-    }
-    targets = [wanted];
   }
   const attribution = principalAttributionClaims(ctx.principal);
-  const results = await fanOut(ctx.db, ctx.deps, ctx.accountId, targets, args, attribution?.permissions, door);
-  return { vaults_queried: targets, results };
+  const res = await callVaultApi(ctx.db, ctx.deps, {
+    userId: ctx.accountId,
+    vaultName: vault,
+    method: "POST",
+    apiPath: "/mcp",
+    verb: "read",
+    clientId: ACCOUNT_TOKEN_CLIENT_ID,
+    extraHeaders: accept,
+    jsonBody: rpc,
+    signal: AbortSignal.timeout(FANOUT_TIMEOUT_MS),
+    ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
+  });
+  let body: QueryRpcAnswer | null = null;
+  try {
+    body = (await res.json()) as QueryRpcAnswer;
+  } catch {
+    // Not JSON: the status says it.
+  }
+  return queryRow(vault, res.status, body, door);
 }
+
+/**
+ * query-records and query-notes (its old name), as the box's account door answers them (account-mcp-backend.ts
+ * queryNotesOverlay): the vault's own query tool, with every argument but `vault` passed to it unchanged. `vault`
+ * names one vault this connection reaches (anything else is refused before any hop, never silently reached);
+ * omitted, the call goes to every vault of the person's own that the connection covers, concurrently, grouped per
+ * vault (not ranked across vaults), with `limit` clamped to {@link MAX_NOTES_LIMIT} per vault.
+ */
+async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, door: "notes" | "records") {
+  const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
+  const { vault: named, ...rest } = args;
+  if (named !== undefined && named !== "" && typeof named !== "string") {
+    throw new AccountToolError("vault_not_covered", `\`vault\` is a vault's name. This connection reaches ${reachList(coverage, ctx.grant)}.`);
+  }
+  if (typeof named === "string" && named.length > 0) {
+    // A vault on another door is queried only when named: the fan-out stays among the account's own vaults.
+    if (ctx.deps.crossDoor && named.includes("@")) {
+      const there = await doorTarget(ctx, named.toLowerCase());
+      if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches.`);
+      const ref = doorVaultRef(there.m);
+      // Another door mints the member's token at the member's level there, so a query takes only the parameters this
+      // pin's engine lists for it (refused in the engine's own words): no name another engine might run as a write.
+      const problem = unknownParams(door === "records" ? "query-records" : "query-notes", rest, door === "records" ? QUERY_RECORDS_ACCEPTED : QUERY_NOTES_ACCEPTED, true)[0];
+      if (problem) {
+        const { error_type, message, ...fields } = problem;
+        throw new AccountToolError(error_type, message, { ...fields, vault: ref });
+      }
+      return { vaults_queried: [ref], results: [await queryOneVault(ctx, ref, there.m, rest, door)] };
+    }
+    const wanted = named.toLowerCase();
+    // A vault shared with the person is queried only when named (sharedTarget): the fan-out stays among their own.
+    if (!coverage.names.includes(wanted) && !(await sharedTarget(ctx, wanted))) {
+      throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches (list-vaults names them).`);
+    }
+    return { vaults_queried: [wanted], results: [await settle(wanted, queryOneVault(ctx, wanted, null, rest, door))] };
+  }
+  const limit = typeof rest.limit === "number" && Number.isFinite(rest.limit) ? Math.min(Math.max(1, Math.floor(rest.limit)), MAX_NOTES_LIMIT) : rest.limit;
+  const fanned = limit === undefined ? rest : { ...rest, limit };
+  const results = await Promise.all(coverage.names.map((name) => settle(name, queryOneVault(ctx, name, null, fanned, door))));
+  return { vaults_queried: coverage.names, results };
+}
+
+/** A vault that couldn't be reached (a timeout, a transport error) is its own row, never the whole call's failure. */
+function settle(vault: string, row: Promise<VaultQueryEntry>): Promise<VaultQueryEntry> {
+  return row.catch((e: unknown) => ({ vault, error: e instanceof Error ? e.message : "query failed" }));
+}
+
+/** A query tool: the vault's own (words, schema), with the optional `vault` selector. */
+function queryTool(listed: ListedVaultTool, door: "notes" | "records"): AccountMcpTool {
+  const schema = listed.inputSchema;
+  return {
+    name: listed.name,
+    annotations: READ_ONLY,
+    description: listed.description,
+    inputSchema: { ...schema, properties: { ...((schema.properties as Record<string, unknown> | undefined) ?? {}), vault: VAULT_FIELD_FAN_OUT } },
+    async execute(args, ctx) {
+      const answer = await runQuery(args, ctx, door);
+      return door === "records" ? answer : { ...answer, deprecation: { tool: "query-notes", use: "query-records", removed_in: "1.0" } };
+    },
+  };
+}
+
+const queryRecordsTool = queryTool(RECORD_QUERY_TOOL, "records");
+const queryNotesTool = queryTool(OLD_QUERY_TOOL, "notes");
 
 // --- the vault's own tools, one named vault at a time ---------------------------
 
@@ -953,38 +883,19 @@ function vaultTool(
   };
 }
 
-/** A record write: the vault's own tool of that name at `write` (described here, its arguments the vault's own). */
-function writeTool(name: string, description: string): AccountMcpTool {
-  return vaultTool(
-    { name, description, inputSchema: { type: "object", properties: {}, additionalProperties: true } },
-    { need: () => "write", annotations: name.startsWith("delete-") ? REMOVE : CHANGE, writeOnly: true },
-  );
+/** A record write: the vault's own tool of that name at `write`, with core's schema + required `vault`. */
+function writeTool(listed: ListedVaultTool): AccountMcpTool {
+  return vaultTool(listed, {
+    need: () => "write",
+    annotations: vaultToolAnnotations(listed.name, true),
+    writeOnly: true,
+  });
 }
 
-const WRITE_TOOLS: readonly AccountMcpTool[] = [
-  writeTool(
-    "create-record",
-    "Create a record (or several) in ONE vault, named by `vault`. Takes the same arguments as that vault's own " +
-      "create-record. Needs write on that vault; list-vaults shows this connection's level on each.",
-  ),
-  writeTool(
-    "update-record",
-    "Update a record in ONE vault, named by `vault`. Takes the same arguments as that vault's own update-record. " +
-      "Needs write on that vault.",
-  ),
-  writeTool(
-    "delete-record",
-    "Delete a record in ONE vault, named by `vault`. Takes the same arguments as that vault's own delete-record. " +
-      "Needs write on that vault.",
-  ),
-];
+const WRITE_TOOLS: readonly AccountMcpTool[] = RECORD_WRITE_TOOLS.map(writeTool);
 
 /** The old note-named writes (0.9.1's), still listed through 0.9: the vault's own old tools, answered as before. */
-const OLD_WRITE_TOOLS: readonly AccountMcpTool[] = [
-  writeTool("create-note", oldNameOf("create-record")),
-  writeTool("update-note", oldNameOf("update-record")),
-  writeTool("delete-note", oldNameOf("delete-record")),
-];
+const OLD_WRITE_TOOLS: readonly AccountMcpTool[] = OLD_VAULT_WRITE_TOOLS.map(writeTool);
 
 /**
  * The rest of a vault's tools (T-573), so a connection at this one address loses nothing it would have at a single

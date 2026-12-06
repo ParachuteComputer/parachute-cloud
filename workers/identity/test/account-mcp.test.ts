@@ -22,6 +22,7 @@ import { ACCOUNT_DOCS } from "../src/docs.ts";
 import { env } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
 import { handleAccountMcp } from "../src/account-mcp-http.ts";
+import { MAX_NOTES_LIMIT } from "../src/account-mcp.ts";
 import { app } from "../src/index.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
@@ -57,6 +58,9 @@ function vaultFetchBy(responses: Record<string, unknown>): OAuthDeps["vaultFetch
     return Response.json(r ?? [], { status: 200 });
   };
 }
+
+/** A vault MCP door's answer to `tools/call`: what the tool found, as its text (the query tools' fan-out reads it). */
+const found = (x: unknown) => ({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(x) }] } });
 
 /** Mint an account bearer carrying the account-vaults family. `blanket` →
  *  `account:<id>:vaults`; `vaults` → one 4-part scope per name. Override
@@ -443,16 +447,28 @@ describe("account MCP — query-notes fan-out", () => {
     await seedVault("bravo", id);
     await seedVault("charlie", id);
     const { token } = await mintVaultsToken(id, { blanket: true });
-    const vaultFetch = vaultFetchBy({
-      alpha: [{ id: "a1" }],
+    const by = vaultFetchBy({
+      alpha: found([{ id: "a1" }]),
       bravo: "throw", // transport failure / timeout — must NOT fail the whole call
-      charlie: [{ id: "c1" }],
-    });
+      charlie: found([{ id: "c1" }]),
+    })!;
+    const hops: { path: string; body: any }[] = [];
+    const vaultFetch: OAuthDeps["vaultFetch"] = async (input, init) => {
+      const req = new Request(input as RequestInfo, init);
+      hops.push({ path: new URL(req.url).pathname, body: await req.clone().json() });
+      return by(input, init);
+    };
     const res = await handleAccountMcp(
       db(),
-      mcpReq(token, rpc("tools/call", { name: "query-notes", arguments: { search: "note" } })),
+      mcpReq(token, rpc("tools/call", { name: "query-notes", arguments: { search: "note", limit: 500 } })),
       mcpDeps({ vaultFetch }),
     );
+    // each vault is asked its own query tool, everything but `vault` passed on, `limit` held to the fan-out's ceiling
+    expect(hops).toHaveLength(3);
+    for (const h of hops) {
+      expect(h.path).toBe("/mcp");
+      expect(h.body.params).toEqual({ name: "query-notes", arguments: { search: "note", limit: MAX_NOTES_LIMIT } });
+    }
     expect(res.status).toBe(200);
     const out = toolPayload((await callJson(res)).body);
     const byVault = Object.fromEntries(out.results.map((r: any) => [r.vault, r]));
@@ -469,7 +485,7 @@ describe("account MCP — query-notes fan-out", () => {
     const { token } = await mintVaultsToken(id, { blanket: true });
     await seedVault("gone", id);
     const vaultFetch = vaultFetchBy({
-      good: [{ id: "g1" }],
+      good: found([{ id: "g1" }]),
       bad: { status: 500, body: { error: "boom" } },
       gone: { status: 404, body: { error: "Not Found", error_type: "not_found" } },
     });
