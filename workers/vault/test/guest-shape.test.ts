@@ -121,3 +121,34 @@ describe("the description is the owner's", () => {
     expect(await described(v)).toBe("Admin's.");
   });
 });
+
+// T-576 (P2-1, core #231): the member checks run only for callers without admin, so a token that is a member and an
+// admin of one vault would skip them. Identity never signs one; the vault refuses one at authentication, on every door.
+describe("a member token never carries admin", () => {
+  // (A bare `vault:admin` is refused earlier on Cloud: every token here is resource-narrowed.)
+  const memberAdmin = (vault: string, member: unknown) =>
+    mintToken({ vault, sub: BO, scopes: `vault:${vault}:read vault:${vault}:write vault:${vault}:admin`, vaultScope: [vault], clientId: "parachute-app", member });
+
+  it("member + admin of this vault is refused 401 before anything runs: REST, MCP, and a description write", async () => {
+    const v = freshVault("guestadm");
+    const before = await described(v);
+    for (const [label, token] of [
+      ["member: true", await memberAdmin(v, true)],
+      ["member: [this vault]", await memberAdmin(v, [v])],
+      ["a member claim the vault can't read", await memberAdmin(v, "yes")],
+    ] as const) {
+      const read = await call(v, "/api/notes", token);
+      expect(read.status, label).toBe(401);
+      expect(((await read.json()) as { message?: string }).message ?? "", label).toMatch(/member.*admin/);
+      expect((await patch(v, token, { description: PLANT })).status, label).toBe(401);
+      expect((await call(v, "/mcp", token, { method: "POST", headers: { accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })).status, label).toBe(401);
+    }
+    expect(await described(v)).toBe(before);
+  });
+
+  it("a member with write, and an admin who is a member only of another vault, are let in", async () => {
+    const v = freshVault("guestok");
+    expect((await call(v, "/api/notes", await writer(v, BO, [v]))).status).toBe(200);
+    expect((await call(v, "/api/notes", await memberAdmin(v, ["someone-elses"]))).status).toBe(200);
+  });
+});
