@@ -103,7 +103,6 @@ function world(opts: { trust?: boolean; crossDoor?: boolean } = {}) {
           return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "text", text: JSON.stringify([{ id: "r1", body: "Episode 4 notes (made up)" }]) }] } });
         }
         if (new URL(req.url).pathname.endsWith("/mcp")) return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "text", text: JSON.stringify({ id: "r1" }) }] } });
-        if (new URL(req.url).pathname.endsWith("/api/records")) return Response.json([{ id: "r1", content: "Episode 4 notes (made up)" }]);
         return Response.json({ ok: true });
       },
     },

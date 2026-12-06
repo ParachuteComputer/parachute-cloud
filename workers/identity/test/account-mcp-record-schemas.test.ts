@@ -334,10 +334,28 @@ describe("T-592: query-records single-vault MCP hop vs multi-vault fan-out", () 
     const s = await setup();
     await a.call(s.mixed, "query-records", { search: "x", limit: 100000 });
     for (const h of a.hops) expect(h.body.params.arguments.limit).toBe(100);
+    a.hops.length = 0;
+    await a.call(s.mixed, "query-records", { search: "x", limit: "10" });
+    for (const h of a.hops) expect(h.body.params.arguments.limit).toBe(10);
     const typo = await a.call(s.mixed, "query-records", { query: "roadmap" });
     expect(typo.isError).toBeFalsy();
     const out = JSON.parse(typo.content[0].text);
     for (const r of out.results) expect(r).toEqual({ vault: r.vault, error: "query-records has no `query`; use `search`.", error_type: "unknown_parameter" });
+  });
+
+  test("query-records without vault refuses a hybrid search, aggregate and near (an embed or a scan per vault) before any hop", async () => {
+    const a = app();
+    const s = await setup();
+    for (const args of [{ search: "x", search_mode: "hybrid" }, { aggregate: { op: "count" } }, { near: { note_id: "n1" } }]) {
+      const r = await a.call(s.mixed, "query-records", args);
+      expect(r.isError, JSON.stringify(args)).toBe(true);
+      expect(r.structuredContent.error_type).toBe("vault_required");
+      expect(r.structuredContent.vaults).toEqual({ [s.A]: "read", [s.B]: "write" });
+    }
+    expect(a.hops).toHaveLength(0);
+    // named, the same question goes to that vault
+    expect((await a.call(s.mixed, "query-records", { vault: s.A, search: "x", search_mode: "hybrid" })).isError).toBeFalsy();
+    expect(a.hops).toHaveLength(1);
   });
 
   test("query-records targeting an uncovered vault or traversal spelling is refused before any hop", async () => {
