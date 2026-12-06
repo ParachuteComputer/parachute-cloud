@@ -72,7 +72,8 @@ import {
 import { errorClass, refusalOutcome, toolErrorOutcome } from "./health.js";
 import { SKILL_METHODS, SKILLS_EXTENSION_ID, vaultSkillMethods } from "./mcp-skills.js";
 import { stripTagHash } from "@openparachute/core/src/tag-hierarchy.js";
-import { parentsChange, writeTagFenceHit, type TagChange } from "./tag-change-guard.js";
+import { cloudTagChangeGuard, forceFlag, parentsChange, type TagChange } from "./tag-change-guard.js";
+import { PARACHUTE_VERSION } from "./parachute-version.js";
 
 // Transcribed from the SDK's types.js so negotiation matches byte-for-byte.
 const LATEST_PROTOCOL_VERSION = "2025-11-25";
@@ -646,27 +647,23 @@ function visibleTools(
 }
 
 /**
- * Non-admin write fence on the underlying tag-mutation tools (T-581): a rename, merge, delete or re-parent that
- * alters what an in-force typed-key grant or the `publish` tag reaches requires admin, even with `force: true`.
- * Wrapped before `shapeRecordSurface` so both single and batch `manage-types` calls go through it.
+ * Scope gap 6 on the underlying tag-mutation tools (T-581, T-576 C2): the engine's one tag-change guard with this
+ * vault's grants and published tag (tag-change-guard.ts). A rename, merge, delete or re-parent that alters what an
+ * in-force typed-key grant or the `publish` tag reaches is refused 409 tag_in_use to an admin caller until it passes
+ * `force: true`, and 403 insufficient_scope to any other caller, `force` or not, as on a box (mcp-tools.ts).
+ * Wrapped before `shapeRecordSurface` so single and batch `manage-types` calls (which pass `force` down) and the
+ * deprecated tag tools all go through it.
  */
-function applyWriteTagFence(tools: McpToolDef[], store: Store, vaultName: string): void {
+function applyTagChangeGuard(tools: McpToolDef[], store: Store, vaultName: string, caller: { admin: boolean; scoped: boolean }): void {
   const guard = (name: string, change: (p: Record<string, any>) => TagChange | null) => {
     const tool = tools.find((t) => t.name === name);
     if (!tool) return;
     const orig = tool.execute;
     tool.execute = async (params) => {
-      const c = change((params ?? {}) as Record<string, any>);
-      const hit = c ? writeTagFenceHit(store, c) : null;
-      if (hit) {
-        const msg = `Forbidden: this change needs the 'vault:${vaultName}:admin' scope. ${hit.message}`;
-        throw Object.assign(new Error(msg), {
-          error_type: "insufficient_scope",
-          keys: hit.keys,
-          ...(hit.published_tag ? { published_tag: hit.published_tag } : {}),
-          hint: "ask the vault owner to grant admin scope or run this change with admin",
-        });
-      }
+      const p = (params ?? {}) as Record<string, any>;
+      const c = change(p);
+      const refusal = c && cloudTagChangeGuard(store, c, { ...caller, force: forceFlag(p.force), vaultName });
+      if (refusal) throw Object.assign(new Error(String(refusal.body.message)), refusal.body);
       return orig(params);
     };
   };
@@ -697,12 +694,14 @@ function applyWriteTagFence(tools: McpToolDef[], store: Store, vaultName: string
 
 /**
  * The caller's tools: the engine's 0.9 surface (core mcp-surface.ts, the same one a box builds), filtered to what its
- * scopes permit for THIS vault. Cloud has no in-vault token tool and no tag-scoped passes, so it passes neither.
+ * scopes permit for THIS vault. Cloud has no in-vault token tool, so it passes none. A typed key (`auth.scoped_tags`) is
+ * the tag-change guard's `scoped` caller, as REST's `tagScope.raw !== null` is (vault-do.ts scopeOf).
  */
 function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth: AuthResult, countName?: NameCount, docs?: DocsContext): McpToolDef[] {
-  if (!hasScopeForVault(auth.scopes, vaultName, "admin")) {
-    applyWriteTagFence(tools, store, vaultName);
-  }
+  applyTagChangeGuard(tools, store, vaultName, {
+    admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
+    scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0),
+  });
   const shaped = shapeRecordSurface(tools, {
     // T-476: the engine's `docs` tool, for this door's version and docs origin (none when the door has no docs).
     docs: docs?.origin ? { origin: docs.origin, version: docs.version } : null,
@@ -885,7 +884,7 @@ async function handleOne(
         return result(id, {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: `parachute-vault/${ctx.vaultName}`, version: "0.1.0" },
+          serverInfo: { name: `parachute-vault/${ctx.vaultName}`, version: PARACHUTE_VERSION },
           instructions: ctx.instructions(),
         });
       }
@@ -1058,7 +1057,7 @@ async function handleModern(
   ctx: Parameters<typeof handleOne>[1] & { skills: ReturnType<typeof vaultSkillMethods> },
 ): Promise<Response> {
   const id = m.id ?? null;
-  const serverInfo = { name: `parachute-vault/${ctx.vaultName}`, version: "0.1.0" };
+  const serverInfo = { name: `parachute-vault/${ctx.vaultName}`, version: PARACHUTE_VERSION };
   let reply: JsonRpcMessage;
   switch (m.method) {
     case "server/discover":

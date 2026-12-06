@@ -6,7 +6,9 @@
  */
 import { docsOrigin, type DocsContext } from "@openparachute/core/src/docs-tool.js";
 
-export const PARACHUTE_VERSION = "0.9.0";
+import { PARACHUTE_VERSION } from "./parachute-version.js";
+
+export { PARACHUTE_VERSION };
 
 /** parachute.computer's docs for this version: the default when the worker's env names none. */
 export const ACCOUNT_DOCS: DocsContext = { origin: "https://parachute.computer", version: PARACHUTE_VERSION };

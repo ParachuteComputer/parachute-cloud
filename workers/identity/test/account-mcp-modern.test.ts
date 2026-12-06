@@ -7,6 +7,7 @@
  */
 import { describe, expect, test } from "vitest";
 import { handleAccountMcp } from "../src/account-mcp-http.ts";
+import { PARACHUTE_VERSION } from "../src/docs.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { signAccessToken } from "../src/tokens.ts";
@@ -69,7 +70,7 @@ describe("account MCP 2026-07-28", () => {
     expect(body.result.supportedVersions).toContain(MODERN);
     expect(body.result.supportedVersions).toContain("2025-11-25");
     expect(body.result.capabilities).toHaveProperty("tools");
-    expect(body.result._meta["io.modelcontextprotocol/serverInfo"].name).toBe("parachute-account");
+    expect(body.result._meta["io.modelcontextprotocol/serverInfo"]).toEqual({ name: "parachute-account", version: PARACHUTE_VERSION });
     expect(typeof body.result.ttlMs).toBe("number");
     expect(body.result.cacheScope).toBe("private");
   });

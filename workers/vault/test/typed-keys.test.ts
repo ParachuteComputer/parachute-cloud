@@ -429,7 +429,11 @@ describe("review round 2 (#439, #440): more paths a typed key must not see throu
     ws.addEventListener("message", (e: any) => frames.push(JSON.parse(e.data)));
     ws.send(JSON.stringify({ type: "auth", token: k }));
     for (let i = 0; i < 100 && !frames.some((f) => f.type === "snapshot" && f.done); i++) await new Promise((r) => setTimeout(r, 50));
-    expect((await op(v, "/api/tags/soup", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_names: ["journal"] }) })).status).toBe(200);
+    // Moving soup out from under the key's type changes what the key reaches: the tag-change guard (T-576 C2) refuses
+    // admin 409 tag_in_use until it passes force.
+    const moveOut = (q: string) => op(v, `/api/tags/soup${q}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_names: ["journal"] }) });
+    expect((await moveOut("")).status).toBe(409);
+    expect((await moveOut("?force=true")).status).toBe(200);
     await createNote(v, { content: "a soup that is now a journal's", tags: ["soup"] });
     await new Promise((r) => setTimeout(r, 300));
     expect(JSON.stringify(frames)).not.toContain("now a journal's");

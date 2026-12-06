@@ -40,7 +40,7 @@ import {
 import { noteWithinTagScope, tagScopeForbidden } from "./tag-scope.js";
 import { findTokensReferencingTag, logStrictBypass } from "./shims.js";
 import { HINT_SCHEMA_VALIDATION } from "./refusal-hints.js";
-import { parentsChange, writeTagFenceHit, type TagFenceHit } from "../tag-change-guard.js";
+import { cloudTagChangeGuard, forceFlag, parentsChange, type TagChange } from "../tag-change-guard.js";
 
 function typeWriteRefusal(problem: TypeRefusal): Response {
   if (problem.member) {
@@ -51,31 +51,29 @@ function typeWriteRefusal(problem: TypeRefusal): Response {
     : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
 }
 
-function tagFenceRefusal(hit: TagFenceHit): Response {
-  return json(
-    {
-      error: "Forbidden",
-      error_type: "insufficient_scope",
-      required_scope: "vault:admin",
-      message: `This change needs admin. ${hit.message}`,
-      keys: hit.keys,
-      ...(hit.published_tag ? { published_tag: hit.published_tag } : {}),
-    },
-    403,
-  );
-}
-
 export async function handleTags(
   req: Request,
   store: Store,
   subpath = "",
   tagScope: TagScopeCtx = NO_TAG_SCOPE,
   /** `typeWriteOnly`: a write credential without admin on `/api/types/*` (vault-do.ts, T-476/T-581). */
-  writeCtx: { actor: string | null; via: string | null; typeWriteOnly?: boolean; member?: boolean } = { actor: null, via: null },
+  writeCtx: { actor: string | null; via: string | null; typeWriteOnly?: boolean; member?: boolean; vaultName?: string } = { actor: null, via: null },
 ): Promise<Response> {
   const url = new URL(req.url);
   const typeDb = store.db as unknown as Parameters<typeof typeIsUndefined>[0];
   const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
+  // Scope gap 6 (T-576 C2): the engine's one tag-change guard with this vault's grants and published tag. Admin (every
+  // caller here but `typeWriteOnly`) passes with `?force=true` and otherwise hears 409 tag_in_use; an owner write key
+  // never passes, `force` or not (403), as on a box (routes.ts).
+  const guardTagChange = (change: TagChange): Response | null => {
+    const refusal = cloudTagChangeGuard(store, change, {
+      admin: writeCtx.typeWriteOnly !== true,
+      scoped: tagScope.raw !== null,
+      force: forceFlag(url.searchParams.get("force")),
+      ...(writeCtx.vaultName ? { vaultName: writeCtx.vaultName } : {}),
+    });
+    return refusal ? json(refusal.body, refusal.status) : null;
+  };
 
   // GET /tags — list all, or single tag detail via ?tag=
   if (req.method === "GET" && subpath === "") {
@@ -190,10 +188,8 @@ export async function handleTags(
         409,
       );
     }
-    if (writeCtx.typeWriteOnly) {
-      const fence = writeTagFenceHit(store, { kind: "merge", sources: sources as string[], target });
-      if (fence) return tagFenceRefusal(fence);
-    }
+    const mergeRefusal = guardTagChange({ kind: "merge", sources: sources as string[], target });
+    if (mergeRefusal) return mergeRefusal;
     // T-476: never a type's records into skills (core skills.ts skillRelabel), as on a box (routes.ts).
     const mergeRelabel = skillRelabel.refusal(() => skillRelabel.merge(store.db, sources, target));
     if (mergeRelabel) return json(mergeRelabel, 409);
@@ -219,10 +215,8 @@ export async function handleTags(
     if (tagScope.allowed && (!tagScope.allowed.has(oldName) || !tagScope.allowed.has(newName))) {
       return tagScopeForbidden(tagScope.raw ?? []);
     }
-    if (writeCtx.typeWriteOnly) {
-      const fence = writeTagFenceHit(store, { kind: "rename", from: oldName, to: newName });
-      if (fence) return tagFenceRefusal(fence);
-    }
+    const renameRefusal = guardTagChange({ kind: "rename", from: oldName, to: newName });
+    if (renameRefusal) return renameRefusal;
     // A rename rewrites notes: they carry the write stamp, as on the box (routes.ts).
     const renameRelabel = skillRelabel.refusal(() => skillRelabel.rename(store.db, oldName, newName)); // T-476 (core skills.ts)
     if (renameRelabel) return json(renameRelabel, 409);
@@ -425,9 +419,9 @@ export async function handleTags(
       const cleaned = (body.parent_names as unknown[]).filter((p): p is string => typeof p === "string" && p.length > 0);
       parentNamesPatch = cleaned.length > 0 ? cleaned : null;
     }
-    if (writeCtx.typeWriteOnly && parentNamesPatch !== undefined && parentsChange(store, putTagName, parentNamesPatch)) {
-      const fence = writeTagFenceHit(store, { kind: "reparent", tag: putTagName, parents: parentNamesPatch });
-      if (fence) return tagFenceRefusal(fence);
+    if (parentNamesPatch !== undefined && parentsChange(store, putTagName, parentNamesPatch)) {
+      const reparentRefusal = guardTagChange({ kind: "reparent", tag: putTagName, parents: parentNamesPatch });
+      if (reparentRefusal) return reparentRefusal;
     }
 
     let fieldsPatch: Record<string, tagSchemaOps.TagFieldSchema> | null | undefined;
@@ -584,10 +578,8 @@ export async function handleTags(
         409,
       );
     }
-    if (writeCtx.typeWriteOnly) {
-      const fence = writeTagFenceHit(store, { kind: "delete", tag: tagName });
-      if (fence) return tagFenceRefusal(fence);
-    }
+    const deleteRefusal = guardTagChange({ kind: "delete", tag: tagName });
+    if (deleteRefusal) return deleteRefusal;
     // `?cascade=true` / `?detach=true` (synonyms — see DeleteTagOpts):
     // required to delete a tag another tag's parent_names still references
     // (vault#552). Query params, not a DELETE body, so the flag is visible

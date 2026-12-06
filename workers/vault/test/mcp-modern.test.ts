@@ -2,6 +2,7 @@ import { SELF } from "cloudflare:test";
 import { connectionReach } from "@openparachute/core/src/vault-projection.js";
 import { describe, it, expect } from "vitest";
 import { base, freshVault, mintToken, op, OP } from "./helpers.ts";
+import { PARACHUTE_VERSION } from "../src/docs.ts";
 
 /**
  * MCP 2026-07-28 ("modern", stateless) on the vault door, next to the legacy
@@ -66,7 +67,7 @@ describe("MCP 2026-07-28 — server/discover", () => {
     // dual-era: the legacy versions stay supported for initialize clients
     expect(body.result.supportedVersions).toContain("2025-11-25");
     expect(body.result.capabilities).toHaveProperty("tools");
-    expect(body.result._meta["io.modelcontextprotocol/serverInfo"].name).toBe(`parachute-vault/${v}`);
+    expect(body.result._meta["io.modelcontextprotocol/serverInfo"]).toEqual({ name: `parachute-vault/${v}`, version: PARACHUTE_VERSION });
     expect(typeof body.result.instructions).toBe("string");
     expect(body.result.instructions).toContain(v);
     // 0.9.1: what this connection can read, as initialize says it (the engine's connectionReach; the operator is admin).
