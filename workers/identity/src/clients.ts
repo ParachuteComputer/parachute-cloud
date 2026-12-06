@@ -188,8 +188,9 @@ const FIRST_PARTY_CALLBACK_PATH = "/oauth/callback";
  * URL on the issuer or a BOUND_ORIGINS member (`firstPartyOrigins`) at exactly
  * {@link FIRST_PARTY_CALLBACK_PATH}. A private-use scheme has no web origin,
  * so never counts. Used to decide whether a registration may carry a
- * Parachute-like name (oauth-register.ts) and whether consent labels the app
- * unverified (oauth-connections.ts `isVouchedClient`).
+ * Parachute-like name (oauth-register.ts) and to find a retired self-registered
+ * lookalike ({@link isRetiredWebLookalike}); never to vouch for a client
+ * (oauth-connections.ts `isVouchedClient` goes by reserved id).
  */
 export function redirectsAreFirstParty(redirectUris: readonly string[], firstPartyOrigins: readonly string[]): boolean {
   if (redirectUris.length === 0) return false;

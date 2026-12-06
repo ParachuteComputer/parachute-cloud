@@ -573,3 +573,36 @@ describe("Parachute Cloud (no OWNER_PUBKEY): the route does not exist", () => {
     expect(await linkRows()).toBe(0);
   });
 });
+
+// T-576: a link makes a new session, and a new session counts as a recent sign-in for the step-up (account-api.ts
+// requireRecentSignIn). So the link takes a recent sign-in itself, or an old cookie's token could mint its way fresh.
+describe("a session link takes a recent sign-in", () => {
+  const ownerToken = async (id: string, authTime: Date | undefined) =>
+    `Bearer ${
+      (
+        await signAccessToken(env.DB, {
+          sub: id,
+          scopes: [`account:${id}:admin`],
+          audience: "account",
+          clientId: "parachute-account",
+          issuer: ISSUER,
+          vaultScope: [],
+          ttlSeconds: 600,
+          emailVerified: true,
+          ...(authTime ? { authTime } : {}),
+        })
+      ).token
+    }`;
+
+  test("an old sign-in's token is refused step_up_required and makes no link; a key sign-in just now makes one", async () => {
+    const d = await door();
+    const before = await linkRows();
+    for (const t of [await ownerToken(d.id, new Date(Date.now() - 11 * 60_000)), await ownerToken(d.id, undefined)]) {
+      const r = await mint(d.e, t, { next: "/console" });
+      expect(r.status).toBe(403);
+      expect(r.json.error).toBe("step_up_required");
+    }
+    expect(await linkRows()).toBe(before);
+    expect((await mint(d.e, d.bearer, { next: "/console" })).status).toBe(200);
+  });
+});

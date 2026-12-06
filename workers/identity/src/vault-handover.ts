@@ -10,7 +10,8 @@
  *
  * The rules it holds:
  *   - **Two-sided.** Only the vault's owner offers, with their own account token (`client_id=parachute-account`,
- *     admin; never an OAuth app's account grant, never an app key). Only the account whose PROVEN address the offer
+ *     admin; never an OAuth app's account grant, never an app key), minted from a sign-in at most ten minutes old
+ *     (`403 step_up_required` otherwise: sign in again). Only the account whose PROVEN address the offer
  *     names accepts. An offer to an address with no account is answered exactly like any other (no oracle); it just
  *     can't be accepted until that address has a proven account. One open offer per vault (a partial unique
  *     index); it expires after {@link OFFER_TTL_MS} and the owner can withdraw it.
@@ -30,7 +31,7 @@
  * forge cross-site.
  */
 import { auditTargetHash } from "./account-audit.ts";
-import { requireAccount, readJsonBody } from "./account-api.ts";
+import { requireAccount, requireRecentSignIn, readJsonBody } from "./account-api.ts";
 import { carriesDelegatedPrincipal } from "./account-session-link.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { randomBase64url } from "./crypto.ts";
@@ -200,6 +201,9 @@ export async function handleHandoverOffer(db: D1Database, req: Request, deps: OA
   if (!vault || vault.ownerUserId !== auth.accountId || !vault.vaultId) {
     return err(404, "vault_not_found", `you have no vault named "${name ?? ""}"`);
   }
+  // Giving a vault away takes a recent sign-in, not only a live session (T-576; account-api.ts requireRecentSignIn).
+  const stale = requireRecentSignIn(auth, deps, "handing a vault over");
+  if (stale) return stale;
   const body = await readJsonBody(req);
   const extra = Object.keys(body).filter((k) => k !== "to");
   if (extra.length) return err(400, "invalid_request", `unknown field(s): ${extra.join(", ")}; an offer takes only "to"`);

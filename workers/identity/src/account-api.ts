@@ -38,6 +38,7 @@
  * pin (account-auth.ts).
  */
 import { isDoorGuest } from "./door-gate.ts";
+import { RECENT_SIGN_IN_SECONDS, signedInRecently } from "./sessions.ts";
 import { validateVaultScopes } from "@openparachute/door-contract";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import {
@@ -171,7 +172,7 @@ export async function requireAccount(
   verb: AccountVerb,
   /** `guest: true` only on the few routes a single-owner door's guest may use (door-gate.ts); default deny. */
   opts: { guest?: boolean } = {},
-): Promise<{ ok: true; accountId: string; user: User; clientId: string | null; adminPubkey: string | null } | { ok: false; response: Response }> {
+): Promise<{ ok: true; accountId: string; user: User; clientId: string | null; adminPubkey: string | null; authTime: number | null } | { ok: false; response: Response }> {
   const token = bearerToken(req);
   if (!token) {
     return { ok: false, response: authError(401, "invalid_token", "missing bearer token") };
@@ -215,7 +216,30 @@ export async function requireAccount(
   // Signed in with an ADMIN_PUBKEYS key (account-token.ts), not the owner's own.
   const perms = result.token.payload.permissions as { admin_pubkey?: unknown } | undefined;
   const adminPubkey = typeof perms?.admin_pubkey === "string" ? perms.admin_pubkey : null;
-  return { ok: true, accountId, user, clientId, adminPubkey };
+  const authTime = typeof result.token.payload.auth_time === "number" ? result.token.payload.auth_time : null;
+  return { ok: true, accountId, user, clientId, adminPubkey, authTime };
+}
+
+/**
+ * Step-up for the few account actions an ordinary session must not be enough for (T-576, Mythos phase 2 P0-1): linking a
+ * sign-in key (account-pubkeys.ts: it signs in on its own, through logout and a password change), offering a vault to
+ * another account (vault-handover.ts), and a single-owner door's session link (account-session-link.ts: it makes a new
+ * session). The account token's `auth_time` (account-token.ts) must be at most {@link RECENT_SIGN_IN_SECONDS} old: the
+ * session's sign-in (a password, an emailed code or link), or a key's signature made for the mint itself. A cookie
+ * months old mints a token, but not one these accept: the person signs in again and retries. A token without
+ * `auth_time` (one minted before it existed) is refused the same way.
+ */
+export function requireRecentSignIn(auth: { authTime: number | null }, deps: OAuthDeps, action: string): Response | null {
+  if (signedInRecently(auth.authTime, deps.now?.() ?? new Date())) return null;
+  return jsonResponse(
+    {
+      error: "step_up_required",
+      message: `${action} needs a sign-in from the last ${RECENT_SIGN_IN_SECONDS / 60} minutes: sign in again, then try once more`,
+      max_age: RECENT_SIGN_IN_SECONDS,
+    },
+    403,
+    { "cache-control": "no-store" },
+  );
 }
 
 /** The vault name segment from `/account/vaults/<name>[/token]`, lowercased, or

@@ -720,6 +720,14 @@ export async function authenticateVaultToken(
     }
     grant = g;
   }
+  // T-576 (P2-1, core #231): a member reads and writes and may not shape the vault, and the member checks run only for
+  // callers without admin, so a token that says both would skip them. Identity never signs one (a member's grant caps at
+  // read and write); a token that says both is a mint bug or a forgery, and is refused here before any handler reads it.
+  const member = parseMemberClaim(payload, vaultName);
+  if (member && hasScopeForVault(claims.scopes, vaultName, "admin")) {
+    console.warn("[auth] JWT rejected: token carries both a member claim and admin scope for this vault");
+    return { ok: false, reason: "unauthorized", message: "token is a member of this vault and also carries its admin scope; a member token never carries admin" };
+  }
   if (stampKey !== null) rememberKeyKind(stampKey);
   // A key of the 0.8 shape (T-430: identity's `permissions.app_key` on an app-key token, no key claim) is an app key.
   else if (appKeyName !== null) rememberKeyKind({ name: appKeyName, kind: "app" });
@@ -749,7 +757,7 @@ export async function authenticateVaultToken(
         ? keyVia(stampKey.name)
         : principalPubkey !== null ? nostrVia(principalPubkey) : appKeyName !== null ? keyVia(appKeyName) : "api",
       acts_for: actsFor,
-      member: parseMemberClaim(payload, vaultName),
+      member,
       grant,
       keyName,
       writer: stampKey !== null

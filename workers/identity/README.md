@@ -39,14 +39,24 @@ account token (`POST /account/token`; an OAuth app's account grant or an app key
 
 | Route | What |
 |---|---|
-| `POST /account/vaults/<name>/handover` `{to}` | the owner offers the vault to the account with address `to`. One open offer per vault (409 `offer_exists`); it expires in 7 days. An address with no account gets the same 201 |
+| `POST /account/vaults/<name>/handover` `{to}` | the owner offers the vault to the account with address `to`. One open offer per vault (409 `offer_exists`); it expires in 7 days. An address with no account gets the same 201. Takes a token minted from a sign-in at most 10 minutes old (403 `step_up_required`: sign in again) |
 | `DELETE /account/vaults/<name>/handover` | the owner withdraws the open offer |
 | `GET /account/handovers` | `{outgoing, incoming}`: open offers this account made, and open offers to its proven address |
 | `POST /account/handovers/<id>/accept` | the receiving account accepts: one D1 batch changes the owner. A replay answers `already: true` |
 
 Refusals teach: `vault_limit_reached` (the receiver's plan has no room; the offer stays open), `offer_expired`,
 `offer_withdrawn`, `unverified_account`, `offer_unavailable` (the vault or the offering account is gone or closed),
-`plan_frozen` (an ended plan can't offer), `vault_busy` (an import or restore is running).
+`plan_frozen` (an ended plan can't offer), `vault_busy` (an import or restore is running), `step_up_required` (the
+offer's sign-in is older than 10 minutes; `max_age` says how old it may be).
+
+**A recent sign-in** (T-576): the account token carries `auth_time`, the session's own sign-in time (a password, an
+emailed code or link), or the mint itself when a key signed it (NIP-98). Linking a sign-in key
+(`POST /account/pubkeys`), offering a vault and a single-owner door's session link (`POST /account/session-link`)
+take one at most 10 minutes old (`account-api.ts` `requireRecentSignIn`), and so does setting a password at
+`/console/security` (each of those can make a fresh sign-in); everything else takes any live token. Removing a key
+and withdrawing an offer are not gated. Minting an app key (`POST /account/keys`) is not gated either: a key reaches
+only the vaults it names, is listed and can be revoked; it remains a standing way into those vaults for a stale
+session, a known gap.
 
 What ends at the handover: the old owner's named app keys on that vault (the new owner mints their own), OAuth
 tokens, standing consent and auth codes that name it, and, at the vault itself (`POST /api/internal/handover-cut`),

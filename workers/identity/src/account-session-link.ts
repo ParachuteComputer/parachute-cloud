@@ -46,10 +46,11 @@
  * What a session born from the link can do: everything any session can (it is the same `sessions` row the verify
  * path makes): consent to OAuth apps, the console, `/console/security` (enrol 2FA, set a password), mint an account
  * token. If the owner has enrolled 2FA, opening the link asks for the second factor first (`finishPrimaryAuth`), as
- * an emailed link does. No consent or console page checks session age, so there is no freshness rule to meet or skip.
+ * an emailed link does. The link itself takes a recent sign-in (`auth_time` at most ten minutes old: the owner's key
+ * sign-in just before), since the session it makes counts as one (account-api.ts requireRecentSignIn).
  */
 import { decodeJwt } from "jose";
-import { bearerToken, requireAccount } from "./account-api.ts";
+import { bearerToken, requireAccount, requireRecentSignIn } from "./account-api.ts";
 import { auditStatement } from "./account-audit.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { safeNext } from "./auth-handlers.ts";
@@ -153,6 +154,10 @@ export async function handleAccountSessionLink(db: D1Database, req: Request, dep
   if (!auth.user.emailVerified) {
     return err(403, "unverified_account", "this account can't open a browser session this way");
   }
+  // A link makes a new session, and a new session is a recent sign-in (account-api.ts requireRecentSignIn): so it takes
+  // one itself, or an old cookie could mint its way to a fresh one (T-576). The owner mints it just after a key sign-in.
+  const stale = requireRecentSignIn(auth, deps, "a session link");
+  if (stale) return stale;
 
   const body = await readNext(req);
   if (!body.ok) return err(400, "invalid_request", 'the body is empty or {"next": "<path on this door>"}');

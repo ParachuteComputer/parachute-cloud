@@ -14,11 +14,11 @@
  * Real D1 and the real authorize / token handlers; nothing of Parachute's is stubbed.
  */
 import { describe, expect, test } from "vitest";
-import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
+import { handleAuthorizeGet, handleAuthorizePost } from "../src/oauth-authorize.ts";
 import { handleToken } from "../src/oauth-token.ts";
 import { env } from "cloudflare:test";
 import { app } from "../src/index.ts";
-import { ISSUER, REDIRECT_URI, authorizeGetReq, bridgeTarget, db, deps, makePkce, registerReq, seedApprovedClient, seedOwnWebClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
+import { ISSUER, NAVIGATION, REDIRECT_URI, authorizeGetReq, consentReq, loginReq, bridgeTarget, db, deps, makePkce, registerReq, seedApprovedClient, seedOwnWebClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
 
 const OWN = `${ISSUER}/oauth/callback`;
 
@@ -30,10 +30,10 @@ async function person() {
 }
 
 type Asked = { page: boolean; code: string | null; status: number; verifier: string; q: Record<string, string> };
-async function ask(sessionId: string | undefined, clientId: string, scope: string, redirect = OWN): Promise<Asked> {
+async function ask(sessionId: string | undefined, clientId: string, scope: string, redirect = OWN, fetchMeta: Record<string, string> = NAVIGATION): Promise<Asked> {
   const { verifier, challenge } = await makePkce();
   const q = { client_id: clientId, redirect_uri: redirect, response_type: "code", scope, code_challenge: challenge, code_challenge_method: "S256", state: "st" };
-  const res = await handleAuthorizeGet(db(), authorizeGetReq(q, sessionId), deps());
+  const res = await handleAuthorizeGet(db(), authorizeGetReq(q, sessionId, fetchMeta), deps());
   const body = res.status === 200 ? await res.clone().text() : "";
   const location = res.headers.get("location") ?? (body ? bridgeTarget(body) : null);
   const code = location && location.startsWith(redirect) ? new URL(location).searchParams.get("code") : null;
@@ -335,5 +335,101 @@ describe("every code says which issuer gave it (RFC 9207)", () => {
     const res = await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps());
     const loc = res.headers.get("location") ?? bridgeTarget(await res.clone().text());
     expect(new URL(loc!).searchParams.get("iss")).toBe(deps().issuer);
+  });
+});
+
+// T-576 (Mythos phase 2, P0-1): never for a script. A script's fetch() of the authorize address (an XSS on a Parachute
+// page, say) carries Fetch Metadata other than a page load's, in every current browser, and is refused.
+describe("a script's request never gets the app in (Fetch Metadata)", () => {
+  const SCRIPT_FETCHES: Record<string, string>[] = [
+    { "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" },
+    { "sec-fetch-mode": "same-origin", "sec-fetch-dest": "empty" },
+    { "sec-fetch-mode": "no-cors", "sec-fetch-dest": "empty" },
+    { "sec-fetch-mode": "navigate", "sec-fetch-dest": "iframe" },
+    { "sec-fetch-mode": "navigate" },
+    { "sec-fetch-dest": "document" },
+  ];
+
+  test("a script's fetch() of the account ask is refused: no code, no grant", async () => {
+    const p = await person();
+    const { clientId } = await ownApp();
+    for (const meta of SCRIPT_FETCHES) {
+      const a = await ask(p.sessionId, clientId, "account:vaults", OWN, meta);
+      expect(a.status, JSON.stringify(meta)).toBe(403);
+      expect(a.code, JSON.stringify(meta)).toBeNull();
+    }
+    expect(await grantOf(p.id, clientId)).toBeNull();
+  });
+
+  test("a script's fetch() of a vault ask is refused, even with the every-vault grant", async () => {
+    const p = await person();
+    const { clientId } = await ownApp();
+    await redeem(await ask(p.sessionId, clientId, "account:vaults"));
+    for (const meta of SCRIPT_FETCHES) {
+      const a = await ask(p.sessionId, clientId, `vault:${p.v}:read vault:${p.v}:write`, OWN, meta);
+      expect(a.status, JSON.stringify(meta)).toBe(403);
+      expect(a.code, JSON.stringify(meta)).toBeNull();
+    }
+  });
+
+  test("no Fetch Metadata at all (no browser's script: a program holding the cookie, as the door contracts sign in): as before", async () => {
+    const p = await person();
+    const { clientId } = await ownApp();
+    const first = await ask(p.sessionId, clientId, "account:vaults", OWN, {});
+    expect(first.page).toBe(false);
+    expect(first.code).toBeTruthy();
+  });
+
+  test("another app is not affected: a script's request still gets its consent page", async () => {
+    const p = await person();
+    const { clientId } = await seedApprovedClient({ redirectUris: [REDIRECT_URI] });
+    const a = await ask(p.sessionId, clientId, `vault:${p.v}:read`, REDIRECT_URI, SCRIPT_FETCHES[0]!);
+    expect(a.status).toBe(200);
+    expect(a.page).toBe(true);
+  });
+});
+
+// Round 1 of the review (T-576): the same rule on the two posts that end in a code. Allow is a person's click (a form
+// post, `navigate` + `document`); a script that read the page's CSRF token and posts it is refused, for every app. A
+// password sign-in posted by a script carries its Fetch Metadata into the flow it resumes.
+describe("a script's post never gets a code either", () => {
+  const asScript = (req: Request) => {
+    req.headers.set("sec-fetch-mode", "cors");
+    req.headers.set("sec-fetch-dest", "empty");
+    return req;
+  };
+  const codeIn = async (res: Response) => {
+    const loc = res.headers.get("location") ?? (res.status === 200 ? bridgeTarget(await res.clone().text()) : null);
+    return loc ? new URL(loc, ISSUER).searchParams.get("code") : null;
+  };
+  const fields = async (clientId: string, redirect: string, scope: string) => {
+    const { challenge } = await makePkce();
+    return { client_id: clientId, redirect_uri: redirect, response_type: "code", scope, code_challenge: challenge, code_challenge_method: "S256", state: "st" };
+  };
+
+  test("Allow posted by a script: refused for the own web app and for another app; the page's own post goes through", async () => {
+    const p = await person();
+    const own = (await ownApp()).clientId;
+    const other = (await seedApprovedClient({ redirectUris: [REDIRECT_URI] })).clientId;
+    for (const [clientId, redirect, scope] of [[own, OWN, "account:vaults"], [other, REDIRECT_URI, `vault:${p.v}:read`]] as const) {
+      const res = await handleAuthorizePost(db(), asScript(consentReq(await fields(clientId, redirect, scope), { sessionId: p.sessionId })), deps());
+      expect(res.status, clientId).toBe(403);
+      expect(await codeIn(res), clientId).toBeNull();
+    }
+    expect(await grantOf(p.id, other)).toBeNull();
+    const page = await handleAuthorizePost(db(), consentReq(await fields(other, REDIRECT_URI, `vault:${p.v}:read`), { sessionId: p.sessionId }), deps());
+    expect(await codeIn(page)).toBeTruthy();
+  });
+
+  test("a password sign-in posted by a script gets no code for the own web app; the page's own post does", async () => {
+    const email = `pw-${crypto.randomUUID().slice(0, 8)}@example.com`;
+    const { id } = await seedUser(email, "correct horse");
+    await seedVault(`notes-${crypto.randomUUID().slice(0, 6)}`, id);
+    const own = (await ownApp()).clientId;
+    const script = await handleAuthorizePost(db(), asScript(loginReq(await fields(own, OWN, "account:vaults"), { email, password: "correct horse" })), deps());
+    expect(script.status).toBe(403);
+    expect(await codeIn(script)).toBeNull();
+    const page = await handleAuthorizePost(db(), loginReq(await fields(own, OWN, "account:vaults"), { email, password: "correct horse" }), deps());
+    expect(await codeIn(page)).toBeTruthy();
   });
 });

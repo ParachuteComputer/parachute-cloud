@@ -407,6 +407,19 @@ async function issueAuthCodeRedirect(
 }
 
 /**
+ * Fetch Metadata (W3C): "document" when the browser says this request is a top-level page load (`Sec-Fetch-Mode:
+ * navigate` and `Sec-Fetch-Dest: document`), "other" when it says anything else (a script's fetch() sends `cors`,
+ * `same-origin` or `no-cors` and `empty`; a frame sends `iframe`), "none" when it sends neither header (no browser, or
+ * one older than Fetch Metadata: Chrome 80, Firefox 90, Safari 16.4).
+ */
+export function documentNavigation(req: Request): "document" | "other" | "none" {
+  const mode = req.headers.get("sec-fetch-mode");
+  const dest = req.headers.get("sec-fetch-dest");
+  if (mode === null && dest === null) return "none";
+  return mode === "navigate" && dest === "document" ? "document" : "other";
+}
+
+/**
  * The shared authorize core. `params` is mutated in place by resource-narrowing
  * so the login round-trip + consent render see the narrowed scope. `req` carries
  * only the cookies (session + csrf).
@@ -477,7 +490,7 @@ async function authorizeCore(
 
   if (!session) return renderLoginPage(req, params, undefined, client.clientName);
   // Both consent surfaces below label an app Parachute can't vouch for (T-419).
-  const unverified = !isVouchedClient(client, resolveBoundOrigins(deps));
+  const unverified = !isVouchedClient(client);
   // Parachute's own web app (T-476 picks, "fewer Allows"): the reserved client `parachute-web` (clients.ts
   // isOwnWebClient), whose every return is Cloud's own `/oauth/callback`. Its code can only land on Cloud's own page,
   // which redeems it only with the PKCE secret and state it kept, so the page that asks "may this app see your
@@ -486,6 +499,15 @@ async function authorizeCore(
   // app's loopback client (cloud #425): any program on the device can hold that port. test/own-app-signin.test.ts
   // holds the rule.
   const ownWebApp = isOwnWebClient(client);
+  // And never for a script (T-576, Mythos phase 2 P0-1): a browser's Fetch Metadata says `navigate` + `document` for a
+  // page it opens itself (a typed address, a link, a redirect, a form) and something else for a script's fetch() (`cors`,
+  // `same-origin`, `no-cors`; `empty`) or a frame, so XSS on a Parachute page can't collect a code this way. Every
+  // current browser sends it on every request; a request with none is no browser's script (a program holding the
+  // cookie already holds the session, as the door contracts' own sign-in does) and is answered as before. Defence in
+  // depth only: a script that opens a window navigates it as a page.
+  if (ownWebApp && documentNavigation(req) === "other") {
+    return htmlError("Open this page in your browser", "Parachute's sign-in opens as a page, not from a script.", 403);
+  }
 
   // Account-vaults (Wave A) — a wholly separate consent surface from the vault
   // picker. Refuse a mixed/foreign-id request, then ALWAYS render consent (never
@@ -815,8 +837,12 @@ async function handleLoginSubmit(db: D1Database, req: Request, form: FormData, d
   const session = await createSessionIfProofHolds(db, user.id, { passwordHash }, now);
   if (!session) return renderLoginPage(req, params, "Incorrect email or password.", clientName);
   // Re-enter the flow WITH the session cookie; attach it to the response.
+  // With the browser's own Fetch Metadata, so a script's sign-in post is held to the same rule as its GET (T-576).
   const carrier = new Request(`${deps.issuer}/oauth/authorize`, {
-    headers: { cookie: `${SESSION_COOKIE}=${session.id}` },
+    headers: {
+      cookie: `${SESSION_COOKIE}=${session.id}`,
+      ...Object.fromEntries(["sec-fetch-mode", "sec-fetch-dest"].flatMap((h) => (req.headers.has(h) ? [[h, req.headers.get(h)!]] : []))),
+    },
   });
   const res = await authorizeCore(db, carrier, params, deps);
   const headers = new Headers(res.headers);
@@ -861,6 +887,11 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
   if (!verifyCsrfToken(req, form)) return htmlError("Invalid request", "CSRF token mismatch.", 403);
   if (!isSameOriginRequest(req, resolveBoundOrigins(deps))) {
     return htmlError("Invalid request", "Cross-origin consent submission rejected.", 403);
+  }
+  // Allow is a person's click on this page: a form post, which a browser sends as `navigate` + `document`. A script's
+  // fetch() of it (XSS on a Parachute page that read the page's CSRF token) is refused (T-576), for every app.
+  if (documentNavigation(req) === "other") {
+    return htmlError("Open this page in your browser", "Allow is answered from the page, not from a script.", 403);
   }
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
   let session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;

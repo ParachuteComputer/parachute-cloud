@@ -105,6 +105,12 @@ export interface SignAccessTokenOpts {
    * /api/writers); nothing decides access by it. Ignored without `key`.
    */
   keyLabel?: string;
+  /**
+   * Optional `auth_time` (OIDC Core §2): when the person last proved who they are, as opposed to when this token was
+   * minted. The account token carries it (account-token.ts): the session's sign-in time, or now for a key's signature.
+   * The few account actions that leave a standing way in or give a vault away read it (account-api.ts requireRecentSignIn).
+   */
+  authTime?: Date;
 }
 
 export interface SignedAccessToken {
@@ -168,6 +174,7 @@ export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts)
     ...(member ? { member: true } : {}),
     ...(opts.permissions !== undefined ? { permissions: opts.permissions } : {}),
     ...(opts.emailVerified !== undefined ? { email_verified: opts.emailVerified } : {}),
+    ...(opts.authTime !== undefined ? { auth_time: Math.floor(opts.authTime.getTime() / 1000) } : {}),
     ...(stampKey !== undefined ? { key: stampKey } : {}),
     ...(stampKey !== undefined && opts.keyLabel ? { key_label: opts.keyLabel } : {}),
   })

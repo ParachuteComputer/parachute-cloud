@@ -149,6 +149,19 @@ export async function slideSession(db: D1Database, id: string, now: Date = new D
   return expiresAt;
 }
 
+/**
+ * How recent a sign-in must be for the actions that leave a standing way in or give something away (T-576): linking
+ * a sign-in key, offering a vault, a single-owner door's session link, setting a password. `created_at` is the
+ * sign-in itself (a slide moves only expires_at), so a session older than this signs in again first.
+ */
+export const RECENT_SIGN_IN_SECONDS = 10 * 60;
+
+/** Whether a sign-in at `signedInAt` (epoch seconds) is recent at `now`; a future one beyond a minute's skew is not. */
+export function signedInRecently(signedInAt: number | null, now: Date = new Date()): boolean {
+  const t = Math.floor(now.getTime() / 1000);
+  return signedInAt !== null && signedInAt <= t + 60 && t - signedInAt <= RECENT_SIGN_IN_SECONDS;
+}
+
 /** Delete ALL of a user's sessions (the suspend action's immediate part). */
 export async function deleteSessionsForUser(db: D1Database, userId: string): Promise<void> {
   await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
