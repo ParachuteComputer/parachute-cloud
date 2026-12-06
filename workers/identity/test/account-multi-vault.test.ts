@@ -287,7 +287,7 @@ describe("one multi-vault door: a key read on A and write on B", () => {
 });
 
 describe("the account door on record names (T-456)", () => {
-  test("query-records fans out over /api/records; the record writes reach the vault's record tools; old names still work", async () => {
+  test("query-records fans out to each vault's own query-records; the record writes reach the vault's record tools; old names still work", async () => {
     const a = app();
     const o = await owner();
     const minted = await a.call("/account/keys", { method: "POST", auth: o.owner, body: { name: "records-sync", vaults: { [o.A]: "read", [o.B]: "write" } } });
@@ -304,16 +304,18 @@ describe("the account door on record names (T-456)", () => {
 
     const q = await a.tool(key, "query-records", { type: "invoice", fields: { status: { eq: "open" } }, limit: 5 });
     expect(q.ok).toBe(true);
-    const reads = a.hops.filter((h) => new URL(h.url).pathname.endsWith("/api/records"));
+    const reads = a.hops.filter((h) => h.body?.params?.name === "query-records");
     expect(reads.map((h) => h.vault).sort()).toEqual([o.A, o.B].sort());
-    const qs = new URL(reads[0]!.url).searchParams;
-    expect(qs.get("type")).toBe("invoice");
-    expect(JSON.parse(qs.get("metadata")!)).toEqual({ status: { eq: "open" } });
+    for (const r of reads) {
+      expect(new URL(r.url).pathname).toBe(`/vault/${r.vault}/mcp`);
+      expect(r.claims.scope).toBe(`vault:${r.vault}:read`);
+      expect(r.body.params.arguments).toEqual({ type: "invoice", fields: { status: { eq: "open" } }, limit: 5 });
+    }
     expect(Object.keys((q as { value: { results: unknown[] } }).value.results[0] as object).sort()).toEqual(["records", "vault"]);
 
     const w = await a.tool(key, "create-record", { vault: o.B, path: "client-42/r", body: "Fernhill" });
     expect(w.ok).toBe(true);
-    const hop = a.hops.find((h) => h.vault === o.B && new URL(h.url).pathname.endsWith("/mcp"))!;
+    const hop = a.hops.find((h) => h.vault === o.B && h.body?.params?.name === "create-record")!;
     expect(hop.body.params).toEqual({ name: "create-record", arguments: { path: "client-42/r", body: "Fernhill" } });
     expect((await a.tool(key, "create-record", { vault: o.A, body: "x" })).ok).toBe(false); // read on A
     expect((await a.tool(key, "create-note", { vault: o.B, path: "client-42/n", content: "old" })).ok).toBe(true);

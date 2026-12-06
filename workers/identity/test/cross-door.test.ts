@@ -99,8 +99,10 @@ function world(opts: { trust?: boolean; crossDoor?: boolean } = {}) {
         if (new URL(req.url).pathname.endsWith("/mcp") && body?.params?.name === "read-attachment") {
           return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "image", mimeType: "image/jpeg", data: "A".repeat(3 * 1024 * 1024) }] } });
         }
+        if (new URL(req.url).pathname.endsWith("/mcp") && body?.params?.name === "query-records") {
+          return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "text", text: JSON.stringify([{ id: "r1", body: "Episode 4 notes (made up)" }]) }] } });
+        }
         if (new URL(req.url).pathname.endsWith("/mcp")) return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "text", text: JSON.stringify({ id: "r1" }) }] } });
-        if (new URL(req.url).pathname.endsWith("/api/records")) return Response.json([{ id: "r1", content: "Episode 4 notes (made up)" }]);
         return Response.json({ ok: true });
       },
     },
@@ -594,7 +596,7 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     expect(down.ok).toBe(false);
     expect(down.data.error_type).toBe("vault_unavailable");
     // an answer far past the bound is dropped, not read
-    w.faults.on = (req) => (new URL(req.url).pathname.endsWith("/api/records") ? new Response("[" + "0,".repeat(1_500_000) + "0]", { status: 200 }) : null);
+    w.faults.on = (req) => (new URL(req.url).pathname.endsWith("/mcp") ? new Response("[" + "0,".repeat(1_500_000) + "0]", { status: 200 }) : null);
     const huge = await w.tool(bo.ai, "query-records", { vault: ref });
     expect(huge.ok && huge.value.results[0].error).toBeTruthy();
     // none of that ended the membership: with the way clear it works again

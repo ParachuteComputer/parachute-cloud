@@ -1,8 +1,8 @@
 // The account door's tools say what they do (MCP annotations, T-456), and a vault tool it serves says what the vault's
 // own tool of that name says at the level the account door's hop runs at (write when the connection can write
-// somewhere, else read; never admin). The record writes restate those hints (workers/identity/src/account-mcp.ts); the
-// rest of a vault's tools (T-573) take them from the engine's table (account-vault-tools.ts). This holds both to that
-// table (parachute-core mcp-annotations.ts, the one the vault worker lists).
+// somewhere, else read; never admin). The record writes and the rest of a vault's tools (T-573) take them from the
+// engine's table (account-vault-tools.ts). This holds them to that table (parachute-core mcp-annotations.ts, the one
+// the vault worker lists).
 import { describe, expect, test } from "vitest";
 import { ACCOUNT_MCP_TOOLS, toolsFor, type AccountConnectionGrant } from "../src/account-mcp.ts";
 import { toolAnnotations } from "../../vault/node_modules/@openparachute/core/src/mcp-annotations.js";
