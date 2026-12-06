@@ -15,7 +15,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import worker from "../src/index.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
-import { RECENT_SIGN_IN_SECONDS } from "../src/account-api.ts";
+import { RECENT_SIGN_IN_SECONDS } from "../src/sessions.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { ISSUER, decodeJwtPayload, seedUser, seedVault } from "./helpers.ts";
 
@@ -198,5 +198,46 @@ describe("handing a vault over takes a recent sign-in", () => {
     expect(ok.status).toBe(201);
     // Withdrawing it is not gated: taking an offer back is the safe direction.
     expect((await call(`/account/vaults/${vault}/handover`, { method: "DELETE", auth: `Bearer ${await accountToken(session)}` })).status).toBe(200);
+  });
+});
+
+// The review's chain (T-576 round 1): an old cookie sets a password it knows, signs in with it, and holds a fresh
+// session. Setting a password is itself a way to make a sign-in, so it takes a recent sign-in too.
+describe("setting a password takes a recent sign-in", () => {
+  const setPassword = (sessionId: string, password: string) =>
+    worker.fetch(
+      new Request(`${ISSUER}/console/security`, {
+        method: "POST",
+        body: new URLSearchParams({ __csrf: CSRF, action: "set-password", password }),
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: `parachute_id_session=${sessionId}; parachute_id_csrf=${CSRF}`, origin: ISSUER },
+      }),
+      e,
+    );
+  const passwordSignIn = (email: string, password: string) =>
+    worker.fetch(
+      new Request(`${ISSUER}/login`, {
+        method: "POST",
+        body: new URLSearchParams({ __csrf: CSRF, email, password }),
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: `parachute_id_csrf=${CSRF}`, origin: ISSUER },
+      }),
+      e,
+    );
+
+  test("an old cookie can't set a password and sign in fresh with it; a recent sign-in can set one", async () => {
+    const p = await person("old-cookie");
+    const session = await signIn(p.email);
+    await age(session, 60 * 24 * 21);
+    const refused = await setPassword(session, "thief-chosen-pw1");
+    expect(refused.status).toBe(200);
+    expect(await refused.text()).toContain("sign in again first");
+    expect((await passwordSignIn(p.email, "thief-chosen-pw1")).headers.get("set-cookie") ?? "").not.toContain("parachute_id_session=");
+    // so the old cookie still mints only a stale token, which links nothing
+    const key = nostrKey();
+    expect((await call("/account/pubkeys", { method: "POST", auth: `Bearer ${await accountToken(session)}`, body: { event: await linkProof(key, p.id) } })).status).toBe(403);
+
+    const fresh = await signIn(p.email);
+    const ok = await setPassword(fresh, "owner-chosen-pw1");
+    expect(await ok.text()).toContain("Password updated");
+    expect((await passwordSignIn(p.email, "owner-chosen-pw1")).headers.get("set-cookie") ?? "").toContain("parachute_id_session=");
   });
 });

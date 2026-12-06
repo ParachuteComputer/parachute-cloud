@@ -38,6 +38,7 @@
  * pin (account-auth.ts).
  */
 import { isDoorGuest } from "./door-gate.ts";
+import { RECENT_SIGN_IN_SECONDS, signedInRecently } from "./sessions.ts";
 import { validateVaultScopes } from "@openparachute/door-contract";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import {
@@ -219,20 +220,17 @@ export async function requireAccount(
   return { ok: true, accountId, user, clientId, adminPubkey, authTime };
 }
 
-/** How recent a sign-in must be for the account actions that leave a standing way in or give a vault away. */
-export const RECENT_SIGN_IN_SECONDS = 10 * 60;
-
 /**
  * Step-up for the few account actions an ordinary session must not be enough for (T-576, Mythos phase 2 P0-1): linking a
- * sign-in key (account-pubkeys.ts: it signs in on its own, through logout and a password change) and offering a vault
- * to another account (vault-handover.ts). The account token's `auth_time` (account-token.ts) must be at most
- * {@link RECENT_SIGN_IN_SECONDS} old: the session's sign-in (a password, an emailed code or link, a passkey), or a key's
- * signature made for the mint itself. A cookie months old mints a token, but not one these accept: the person signs in
- * again and retries. A token without `auth_time` (one minted before it existed) is refused the same way.
+ * sign-in key (account-pubkeys.ts: it signs in on its own, through logout and a password change), offering a vault to
+ * another account (vault-handover.ts), and a single-owner door's session link (account-session-link.ts: it makes a new
+ * session). The account token's `auth_time` (account-token.ts) must be at most {@link RECENT_SIGN_IN_SECONDS} old: the
+ * session's sign-in (a password, an emailed code or link), or a key's signature made for the mint itself. A cookie
+ * months old mints a token, but not one these accept: the person signs in again and retries. A token without
+ * `auth_time` (one minted before it existed) is refused the same way.
  */
 export function requireRecentSignIn(auth: { authTime: number | null }, deps: OAuthDeps, action: string): Response | null {
-  const now = Math.floor((deps.now?.() ?? new Date()).getTime() / 1000);
-  if (auth.authTime !== null && auth.authTime <= now + 60 && now - auth.authTime <= RECENT_SIGN_IN_SECONDS) return null;
+  if (signedInRecently(auth.authTime, deps.now?.() ?? new Date())) return null;
   return jsonResponse(
     {
       error: "step_up_required",

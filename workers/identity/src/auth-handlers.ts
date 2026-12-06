@@ -45,7 +45,10 @@ import {
   buildSessionCookie,
   createSession,
   createSessionIfProofHolds,
+  findActiveSession,
   parseSessionCookie,
+  RECENT_SIGN_IN_SECONDS,
+  signedInRecently,
   type SessionProof,
 } from "./sessions.ts";
 import { clearSignupBindingCookie, requestHoldsBinding } from "./signup-binding.ts";
@@ -754,6 +757,14 @@ export async function handleSecurityPost(db: D1Database, req: Request, deps: OAu
   }
 
   if (action === "set-password") {
+    // A new password is a new way to sign in, and a sign-in is what the step-up asks for (account-api.ts
+    // requireRecentSignIn): so setting one takes a recent sign-in itself, or an old cookie could make itself fresh (T-576).
+    const session = await findActiveSession(db, sessionId, now);
+    if (!session || !signedInRecently(Math.floor(new Date(session.createdAt).getTime() / 1000), now)) {
+      return securityOverview(db, req, user, {
+        error: `To set a password, sign in again first: your last sign-in was more than ${RECENT_SIGN_IN_SECONDS / 60} minutes ago.`,
+      });
+    }
     const password = String(form.get("password") ?? "");
     if (password.length < PASSWORD_MIN) {
       return securityOverview(db, req, user, { error: `Password must be at least ${PASSWORD_MIN} characters.` });

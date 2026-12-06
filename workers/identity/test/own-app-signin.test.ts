@@ -14,11 +14,11 @@
  * Real D1 and the real authorize / token handlers; nothing of Parachute's is stubbed.
  */
 import { describe, expect, test } from "vitest";
-import { handleAuthorizeGet } from "../src/oauth-authorize.ts";
+import { handleAuthorizeGet, handleAuthorizePost } from "../src/oauth-authorize.ts";
 import { handleToken } from "../src/oauth-token.ts";
 import { env } from "cloudflare:test";
 import { app } from "../src/index.ts";
-import { ISSUER, NAVIGATION, REDIRECT_URI, authorizeGetReq, bridgeTarget, db, deps, makePkce, registerReq, seedApprovedClient, seedOwnWebClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
+import { ISSUER, NAVIGATION, REDIRECT_URI, authorizeGetReq, consentReq, loginReq, bridgeTarget, db, deps, makePkce, registerReq, seedApprovedClient, seedOwnWebClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
 
 const OWN = `${ISSUER}/oauth/callback`;
 
@@ -386,5 +386,50 @@ describe("a script's request never gets the app in (Fetch Metadata)", () => {
     const a = await ask(p.sessionId, clientId, `vault:${p.v}:read`, REDIRECT_URI, SCRIPT_FETCHES[0]!);
     expect(a.status).toBe(200);
     expect(a.page).toBe(true);
+  });
+});
+
+// Round 1 of the review (T-576): the same rule on the two posts that end in a code. Allow is a person's click (a form
+// post, `navigate` + `document`); a script that read the page's CSRF token and posts it is refused, for every app. A
+// password sign-in posted by a script carries its Fetch Metadata into the flow it resumes.
+describe("a script's post never gets a code either", () => {
+  const asScript = (req: Request) => {
+    req.headers.set("sec-fetch-mode", "cors");
+    req.headers.set("sec-fetch-dest", "empty");
+    return req;
+  };
+  const codeIn = async (res: Response) => {
+    const loc = res.headers.get("location") ?? (res.status === 200 ? bridgeTarget(await res.clone().text()) : null);
+    return loc ? new URL(loc, ISSUER).searchParams.get("code") : null;
+  };
+  const fields = async (clientId: string, redirect: string, scope: string) => {
+    const { challenge } = await makePkce();
+    return { client_id: clientId, redirect_uri: redirect, response_type: "code", scope, code_challenge: challenge, code_challenge_method: "S256", state: "st" };
+  };
+
+  test("Allow posted by a script: refused for the own web app and for another app; the page's own post goes through", async () => {
+    const p = await person();
+    const own = (await ownApp()).clientId;
+    const other = (await seedApprovedClient({ redirectUris: [REDIRECT_URI] })).clientId;
+    for (const [clientId, redirect, scope] of [[own, OWN, "account:vaults"], [other, REDIRECT_URI, `vault:${p.v}:read`]] as const) {
+      const res = await handleAuthorizePost(db(), asScript(consentReq(await fields(clientId, redirect, scope), { sessionId: p.sessionId })), deps());
+      expect(res.status, clientId).toBe(403);
+      expect(await codeIn(res), clientId).toBeNull();
+    }
+    expect(await grantOf(p.id, other)).toBeNull();
+    const page = await handleAuthorizePost(db(), consentReq(await fields(other, REDIRECT_URI, `vault:${p.v}:read`), { sessionId: p.sessionId }), deps());
+    expect(await codeIn(page)).toBeTruthy();
+  });
+
+  test("a password sign-in posted by a script gets no code for the own web app; the page's own post does", async () => {
+    const email = `pw-${crypto.randomUUID().slice(0, 8)}@example.com`;
+    const { id } = await seedUser(email, "correct horse");
+    await seedVault(`notes-${crypto.randomUUID().slice(0, 6)}`, id);
+    const own = (await ownApp()).clientId;
+    const script = await handleAuthorizePost(db(), asScript(loginReq(await fields(own, OWN, "account:vaults"), { email, password: "correct horse" })), deps());
+    expect(script.status).toBe(403);
+    expect(await codeIn(script)).toBeNull();
+    const page = await handleAuthorizePost(db(), loginReq(await fields(own, OWN, "account:vaults"), { email, password: "correct horse" }), deps());
+    expect(await codeIn(page)).toBeTruthy();
   });
 });

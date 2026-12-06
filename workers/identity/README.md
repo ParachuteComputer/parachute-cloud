@@ -50,9 +50,13 @@ Refusals teach: `vault_limit_reached` (the receiver's plan has no room; the offe
 offer's sign-in is older than 10 minutes; `max_age` says how old it may be).
 
 **A recent sign-in** (T-576): the account token carries `auth_time`, the session's own sign-in time (a password, an
-emailed code or link, a passkey), or the mint itself when a key signed it (NIP-98). Linking a sign-in key
-(`POST /account/pubkeys`) and offering a vault take one at most 10 minutes old (`account-api.ts`
-`requireRecentSignIn`); everything else takes any live token. Removing a key and withdrawing an offer are not gated.
+emailed code or link), or the mint itself when a key signed it (NIP-98). Linking a sign-in key
+(`POST /account/pubkeys`), offering a vault and a single-owner door's session link (`POST /account/session-link`)
+take one at most 10 minutes old (`account-api.ts` `requireRecentSignIn`), and so does setting a password at
+`/console/security` (each of those can make a fresh sign-in); everything else takes any live token. Removing a key
+and withdrawing an offer are not gated. Minting an app key (`POST /account/keys`) is not gated either: a key reaches
+only the vaults it names, is listed and can be revoked; it remains a standing way into those vaults for a stale
+session, a known gap.
 
 What ends at the handover: the old owner's named app keys on that vault (the new owner mints their own), OAuth
 tokens, standing consent and auth codes that name it, and, at the vault itself (`POST /api/internal/handover-cut`),

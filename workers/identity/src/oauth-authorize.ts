@@ -503,7 +503,8 @@ async function authorizeCore(
   // page it opens itself (a typed address, a link, a redirect, a form) and something else for a script's fetch() (`cors`,
   // `same-origin`, `no-cors`; `empty`) or a frame, so XSS on a Parachute page can't collect a code this way. Every
   // current browser sends it on every request; a request with none is no browser's script (a program holding the
-  // cookie already holds the session, as the door contracts' own sign-in does) and is answered as before.
+  // cookie already holds the session, as the door contracts' own sign-in does) and is answered as before. Defence in
+  // depth only: a script that opens a window navigates it as a page.
   if (ownWebApp && documentNavigation(req) === "other") {
     return htmlError("Open this page in your browser", "Parachute's sign-in opens as a page, not from a script.", 403);
   }
@@ -836,8 +837,12 @@ async function handleLoginSubmit(db: D1Database, req: Request, form: FormData, d
   const session = await createSessionIfProofHolds(db, user.id, { passwordHash }, now);
   if (!session) return renderLoginPage(req, params, "Incorrect email or password.", clientName);
   // Re-enter the flow WITH the session cookie; attach it to the response.
+  // With the browser's own Fetch Metadata, so a script's sign-in post is held to the same rule as its GET (T-576).
   const carrier = new Request(`${deps.issuer}/oauth/authorize`, {
-    headers: { cookie: `${SESSION_COOKIE}=${session.id}` },
+    headers: {
+      cookie: `${SESSION_COOKIE}=${session.id}`,
+      ...Object.fromEntries(["sec-fetch-mode", "sec-fetch-dest"].flatMap((h) => (req.headers.has(h) ? [[h, req.headers.get(h)!]] : []))),
+    },
   });
   const res = await authorizeCore(db, carrier, params, deps);
   const headers = new Headers(res.headers);
@@ -882,6 +887,11 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
   if (!verifyCsrfToken(req, form)) return htmlError("Invalid request", "CSRF token mismatch.", 403);
   if (!isSameOriginRequest(req, resolveBoundOrigins(deps))) {
     return htmlError("Invalid request", "Cross-origin consent submission rejected.", 403);
+  }
+  // Allow is a person's click on this page: a form post, which a browser sends as `navigate` + `document`. A script's
+  // fetch() of it (XSS on a Parachute page that read the page's CSRF token) is refused (T-576), for every app.
+  if (documentNavigation(req) === "other") {
+    return htmlError("Open this page in your browser", "Allow is answered from the page, not from a script.", 403);
   }
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
   let session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
