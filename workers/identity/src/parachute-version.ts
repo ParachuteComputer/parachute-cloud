@@ -1,11 +1,12 @@
 /**
- * The Parachute version this door runs, as the engine says it (core `version.ts` `PARACHUTE_VERSION`, core #232): MCP
- * `serverInfo.version`, the brief's Docs line, the docs tool's pages and every refusal's `docs` address read it.
+ * The Parachute version this door runs: MCP `serverInfo.version`, the brief's Docs line, the docs tool's pages and every
+ * refusal's `docs` address read it. It is the engine's own `PARACHUTE_VERSION` (core `version.ts`, core #232):
+ * test-bun/core-version.test.ts imports that from the pinned checkout and holds this equal to it, so a pin that moves the
+ * version fails until this moves too.
  *
- * Core's module reads `packages/vault/package.json`, which sits outside the engine package the `file:` dependency
- * copies into node_modules, so it is imported here from the pinned checkout itself: the sibling `../parachute-core` the
- * `file:` dependency is built from, which scripts/materialize-vault-core.sh holds at `scripts/core-source.env`'s commit
- * with that package.json unmodified. (When core's engine package can say its version on its own, import
- * `@openparachute/core` instead.)
+ * Why a copy and not an import: core's `version.ts` reads `packages/vault/package.json`, outside the engine package the
+ * `file:` dependency copies into node_modules, and a worker bundle may read nothing outside this repository (the door
+ * contracts build it in a sandbox that holds only the repository). When the engine package can say its version on its
+ * own, import `@openparachute/core` here instead.
  */
-export { PARACHUTE_VERSION } from "../../../../parachute-core/packages/vault/core/src/version.ts";
+export const PARACHUTE_VERSION = "0.9.0";

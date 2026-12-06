@@ -46,7 +46,7 @@ EOF
 fi
 
 # packages/vault/package.json too: core's version.ts reads PARACHUTE_VERSION from it, and both workers say that version
-# (workers/*/src/parachute-version.ts).
+# (test-bun/core-version.test.ts holds workers/*/src/parachute-version.ts to it).
 if [ -n "$(git -C "$CORE_REPO" status --porcelain -- "$CORE_ENGINE_DIR" packages/vault/package.json)" ]; then
   echo "error: pinned parachute-core engine package has local modifications: $PACKAGE_DIR" >&2
   git -C "$CORE_REPO" status --short -- "$CORE_ENGINE_DIR" packages/vault/package.json >&2
