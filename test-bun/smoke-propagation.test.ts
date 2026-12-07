@@ -10,7 +10,7 @@
  * other answer comes back on the first attempt untouched.
  *
  * Pure module with injectable fetch/sleep — no network, no ports, no clock.
- * Runs under the root `bun test` suite ("test": "bun test src test-bun").
+ * Runs under the root `bun test` suite ("test": "bun test test-bun").
  */
 import { describe, expect, it } from "bun:test";
 import {

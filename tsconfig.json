@@ -13,8 +13,9 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "allowImportingTsExtensions": true,
+    "allowJs": true,
     "noEmit": true
   },
-  "include": ["src/**/*"],
+  "include": ["test-bun/**/*"],
   "exclude": ["node_modules"]
 }

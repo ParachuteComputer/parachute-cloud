@@ -1,48 +1,52 @@
 # Parachute Cloud
 
-The managed cloud offering from **Unforced Development LLC**. Pay us, get a working Parachute stack — your own URL at `<you>.parachute.computer`, your hub running, your vault waiting, your transcription pipeline attached. Sixty seconds from sign-up to writing.
+Parachute's hosted vault: sign up, get a vault, connect your AI. It runs on Cloudflare Workers, run by Unforced
+Development LLC. The engine is the same `@openparachute/core` a self-hosted Parachute box runs, so an app or AI
+connection works the same against either.
 
-> **Status:** Phase 0 scaffold. Nothing is deployed yet. The product surface lives at [`parachute.computer/cloud`](https://parachute.computer/cloud) (when it exists); this repo is the control plane that provisions and bills.
+- **Console and sign-in:** [`cloud.parachute.computer`](https://cloud.parachute.computer); the app at
+  `my.parachute.computer`, and one address for your AI at `my.parachute.computer/mcp`.
+- **Vaults:** `u.parachute.computer/vault/<name>` (REST, MCP at `/mcp`, live queries, attachments, export).
 
-## What you get
+## How it is built
 
-A dedicated VM with the full Tier 1 Parachute stack pre-installed:
+**One Durable Object per vault.** The DO's own SQLite is the vault, with core behind a `Database`-shaped shim. The
+DO is the tenant boundary, and a vault nobody is using sleeps and costs only its storage.
 
-- **`parachute-hub`** — your portal, your OAuth issuer, your service catalog at `<you>.parachute.computer`.
-- **`parachute-vault`** — your knowledge vault. Notes, tags, wikilinks, MCP tools. Same engine as self-hosted.
-- **`parachute-scribe`** — voice transcription. Same engine as self-hosted.
-- **`parachute-notes`** — the PWA. Capture from your phone, keep working offline.
+| Path | What it is |
+|---|---|
+| `workers/vault/` | The vault worker (`parachute-vault-do`): the Vault DO and the edge router. REST, MCP, SSE and WebSocket live queries, R2 attachments, export, published pages at `/view`. |
+| `workers/identity/` | The identity worker (`parachute-identity`): the OAuth issuer, the console and the app it serves, `/account/*` and the account MCP door, Stripe billing, the operator admin and the ops crons. D1 `parachute-identity`. |
+| `workers/app-redirect/`, `workers/notes-redirect/` | Two tiny redirects for old addresses. |
+| `deploy/personal/` | The same two workers deployed to your own Cloudflare account, for one owner. |
+| `scripts/` | Deploy, smoke and ops scripts; the engine and app pins (`core-source.env`, `spa-source.env`). |
+| `scripts/release/` | Production deploys: `prod-job.sh` on a sealed card. |
+| `test-bun/` | Repo-level checks: config, pins, deploy scripts, and the backwards-compatibility lock. |
 
-Same code as the open-source self-hosted distribution. We just operate it for you.
+The design of record is `parachute.computer/design/2026-07-02-vault-cloud-serverless-design.md`.
 
-## Who it's for
+## Branches and releases
 
-People who want Parachute working without having to install Bun, run a daemon, manage a Tailscale tunnel, or babysit a VPS. You sign up, you pay, you write. We run the machine.
+`door/0.9` is the trunk: Cloud on the 0.9 engine. Branch from it and open PRs against it. Production deploys from it
+through `scripts/release/prod-job.sh`; staging is its own Cloudflare account (`scripts/deploy-staging.sh`).
+`CLAUDE.md` has the rules that matter when changing anything here.
 
-If you'd rather run it yourself: [`parachute-hub`](https://github.com/ParachuteComputer/parachute-hub) is the right starting point — same code, free forever, AGPL-3.0.
+## Develop
 
-## Pricing (working draft)
+```sh
+bash scripts/materialize-vault-core.sh && bash scripts/materialize-door-contract.sh
+bun install
+bun run test && bun run typecheck                       # repo-level checks (test-bun/)
+cd workers/vault && bun run typecheck && bun x vitest run
+cd workers/identity && bun run typecheck && bun x vitest run
+bash scripts/door-parity.sh                             # the door contracts, against both workers
+```
 
-Pricing not finalized. Working sketch from the cloud-shape design doc:
+## Existing users come first
 
-| Tier | Price | What you get |
-|---|---|---|
-| **Starter** | ~$15/mo | Tier 1 stack, scribe metered |
-| **Pro** | ~$30/mo | Larger scribe quota, custom domain |
-
-Final numbers land before public launch.
-
-## What's not in the cloud (Tier 2)
-
-`paraclaw` — the Parachute distribution of Claude Code with vault integration — runs on **your own dev machine** and federates back to your cloud hub for identity and memory. It's the "agent layer," distinct from the "personal-knowledge layer" that runs in the cloud. See the [`paraclaw`](https://github.com/ParachuteComputer/paraclaw) repo when it's public.
-
-## How it works (for the curious)
-
-The control plane in this repo provisions a Fly Machine per tenant, runs a first-boot bootstrap that installs the configured modules onto a bind-mounted persistent volume, points DNS at the machine, and hands you a URL. Stripe handles billing; Anthropic OAuth (or email/password / Google / GitHub) handles signup.
-
-The provider underneath is an implementation detail. You see "Parachute Computer." We see Fly today, possibly something else tomorrow. Migrations between providers are our job, not yours.
-
-Architectural rationale lives in `parachute-vault/docs/design/2026-04-29-parachute-cloud-shape.md`.
+Every route, OAuth flow, MCP tool name and D1 migration a client already uses stays until 1.0 says otherwise.
+`workers/vault/test/backwards-compat.test.ts` and `test-bun/backwards-compat.test.ts` hold that; when one goes red,
+put the old way back rather than changing the test.
 
 ## License
 

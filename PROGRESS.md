@@ -7,4 +7,7 @@ Done:
   workers/identity/test/billing.test.ts; the rest test Fly/VM code. Nothing to port.
 - Backwards-compat locks: workers/vault/test/backwards-compat.test.ts (workerd), test-bun/backwards-compat.test.ts.
 
-Next: delete src/ + root wrangler.toml + drizzle.config.ts, tsconfig/package.json, README, hygiene test, CI comments.
+- Cut: src/ (34 files), root wrangler.toml, drizzle.config.ts, tsconfig.test-bun.json (merged into tsconfig.json), drizzle/hono/stripe root deps.
+- README rewritten; worker READMEs' stale Phase-0 status fixed; CLAUDE.md, ci.yml comments; test-bun/repo-shape.test.ts. rc.273.
+
+Next: worker suites, review, PR against door/0.9, CI, merge.
