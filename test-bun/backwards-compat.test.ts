@@ -17,7 +17,8 @@ const ROOT = join(import.meta.dir, "..");
 const read = (p: string) => readFileSync(join(ROOT, p));
 const toml = (w: string) => Bun.TOML.parse(read(`workers/${w}/wrangler.toml`).toString()) as any;
 
-// The first 16 hex of each applied migration's sha256, as of rc.272 (door/0.9, 2026-12-07).
+// The first 16 hex of each applied migration's sha256, as of rc.272 (door/0.9, 2026-12-07). When a new migration has
+// been applied in production, add its line here in the next PR, so its bytes are held too.
 const APPLIED_IDENTITY_MIGRATIONS: Record<string, string> = {
   "0001_init.sql": "184359882996ca28",
   "0002_console.sql": "d6c10c4e98aca1c2",
@@ -102,6 +103,14 @@ describe("Workers and Durable Objects", () => {
       expect(entry).toMatch(new RegExp(`export \\{ ${c.cls} \\} from|export class ${c.cls}\\b`));
     });
   }
+});
+
+describe("redirect workers", () => {
+  // Their routes are held in redirect-workers.test.ts; a renamed worker would leave the old one holding the route.
+  test("app-redirect and notes-redirect keep their names", () => {
+    expect(toml("app-redirect").name).toBe("parachute-app-redirect");
+    expect(toml("notes-redirect").name).toBe("parachute-notes-redirect");
+  });
 });
 
 describe("identity crons", () => {

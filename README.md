@@ -45,8 +45,9 @@ bash scripts/door-parity.sh                             # the door contracts, ag
 ## Existing users come first
 
 Every route, OAuth flow, MCP tool name and D1 migration a client already uses stays until 1.0 says otherwise.
-`workers/vault/test/backwards-compat.test.ts` and `test-bun/backwards-compat.test.ts` hold that; when one goes red,
-put the old way back rather than changing the test.
+`workers/vault/test/backwards-compat.test.ts` and `test-bun/backwards-compat.test.ts` hold the old names, routes,
+migrations and Durable Objects; the identity worker's conformance suite holds the OAuth flows. When one goes red, put
+the old way back rather than changing the test.
 
 ## License
 

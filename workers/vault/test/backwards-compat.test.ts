@@ -47,7 +47,7 @@ describe("backwards compat: MCP doors", () => {
     expect(own).toContain("query-notes");
   });
 
-  it("the note tools and every engine alias are still listed, each marked as leaving in 1.0", async () => {
+  it("the note tools and every engine alias are still listed, each marked deprecated", async () => {
     const v = freshVault("bclist");
     const tools = (await rpcAt(`${base(v)}/mcp`, "tools/list", {})).result.tools as { name: string; description: string }[];
     const byName = new Map(tools.map((t) => [t.name, t]));
@@ -56,7 +56,8 @@ describe("backwards compat: MCP doors", () => {
     for (const name of [...NOTE_ALIASES, ...aliases]) {
       const t = byName.get(name);
       expect(t, `${name} is listed`).toBeTruthy();
-      expect(t!.description, name).toMatch(/^Deprecated \(gone in 1\.0\): use /);
+      // The engine's exact words are door-parity's to compare; here only that a client is told it is leaving.
+      expect(t!.description, name).toMatch(/^Deprecated/);
     }
     expect(byName.has("manage-token")).toBe(false);
   });

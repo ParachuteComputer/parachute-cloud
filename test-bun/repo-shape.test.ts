@@ -29,10 +29,18 @@ describe("repo shape", () => {
     expect(tsconfig.include).toEqual(["test-bun/**/*"]);
   });
 
-  test("workers/ holds the four workers and no copies, tracked or not", () => {
-    const dirs = readdirSync(join(ROOT, "workers"), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
-    expect(dirs).toEqual(["app-redirect", "identity", "notes-redirect", "vault"]);
-    for (const d of dirs) expect(existsSync(join(ROOT, "workers", d, "wrangler.toml")), d).toBe(true);
+  test("workers/ tracks the four workers, and no folder there, tracked or not, is a copy of one", () => {
+    const trackedWorkers = [...new Set(tracked.filter((f) => f.startsWith("workers/")).map((f) => f.split("/")[1]))].sort();
+    expect(trackedWorkers).toEqual(["app-redirect", "identity", "notes-redirect", "vault"]);
+    // A copy is what could be deployed by mistake: a second folder whose wrangler.toml names the same worker.
+    const byName = new Map<string, string[]>();
+    for (const d of readdirSync(join(ROOT, "workers"), { withFileTypes: true }).filter((e) => e.isDirectory())) {
+      const conf = join(ROOT, "workers", d.name, "wrangler.toml");
+      if (!existsSync(conf)) continue;
+      const name = String((Bun.TOML.parse(readFileSync(conf, "utf8")) as { name?: string }).name);
+      byName.set(name, [...(byName.get(name) ?? []), d.name]);
+    }
+    expect([...byName.values()].filter((dirs) => dirs.length > 1)).toEqual([]);
     // Rendered configs (deploy/personal, door-parity, the identity test pool) are generated, never committed.
     expect(tracked.filter((f) => /\.gen\.toml$/.test(f))).toEqual([]);
   });
