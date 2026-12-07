@@ -1,5 +1,5 @@
 # CI — typecheck + test the two Vault Cloud workers (under real workerd via
-# @cloudflare/vitest-pool-workers), the dormant control plane (root bun test), and the door contracts: the same
+# @cloudflare/vitest-pool-workers), the repo-level checks (test-bun/, root bun test), and the door contracts: the same
 # black-box suite a box runs (parachute-core contracts/suites/door, pinned in scripts/door-suite-source.env),
 # against both workers under local workerd, compared with the box (scripts/door-parity.sh).
 #
@@ -10,12 +10,12 @@
 #     node_modules at install time, so each job materializes the exact commit
 #     pinned in scripts/core-source.env next to this checkout BEFORE `bun install`. The
 #     root install covers the whole workspace (workers/*), which is why even
-#     the identity/control-plane jobs need the sibling present.
+#     the identity and repo-level jobs need the sibling present.
 #   - workers/identity depends on @openparachute/door-contract via
 #     `file:../../../parachute-hub/packages/door-contract`. Every job uses
 #     scripts/materialize-door-contract.sh before install to fetch or verify the
 #     exact Hub commit in scripts/door-contract-source.env and rebuild dist.
-#   - The control-plane source-boundary suite executes build-spa.sh's dirty
+#   - The repo-level source-boundary suite executes build-spa.sh's dirty
 #     checkout guard against an isolated clone, so that job also fetches the
 #     exact App commit from scripts/spa-source.env as a sibling checkout.
 #   - bun.lock is COMMITTED (cloud#44, 2026-07-09) — registry deps install
@@ -23,10 +23,9 @@
 #     download cache is keyed on bun.lock. The engine file dependency is pinned
 #     in scripts/core-source.env (cloud#45, cloud#59); the Hub file dependency
 #     is pinned separately.
-#   - Root `bun run typecheck` IS run now (control-plane job): cloud#23 (stripe
-#     caret drift) is closed — `stripe` is pinned EXACT ("22.1.0") and the
-#     committed lockfile pins the rest, so an install can no longer resolve
-#     22.3.0's API-version type drift. The two worker typechecks are also run.
+#   - Root `bun run typecheck` checks test-bun/ (repo-level job); the two worker typechecks run in their jobs.
+#     cloud#23 (stripe caret drift) is closed: workers/identity pins `stripe` EXACT ("22.1.0") and the
+#     committed lockfile pins the rest.
 
 name: CI
 
@@ -179,6 +178,8 @@ jobs:
           tail -n 150 "$RUNNER_TEMP"/door-parity/*/output.txt "$RUNNER_TEMP"/door-parity/*/*/output.txt 2>/dev/null || true
           tail -n 60 "$RUNNER_TEMP"/door-parity/*/door.log "$RUNNER_TEMP"/door-parity/*/*/door.log 2>/dev/null || true
 
+  # The repo-level checks (test-bun/). The id and name are from when root src/ held the old control plane (removed in
+  # T-592); they stay because deploy-staging.yml's and deploy-prod.yml's ci-green gates wait for this exact name.
   control-plane:
     name: control plane (root bun test)
     runs-on: ubuntu-latest
@@ -219,14 +220,10 @@ jobs:
       - name: Install (lockfile-pinned — copies the core file dep into node_modules)
         run: bun install
 
-      # Root `bun run typecheck` — re-enabled now that cloud#23 (stripe caret
-      # drift) is closed: `stripe` is pinned EXACT ("22.1.0") so `^22.1.0` can
-      # no longer silently resolve to 22.3.0's API-version type drift. This gate
-      # was previously masking real control-plane typecheck errors on every PR.
-      - name: Typecheck control plane (root tsc)
+      - name: Typecheck repo-level tests (root tsc)
         run: bun run typecheck
 
-      - name: Test control plane (root bun test)
+      - name: Repo-level tests (root bun test, test-bun/)
         run: bun run test
 
       # CLAUDE.md is a prompt every agent run follows; a path it names that

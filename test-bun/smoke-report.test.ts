@@ -7,7 +7,7 @@
  * NEVER hide a real (fatal) failure.
  *
  * Pure module, no network — runs under the root `bun test` suite (package.json
- * "test": "bun test src test-bun"), never imports smoke-staging.ts (which runs
+ * "test": "bun test test-bun"), never imports smoke-staging.ts (which runs
  * a live main() on import).
  */
 import { describe, expect, it } from "bun:test";

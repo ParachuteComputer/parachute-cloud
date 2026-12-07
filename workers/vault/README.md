@@ -1,30 +1,23 @@
-# `@openparachute/vault-do` — Phase 0 spike
+# `@openparachute/vault-do`: the vault worker
 
-Throwaway measurement scaffolding that proves `@openparachute/core` (vault-core)
-boots and operates on **Cloudflare Durable Object SQLite** behind a
-`Database`-shaped shim, under **real `workerd`** (via
-`@cloudflare/vitest-pool-workers`). It empirically settles the four unknowns that
-gate the [Vault Cloud serverless design](../../../parachute.computer/design/2026-07-02-vault-cloud-serverless-design.md)
-(§4, §6 Phase 0). This is not the production DO — Phase 2 builds that.
-
-## Run it
+The Vault Durable Object and the edge router behind `u.parachute.computer`: one DO per vault, whose own SQLite is
+the vault, with `@openparachute/core` (the box's engine) behind a `Database`-shaped shim over `ctx.storage.sql`
+(`src/shim.ts`). It serves REST, MCP, SSE and WebSocket live queries, R2 attachments, export and published pages.
+The suite runs under real `workerd` (`@cloudflare/vitest-pool-workers`).
 
 ```sh
 cd workers/vault
-bun x vitest run            # all 9 tests; ~5s incl. the 100k-note FTS pass
-bun run typecheck           # clean (needs "bun" in tsconfig types for bun:sqlite)
+bun x vitest run            # the conformance suite under workerd (CI runs it in four shards)
+bun run typecheck
 ```
 
-The DO is driven directly over RPC from the tests; the `fetch` handler is a
-placeholder so `wrangler` has a valid `main`.
+Core is consumed via `file:../../../parachute-core/packages/vault/core`, pinned in `scripts/core-source.env`; run
+`bun install` after moving the pin (bun copies it).
 
-Core is consumed via `file:../../../parachute-core/packages/vault/core` (it lived at
-`parachute-vault/core` when these were measured). The measurements below
-were taken against parachute-vault **`main` @ `4c60f10`** (vault 0.6.4). Core has
-zero npm deps and never constructs a database — `BunSqliteStore` takes an
-injected handle, so the `DatabaseShim` over `ctx.storage.sql` is the only seam.
+## Phase 0 measurements (2026-07-02, kept for the record)
 
-## Results (measured, 2026-07-02)
+Before the design was built, a spike proved core runs on DO SQLite. Its RPC methods remain in `vault-do.ts` so
+`test/spike.test.ts` still holds these results. They were taken against parachute-vault `main` @ `4c60f10`.
 
 | Gating unknown | Verdict | Evidence |
 |---|---|---|

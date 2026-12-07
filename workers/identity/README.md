@@ -129,6 +129,6 @@ always narrowed to one vault).
 
 ## Status
 
-Built on branch `ag-cloud-identity`. **Not deployed, no PR** — integration
-happens after the Phase-0 spike PR merges (Phase 3 → Phase 5). `wrangler.toml`
-carries a placeholder `database_id`; real bindings + deploy land at integration.
+Live: production is the top-level `wrangler.toml` config (`cloud.`, `app.` and `my.parachute.computer`), staging is
+`[env.staging]` on its own account. Deploys: `scripts/deploy-staging.sh`, and production through
+`scripts/release/prod-job.sh` (see the repository's `CLAUDE.md`).
