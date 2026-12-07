@@ -502,6 +502,31 @@ describe("account MCP — query-notes fan-out", () => {
     // A vault's own word for the refusal rides beside it in its row (T-476, as a box's fan-out row carries it).
     expect(byVault.gone).toEqual({ vault: "gone", error: "Not Found", error_type: "not_found" });
   });
+
+  test("preserves a vault's { notes, warnings } wrapper (e.g. did_you_mean on 0 hits) alongside another vault's hit array", async () => {
+    const id = await seedOwner("fan-warn@example.com");
+    await seedVault("hitvault", id);
+    await seedVault("missvault", id);
+    const { token } = await mintVaultsToken(id, { blanket: true });
+    const warnings = [{ code: "did_you_mean", message: 'No notes matched "acctuniqa"; did you mean "acctuniqb"?' }];
+    const vaultFetch = vaultFetchBy({
+      hitvault: found([{ id: "h1", path: "Notes/Hit" }]),
+      missvault: found({ notes: [], warnings }),
+    });
+    const res = await handleAccountMcp(
+      db(),
+      mcpReq(token, rpc("tools/call", { name: "query-notes", arguments: { search: "acctuniqa" } })),
+      mcpDeps({ vaultFetch }),
+    );
+    expect(res.status).toBe(200);
+    const { body } = await callJson(res);
+    expect(body.result?.isError).toBeFalsy();
+    const out = toolPayload(body);
+    const byVault = Object.fromEntries(out.results.map((r: any) => [r.vault, r]));
+    expect(byVault.hitvault).toEqual({ vault: "hitvault", notes: [{ id: "h1", path: "Notes/Hit" }] });
+    expect(byVault.missvault).toEqual({ vault: "missvault", notes: { notes: [], warnings } });
+    expect(byVault.missvault.error).toBeUndefined();
+  });
 });
 
 // --- create-vault: success shape, error vocab, at-cap ------------------------

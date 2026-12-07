@@ -2671,6 +2671,14 @@ async function main() {
         );
       }
 
+      // A vault's MCP query-notes returns either a bare array or `{ notes, warnings }` (e.g. `did_you_mean` on 0 hits).
+      const noteList = (v: unknown): unknown[] | undefined =>
+        Array.isArray(v)
+          ? v
+          : v && typeof v === "object" && Array.isArray((v as { notes?: unknown }).notes)
+            ? (v as { notes: unknown[] }).notes
+            : undefined;
+
       // query-notes fan-out across BOTH vaults on the shared token → both non-empty.
       const qShared = await accountMcpCall(blanket.access, {
         jsonrpc: "2.0",
@@ -2682,16 +2690,18 @@ async function main() {
       const queried = [...(qSharedPayload.vaults_queried ?? [])].sort();
       const entryA = (qSharedPayload.results ?? []).find((r: any) => r.vault === vaultA);
       const entryB = (qSharedPayload.results ?? []).find((r: any) => r.vault === vaultB);
+      const sharedA = noteList(entryA?.notes);
+      const sharedB = noteList(entryB?.notes);
       assert(
         qShared.status === 200 &&
           queried.includes(vaultA) &&
           queried.includes(vaultB) &&
-          Array.isArray(entryA?.notes) &&
-          entryA.notes.length >= 1 &&
-          Array.isArray(entryB?.notes) &&
-          entryB.notes.length >= 1,
+          Array.isArray(sharedA) &&
+          sharedA.length >= 1 &&
+          Array.isArray(sharedB) &&
+          sharedB.length >= 1,
         "account-mcp: query-notes fans out across BOTH vaults, results grouped per vault",
-        `queried=${queried.join(",")} A=${entryA?.notes?.length} B=${entryB?.notes?.length}`,
+        `queried=${queried.join(",")} A=${sharedA?.length} B=${sharedB?.length}`,
       );
 
       // Attribution: the A-only token appears UNDER vaultA and is ABSENT from vaultB.
@@ -2704,10 +2714,12 @@ async function main() {
       const qUniqAPayload = JSON.parse((await qUniqA.json()).result?.content?.[0]?.text ?? "{}");
       const uA = (qUniqAPayload.results ?? []).find((r: any) => r.vault === vaultA);
       const uB = (qUniqAPayload.results ?? []).find((r: any) => r.vault === vaultB);
+      const listA = noteList(uA?.notes);
+      const listB = noteList(uB?.notes);
       assert(
-        Array.isArray(uA?.notes) && uA.notes.length >= 1 && Array.isArray(uB?.notes) && uB.notes.length === 0,
+        Array.isArray(listA) && listA.length >= 1 && Array.isArray(listB) && listB.length === 0,
         "account-mcp: per-vault attribution — A's unique note is under vaultA, absent from vaultB",
-        `A=${uA?.notes?.length} B=${uB?.notes?.length}`,
+        `A=${listA?.length} B=${listB?.length}`,
       );
 
       // create-vault → a new vault, and NO token ever in the result body.
