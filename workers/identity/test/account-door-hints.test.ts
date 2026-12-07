@@ -25,8 +25,10 @@ describe("the account door's MCP annotations", () => {
   });
   test("the reads are read-only; create-vault adds and overwrites nothing; nothing reaches past Parachute but docs, which reads the docs site", () => {
     const by = new Map(ACCOUNT_MCP_TOOLS.map((t) => [t.name, t.annotations]));
-    for (const n of ["list-vaults", "query-records", "query-notes"]) expect({ n, hints: by.get(n) }).toEqual({ n, hints: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } });
-    expect(by.get("create-vault")).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    expect(by.get("list-vaults")).toEqual({ title: "List vaults", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    expect(by.get("query-records")).toEqual(toolAnnotations("query-records", "read"));
+    expect(by.get("query-notes")).toEqual(toolAnnotations("query-notes", "read"));
+    expect(by.get("create-vault")).toEqual({ title: "Create vault", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
     for (const t of ACCOUNT_MCP_TOOLS) expect({ tool: t.name, openWorld: t.annotations.openWorldHint }).toEqual({ tool: t.name, openWorld: t.name === "docs" });
   });
 });

@@ -274,17 +274,18 @@ export interface AccountToolContext {
 }
 
 /**
- * MCP tool annotations (T-456, as the box's account door, parachute-core packages/hub/src/account-mcp.ts): what a tool
- * does, so a client can tell a read from a change. With none, ChatGPT treats every tool as a write and asks before each
- * read. Honest, not generous: a client may skip asking for a read-only tool.
+ * MCP tool annotations (T-456, T-573, as the box's account door, parachute-core packages/hub/src/account-mcp.ts):
+ * display title and what a tool does, so a client can tell a read from a change. With none, ChatGPT treats every tool
+ * as a write and asks before each read. Honest, not generous: a client may skip asking for a read-only tool.
  */
 export interface AccountToolAnnotations {
+  title: string;
   readOnlyHint: boolean;
   destructiveHint: boolean;
   idempotentHint: boolean;
   openWorldHint: boolean;
 }
-const READ_ONLY: AccountToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 
 /** A single account-MCP tool: a pure definition + an executor that throws
  *  {@link AccountToolError} on a business failure. */
@@ -345,7 +346,7 @@ export const toWrite = (page: string) => `only the person can allow writing for 
 
 const listVaultsTool: AccountMcpTool = {
   name: "list-vaults",
-  annotations: READ_ONLY,
+  annotations: { title: "List vaults", ...READ_ONLY },
   description:
     "List the vaults this account can reach through the connection: the granted, currently-owned vaults, and under " +
     "`shared` the vaults other people share with the person. Returns each vault's name, URL, creation time and latest " +
@@ -462,7 +463,7 @@ function hopRefusal(e: unknown, ref: string): never {
 const createVaultTool: AccountMcpTool = {
   name: "create-vault",
   // Adds a vault; never overwrites one (a taken name is refused).
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { title: "Create vault", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   description:
     `${CREATE_VAULT_RULE} Creates a new vault under this account. Returns the new vault's name and URL. ` +
     "The vault is subject to the account's plan vault-count limit.",
@@ -704,7 +705,7 @@ function queryTool(listed: ListedVaultTool, door: "notes" | "records"): AccountM
   const schema = listed.inputSchema;
   return {
     name: listed.name,
-    annotations: READ_ONLY,
+    annotations: vaultToolAnnotations(listed.name, false),
     description: listed.description,
     inputSchema: { ...schema, properties: { ...((schema.properties as Record<string, unknown> | undefined) ?? {}), vault: VAULT_FIELD_FAN_OUT } },
     async execute(args, ctx) {

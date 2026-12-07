@@ -50,7 +50,7 @@ function app(docsUrl = "http://127.0.0.1:9") {
     expect(res.status).toBe(200);
     return (await res.json()) as any;
   };
-  const tools = async (bearer: string) => (await rpc(bearer, "tools/list")).result.tools as { name: string; inputSchema: any; annotations: Record<string, boolean>; description: string }[];
+  const tools = async (bearer: string) => (await rpc(bearer, "tools/list")).result.tools as { name: string; title?: string; inputSchema: any; annotations: Record<string, unknown>; description: string }[];
   const call = async (bearer: string, name: string, args: Record<string, unknown>) => (await rpc(bearer, "tools/call", { name, arguments: args })).result;
   return { tools, call, hops, rpc };
 }
@@ -68,7 +68,7 @@ async function person(vaults: number) {
   return { id, names, sign, owner: `Bearer ${(await signAccessToken(env.DB, { sub: id, scopes: [`account:${id}:admin`], audience: "account", clientId: ACCOUNT_TOKEN_CLIENT_ID, issuer: ISSUER, vaultScope: [], ttlSeconds: 600 })).token}` };
 }
 
-const HINTS = ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint"];
+const HINTS = ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint", "title"];
 const VAULT_TOOLS = ["list-types", "vault-info", "doctor", "read-attachment", "attachment-url", "manage-types"];
 
 describe("tools/list: a vault's tools at the account door", () => {
@@ -81,8 +81,8 @@ describe("tools/list: a vault's tools at the account door", () => {
     expect(by.has("manage-types")).toBe(false);
     for (const t of listed) expect({ tool: t.name, hints: Object.keys(t.annotations).sort() }).toEqual({ tool: t.name, hints: HINTS });
     // A reader can only read with vault-info and attachment-url, so they say so (a client needn't ask before each call).
-    expect(by.get("vault-info")!.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-    expect(by.get("attachment-url")!.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    expect(by.get("vault-info")!.annotations).toEqual({ title: "Vault info", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    expect(by.get("attachment-url")!.annotations).toEqual({ title: "Attachment upload/download URL", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     for (const t of listed.filter((x) => x.name !== "create-vault")) expect({ tool: t.name, readOnly: t.annotations.readOnlyHint }).toEqual({ tool: t.name, readOnly: true });
   });
 
@@ -91,9 +91,9 @@ describe("tools/list: a vault's tools at the account door", () => {
     const p = await person(1);
     for (const verb of ["write", "admin"]) {
       const by = new Map((await a.tools(await p.sign([`account:${p.id}:vaults:*:${verb}`]))).map((t) => [t.name, t]));
-      expect(by.get("manage-types")?.annotations, verb).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
-      expect(by.get("vault-info")!.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-      expect(by.get("attachment-url")!.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+      expect(by.get("manage-types")?.annotations, verb).toEqual({ title: "Manage types", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
+      expect(by.get("vault-info")!.annotations).toEqual({ title: "Vault info", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      expect(by.get("attachment-url")!.annotations).toEqual({ title: "Attachment upload/download URL", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
     }
     // A connection write on one vault and read on another is a writer: the hints are the safe side's.
     const mixed = new Map((await a.tools(await p.sign([`account:${p.id}:vaults:${p.names[0]}:write`]))).map((t) => [t.name, t]));
@@ -113,8 +113,8 @@ describe("tools/list: a vault's tools at the account door", () => {
     expect(docs.inputSchema.properties.vault).toBeUndefined();
     expect(docs.inputSchema.required ?? []).not.toContain("vault");
     // The box's account door holds a writer's list to 4,000 tokens (core contracts/suites/door/multivault.test.ts, by
-    // its count: characters / 4, the hints left out). This one lists manage-types to a writer too, and stays under 5,000.
-    const forModel = listed.map(({ annotations: _hints, ...t }) => t);
+    // its count: characters / 4, the hints and display title left out). This one lists manage-types to a writer too, and stays under 5,000.
+    const forModel = listed.map(({ annotations: _hints, title: _ui, ...t }) => t);
     expect(Math.ceil(JSON.stringify(forModel).length / 4)).toBeLessThanOrEqual(5000);
   });
 

@@ -90,9 +90,10 @@ function app(opts: { mcpReply?: (hop: Hop) => Response | null; restReply?: (hop:
   const tools = async (bearer: string) =>
     (await rpc(bearer, "tools/list")).result.tools as {
       name: string;
+      title?: string;
       description: string;
       inputSchema: any;
-      annotations: Record<string, boolean>;
+      annotations: Record<string, unknown>;
     }[];
   const call = async (bearer: string, name: string, args: Record<string, unknown>) =>
     (await rpc(bearer, "tools/call", { name, arguments: args })).result;
