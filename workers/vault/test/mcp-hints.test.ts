@@ -16,7 +16,7 @@ const rpc = async (v: string, token: string, method: string, params?: unknown) =
   });
   return (await r.json()) as any;
 };
-type Tool = { name: string; annotations?: Record<string, boolean> };
+type Tool = { name: string; annotations?: Record<string, unknown> };
 
 describe("tool hints and ChatGPT's note read (T-456)", () => {
   it("every tool carries the four hints; a reader's are all read-only; vault-info is a change for an admin, and for a writer while the vault has no description", async () => {
@@ -26,7 +26,7 @@ describe("tool hints and ChatGPT's note read (T-456)", () => {
     const readTools: Tool[] = (await rpc(v, read, "tools/list")).result.tools;
     const adminTools: Tool[] = (await rpc(v, admin, "tools/list")).result.tools;
     for (const t of [...readTools, ...adminTools]) {
-      expect({ tool: t.name, hints: Object.keys(t.annotations ?? {}).sort() }).toEqual({ tool: t.name, hints: ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint"] });
+      expect({ tool: t.name, hints: Object.keys(t.annotations ?? {}).sort() }).toEqual({ tool: t.name, hints: ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint", "title"] });
     }
     for (const t of readTools) expect({ tool: t.name, readOnly: t.annotations!.readOnlyHint }).toEqual({ tool: t.name, readOnly: true });
     const byName = new Map(adminTools.map((t) => [t.name, t.annotations!]));

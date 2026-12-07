@@ -715,10 +715,11 @@ describe("MCP — docs for this version (T-476)", () => {
     const v = freshVault();
     const token = await mintToken({ vault: v, scopes: `vault:${v}:read` });
     const init = (await (await mcpPost(v, token, initBody)).json()) as any;
-    expect(init.result.instructions).toContain("\nDocs for Parachute 0.9.0, from 127.0.0.1:9: `docs {search}`, `docs {topic}`; a refusal's `docs` is its fix page.\n");
+    expect(init.result.instructions).toContain(`\nDocs for Parachute ${PARACHUTE_VERSION}, from 127.0.0.1:9: \`docs {search}\`, \`docs {topic}\`; a refusal's \`docs\` is its fix page.\n`);
     const list = (await (await mcpPost(v, token, { jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as any;
     const docs = list.result.tools.find((t: any) => t.name === "docs");
-    expect(docs?.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
+    expect(docs?.title).toBe("Parachute docs");
+    expect(docs?.annotations).toEqual({ title: "Parachute docs", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
   });
 
   it("a writer refused the vault's description gets the person's step and the fix page; the tool reads that page", async () => {
@@ -766,7 +767,7 @@ describe("MCP — docs for this version (T-476)", () => {
     });
     const r = refused(bad, "invalid_applet_access");
     expect(r.field).toBe("fields.applet.access");
-    expect(r.docs).toBe("http://127.0.0.1:9/docs/v/0.9/build/make-an-applet/");
+    expect(r.docs).toBe("http://127.0.0.1:9/docs/v/0.9/build/make-an-applet/#invalid_applet_access");
 
     // Extension inference (.tsx / .html) and .md rename repair
     const inferredTsx = JSON.parse((await call(v, writeToken, "create-record", {

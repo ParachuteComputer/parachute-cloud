@@ -364,6 +364,7 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
         return result(id, {
           tools: toolsFor(ctx.grant, docsOf(ctx.deps)).map((t) => ({
             name: t.name,
+            title: t.annotations.title,
             description: t.description,
             inputSchema: t.inputSchema,
             annotations: t.annotations,

@@ -893,9 +893,19 @@ async function handleOne(
         return result(id, {
           // T-456: each tool says what it does to the vault (core mcp-annotations.ts, the box's table), so a client can
           // tell a read from a change: ChatGPT's "Allow read-only tools" otherwise asks before every read.
+          // T-573: mirror `annotations.title` at top-level `title` (MCP spec 2025-06-18), as a box lists it (core src/mcp-http.ts).
           // T-476: a file argument is marked `x-mcp-file` only for a client that declared the file-transfer extension,
           // as a box lists it (core src/mcp-http.ts).
-          tools: ctx.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(params?._meta)), annotations: toolAnnotations(t.name, ctx.level, ctx.describes) })),
+          tools: ctx.tools.map((t) => {
+            const annotations = toolAnnotations(t.name, ctx.level, ctx.describes);
+            return {
+              name: t.name,
+              title: annotations.title,
+              description: t.description,
+              inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(params?._meta)),
+              annotations,
+            };
+          }),
         });
       case "tools/call":
         // T-476: every refusal (the tool's, the gate's, an unknown tool's) carries `docs`, as a box's does. Returned

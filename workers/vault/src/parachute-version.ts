@@ -9,4 +9,4 @@
  * contracts build it in a sandbox that holds only the repository). When the engine package can say its version on its
  * own, import `@openparachute/core` here instead.
  */
-export const PARACHUTE_VERSION = "0.9.0";
+export const PARACHUTE_VERSION = "0.9.1-pre.1";
