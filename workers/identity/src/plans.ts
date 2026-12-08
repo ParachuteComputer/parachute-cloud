@@ -510,20 +510,27 @@ export function activeVaultLimitOverride(user: VaultLimitHolder, mode: BillingMo
  * account summary and the refusals show. The operator's override (T-505) when it applies, else the plan's count, which
  * in open beta is never below the beta's own ceiling (T-629).
  */
-export function vaultLimitFor(user: VaultLimitHolder, mode: BillingMode): number {
+export function vaultLimitFor(user: VaultLimitHolder, mode: BillingMode, door: Door = "cloud"): number {
   const override = activeVaultLimitOverride(user, mode);
   if (override !== null) return override;
   const planCount = PLAN_SPECS[vaultLimitPlan(user.plan, user.pendingPlan, mode)].vault_count;
-  // T-629: while the beta pauses plan changes (billing-config.ts), a plan bought before it (Entry 1, Standard 3) can't
-  // be upgraded, so it never holds anyone below the beta's own ceiling. Power keeps its ten.
-  return mode === "open_beta" ? Math.max(planCount, OPEN_BETA_VAULT_COUNT) : planCount;
+  // T-629: while Cloud's beta pauses plan changes (billing-config.ts), a plan bought before it (Entry 1, Standard 3)
+  // can't be upgraded, so it never holds anyone below the beta's own ceiling. Power keeps its ten. A personal door runs
+  // with BILLING_MODE open_beta only to turn billing off; its OWNER_PLAN is the owner's own choice of count, kept.
+  return mode === "open_beta" && door === "cloud" ? Math.max(planCount, OPEN_BETA_VAULT_COUNT) : planCount;
 }
+
+/**
+ * Which door this is, for the vault limit: Parachute Cloud, or a personal (single-owner) door (`OWNER_PUBKEY` set,
+ * oauth-shared.ts doorOf), whose owner's plan is fixed by its operator.
+ */
+export type Door = "cloud" | "personal";
 
 /** The vault ceiling of the open beta: the beta plan's (`trial`'s) count, which every account gets at least. */
 export const OPEN_BETA_VAULT_COUNT = PLAN_SPECS.trial.vault_count;
 
 /** True when an account's vault limit is the open beta's ceiling rather than its own plan's count (the cap's words). */
-function onBetaCeiling(plan: PlanId, mode: BillingMode, limit: number): boolean {
+export function onBetaCeiling(plan: PlanId, mode: BillingMode, limit: number): boolean {
   return mode === "open_beta" && (plan === "trial" || limit > PLAN_SPECS[plan].vault_count);
 }
 
@@ -595,7 +602,9 @@ export function planLine(plan: PlanId, mode: BillingMode, vaultLimit: number | n
   }
   // `vaultLimit`: the account's own limit (vaultLimitFor: an operator's, or the beta's ceiling); else the plan's.
   const count = vaultLimit ?? spec.vault_count;
-  const vaults = `${count} vault${count === 1 ? "" : "s"}`;
+  // a paid plan lifted to the beta's ceiling says whose the count is (T-629): it goes back to the plan's after the beta
+  const lifted = mode === "open_beta" && plan !== "trial" && count === OPEN_BETA_VAULT_COUNT && count > spec.vault_count;
+  const vaults = `${count} vault${count === 1 ? "" : "s"}${lifted ? " during the open beta" : ""}`;
   // "per vault" (T-476): each vault gets the plan's caps whole and its own Durable Object enforces them against its
   // own usage (vault-call.ts applyPlanToVaults pushes the same caps to every vault). Nothing totals them across an
   // account; the words said "across your vaults" until T-476 and were wrong.
@@ -685,9 +694,10 @@ export function restoreAtCapMessage(
   mode: BillingMode,
   pendingPlan: PlanId | null = null,
   vaultLimitOverride: number | null = null,
+  door: Door = "cloud",
 ): string {
   const holder = { plan, pendingPlan, vaultLimitOverride };
-  const limit = vaultLimitFor(holder, mode);
+  const limit = vaultLimitFor(holder, mode, door);
   if (activeVaultLimitOverride(holder, mode) !== null) {
     return `Restoring creates a new vault, and your account is at its ${limit}-vault limit. Free up a slot first, or write hello@parachute.computer.`;
   }
@@ -709,9 +719,10 @@ export function vaultCapMessage(
   mode: BillingMode,
   pendingPlan: PlanId | null = null,
   vaultLimitOverride: number | null = null,
+  door: Door = "cloud",
 ): string {
   const holder = { plan, pendingPlan, vaultLimitOverride };
-  const limit = vaultLimitFor(holder, mode);
+  const limit = vaultLimitFor(holder, mode, door);
   if (activeVaultLimitOverride(holder, mode) !== null) {
     // The operator set this account's limit (T-505): it is the account's, not the plan's.
     return `Your account includes ${limit} vault${limit === 1 ? "" : "s"} — that's the current ceiling. Need more? Write hello@parachute.computer.`;

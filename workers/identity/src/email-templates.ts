@@ -264,7 +264,7 @@ export function welcomeCopy(opts: {
   if (opts.notesUrl === null && opts.shared) {
     const { vault, openUrl } = opts.shared;
     const lead = `You're in ${vault}.`;
-    const open = `Open it any time at ${openUrl} and sign in with this address.`;
+    const open = "Open it any time and sign in with this address:";
     const own = "You can make a vault of your own whenever you like. Reply any time. A person reads it.";
     return {
       subject: `You're in ${vault}`,

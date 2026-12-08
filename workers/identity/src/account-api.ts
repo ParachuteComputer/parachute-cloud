@@ -51,7 +51,7 @@ import {
   buildServicesCatalog,
   jsonResponse,
   vaultAdvertisedUrl,
-  billingModeOf,
+  billingModeOf, doorOf,
 } from "./oauth-shared.ts";
 import {
   PLAN_SPECS,
@@ -343,7 +343,7 @@ export async function handleAccountSummary(db: D1Database, req: Request, deps: O
     label: mode === "open_beta" ? planLabel(live, mode) : live === "trial" ? "Free trial" : PLAN_SPECS[live].label,
     // The one number the create gates compare against (plans.ts vaultLimitFor): the operator's limit when set (T-505),
     // else the effective tier's count, never below the beta's ceiling in open beta (T-629).
-    vault_limit: vaultLimitFor(user, mode),
+    vault_limit: vaultLimitFor(user, mode, doorOf(deps)),
     vaults_used: vaults.length,
     storage_used_bytes: storageUsed,
     // The effective tier's total (notes + attachment) budget — the same sum the
@@ -519,8 +519,8 @@ export async function handleAccountVaultCreate(db: D1Database, req: Request, dep
   // `>=` grandfathers users already over a cap (they keep every vault they own;
   // only NEW creation is refused). An expired plan has vault_count=0, so it is
   // refused here with the same at-cap message the console gives.
-  if ((await countVaultsForOwner(db, user.id)) >= vaultLimitFor(user, billingModeOf(deps))) {
-    return restError(403, "vault_limit_reached", vaultCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride));
+  if ((await countVaultsForOwner(db, user.id)) >= vaultLimitFor(user, billingModeOf(deps), doorOf(deps))) {
+    return restError(403, "vault_limit_reached", vaultCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride, doorOf(deps)));
   }
 
   const body = await readJsonBody(req);
@@ -867,7 +867,7 @@ export async function handleAccountVaultRestore(db: D1Database, req: Request, de
   if (!key) key = ((await listSnapshotsForVaults(db, [name])).get(name) ?? [])[0]?.key ?? "";
   if (!key) return restError(404, "no_snapshot", `"${name}" has no snapshot yet (the first is taken at 04:00 UTC after it is made).`);
   if (!(await isKnownSnapshot(db, name, key))) return restError(404, "unknown_snapshot", "that restore point isn't one of this vault's");
-  const vaultLimit = vaultLimitFor(auth.user, mode);
+  const vaultLimit = vaultLimitFor(auth.user, mode, doorOf(deps));
   const r = await restoreSnapshotCore(db, deps, auth.user, name, key, vaultLimit);
   if (!r.ok) return restError(r.status, r.error, r.message);
   return Response.json({ vault: r.target, restored_from: { vault: name, key } }, { status: 201, headers: { "cache-control": "no-store" } });

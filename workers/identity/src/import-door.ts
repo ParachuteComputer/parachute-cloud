@@ -13,7 +13,7 @@
  *   - **An error is not proof it failed**: `forwardImport` asks the vault how this attempt went before saying so.
  */
 import { forwardImport, logForwardFailed } from "./import-forward.ts";
-import { billingModeOf, type OAuthDeps } from "./oauth-shared.ts";
+import { billingModeOf, doorOf, type OAuthDeps } from "./oauth-shared.ts";
 import { entitlementPlanFor, planEntitlement, vaultCapMessage, vaultLimitFor } from "./plans.ts";
 import type { User } from "./users.ts";
 import { pushVaultCap } from "./vault-call.ts";
@@ -57,8 +57,8 @@ export async function importAsOwner(
     vaultName = existing.name;
   } else {
     // `>=` grandfathers accounts already over a cap; an expired plan (count 0) is refused as on create.
-    if ((await countVaultsForOwner(db, user.id)) >= vaultLimitFor(user, billingModeOf(deps))) {
-      return { kind: "vault_limit", message: vaultCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride) };
+    if ((await countVaultsForOwner(db, user.id)) >= vaultLimitFor(user, billingModeOf(deps), doorOf(deps))) {
+      return { kind: "vault_limit", message: vaultCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride, doorOf(deps)) };
     }
     try {
       // `importPending: true` stamps the flag in the insert itself, so a crash can't strand a flagless row.

@@ -12,6 +12,7 @@
  *   - Names: a member's stamp reads as the name they were invited by, after they're ended too.
  */
 import { env } from "cloudflare:test";
+import PostalMime from "postal-mime";
 import { describe, expect, test, vi } from "vitest";
 import worker from "../src/index.ts";
 import { INVITES_PER_DAY } from "../src/vault-members.ts";
@@ -560,6 +561,31 @@ describe("the mailed invite's edges (T-629)", { timeout: 60_000 }, () => {
     } finally {
       err.mockRestore();
     }
+  });
+
+  test("the code mailed by join says where the notebook is after: the app's origin, as the invite's link", async () => {
+    const { aaron, v } = await scene();
+    const raws: string[] = [];
+    const capturing = {
+      ...env,
+      EMAIL: { send: async (m: Record<string, unknown>) => { raws.push(String(m["EmailMessage::raw"] ?? m.raw ?? "")); return { messageId: "x" }; } },
+      VAULT_SERVICE: { fetch: async () => Response.json({ ok: true }) },
+    };
+    const go = (path: string, init: { auth?: string; body: unknown }) =>
+      worker.fetch(
+        new Request(`${ISSUER}${path}`, { method: "POST", headers: { "content-type": "application/json", ...(init.auth ? { authorization: init.auth } : {}) }, body: JSON.stringify(init.body) }),
+        capturing as never,
+      );
+    const made = await go(`/account/vaults/${v}/invites`, { auth: aaron.auth, body: { email: `${uniq("dee")}@example.com`, name: "Dee", from: "Aaron" } });
+    expect(made.status).toBe(201);
+    expect((await go("/account/invites/join", { body: { code: made.headers.get("x-parachute-dev-invite-link")!.split("#")[1]! } })).status).toBe(200);
+    expect(raws).toHaveLength(2);
+    const [invite, joinCode] = await Promise.all(raws.map((r) => PostalMime.parse(r)));
+    const home = `Once you've joined, your notebook is at ${env.APP_ORIGIN}: sign in with this address.`;
+    expect(invite!.text).toContain(home);
+    expect(joinCode!.subject).toMatch(/^Your code for /);
+    expect(joinCode!.text).toContain(home);
+    expect(joinCode!.replyTo?.[0]?.address).toBe("hello@parachute.computer");
   });
 
   test("the link after joining: look and join answer no_invite; accept by the same account answers already", async () => {

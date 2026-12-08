@@ -2910,7 +2910,8 @@ async function main() {
  * mailed code, from the dev echo header) → accept from the app's origin, which signs that browser in → Parachute's own
  * web app gets a vault token for the member, which reads the owner's note → the owner ends their access → the member's
  * read is refused. Staging has no mail binding, so nothing is sent. Every name is fresh, and the owner's vault is
- * deleted at the end (its invites and members with it), so runs never pile up open invites or members.
+ * deleted at the end (its invites and members with it), so no open invite or member outlives a run. The two throwaway
+ * accounts (owner and member) stay, as every section's throwaway accounts do.
  */
 async function invitedByEmailFlow(): Promise<void> {
   const stamp = Date.now();
@@ -2926,13 +2927,6 @@ async function invitedByEmailFlow(): Promise<void> {
   const conGet = await fetch(`${IDENTITY}/console`, { headers: { cookie: `parachute_id_session=${su.session}` }, redirect: "manual" });
   const csrf = cookieVal(conGet.headers.getSetCookie(), "parachute_id_csrf") ?? su.csrf;
   const ownerCookie = `parachute_id_session=${su.session}; parachute_id_csrf=${csrf}`;
-  const made = await fetch(`${IDENTITY}/console/vaults`, {
-    method: "POST",
-    headers: { ...FORM, origin: IDENTITY, cookie: ownerCookie },
-    redirect: "manual",
-    body: form({ __csrf: csrf!, name: v }),
-  });
-  if (made.status !== 303) return fail("invite: owner made a vault", `status ${made.status}`);
   const acct = await fetch(`${IDENTITY}/account/token`, {
     method: "POST",
     headers: { "content-type": "application/json", origin: IDENTITY, cookie: ownerCookie },
@@ -2943,6 +2937,13 @@ async function invitedByEmailFlow(): Promise<void> {
   const owner = { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" };
 
   try {
+    const made = await fetch(`${IDENTITY}/console/vaults`, {
+      method: "POST",
+      headers: { ...FORM, origin: IDENTITY, cookie: ownerCookie },
+      redirect: "manual",
+      body: form({ __csrf: csrf!, name: v }),
+    });
+    if (made.status !== 303) return fail("invite: owner made a vault", `status ${made.status}`);
     const ownerVault = await authorizeFor(ownerEmail, ownerPassword, v);
     if (!ownerVault.token) return fail("invite: owner's vault token", ownerVault.error);
     const seeded = await fetch(`${VAULT}/vault/${v}/api/notes`, {
@@ -3019,10 +3020,10 @@ async function invitedByEmailFlow(): Promise<void> {
     await r2.text();
     assert(r2.status === 401 || r2.status === 403, "invite: the ended member's read is refused", `status ${r2.status}`);
   } finally {
-    // Leave nothing behind: the vault goes, and its invites and members with it.
+    // The vault goes, and its invites and members with it (a vault never made answers 403 not_owner: nothing to do).
     const del = await fetch(`${IDENTITY}/account/vaults/${v}`, { method: "DELETE", headers: owner, body: JSON.stringify({ confirm: v }) });
     await del.text();
-    if (del.status !== 200) advisory("invite: cleanup deleted the test vault", `status ${del.status}`);
+    if (del.status !== 200 && del.status !== 403) advisory("invite: cleanup deleted the test vault", `status ${del.status}`);
   }
 }
 

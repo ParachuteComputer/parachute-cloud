@@ -552,8 +552,11 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
   return json(201, { id, name, email, can, expires_at: expiresAt, sent: sent.ok }, extra);
 }
 
-/** Where an invite's link opens, and so where the notebook is once they've joined (the join-code mail says it, T-629). */
-const joinedHome = (deps: OAuthDeps): string => (deps.ownerPubkey ? deps.issuer : deps.appOrigin).replace(/\/$/, "");
+/**
+ * Where the notebook is once they've joined: the app, where the invite's link opens (the join-code mail says it, T-629).
+ * Only Cloud mails a code; a single-owner door refuses `join` (`no_mail`).
+ */
+const joinedHome = (deps: OAuthDeps): string => deps.appOrigin.replace(/\/$/, "");
 
 // --- the person invited ----------------------------------------------------------------------------------------------
 

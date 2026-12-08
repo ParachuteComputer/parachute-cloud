@@ -259,9 +259,15 @@ describe("PLAN_SPECS — the ratified ladder", () => {
     // An operator's limit still wins, lower or higher.
     expect(vaultLimitFor({ ...holder("entry"), vaultLimitOverride: 2 }, "open_beta")).toBe(2);
     expect(vaultLimitFor({ ...holder("entry"), vaultLimitOverride: 8 }, "open_beta")).toBe(8);
-    // The refusal names the beta's ceiling, not a plan that "includes 1 vault".
+    // The refusal and the console's plan line name the beta's ceiling as the beta's, not the plan's.
     expect(vaultCapMessage("entry", "open_beta")).toContain("During the open beta your account includes 5 vaults");
     expect(vaultCapMessage("entry", "paid")).toContain("Your Entry plan includes 1 vault");
+    expect(planLine("entry", "open_beta", 5)).toContain("5 vaults during the open beta");
+    expect(planLine("power", "open_beta", 10)).not.toContain("during the open beta");
+    // A personal door runs open_beta only to turn billing off: its OWNER_PLAN count is the operator's choice, kept.
+    expect(vaultLimitFor(holder("entry"), "open_beta", "personal")).toBe(1);
+    expect(vaultLimitFor(holder("standard"), "open_beta", "personal")).toBe(3);
+    expect(vaultCapMessage("entry", "open_beta", null, null, "personal")).toContain("Your Entry plan includes 1 vault");
     // The copy a beta account reads.
     expect(planLabel("trial", "open_beta")).toBe("Open beta");
     expect(planLabel("expired", "open_beta")).toBe("Open beta");
