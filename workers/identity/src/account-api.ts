@@ -77,7 +77,8 @@ import {
   suggestHandleFromEmail,
   validateHandle,
 } from "./handles.ts";
-import { type User, getUserById } from "./users.ts";
+import { type User, getUserById, setDisplayName } from "./users.ts";
+import { cleanName } from "./validation.ts";
 import { callVaultDestroy, markVaultBare, pushVaultCap, readDestroyOutcome } from "./vault-call.ts";
 import {
   VaultNameInvalidError,
@@ -371,6 +372,9 @@ export async function handleAccountSummary(db: D1Database, req: Request, deps: O
       email: user.email,
       account_created_at: user.createdAt,
       handle,
+      // The name the person goes by (migration 0038, T-641): shown beside their writes in a vault they share, where
+      // that vault's invites carry no name of their own. Null = none given. Set with PUT /account/display-name.
+      display_name: user.displayName,
       plan,
       // Honest capability signal for the app's "Manage plan & billing"
       // section — NOT a URL anymore (billing.ts's Bearer-gated
@@ -406,6 +410,29 @@ export async function handleAccountSummary(db: D1Database, req: Request, deps: O
     200,
     { "cache-control": "no-store" },
   );
+}
+
+// --- the name the person goes by (migration 0038, T-641) ---------------------
+
+/**
+ * PUT /account/display-name `{display_name}` → 200 `{display_name}`: the name the person goes by, shown beside their
+ * writes in a vault they share where that vault's invites carry no name of their own (vault-members.ts namesFor). Held
+ * to an invite's name rules (validation.ts cleanName: 1 to 40 characters you can see, not "You"); null or "" clears
+ * it. The person's own account token only (the account's admin, first-party): an app the person connected never names
+ * them. Read back on GET /account/summary.
+ */
+export async function handleAccountDisplayNamePut(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
+  const auth = await requireAccount(db, req, deps, "admin");
+  if (!auth.ok) return auth.response;
+  if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return restError(403, "insufficient_scope", "your name is set in Parachute, not by an app");
+  const body = await readJsonBody(req);
+  if (!("display_name" in body)) return restError(400, "invalid_request", "send {display_name}: your name, or null to clear it");
+  const raw = body.display_name;
+  const clear = raw === null || (typeof raw === "string" && raw.trim() === "");
+  const name = clear ? null : cleanName(raw);
+  if (!clear && name === null) return restError(400, "invalid_name", "Your name: 1 to 40 characters you can see, and not “You”.");
+  await setDisplayName(db, auth.accountId, name);
+  return jsonResponse({ display_name: name }, 200, { "cache-control": "no-store" });
 }
 
 // --- handles (migration 0022, the GitHub owner-model) ------------------------

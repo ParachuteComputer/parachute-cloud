@@ -40,7 +40,7 @@
  * seam is gated on. These fan-out reads are exactly as powerful as a vault token
  * the owner can already mint through public OAuth, and no more.
  */
-import { sharedVaultsFor } from "./vault-members.ts";
+import { NAMES_MAX, namesFor, personNamed, sharedVaultsFor } from "./vault-members.ts";
 import { DOOR_ANSWER_MAX_BYTES, DoorHopError, aiLevel, callDoorVault, doorMembershipByRef, doorMembershipsFor, doorSharePage, doorVaultRef, type DoorMembership } from "./door-shares.ts";
 import { readDoorJson } from "./door-statements.ts";
 import {
@@ -67,7 +67,7 @@ import {
 } from "./account-vault-tools.ts";
 import { ACCOUNT_DOCS } from "./docs.ts";
 import { unknownParams } from "@openparachute/core/src/mcp-short.js";
-import { type BriefVault, CREATE_VAULT_RULE, mainOf } from "@openparachute/core/src/account-brief.js";
+import { type BriefVault, CREATE_VAULT_RULE, cleanLabel, mainOf } from "@openparachute/core/src/account-brief.js";
 import { aiLevelHere, sharedHereByName, sharedHereFor, sharedStates, sharedVaultPage, wordsFor, type SharedHere } from "./vault-words.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { type AttributionPrincipal, principalAttributionClaims } from "./tokens.ts";
@@ -86,6 +86,7 @@ import {
   VaultNameTakenError,
   countVaultsForOwner,
   createVault,
+  getVault,
   listVaultsForOwner,
 } from "./vaults.ts";
 import { latestUsageForVaults } from "./usage.ts";
@@ -658,14 +659,16 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
         const { error_type, message, ...fields } = problem;
         throw new AccountToolError(error_type, message, { ...fields, vault: ref });
       }
-      return { vaults_queried: [ref], results: [await queryOneVault(ctx, ref, there.m, rest, door)] };
+      return { vaults_queried: [ref], results: [await queryOneVault(ctx, ref, there.m, await personFilters(rest, ctx, { door: ref }), door)] };
     }
     const wanted = named.toLowerCase();
     // A vault shared with the person is queried only when named (sharedTarget): the fan-out stays among their own.
     if (!coverage.names.includes(wanted) && !(await sharedTarget(ctx, wanted))) {
       throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches (list-vaults names them).`);
     }
-    return { vaults_queried: [wanted], results: [await settle(wanted, queryOneVault(ctx, wanted, null, rest, door))] };
+    const here = await getVault(ctx.db, wanted);
+    const asked = await personFilters(rest, ctx, { vault: here, name: wanted });
+    return { vaults_queried: [wanted], results: [await withPeople(ctx, here, await settle(wanted, queryOneVault(ctx, wanted, null, asked, door)))] };
   }
   // A connection that reaches one vault asks it whatever it asks: nothing is multiplied.
   const oneVault = coverage.names.length > 1 ? Object.keys(rest).filter((k) => rest[k] !== undefined && oneVaultQuery(k, rest[k])) : [];
@@ -679,9 +682,146 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
   // A limit as a numeric string ("10") is taken as the number it says, as the REST fan-out took it.
   const asked = typeof rest.limit === "string" && rest.limit.trim() !== "" && Number.isFinite(Number(rest.limit)) ? Number(rest.limit) : rest.limit;
   const limit = typeof asked === "number" && Number.isFinite(asked) ? Math.min(Math.max(1, Math.floor(asked)), MAX_NOTES_LIMIT) : asked;
-  const fanned = limit === undefined ? rest : { ...rest, limit };
-  const results = await Promise.all(coverage.names.map((name) => settle(name, queryOneVault(ctx, name, null, fanned, door))));
+  const people = await personFilters(rest, ctx, null);
+  const fanned = limit === undefined ? people : { ...people, limit };
+  const byName = new Map(coverage.vaults.map((v) => [v.name, v]));
+  const results = await Promise.all(
+    coverage.names.map(async (name) => withPeople(ctx, byName.get(name) ?? null, await settle(name, queryOneVault(ctx, name, null, fanned, door)))),
+  );
   return { vaults_queried: coverage.names, results };
+}
+
+// --- who wrote it: `people`, `writers` and the person filters (T-641) --------------------------------------------
+
+/** The query filters that name a person: the vault matches each on the exact stamp. */
+const PERSON_FILTERS = ["created_by", "last_updated_by"] as const;
+
+/** A value the vault takes as a stamp, passed on unchanged: a person's id (a UUID), any `kind:` stamp, the operator. */
+const looksLikeStamp = (v: string): boolean =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) || v.includes(":") || v === "operator";
+
+/**
+ * `created_by` / `last_updated_by` in a person's words: `"me"` is the person this connection works for (on any vault
+ * of this door, and across all of their own), and a name is the person called that in the ONE vault named (the owner
+ * or a member in force, without case; vault-members.ts personNamed). A stamp passes on unchanged. Each becomes the
+ * exact stamp, so the vault still matches it on its index. A name that matches nobody now, a former member's among
+ * them, gets one refusal that names no one; two people with one name, another that names no one.
+ * `where`: the named vault of this door, the vault on another door (its stamps are that door's: only a stamp), or
+ * null for the fan-out (names belong to one vault).
+ */
+async function personFilters(
+  rest: Record<string, unknown>,
+  ctx: AccountToolContext,
+  where: { vault: Vault | null; name: string } | { door: string } | null,
+): Promise<Record<string, unknown>> {
+  let out = rest;
+  for (const field of PERSON_FILTERS) {
+    const v = rest[field];
+    if (typeof v !== "string" || looksLikeStamp(v)) continue;
+    const me = v.trim().toLowerCase() === "me";
+    if (where && "door" in where) {
+      throw new AccountToolError("invalid_query", `\`${field}\` on ${where.door} takes the stamp itself (\`createdBy\` on a record there): names and "me" are this door's.`, { field, vault: where.door });
+    }
+    let stamp: string;
+    if (me) stamp = ctx.accountId;
+    else {
+      if (!where) {
+        throw new AccountToolError("vault_required", `\`${field}\` by a person's name needs \`vault\`: a name belongs to one vault. "me" works across your vaults.`, { field });
+      }
+      const said = cleanLabel(v) ?? "";
+      const found = where.vault ? await personNamed(ctx.db, where.vault, v) : "none";
+      if (found === "none") {
+        throw new AccountToolError("no_such_person", `No one in ${where.name} is called "${said}". \`people\` on any answer from this vault has the names.`, { field, vault: where.name });
+      }
+      if (found === "ambiguous") {
+        throw new AccountToolError("ambiguous_person", `More than one person in ${where.name} is called "${said}": pass the stamp itself (each record's \`createdBy\`, named in \`people\`).`, { field, vault: where.name });
+      }
+      stamp = found.stamp;
+    }
+    out = { ...out, [field]: stamp };
+  }
+  return out;
+}
+
+const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
+
+/**
+ * The stamps a query's answer carries: each record's `createdBy` and `lastUpdatedBy` and each version's `actor`
+ * (people), and each `key:` `createdVia`, `lastUpdatedVia` and version `via` (the key that wrote). Only the records the
+ * answer holds (a list, `{records|notes|versions}`, or one record), never anything inside a record's own fields.
+ */
+function stampsIn(found: unknown): { people: Set<string>; keys: Set<string> } {
+  const people = new Set<string>();
+  const keys = new Set<string>();
+  const list = Array.isArray(found)
+    ? found
+    : isObj(found)
+      ? Array.isArray(found.records) ? found.records : Array.isArray(found.notes) ? found.notes : Array.isArray(found.versions) ? found.versions : [found]
+      : [];
+  for (const item of list) {
+    if (!isObj(item)) continue;
+    for (const k of ["createdBy", "lastUpdatedBy", "actor"]) if (typeof item[k] === "string" && people.size < NAMES_MAX) people.add(item[k] as string);
+    for (const k of ["createdVia", "lastUpdatedVia", "via"]) {
+      const via = item[k];
+      if (typeof via === "string" && via.startsWith("key:") && keys.size < NAMES_MAX) keys.add(via);
+    }
+  }
+  return { people, keys };
+}
+
+/** The keys behind `keys`, in words, from the vault's own list (GET /api/writers): `{name, kind}`, a person's key apart
+ *  from an app's or an AI's. A key the list doesn't name is named for itself. Nothing when the list can't be read. */
+async function writersFor(ctx: AccountToolContext, vault: string, keys: Set<string>): Promise<Record<string, { name: string; kind: "person" | "app" }>> {
+  let listed: { via?: unknown; name?: unknown; kind?: unknown }[] = [];
+  try {
+    const res = await callVaultApi(ctx.db, ctx.deps, {
+      userId: ctx.accountId,
+      vaultName: vault,
+      method: "GET",
+      apiPath: "/api/writers",
+      verb: "read",
+      clientId: ACCOUNT_TOKEN_CLIENT_ID,
+      signal: AbortSignal.timeout(FANOUT_TIMEOUT_MS),
+    });
+    const body = (await readDoorJson(res, DOOR_ANSWER_MAX_BYTES)) as { writers?: unknown } | null;
+    if (!res.ok || !Array.isArray(body?.writers)) return {};
+    listed = body.writers as typeof listed;
+  } catch {
+    return {};
+  }
+  const byVia = new Map(listed.filter((w) => typeof w?.via === "string").map((w) => [w.via as string, w]));
+  const out: Record<string, { name: string; kind: "person" | "app" }> = {};
+  for (const via of keys) {
+    const w = byVia.get(via);
+    const name = (typeof w?.name === "string" ? cleanLabel(w.name) : null) ?? cleanLabel(via.slice(4)) ?? "key";
+    out[via] = { name, kind: w?.kind === "person" ? "person" : "app" };
+  }
+  return out;
+}
+
+/**
+ * A vault's row with who wrote it (T-641): `people` names each person behind the records' stamps (`{name, you}`; the
+ * owner and every member, a former one too, by vault-members.ts namesFor), and `writers` each key behind a `key:` via.
+ * Only on a connection the person gave every vault, and only for a vault that has ever had a second person in it: a
+ * vault nobody else was ever in, and a connection narrowed to named vaults, get the vault's answer unchanged, byte for
+ * byte. Only the stamps this answer carries are named (never the vault's roster); never an address, a handle or a role.
+ * The records themselves are untouched.
+ */
+async function withPeople(ctx: AccountToolContext, vault: Vault | null, entry: VaultQueryEntry): Promise<VaultQueryEntry> {
+  if (ctx.grant.wildcard === null || !vault || "error" in entry) return entry;
+  const shared = await ctx.db.prepare("SELECT 1 AS n FROM vault_members WHERE vault_id = ? LIMIT 1").bind(vault.vaultId).first<{ n: number }>();
+  if (!shared) return entry;
+  const { people: stamps, keys } = stampsIn("records" in entry ? entry.records : entry.notes);
+  const people: Record<string, { name: string | null; you: boolean }> = {};
+  for (const [by, n] of Object.entries(await namesFor(ctx.db, vault, ctx.accountId, [...stamps]))) {
+    people[by] = { name: n.name === null ? null : cleanLabel(n.name), you: n.you };
+  }
+  const writers = keys.size > 0 ? await writersFor(ctx, vault.name, keys) : {};
+  return {
+    ...entry,
+    ...(Object.keys(people).length > 0 ? { people } : {}),
+    ...(Object.keys(writers).length > 0 ? { writers } : {}),
+  };
 }
 
 /**
@@ -700,13 +840,17 @@ function settle(vault: string, row: Promise<VaultQueryEntry>): Promise<VaultQuer
   return row.catch((e: unknown) => ({ vault, error: e instanceof Error ? e.message : "query failed" }));
 }
 
+/** What the account door's query-records adds to the vault's own words (T-641): `people` and `writers` on its rows. */
+const WHO_WROTE =
+  "In a vault other people write, `people` says who each `createdBy` and `lastUpdatedBy` is, and marks the person you work for; `writers` names the app or key behind each `createdVia`. Who made a record is always recorded: don't add tags, fields or text to mark it.";
+
 /** A query tool: the vault's own (words, schema), with the optional `vault` selector. */
 function queryTool(listed: ListedVaultTool, door: "notes" | "records"): AccountMcpTool {
   const schema = listed.inputSchema;
   return {
     name: listed.name,
     annotations: vaultToolAnnotations(listed.name, false),
-    description: listed.description,
+    description: door === "records" ? `${listed.description} ${WHO_WROTE}` : listed.description,
     inputSchema: { ...schema, properties: { ...((schema.properties as Record<string, unknown> | undefined) ?? {}), vault: VAULT_FIELD_FAN_OUT } },
     async execute(args, ctx) {
       const answer = await runQuery(args, ctx, door);

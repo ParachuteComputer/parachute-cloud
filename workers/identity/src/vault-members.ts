@@ -38,6 +38,7 @@
  *   - **Limits.** At most {@link PEOPLE_MAX} people per vault (members and open invites); {@link INVITES_PER_DAY}
  *     invite mails per owner a day; the join code under the magic-link throttle.
  */
+import { cleanLabel } from "@openparachute/core/src/account-brief.js";
 import { requireAccount, readJsonBody } from "./account-api.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { VAULT_ADMIN_CLIENTS, withAnyOrigin } from "./account-keys.ts";
@@ -53,7 +54,7 @@ import { sessionUser } from "./session-user.ts";
 import { validateAccessToken } from "./tokens.ts";
 import { isTotpEnrolled } from "./two-factor.ts";
 import { getUserByEmail, getUserById, type User } from "./users.ts";
-import { EMAIL_RE, normalizeEmail } from "./validation.ts";
+import { EMAIL_RE, cleanName, normalizeEmail } from "./validation.ts";
 import { callVaultApi, CAP_PUSH_MAX_ATTEMPTS } from "./vault-call.ts";
 import { endOldOwnerReach } from "./vault-handover.ts";
 import { isUniqueViolation } from "./nostr-auth.ts";
@@ -95,19 +96,8 @@ const err = (status: number, error: string, message: string) => json(status, { e
 export const noInvite = () => err(404, "no_invite", "This invite isn't open: it was used, taken back, or has run out. Ask for a new one.");
 const nowOf = (deps: OAuthDeps) => deps.now?.() ?? new Date();
 
-/**
- * A name as a person writes it: 1 to 40 characters you can see, no line breaks or control or format characters (it
- * goes into a mail's subject), and not "You" (the app's word for the reader). Null when it isn't one.
- */
-export function cleanName(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  if (/(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw)) return null;
-  const x = raw.trim().replace(/ +/g, " ");
-  const n = [...x].length;
-  if (n < 1 || n > 40 || /^you$/i.test(x)) return null;
-  if (/(?![‌‍])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(x)) return null;
-  return x;
-}
+/** A name as a person writes it (validation.ts): what an invite's names and the account's own name are held to. */
+export { cleanName };
 
 /** Who an invite is from when its owner gave no name: never their sign-in address (T-476). */
 const SOMEONE = "Someone";
@@ -791,13 +781,61 @@ async function leave(db: D1Database, req: Request, deps: OAuthDeps, vaultName: s
   return r.ended ? json(200, { vault: vault.name, left: true, cut_now: r.cut_now }) : err(404, "not_a_member", `you aren't on ${vaultName}`);
 }
 
-// --- names -----------------------------------------------------------------------------------------------------------
+// --- names ---------------------------------------------------------------------------------------------------------
+
+/** A stamp `/names` and the account door look up: a person's id as a vault stamps their writes (never a path or a word). */
+export const NAME_STAMP_RE = /^[A-Za-z0-9-]{1,64}$/;
+/** The most stamps one lookup resolves. */
+export const NAMES_MAX = 64;
+
+/**
+ * The name the owner goes by in this one vault: the newest name they gave themself on this vault's invites
+ * (`from_name`), else the account's own name (`users.display_name`, migration 0038), else null. A name given for one
+ * vault never shows in another (each vault's invites are its own).
+ */
+export async function ownerNameIn(db: D1Database, vault: Vault): Promise<string | null> {
+  const row = await db
+    .prepare(
+      `SELECT COALESCE(
+         (SELECT from_name FROM vault_invites WHERE vault_id = ? AND from_user_id = ? AND from_name IS NOT NULL ORDER BY created_at DESC LIMIT 1),
+         (SELECT display_name FROM users WHERE id = ?)
+       ) AS name`,
+    )
+    .bind(vault.vaultId, vault.ownerUserId, vault.ownerUserId)
+    .first<{ name: string | null }>();
+  return row?.name ?? null;
+}
+
+/**
+ * The names writes carry in `vault`, for `sub` reading them (T-476 names; T-641 the account door's `people`). Each
+ * stamp that is the owner ({@link ownerNameIn}), or a person who was ever a member (an ended member keeps the name the
+ * owner gave them on their old writes), gets `{name, you}`; anything else is left out. At most {@link NAMES_MAX}
+ * stamps, one query for the members. Names and `you` only: never an address, a handle or a role.
+ */
+export async function namesFor(db: D1Database, vault: Vault, sub: string, stamps: readonly string[]): Promise<Record<string, { name: string | null; you: boolean }>> {
+  const wanted = [...new Set(stamps)].filter((b) => NAME_STAMP_RE.test(b)).slice(0, NAMES_MAX);
+  const out: Record<string, { name: string | null; you: boolean }> = {};
+  if (wanted.length === 0) return out;
+  const others = wanted.filter((b) => b !== vault.ownerUserId);
+  const members = new Map<string, string>();
+  if (others.length > 0) {
+    const res = await db
+      .prepare(`SELECT user_id, name FROM vault_members WHERE vault_id = ? AND user_id IN (${others.map(() => "?").join(", ")})`)
+      .bind(vault.vaultId, ...others)
+      .all<{ user_id: string; name: string }>();
+    for (const r of res.results ?? []) members.set(r.user_id, r.name);
+  }
+  for (const by of wanted) {
+    if (by === vault.ownerUserId) out[by] = { name: await ownerNameIn(db, vault), you: by === sub };
+    else if (members.has(by)) out[by] = { name: members.get(by)!, you: by === sub };
+  }
+  return out;
+}
 
 /**
  * The names writes carry, for the people who can read them: a token for this vault whose subject owns it or is a
- * member in force. Each `by` stamp that is the owner, or a person who was ever a member (an ended member keeps their
- * name on their old edits), gets `{name, you}`; anything else is left out. The owner's name is null (the app says
- * "You", or the name they gave themself on their invites).
+ * member in force ({@link namesFor}). The owner's name is null when they gave none (the app says "You", or the name
+ * they gave themself).
  */
 async function names(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<Response> {
   const sub = await vaultTokenSubject(db, req, deps, vaultName);
@@ -805,19 +843,31 @@ async function names(db: D1Database, req: Request, deps: OAuthDeps, vaultName: s
   const unauthorized = () => err(401, "unauthorized", "A token for this vault is needed.");
   if (!sub || !vault) return unauthorized();
   if (sub !== vault.ownerUserId && (await memberLevel(db, sub, vaultName)) === null) return unauthorized();
-  const stamps = [...new Set(new URL(req.url).searchParams.getAll("by"))].slice(0, 64).filter((b) => /^[A-Za-z0-9-]{1,64}$/.test(b));
-  const out: Record<string, { name: string | null; you: boolean }> = {};
-  const ownerName = await db
-    .prepare("SELECT from_name FROM vault_invites WHERE vault_id = ? AND from_user_id = ? AND from_name IS NOT NULL ORDER BY created_at DESC LIMIT 1")
+  // the first 64 distinct `by` values, as before: a malformed one still takes its place
+  const stamps = [...new Set(new URL(req.url).searchParams.getAll("by"))].slice(0, NAMES_MAX);
+  return json(200, { names: await namesFor(db, vault, sub, stamps) });
+}
+
+/** A name as compared by {@link personNamed}: cleaned as the account door shows it, then without case. */
+const nameKey = (raw: string | null): string | null => cleanLabel(raw)?.normalize("NFC").toLowerCase() ?? null;
+
+/**
+ * Who in `vault` is called `name` now (T-641, the account door's `created_by: "<name>"`): the owner (by the name
+ * {@link ownerNameIn} gives) or a member in force, matched without case. A former member is never matched by name
+ * (their old writes keep it, but a name filter can't be used to find out who has left), and two people in force with
+ * one name match neither: `ambiguous`. Nobody's name, address or id is in the answer but the one stamp found.
+ */
+export async function personNamed(db: D1Database, vault: Vault, name: string): Promise<{ stamp: string } | "none" | "ambiguous"> {
+  const want = nameKey(name);
+  if (!want) return "none";
+  const res = await db
+    .prepare("SELECT user_id, name FROM vault_members WHERE vault_id = ? AND owner_user_id = ? AND ended_at IS NULL")
     .bind(vault.vaultId, vault.ownerUserId)
-    .first<string>("from_name");
-  for (const by of stamps) {
-    if (by === vault.ownerUserId) {
-      out[by] = { name: ownerName ?? null, you: by === sub };
-      continue;
-    }
-    const m = await db.prepare("SELECT name FROM vault_members WHERE vault_id = ? AND user_id = ?").bind(vault.vaultId, by).first<string>("name");
-    if (m !== null) out[by] = { name: m, you: by === sub };
-  }
-  return json(200, { names: out });
+    .all<{ user_id: string; name: string }>();
+  const found = new Set<string>();
+  for (const m of res.results ?? []) if (nameKey(m.name) === want) found.add(m.user_id);
+  if (nameKey(await ownerNameIn(db, vault)) === want) found.add(vault.ownerUserId);
+  if (found.size === 0) return "none";
+  if (found.size > 1) return "ambiguous";
+  return { stamp: [...found][0]! };
 }
