@@ -552,6 +552,9 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
   return json(201, { id, name, email, can, expires_at: expiresAt, sent: sent.ok }, extra);
 }
 
+/** Where an invite's link opens, and so where the notebook is once they've joined (the join-code mail says it, T-629). */
+const joinedHome = (deps: OAuthDeps): string => (deps.ownerPubkey ? deps.issuer : deps.appOrigin).replace(/\/$/, "");
+
 // --- the person invited ----------------------------------------------------------------------------------------------
 
 async function look(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
@@ -588,7 +591,7 @@ async function join(db: D1Database, req: Request, deps: OAuthDeps, sender: Email
     if (!existing?.suspendedAt && !existing?.deletedAt) {
       const { code } = await createMagicLink(db, email, existing?.id ?? null, now, "/", null);
       const sent = sender.sendJoinCode
-        ? await sender.sendJoinCode(email, { from: i.from_name ?? SOMEONE, vault: vault.name, code })
+        ? await sender.sendJoinCode(email, { from: i.from_name ?? SOMEONE, vault: vault.name, code, home: joinedHome(deps) })
         : { ok: false as const, error: "no join mail" };
       if (!sent.ok) console.error(`event=join_code_send_failed sender=${sender.kind} domain=${email.split("@")[1] ?? "unknown"}`);
       if (deps.exposeDevLinks) extra["x-parachute-dev-magic-code"] = code;

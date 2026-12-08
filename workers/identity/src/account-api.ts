@@ -341,8 +341,9 @@ export async function handleAccountSummary(db: D1Database, req: Request, deps: O
   } = {
     tier: live,
     label: mode === "open_beta" ? planLabel(live, mode) : live === "trial" ? "Free trial" : PLAN_SPECS[live].label,
-    // The operator's limit for this account when set (T-505), else the effective tier's count.
-    vault_limit: activeVaultLimitOverride(user, mode) ?? spec.vault_count,
+    // The one number the create gates compare against (plans.ts vaultLimitFor): the operator's limit when set (T-505),
+    // else the effective tier's count, never below the beta's ceiling in open beta (T-629).
+    vault_limit: vaultLimitFor(user, mode),
     vaults_used: vaults.length,
     storage_used_bytes: storageUsed,
     // The effective tier's total (notes + attachment) budget — the same sum the

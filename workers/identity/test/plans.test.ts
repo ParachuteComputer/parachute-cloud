@@ -44,6 +44,7 @@ import {
   planTotalBytes,
   upgradeTeaser,
   vaultCapMessage,
+  vaultLimitFor,
   vaultUsageLine,
 } from "../src/plans.ts";
 import { FIRST_PARTY_CLIENT_ID, applyPlanToVaults, pushVaultCap } from "../src/vault-call.ts";
@@ -244,8 +245,23 @@ describe("PLAN_SPECS — the ratified ladder", () => {
     expect(entitlementPlanFor("trial", "expired", "open_beta")).toBe("trial");
     // ...and whoever was trying Power keeps Power.
     expect(entitlementPlanFor("trial", "power", "open_beta")).toBe("power");
-    // Paid tiers (comps, subscribers) are untouched by the switch.
+    // Paid tiers (comps, subscribers) keep their own entitlement in the switch...
     expect(entitlementPlanFor("standard", "expired", "open_beta")).toBe("standard");
+    // ...but not a vault count below the beta's (T-629): the beta pauses plan changes, so an Entry (1) or Standard (3)
+    // account bought before it could never get past it, while a beta account gets 5. Power keeps its ten; paid mode
+    // keeps every plan's own count.
+    const holder = (plan: "entry" | "standard" | "power") => ({ plan, pendingPlan: null, vaultLimitOverride: null });
+    expect(vaultLimitFor(holder("entry"), "open_beta")).toBe(5);
+    expect(vaultLimitFor(holder("standard"), "open_beta")).toBe(5);
+    expect(vaultLimitFor(holder("power"), "open_beta")).toBe(10);
+    expect(vaultLimitFor(holder("entry"), "paid")).toBe(1);
+    expect(vaultLimitFor(holder("standard"), "paid")).toBe(3);
+    // An operator's limit still wins, lower or higher.
+    expect(vaultLimitFor({ ...holder("entry"), vaultLimitOverride: 2 }, "open_beta")).toBe(2);
+    expect(vaultLimitFor({ ...holder("entry"), vaultLimitOverride: 8 }, "open_beta")).toBe(8);
+    // The refusal names the beta's ceiling, not a plan that "includes 1 vault".
+    expect(vaultCapMessage("entry", "open_beta")).toContain("During the open beta your account includes 5 vaults");
+    expect(vaultCapMessage("entry", "paid")).toContain("Your Entry plan includes 1 vault");
     // The copy a beta account reads.
     expect(planLabel("trial", "open_beta")).toBe("Open beta");
     expect(planLabel("expired", "open_beta")).toBe("Open beta");

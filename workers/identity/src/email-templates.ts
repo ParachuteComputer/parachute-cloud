@@ -253,8 +253,34 @@ export function welcomeCopy(opts: {
   consoleUrl: string;
   connectUrl: string;
   unsubscribeUrl: string;
+  /**
+   * T-629: a person who owns no vault but joined one by invite. They didn't sign up and they have a notebook already,
+   * so they get its name and the app's front door (`openUrl`), never "name your vault".
+   */
+  shared?: { vault: string; openUrl: string } | null;
 }): DripCopy {
   const subject = "Welcome to Parachute";
+  if (opts.notesUrl === null && opts.shared) {
+    const { vault, openUrl } = opts.shared;
+    const lead = `You're in ${vault}.`;
+    const open = `Open it any time at ${openUrl} and sign in with this address.`;
+    const own = "You can make a vault of your own whenever you like. Reply any time. A person reads it.";
+    return {
+      subject: `You're in ${vault}`,
+      text: [lead, "", open, "", openUrl, "", own, textFooter(opts.unsubscribeUrl)].join("\n"),
+      html: shell({
+        title: `You're in ${vault}`,
+        preheader: lead,
+        cardRows: [
+          heading(lead),
+          para(escapeHtml(`Open it any time and sign in with this address.`), { pad: "0 0 22px" }),
+          button(openUrl, `Open ${vault}`, "0 0 26px"),
+          para(escapeHtml(own), { pad: "0" }),
+        ],
+        footerHtml: dripFooter(opts.unsubscribeUrl),
+      }),
+    };
+  }
   if (opts.notesUrl === null) {
     return {
       subject,
@@ -401,32 +427,40 @@ export function vaultInviteEmail(opts: { from: string; vault: string; can: "read
   const subject = `${opts.from} invites you to ${opts.vault} on Parachute`;
   const what = opts.can === "write" ? "You can read it and change it." : "You can read it.";
   const intro = `${opts.from} invites you to ${opts.vault}, a notebook in Parachute. ${what}`;
-  const how = "Open the invite, then type the code we mail you. No password, no app, and it's free.";
+  const about = "Parachute is a private notebook that you, the people you invite, and your AI can read and write.";
+  const how = "Open the invite, then type a 6-digit code we email you next. No password, no app, and it's free.";
   const footerNote = `The invite works until ${opts.until}. If you weren't expecting it, ignore this email: nothing opens without the code.`;
-  const text = [intro, "", how, "", opts.link, "", footerNote].join("\n");
+  // T-629: the link works once; this line is how they find the notebook again tomorrow.
+  const home = joinedHomeLine(new URL(opts.link).origin);
+  const text = [intro, about, "", how, "", opts.link, "", footerNote, home].join("\n");
   const html = shell({
     title: subject,
-    preheader: `${what} Open the invite, then type the code we mail you.`,
+    preheader: `${what} Open the invite, then type the 6-digit code we email you.`,
     cardRows: [
       heading(`${opts.from} invites you to ${opts.vault}`),
-      para(`${escapeHtml(intro)} ${escapeHtml(how)}`, { pad: "0 0 22px" }),
+      para(`${escapeHtml(intro)} ${escapeHtml(about)}`, { pad: "0 0 14px" }),
+      para(escapeHtml(how), { pad: "0 0 22px" }),
       button(opts.link, "Open the invite", "0 0 26px"),
       fine(
         `Or paste this link into your browser:<br><a class="link" href="${escapeHtml(opts.link)}" target="_blank" style="color:${LIGHT.coral};word-break:break-all;">${escapeHtml(opts.link)}</a>`,
       ),
-      fine(escapeHtml(footerNote), { border: true }),
+      fine(`${escapeHtml(footerNote)}<br>${escapeHtml(home)}`, { border: true }),
     ],
   });
   return { subject, text, html };
 }
 
+/** Where the notebook is after joining (T-629): an invite's link works once, so both invite mails say it. */
+const joinedHomeLine = (origin: string): string => `Once you've joined, your notebook is at ${origin}: sign in with this address.`;
+
 /** The code that opens an invite (T-476): the magic-link row's own 6-digit code, mailed only to the invited address. */
-export function joinCodeEmail(opts: { from: string; vault: string; code: string }): EmailBodies {
+export function joinCodeEmail(opts: { from: string; vault: string; code: string; home: string }): EmailBodies {
   const formatted = formatCode(opts.code);
   const subject = `Your code for ${opts.vault}: ${formatted}`;
   const intro = `Type this code where you opened ${opts.from}'s invite to ${opts.vault}.`;
   const footerNote = "It works once and for 10 minutes. If you didn't ask for it, ignore this email.";
-  const text = [intro, "", formatted, "", footerNote].join("\n");
+  const home = joinedHomeLine(opts.home);
+  const text = [intro, "", formatted, "", footerNote, home].join("\n");
   const html = shell({
     title: subject,
     preheader: `Your code: ${formatted}`,
@@ -434,7 +468,7 @@ export function joinCodeEmail(opts: { from: string; vault: string; code: string 
       heading(`Your code for ${opts.vault}`),
       para(escapeHtml(intro), { pad: "0 0 22px" }),
       codePanel("Your code:", formatted),
-      fine(escapeHtml(footerNote), { border: true }),
+      fine(`${escapeHtml(footerNote)}<br>${escapeHtml(home)}`, { border: true }),
     ],
   });
   return { subject, text, html };

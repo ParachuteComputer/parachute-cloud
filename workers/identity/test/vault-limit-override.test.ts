@@ -142,14 +142,15 @@ const consolePage = async (userId: string) =>
 
 describe("vaultLimitFor — the override replaces the plan's count; null is the plan's count", () => {
   const plans: PlanId[] = ["entry", "standard", "plus", "power", "trial", "expired"];
-  test("null: every plan, both money modes, any pending plan, is exactly the plan's count", async () => {
+  test("null: every plan, both money modes, any pending plan, is the plan's count (at least the beta's in open beta)", async () => {
     const { vaultLimitPlan } = await import("../src/plans.ts");
     for (const mode of ["paid", "open_beta"] as const) {
       for (const plan of plans) {
         for (const pendingPlan of [null, ...plans]) {
-          expect(vaultLimitFor({ plan, pendingPlan, vaultLimitOverride: null }, mode), `${mode} ${plan} ${pendingPlan}`).toBe(
-            PLAN_SPECS[vaultLimitPlan(plan, pendingPlan, mode)].vault_count,
-          );
+          const own = PLAN_SPECS[vaultLimitPlan(plan, pendingPlan, mode)].vault_count;
+          // In open beta no plan holds an account below the beta's ceiling (T-629; plans.ts vaultLimitFor).
+          const expected = mode === "open_beta" ? Math.max(own, PLAN_SPECS.trial.vault_count) : own;
+          expect(vaultLimitFor({ plan, pendingPlan, vaultLimitOverride: null }, mode), `${mode} ${plan} ${pendingPlan}`).toBe(expected);
         }
       }
     }

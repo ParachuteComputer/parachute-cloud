@@ -510,7 +510,20 @@ export function activeVaultLimitOverride(user: VaultLimitHolder, mode: BillingMo
  * account summary and the refusals show. The operator's override (T-505) when it applies, else the plan's count.
  */
 export function vaultLimitFor(user: VaultLimitHolder, mode: BillingMode): number {
-  return activeVaultLimitOverride(user, mode) ?? PLAN_SPECS[vaultLimitPlan(user.plan, user.pendingPlan, mode)].vault_count;
+  const override = activeVaultLimitOverride(user, mode);
+  if (override !== null) return override;
+  const planCount = PLAN_SPECS[vaultLimitPlan(user.plan, user.pendingPlan, mode)].vault_count;
+  // T-629: while the beta pauses plan changes (billing-config.ts), a plan bought before it (Entry 1, Standard 3) can't
+  // be upgraded, so it never holds anyone below the beta's own ceiling. Power keeps its ten.
+  return mode === "open_beta" ? Math.max(planCount, OPEN_BETA_VAULT_COUNT) : planCount;
+}
+
+/** The vault ceiling of the open beta: the beta plan's (`trial`'s) count, which every account gets at least. */
+export const OPEN_BETA_VAULT_COUNT = PLAN_SPECS.trial.vault_count;
+
+/** True when an account's vault limit is the open beta's ceiling rather than its own plan's count (the cap's words). */
+function onBetaCeiling(plan: PlanId, mode: BillingMode, limit: number): boolean {
+  return mode === "open_beta" && (plan === "trial" || limit > PLAN_SPECS[plan].vault_count);
 }
 
 /** The entitlement pushed to every vault DO for a plan (vault-call.ts). */
@@ -679,7 +692,7 @@ export function restoreAtCapMessage(
   }
   plan = livePlan(plan, mode);
   const spec = { ...PLAN_SPECS[plan], vault_count: limit };
-  if (mode === "open_beta" && plan === "trial") {
+  if (onBetaCeiling(plan, mode, limit)) {
     return `Restoring creates a new vault, and your account is at its ${spec.vault_count}-vault limit for the open beta. Free up a slot first, or write hello@parachute.computer.`;
   }
   return `Restoring creates a new vault, and your ${spec.label} plan is at its ${spec.vault_count}-vault limit. Free up a slot first, or write hello@parachute.computer.`;
@@ -704,7 +717,7 @@ export function vaultCapMessage(
   }
   plan = livePlan(plan, mode);
   const spec = { ...PLAN_SPECS[plan], vault_count: limit };
-  if (mode === "open_beta" && plan === "trial") {
+  if (onBetaCeiling(plan, mode, limit)) {
     const n = `${spec.vault_count} vault${spec.vault_count === 1 ? "" : "s"}`;
     return `During the open beta your account includes ${n} — that's the current ceiling. Need more? Write hello@parachute.computer.`;
   }

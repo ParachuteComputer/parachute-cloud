@@ -112,6 +112,12 @@ describe("runsWorkerFirst — the runtime twin of CF's matcher (P1.1)", () => {
     }
   });
 
+  test("T-629: an invite's link (`/invite#<code>`) is the app's page, never the worker's", () => {
+    // The mailed link is `${APP_ORIGIN}/invite#<code>` (vault-members.ts invite): the app answers it. Worker-first, it
+    // would 404 for every person invited.
+    expect(runsWorkerFirst("/invite")).toBe(false);
+  });
+
   test("bare `/console` is worker-first even though `/console/*` needs trailing content", () => {
     // The reason each prefix expands to BOTH globs: CF's `*` needs a trailing
     // segment, so `/console/*` alone would leave bare `/console` to the SPA.
