@@ -106,9 +106,14 @@ export interface JoinCodeEmail {
   from: string;
   vault: string;
   code: string;
+  /** The app's origin, where the notebook is once they've joined (T-629: the invite link works only once). */
+  home: string;
 }
 
 const FROM_NAME = "Parachute";
+
+/** Where a reply to a mail a person may answer goes (the drip, an invite, a join code): a human, never `noreply@`. */
+export const HUMAN_REPLY_TO = "hello@parachute.computer";
 
 // --- raw RFC 5322 building ---------------------------------------------------
 
@@ -266,10 +271,10 @@ export function bindingSender(binding: SendEmailBinding, fromAddress: string): E
       return send({ to, subject, text, html, unsubscribeUrl, replyTo });
     },
     async sendInvite(to, msg) {
-      return send({ to, ...vaultInviteEmail(msg) });
+      return send({ to, ...vaultInviteEmail(msg), replyTo: HUMAN_REPLY_TO });
     },
     async sendJoinCode(to, msg) {
-      return send({ to, ...joinCodeEmail(msg) });
+      return send({ to, ...joinCodeEmail(msg), replyTo: HUMAN_REPLY_TO });
     },
   };
 }

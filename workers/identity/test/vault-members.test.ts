@@ -12,6 +12,7 @@
  *   - Names: a member's stamp reads as the name they were invited by, after they're ended too.
  */
 import { env } from "cloudflare:test";
+import PostalMime from "postal-mime";
 import { describe, expect, test, vi } from "vitest";
 import worker from "../src/index.ts";
 import { INVITES_PER_DAY } from "../src/vault-members.ts";
@@ -515,6 +516,156 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
     expect((await a.call("/account/invites/look", { method: "POST", body: { code } })).status).toBe(404);
     expect((await a.call("/account/invites/join", { method: "POST", body: { code } })).status).toBe(404);
     expect((await a.call("/account/invites/accept", { method: "POST", auth: bo.auth, body: { code } })).status).toBe(404);
+  });
+});
+
+// T-629: the mailed flow's edges, each untested until the beta audit of sharing by email (T-629).
+describe("the mailed invite's edges (T-629)", { timeout: 60_000 }, () => {
+  const look = (a: ReturnType<typeof app>, code: string) => a.call("/account/invites/look", { method: "POST", body: { code } });
+  const join = (a: ReturnType<typeof app>, code: string) => a.call("/account/invites/join", { method: "POST", body: { code } });
+  const accept = (a: ReturnType<typeof app>, body: Record<string, unknown>, auth?: string) =>
+    a.call("/account/invites/accept", { method: "POST", body, origin: ISSUER, ...(auth ? { auth } : {}) });
+  const openInvites = async (a: ReturnType<typeof app>, auth: string, v: string) =>
+    (await a.call(`/account/vaults/${v}/people`, { auth })).json.invites as unknown[];
+
+  test("the link is the app's own page on the app's origin, the code in the fragment", async () => {
+    // The committed production APP_ORIGIN (wrangler.toml [vars]) is what this suite runs with.
+    expect(env.APP_ORIGIN).toBe("https://my.parachute.computer");
+    const { a, aaron, bo, v } = await scene();
+    const made = await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo" });
+    expect(made.headers.get("x-parachute-dev-invite-link")).toMatch(/^https:\/\/my\.parachute\.computer\/invite#[A-Za-z0-9_-]{43}$/);
+  });
+
+  test("a mail that fails: still 201, sent false, one open invite; inviting the same address again replaces it", async () => {
+    const { aaron, bo, v } = await scene();
+    const a = app();
+    const throwing = { ...env, EMAIL: { send: async () => { throw new Error("mail is down"); } }, VAULT_SERVICE: { fetch: async () => Response.json({ ok: true }) } };
+    const post = () =>
+      worker.fetch(
+        new Request(`${ISSUER}/account/vaults/${v}/invites`, { method: "POST", headers: { authorization: aaron.auth, "content-type": "application/json" }, body: JSON.stringify({ email: bo.email, name: "Bo" }) }),
+        throwing as never,
+      );
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const first = await post();
+      expect(first.status).toBe(201);
+      expect(((await first.json()) as any).sent).toBe(false);
+      const firstCode = first.headers.get("x-parachute-dev-invite-link")!.split("#")[1]!;
+      expect(await openInvites(a, aaron.auth, v)).toHaveLength(1);
+      const second = await post();
+      expect(second.status).toBe(201);
+      expect(((await second.json()) as any).sent).toBe(false);
+      expect(await openInvites(a, aaron.auth, v)).toHaveLength(1);
+      expect((await look(a, firstCode)).status).toBe(404);
+      expect((await look(a, second.headers.get("x-parachute-dev-invite-link")!.split("#")[1]!)).status).toBe(200);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  test("the code mailed by join says where the notebook is after: the app's origin, as the invite's link", async () => {
+    const { aaron, v } = await scene();
+    const raws: string[] = [];
+    const capturing = {
+      ...env,
+      EMAIL: { send: async (m: Record<string, unknown>) => { raws.push(String(m["EmailMessage::raw"] ?? m.raw ?? "")); return { messageId: "x" }; } },
+      VAULT_SERVICE: { fetch: async () => Response.json({ ok: true }) },
+    };
+    const go = (path: string, init: { auth?: string; body: unknown }) =>
+      worker.fetch(
+        new Request(`${ISSUER}${path}`, { method: "POST", headers: { "content-type": "application/json", ...(init.auth ? { authorization: init.auth } : {}) }, body: JSON.stringify(init.body) }),
+        capturing as never,
+      );
+    const made = await go(`/account/vaults/${v}/invites`, { auth: aaron.auth, body: { email: `${uniq("dee")}@example.com`, name: "Dee", from: "Aaron" } });
+    expect(made.status).toBe(201);
+    expect((await go("/account/invites/join", { body: { code: made.headers.get("x-parachute-dev-invite-link")!.split("#")[1]! } })).status).toBe(200);
+    expect(raws).toHaveLength(2);
+    const [invite, joinCode] = await Promise.all(raws.map((r) => PostalMime.parse(r)));
+    const home = `Once you've joined, your notebook is at ${env.APP_ORIGIN}: sign in with this address.`;
+    expect(invite!.text).toContain(home);
+    expect(joinCode!.subject).toMatch(/^Your code for /);
+    expect(joinCode!.text).toContain(home);
+    expect(joinCode!.replyTo?.[0]?.address).toBe("hello@parachute.computer");
+  });
+
+  test("the link after joining: look and join answer no_invite; accept by the same account answers already", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const { code } = await letIn(a, aaron.auth, v, bo.email);
+    for (const res of [await look(a, code), await join(a, code)]) {
+      expect(res.status).toBe(404);
+      expect(res.json.error).toBe("no_invite");
+    }
+    const again = await accept(a, { code }, bo.auth);
+    expect(again.status).toBe(200);
+    expect(again.json).toMatchObject({ vault: v, already: true });
+  });
+
+  test("guess limits: five wrong codes are bad_code; the sixth, right, is too_many_tries; nobody is let in", async () => {
+    const { a, aaron, v } = await scene();
+    const dee = `${uniq("dee")}@example.com`;
+    const code = codeOf(await inviteBy(a, aaron.auth, v, { email: dee, name: "Dee" }));
+    const right = (await join(a, code)).headers.get("x-parachute-dev-magic-code")!;
+    const wrong = right === "000000" ? "111111" : "000000";
+    for (let i = 0; i < 5; i++) {
+      const res = await accept(a, { code, signin_code: wrong });
+      expect(res.status, `try ${i + 1}`).toBe(401);
+      expect(res.json.error).toBe("bad_code");
+    }
+    const locked = await accept(a, { code, signin_code: right });
+    expect(locked.status).toBe(429);
+    expect(locked.json.error).toBe("too_many_tries");
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM vault_members WHERE vault_name = ?").bind(v).first<number>("n")).toBe(0);
+  });
+
+  test("the join throttle: six joins all answer 200; five mail a code, the sixth does not", async () => {
+    const { a, aaron, v } = await scene();
+    const code = codeOf(await inviteBy(a, aaron.auth, v, { email: `${uniq("dee")}@example.com`, name: "Dee" }));
+    const mailed: boolean[] = [];
+    for (let i = 0; i < 6; i++) {
+      const res = await join(a, code);
+      expect(res.status).toBe(200);
+      mailed.push(res.headers.get("x-parachute-dev-magic-code") !== null);
+    }
+    expect(mailed).toEqual([true, true, true, true, true, false]);
+  });
+
+  test("refusals: invalid_email, invalid_can, invalid_from, already_member, vault_busy", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const refused = async (body: Record<string, unknown>, vault = v) => (await inviteBy(a, aaron.auth, vault, body)).json.error;
+    expect(await refused({ email: "not-an-address", name: "X" })).toBe("invalid_email");
+    expect(await refused({ email: "x@example.com", name: "X", can: "admin" })).toBe("invalid_can");
+    expect(await refused({ email: "x@example.com", name: "X", from: "A\nB" })).toBe("invalid_from");
+    await letIn(a, aaron.auth, v, bo.email);
+    expect(await refused({ email: bo.email, name: "Bo" })).toBe("already_member");
+    const busy = uniq("busy");
+    await seedVault(busy, aaron.id);
+    await env.DB.prepare("UPDATE vaults SET import_pending_at = ? WHERE name = ?").bind(new Date().toISOString(), busy).run();
+    expect(await refused({ email: "x@example.com", name: "X" }, busy)).toBe("vault_busy");
+  });
+
+  test("an expired invite: look, join and accept all answer no_invite", async () => {
+    const { a, aaron, bo, v } = await scene();
+    const made = await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo" });
+    const code = codeOf(made);
+    // join while it's open, so accept has a real code to try once it has run out
+    const signin = (await join(a, code)).headers.get("x-parachute-dev-magic-code")!;
+    await env.DB.prepare("UPDATE vault_invites SET expires_at = ? WHERE id = ?").bind(new Date(Date.now() - 60_000).toISOString(), made.json.id).run();
+    for (const res of [await look(a, code), await join(a, code), await accept(a, { code, signin_code: signin }), await accept(a, { code }, bo.auth)]) {
+      expect(res.status).toBe(404);
+      expect(res.json.error).toBe("no_invite");
+    }
+  });
+
+  test("an invitee with 2FA is let in, but not signed in by the code: no session", async () => {
+    const { a, aaron, bo, v } = await scene();
+    await env.DB.prepare("UPDATE users SET totp_secret = 'JBSWY3DPEHPK3PXP', totp_enrolled_at = ? WHERE id = ?").bind(new Date().toISOString(), bo.id).run();
+    const code = codeOf(await inviteBy(a, aaron.auth, v, { email: bo.email, name: "Bo" }));
+    const signin = (await join(a, code)).headers.get("x-parachute-dev-magic-code")!;
+    const ok = await accept(a, { code, signin_code: signin });
+    expect(ok.status).toBe(200);
+    expect(ok.json).toMatchObject({ vault: v, signed_in: false });
+    expect(ok.headers.get("set-cookie")).toBeNull();
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM vault_members WHERE vault_name = ? AND user_id = ? AND ended_at IS NULL").bind(v, bo.id).first<number>("n")).toBe(1);
   });
 });
 

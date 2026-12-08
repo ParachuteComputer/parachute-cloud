@@ -144,7 +144,7 @@ import {
   redirectResponse,
   resolveBoundOrigins,
   vaultAdvertisedUrl,
-  billingModeOf,
+  billingModeOf, doorOf,
 } from "./oauth-shared.ts";
 
 function csrfExtra(setCookie?: string): Record<string, string> {
@@ -486,9 +486,10 @@ export async function renderConsoleFor(
       // At (or over — grandfathered) the account's vault limit (vaultLimitFor): the create form
       // gives way to the friendly at-cap note. The POST handler is the real
       // gate; this just keeps the UI honest.
-      atVaultCap: cards.length >= vaultLimitFor(user, billingModeOf(deps)),
+      atVaultCap: cards.length >= vaultLimitFor(user, billingModeOf(deps), doorOf(deps)),
       pendingPlan: user.pendingPlan,
       vaultLimitOverride: activeVaultLimitOverride(user, billingModeOf(deps)),
+      door: doorOf(deps),
       // Operators get the quiet Admin header link (the surface itself 404s
       // for everyone else — admin.ts).
       isOperator: user.role === "operator",
@@ -735,8 +736,8 @@ export async function handleCreateVaultPost(db: D1Database, req: Request, deps: 
   // at-cap message even though they've never made a vault. Give them a distinct
   // "pick a plan to create your first vault" path instead of the cap wall.
   const had = await countVaultsForOwner(db, user.id);
-  if (had >= vaultLimitFor(user, billingModeOf(deps))) {
-    return fail(vaultCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride));
+  if (had >= vaultLimitFor(user, billingModeOf(deps), doorOf(deps))) {
+    return fail(vaultCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride, doorOf(deps)));
   }
   try {
     const vault = await createVault(db, rawName, user.id, deps.now?.() ?? new Date());
@@ -1049,7 +1050,7 @@ export async function handleRestorePost(db: D1Database, req: Request, deps: OAut
   if (!spec.restore) return routerNotFound();
   // The new vault a restore makes counts against the same limit as any other
   // creation (a former Power subscriber keeps ten in open beta).
-  const vaultLimit = vaultLimitFor(user, billingModeOf(deps));
+  const vaultLimit = vaultLimitFor(user, billingModeOf(deps), doorOf(deps));
 
   const form = await req.formData();
   if (!verifyCsrfToken(req, form) || !isSameOriginRequest(req, resolveBoundOrigins(deps))) {
@@ -1115,7 +1116,7 @@ export async function restoreSnapshotCore(
     // Restore creates a NEW vault — it counts against the account's vault limit (vaultLimitFor)
     // exactly like any other creation (same `>=` grandfathering rule).
     if ((await countVaultsForOwner(db, user.id)) >= vaultLimit) {
-      return { ok: false, status: 409, error: "vault_limit", message: restoreAtCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride) };
+      return { ok: false, status: 409, error: "vault_limit", message: restoreAtCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride, doorOf(deps)) };
     }
     try {
       // Flagged so a retry after a failed replay may reuse it (cleared below).

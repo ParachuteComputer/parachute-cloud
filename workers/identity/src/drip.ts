@@ -3,10 +3,12 @@
  * marketing-brained. Ratified sequence:
  *
  *   - day-0 "welcome"       — sent within the hour of signup (the hourly
- *                             DRIP_CRON): the vault's three doors.
- *   - day-3 "connect-nudge" — ONLY if the account shows no AI activity
- *                             (no OAuth token minted and no consent granted
- *                             for any non-console client).
+ *                             DRIP_CRON): the vault's three doors (or, for a
+ *                             person who joined a vault by invite and owns
+ *                             none, that vault's name and the app's door).
+ *   - day-3 "connect-nudge" — ONLY if the account owns a vault and shows no AI
+ *                             activity (no OAuth token minted and no consent
+ *                             granted for any non-console client).
  *   - day-14 "feedback"     — a short "reply and a human reads it" ask.
  *
  * Every email carries an unsubscribe footer link + RFC 8058 List-Unsubscribe
@@ -32,9 +34,10 @@
  */
 import { randomBase64url } from "./crypto.ts";
 import { connectNudgeCopy, feedbackCopy, welcomeCopy, type DripCopy } from "./email-templates.ts";
-import type { EmailSender } from "./email.ts";
+import { HUMAN_REPLY_TO, type EmailSender } from "./email.ts";
 import type { Env } from "./env.ts";
 import { depsForEnv, frontDoorOrigin, htmlResponse, resolveAppOrigin } from "./oauth-shared.ts";
+import { sharedHereFor } from "./vault-words.ts";
 
 /** The three drip emails, in send order (most time-sensitive first). */
 export const DRIP_KINDS = ["welcome", "connect-nudge", "feedback"] as const;
@@ -75,7 +78,7 @@ export const FEEDBACK_MAX_AGE_MS = 15 * DAY_MS;
 export const CONSOLE_CLIENT_ID = "parachute-console";
 
 /** Replies to drip emails go to a human. */
-export const DRIP_REPLY_TO = "hello@parachute.computer";
+export const DRIP_REPLY_TO = HUMAN_REPLY_TO;
 
 export interface DripDeps {
   now?: () => Date;
@@ -108,6 +111,8 @@ const NO_LEDGER_ROW = "NOT EXISTS (SELECT 1 FROM drip_sends d WHERE d.user_id = 
  * rows are minted-token evidence (the auth-code grant always writes one);
  * grants rows are consent evidence (written at approval even if redemption
  * failed) — either one means the user already met their AI, so no nudge.
+ * It also requires a vault the account OWNS (T-629): "connect your AI to your
+ * vault" means nothing to a friend who joined someone else's by invite.
  *
  * Every kind also excludes a tombstoned account (`deleted_at`, migration
  * 0023) — a deleted account inside any window would otherwise be emailed,
@@ -136,6 +141,7 @@ export async function eligibleFor(
                AND u.drip_unsubscribed IS NULL AND u.deleted_at IS NULL AND ${NO_LEDGER_ROW} AND ${HAS_MAILBOX}
                AND NOT EXISTS (SELECT 1 FROM tokens t WHERE t.user_id = u.id AND t.client_id <> ?4)
                AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.user_id = u.id AND g.client_id <> ?4)
+               AND EXISTS (SELECT 1 FROM vaults v WHERE v.owner_user_id = u.id)
              ORDER BY u.created_at LIMIT ?5`;
       binds = [kind, t(CONNECT_NUDGE_MIN_AGE_MS), t(CONNECT_NUDGE_MAX_AGE_MS), CONSOLE_CLIENT_ID, limit];
       break;
@@ -308,7 +314,10 @@ async function copyFor(kind: DripKind, env: Env, userId: string, unsubscribeUrl:
   switch (kind) {
     case "welcome": {
       const vault = await firstVaultName(env.DB, userId);
-      return welcomeCopy({ notesUrl: vault ? notesUrlFor(vault, env) : null, consoleUrl, connectUrl, unsubscribeUrl });
+      // T-629: owning nothing but on a vault by invite (a friend who joined) → the welcome names that vault.
+      const sharedVault = vault ? null : ((await sharedHereFor(env.DB, userId))[0]?.vault ?? null);
+      const shared = sharedVault ? { vault: sharedVault, openUrl: `${frontDoorOrigin(depsForEnv(env))}/` } : null;
+      return welcomeCopy({ notesUrl: vault ? notesUrlFor(vault, env) : null, consoleUrl, connectUrl, unsubscribeUrl, shared });
     }
     case "connect-nudge":
       return connectNudgeCopy({ connectUrl, unsubscribeUrl });

@@ -129,6 +129,11 @@ export interface OAuthDeps {
 export type PaidPlanId = "entry" | "standard" | "plus" | "power";
 const PAID_PLAN_IDS: readonly string[] = ["entry", "standard", "plus", "power"];
 
+/** Which door this is, for the vault limit (plans.ts Door): a personal door has its owner's key set. */
+export function doorOf(deps: { ownerPubkey?: string }): "cloud" | "personal" {
+  return deps.ownerPubkey ? "personal" : "cloud";
+}
+
 /** The deps' money switch — unset is open_beta, like BILLING_MODE itself. */
 export function billingModeOf(deps: { billingMode?: BillingMode }): BillingMode {
   return deps.billingMode === "paid" ? "paid" : "open_beta";

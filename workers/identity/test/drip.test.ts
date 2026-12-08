@@ -83,6 +83,26 @@ async function seedGrantRow(userId: string, clientId: string): Promise<void> {
     .run();
 }
 
+/** A user who owns a vault (the connect nudge reaches only those, T-629). */
+async function seedOwnerAt(email: string, createdAt: Date): Promise<{ id: string }> {
+  const u = await seedUserAt(email, createdAt);
+  await seedVault(`v-${email.split("@")[0]}`, u.id);
+  return u;
+}
+
+/** An active membership: `userId` joined `vault` (owned by a fresh account) by invite, as accept writes it. */
+async function seedMembership(userId: string, vault: string): Promise<void> {
+  const owner = await seedUserAt(`owner-of-${vault}@example.com`, daysAgo(30));
+  await seedVault(vault, owner.id);
+  const v = await env.DB.prepare("SELECT vault_id FROM vaults WHERE name = ?").bind(vault).first<{ vault_id: string }>();
+  await env.DB.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(userId).run();
+  await env.DB.prepare(
+    "INSERT INTO vault_members (vault_id, vault_name, user_id, owner_user_id, name, can, created_at) VALUES (?, ?, ?, ?, 'Dee', 'write', ?)",
+  )
+    .bind(v!.vault_id, vault, userId, owner.id, NOW.toISOString())
+    .run();
+}
+
 async function ledgerRows(userId: string): Promise<string[]> {
   const res = await env.DB.prepare("SELECT email_kind FROM drip_sends WHERE user_id = ? ORDER BY email_kind")
     .bind(userId)
@@ -166,6 +186,23 @@ describe("day-0 welcome", () => {
     expect(sender.sent[0]!.text).not.toContain(`${ISSUER}/console`);
   });
 
+  test("T-629: someone who joined a vault by invite and owns none is welcomed into THAT vault, never 'name your vault'", async () => {
+    const u = await seedUserAt("invited-friend@example.com", minutesAgo(20));
+    await seedMembership(u.id, "family-notes");
+    const sender = dripSender();
+    await quietly(() => runDrip(env, sender, at));
+    const mail = sender.sent.find((m) => m.to === "invited-friend@example.com")!;
+    expect(mail).toBeDefined();
+    expect(mail.subject).toBe("You're in family-notes");
+    for (const part of [mail.text, mail.html!.replaceAll("&#39;", "'")]) {
+      expect(part).toContain("You're in family-notes.");
+      expect(part).toContain(`${CANONICAL_ORIGIN}/`);
+      expect(part).toContain("a vault of your own");
+      expect(part.toLowerCase()).not.toContain("name your vault");
+      expect(part).not.toContain(`${CANONICAL_ORIGIN}/console`);
+    }
+  });
+
   test("window edges: older than the welcome window → never welcomed retroactively", async () => {
     await seedUserAt("old@example.com", daysAgo(1.1)); // outside the 24h window
     const sender = dripSender();
@@ -225,7 +262,7 @@ describe("day-0 welcome", () => {
 
 describe("day-3 connect nudge", () => {
   test("a 3–4 day old account with no AI activity gets the nudge; younger/older don't", async () => {
-    await seedUserAt("due@example.com", daysAgo(3.5));
+    await seedOwnerAt("due@example.com", daysAgo(3.5));
     await seedUserAt("tooyoung@example.com", daysAgo(2.9));
     await seedUserAt("toolate@example.com", daysAgo(4.1));
     const sender = dripSender();
@@ -242,8 +279,18 @@ describe("day-3 connect nudge", () => {
     expect(mail.html).toContain(mail.unsubscribeUrl);
   });
 
+  test("T-629: an account that owns no vault is not nudged, even one on a vault by invite", async () => {
+    await seedUserAt("no-vault@example.com", daysAgo(3.5));
+    const friend = await seedUserAt("nudge-friend@example.com", daysAgo(3.5));
+    await seedMembership(friend.id, "their-shared");
+    const sender = dripSender();
+    const summary = await quietly(() => runDrip(env, sender, at));
+    expect(summary.sent["connect-nudge"]).toBe(0);
+    expect(sender.sent.filter((m) => m.subject === "Connect your AI to your vault")).toEqual([]);
+  });
+
   test("AI activity suppresses the nudge: a minted token for a non-console client", async () => {
-    const u = await seedUserAt("active@example.com", daysAgo(3.5));
+    const u = await seedOwnerAt("active@example.com", daysAgo(3.5));
     await seedTokenRow(u.id, "some-mcp-client");
     const sender = dripSender();
     const summary = await quietly(() => runDrip(env, sender, at));
@@ -252,7 +299,7 @@ describe("day-3 connect nudge", () => {
   });
 
   test("AI activity suppresses the nudge: a standing consent grant for a non-console client", async () => {
-    const u = await seedUserAt("consented@example.com", daysAgo(3.5));
+    const u = await seedOwnerAt("consented@example.com", daysAgo(3.5));
     await seedGrantRow(u.id, "some-mcp-client");
     const sender = dripSender();
     const summary = await quietly(() => runDrip(env, sender, at));
@@ -262,7 +309,7 @@ describe("day-3 connect nudge", () => {
   test("the console's own internal mints do NOT count as AI activity", async () => {
     // The product talking to itself (pack apply, first-note write) must not
     // suppress the nudge — only a real external connection does.
-    const u = await seedUserAt("console-only@example.com", daysAgo(3.5));
+    const u = await seedOwnerAt("console-only@example.com", daysAgo(3.5));
     await seedTokenRow(u.id, CONSOLE_CLIENT_ID);
     await seedGrantRow(u.id, CONSOLE_CLIENT_ID);
     const sender = dripSender();
@@ -272,13 +319,13 @@ describe("day-3 connect nudge", () => {
   });
 
   test("unsubscribed and already-sent are excluded", async () => {
-    const unsub = await seedUserAt("nudge-optout@example.com", daysAgo(3.5));
+    const unsub = await seedOwnerAt("nudge-optout@example.com", daysAgo(3.5));
     await env.DB.prepare("UPDATE users SET drip_unsubscribed = ? WHERE id = ?").bind(NOW.toISOString(), unsub.id).run();
     const sender = dripSender();
     const first = await quietly(() => runDrip(env, sender, at));
     expect(first.sent["connect-nudge"]).toBe(0);
 
-    const due = await seedUserAt("nudge-once@example.com", daysAgo(3.5));
+    const due = await seedOwnerAt("nudge-once@example.com", daysAgo(3.5));
     const second = await quietly(() => runDrip(env, sender, at));
     expect(second.sent["connect-nudge"]).toBe(1);
     expect(await ledgerRows(due.id)).toEqual(["connect-nudge"]);
@@ -289,7 +336,7 @@ describe("day-3 connect nudge", () => {
   // A-1 (migration 0023): a tombstoned account 3-4 days old, with no AI
   // activity, must still never get the nudge.
   test("a DELETED account due for the nudge does NOT get it", async () => {
-    const u = await seedUserAt("del-nudge@example.com", daysAgo(3.5));
+    const u = await seedOwnerAt("del-nudge@example.com", daysAgo(3.5));
     await env.DB.prepare("UPDATE users SET deleted_at = ? WHERE id = ?").bind(NOW.toISOString(), u.id).run();
     const sender = dripSender();
     const summary = await quietly(() => runDrip(env, sender, at));
@@ -479,6 +526,13 @@ describe("copy", () => {
     }),
     connectNudgeCopy({ connectUrl: "https://app.example/connect", unsubscribeUrl }),
     feedbackCopy({ unsubscribeUrl }),
+    welcomeCopy({
+      notesUrl: null,
+      consoleUrl: "https://cloud.example/console",
+      connectUrl: "https://app.example/connect",
+      unsubscribeUrl,
+      shared: { vault: "family", openUrl: "https://app.example/" },
+    }),
   ];
 
   test("every email footer carries the unsubscribe link; the PLAINTEXT part stays plain", () => {
@@ -489,7 +543,7 @@ describe("copy", () => {
   });
 
   test("every template's HTML part carries the unsubscribe link + its door link", () => {
-    const [withVault, noVault, nudge, feedback] = allCopies();
+    const [withVault, noVault, nudge, feedback, sharedOnly] = allCopies();
     for (const c of allCopies()) {
       expect(c.html).toContain("<!doctype html>");
       expect(c.html).toContain(unsubscribeUrl); // footer "Stop these emails" link
@@ -501,6 +555,8 @@ describe("copy", () => {
     expect(noVault!.html).toContain("https://cloud.example/console");
     expect(nudge!.html).toContain("https://app.example/connect");
     expect(feedback!.html).toContain("A human reads every reply.");
+    expect(sharedOnly!.html).toContain('href="https://app.example/"');
+    expect(sharedOnly!.html).not.toContain("https://cloud.example/console");
   });
 });
 

@@ -142,17 +142,26 @@ const consolePage = async (userId: string) =>
 
 describe("vaultLimitFor — the override replaces the plan's count; null is the plan's count", () => {
   const plans: PlanId[] = ["entry", "standard", "plus", "power", "trial", "expired"];
-  test("null: every plan, both money modes, any pending plan, is exactly the plan's count", async () => {
+  test("null: every plan, any pending plan, is the plan's count in paid mode; in open beta at least the beta's 5", async () => {
     const { vaultLimitPlan } = await import("../src/plans.ts");
     for (const mode of ["paid", "open_beta"] as const) {
       for (const plan of plans) {
         for (const pendingPlan of [null, ...plans]) {
-          expect(vaultLimitFor({ plan, pendingPlan, vaultLimitOverride: null }, mode), `${mode} ${plan} ${pendingPlan}`).toBe(
-            PLAN_SPECS[vaultLimitPlan(plan, pendingPlan, mode)].vault_count,
-          );
+          if (mode === "paid") {
+            expect(vaultLimitFor({ plan, pendingPlan, vaultLimitOverride: null }, mode), `${mode} ${plan} ${pendingPlan}`).toBe(
+              PLAN_SPECS[vaultLimitPlan(plan, pendingPlan, mode)].vault_count,
+            );
+          }
         }
       }
     }
+  });
+
+  test("null in open beta (T-629): Power keeps ten, a former Power trialist keeps ten, every other plan gets the beta's 5", () => {
+    const at = (plan: PlanId, pendingPlan: PlanId | null = null) => vaultLimitFor({ plan, pendingPlan, vaultLimitOverride: null }, "open_beta");
+    expect([at("entry"), at("standard"), at("plus"), at("power"), at("trial"), at("expired")]).toEqual([5, 5, 5, 10, 5, 5]);
+    expect(at("trial", "power")).toBe(10);
+    expect(at("trial", "entry")).toBe(5);
   });
 
   test("set: above and below the plan's count; the frozen floor stays zero in paid mode, and lifts with open beta", () => {

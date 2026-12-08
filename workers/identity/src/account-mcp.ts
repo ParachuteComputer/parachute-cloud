@@ -71,7 +71,7 @@ import { type BriefVault, CREATE_VAULT_RULE, mainOf } from "@openparachute/core/
 import { aiLevelHere, sharedHereByName, sharedHereFor, sharedStates, sharedVaultPage, wordsFor, type SharedHere } from "./vault-words.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { type AttributionPrincipal, principalAttributionClaims } from "./tokens.ts";
-import { type OAuthDeps, billingModeOf, vaultAdvertisedUrl } from "./oauth-shared.ts";
+import { type OAuthDeps, billingModeOf, doorOf, vaultAdvertisedUrl } from "./oauth-shared.ts";
 import {
   entitlementPlanFor,
   planEntitlement,
@@ -495,8 +495,8 @@ const createVaultTool: AccountMcpTool = {
     // Plan vault-count gate — IDENTICAL to handleAccountVaultCreate / the
     // console's handleCreateVaultPost: `>=` grandfathers users already over a
     // cap (an expired plan has vault_count=0 → refused here).
-    if ((await countVaultsForOwner(db, user.id)) >= vaultLimitFor(user, billingModeOf(deps))) {
-      throw new AccountToolError("vault_limit_reached", vaultCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride));
+    if ((await countVaultsForOwner(db, user.id)) >= vaultLimitFor(user, billingModeOf(deps), doorOf(deps))) {
+      throw new AccountToolError("vault_limit_reached", vaultCapMessage(user.plan, billingModeOf(deps), user.pendingPlan, user.vaultLimitOverride, doorOf(deps)));
     }
 
     const rawName = typeof args.name === "string" ? args.name : "";

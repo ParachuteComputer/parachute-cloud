@@ -8,6 +8,7 @@
 // entitlements + display strings) — the console can never drift from it.
 import {
   type BillingMode,
+  type Door,
   OPEN_BETA_LONG,
   OPEN_BETA_SHORT,
   PAID_TIERS,
@@ -24,6 +25,8 @@ import {
   tierIntervalPricing,
   trialBannerLine,
   vaultCapMessage,
+  liftedByBeta,
+  vaultLimitFor,
   vaultUsageLine,
 } from "./plans.ts";
 import { isNativeAppRedirect } from "./clients.ts";
@@ -1330,6 +1333,8 @@ export interface ConsoleProps {
   pendingPlan?: PlanId | null;
   /** The operator's vault limit for this account when it applies (plans.ts activeVaultLimitOverride), else null/absent. */
   vaultLimitOverride?: number | null;
+  /** Cloud, or a personal door (oauth-shared.ts doorOf): only Cloud's beta lifts a plan's vault count (plans.ts vaultLimitFor). */
+  door?: Door;
   /** Operator account → the quiet "Admin" header link (/admin). */
   isOperator?: boolean;
   /**
@@ -2014,10 +2019,12 @@ export function renderConsole(props: ConsoleProps): string {
       : "";
   // The plan-line lead text: the trial banner (with a "Change plan" jump to the
   // cards) when trialing, else the plan's spec line.
+  const limitHolder = { plan, pendingPlan: props.pendingPlan ?? null, vaultLimitOverride: props.vaultLimitOverride ?? null };
   const planLead =
     !openBeta && plan === "trial" && trial
       ? `<span data-testid="trial-banner">${esc(trialBannerLine(trial.tierLabel, trial.isDefault, trial.daysLeft))}</span> <a href="#plans" data-testid="change-plan">Change plan</a>`
-      : esc(planLine(plan, mode, props.vaultLimitOverride ?? null));
+      : // the account's own limit (the create gates' number), so a pre-beta Entry plan reads the beta's 5, not 1 (T-629)
+        esc(planLine(plan, mode, vaultLimitFor(limitHolder, mode, props.door), liftedByBeta(limitHolder, mode, props.door)));
   const planHtml = `${planLead}${planUntilHtml}${usageHtml}${manageBillingHtml}`;
   // The always-visible plan cards — for checkout-eligible (trial/expired) users
   // only; a paid tier / live-sub account uses Manage billing and never sees it.
@@ -2091,7 +2098,7 @@ export function renderConsole(props: ConsoleProps): string {
   const createCard = atVaultCap
     ? `<div class="card" data-testid="vault-cap">
        <h2>Create a vault</h2>
-       <p class="muted" style="margin:.35rem 0 0">${esc(vaultCapMessage(plan, mode, props.pendingPlan ?? null, props.vaultLimitOverride ?? null))}</p>
+       <p class="muted" style="margin:.35rem 0 0">${esc(vaultCapMessage(plan, mode, props.pendingPlan ?? null, props.vaultLimitOverride ?? null, props.door))}</p>
        ${error ? `<div class="err">${esc(error)}</div>` : ""}
      </div>`
     : `<div class="card">

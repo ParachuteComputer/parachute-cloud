@@ -40,6 +40,9 @@ function rawOf(msg: EmailMessage): string {
   return String(rec["EmailMessage::raw"] ?? rec.raw ?? "");
 }
 
+/** The HTML part escapes `'`; the words are what's checked. */
+const unescapeApostrophes = (html: string): string => html.replaceAll("&#39;", "'");
+
 async function parseAndValidate(raw: string, envelopeFrom: string) {
   // Step 1: the exact parser the mock runs.
   const parsed = await PostalMime.parse(raw);
@@ -227,6 +230,45 @@ describe("bindingSender — envelope + raw through the EmailMessage contract", (
     const parsed = await parseAndValidate(rawOf(sent[0]!), FROM);
     expect(parsed.subject).toBe("Weekly digest");
     expect(parsed.text?.trim()).toBe("users=3 vaults=4");
+  });
+
+  test("T-629: the invite mail says what Parachute is, names the 6-digit code, and where the notebook is after; replies reach a person", async () => {
+    const { binding, sent } = captureBinding();
+    const link = "https://my.parachute.computer/invite#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const res = await bindingSender(binding, FROM).sendInvite!("dee@example.com", {
+      from: "Aaron",
+      vault: "family",
+      can: "write",
+      link,
+      until: "December 14",
+    });
+    expect(res).toEqual({ ok: true });
+    const parsed = await parseAndValidate(rawOf(sent[0]!), FROM);
+    expect(parsed.replyTo?.[0]?.address).toBe("hello@parachute.computer");
+    for (const part of [parsed.text!, unescapeApostrophes(parsed.html!)]) {
+      expect(part).toContain("Parachute is a private notebook that you, the people you invite, and your AI can read and write.");
+      expect(part).toContain("a 6-digit code we email you next");
+      expect(part).not.toContain("the code we mail you");
+      // The origin again, outside the single-use link: where the notebook is once they've joined.
+      expect(part.split(link).join("")).toContain("Once you've joined, your notebook is at https://my.parachute.computer: sign in with this address.");
+    }
+  });
+
+  test("T-629: the join-code mail says where the notebook is after joining; replies reach a person", async () => {
+    const { binding, sent } = captureBinding();
+    const res = await bindingSender(binding, FROM).sendJoinCode!("dee@example.com", {
+      from: "Aaron",
+      vault: "family",
+      code: "481227",
+      home: "https://my.parachute.computer",
+    });
+    expect(res).toEqual({ ok: true });
+    const parsed = await parseAndValidate(rawOf(sent[0]!), FROM);
+    expect(parsed.subject).toBe("Your code for family: 481 227");
+    expect(parsed.replyTo?.[0]?.address).toBe("hello@parachute.computer");
+    for (const part of [parsed.text!, unescapeApostrophes(parsed.html!)]) {
+      expect(part).toContain("Once you've joined, your notebook is at https://my.parachute.computer: sign in with this address.");
+    }
   });
 
   test("a throwing binding surfaces as { ok: false } (the neutral-200 log path upstream)", async () => {

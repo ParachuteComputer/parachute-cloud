@@ -36,7 +36,7 @@ import { carriesDelegatedPrincipal } from "./account-session-link.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { randomBase64url } from "./crypto.ts";
 import { isUniqueViolation } from "./nostr-auth.ts";
-import { billingModeOf, jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
+import { billingModeOf, doorOf, jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
 import { entitlementPlanFor, isEntitled, planEntitlement, vaultCapMessage, vaultLimitFor } from "./plans.ts";
 import { getUserById, type User } from "./users.ts";
 import { EMAIL_RE, normalizeEmail } from "./validation.ts";
@@ -318,7 +318,7 @@ export async function handleHandoverAccept(db: D1Database, req: Request, deps: O
   if (refusal) return refusal;
 
   const vault = (await getVault(db, offer.vault_name))!;
-  const limit = vaultLimitFor(me, billingModeOf(deps));
+  const limit = vaultLimitFor(me, billingModeOf(deps), doorOf(deps));
   const nowIso = nowOf(deps).toISOString();
   const nonce = randomBase64url(16);
   const closedHere = { sql: "EXISTS (SELECT 1 FROM vault_handovers WHERE id = ? AND close_nonce = ?)", binds: [offer.id, nonce] };
@@ -388,8 +388,8 @@ async function whyNot(db: D1Database, deps: OAuthDeps, offer: OfferRow, me: User
   }
   if (vault.importPendingAt !== null) return err(409, "vault_busy", "This vault is still being imported or restored; accept once that finishes.");
   const owned = (await db.prepare("SELECT COUNT(*) AS n FROM vaults WHERE owner_user_id = ?").bind(me.id).first<number>("n")) ?? 0;
-  if (owned >= vaultLimitFor(me, billingModeOf(deps))) {
-    return err(403, "vault_limit_reached", `${vaultCapMessage(me.plan, billingModeOf(deps), me.pendingPlan, me.vaultLimitOverride)} The offer stays open until it expires, so you can accept once you have room.`);
+  if (owned >= vaultLimitFor(me, billingModeOf(deps), doorOf(deps))) {
+    return err(403, "vault_limit_reached", `${vaultCapMessage(me.plan, billingModeOf(deps), me.pendingPlan, me.vaultLimitOverride, doorOf(deps))} The offer stays open until it expires, so you can accept once you have room.`);
   }
   return null;
 }
