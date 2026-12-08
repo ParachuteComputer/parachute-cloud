@@ -132,6 +132,7 @@ async function main() {
     }
   })();
   console.log(`\nhosted.json routes (${hostedJson === null ? "no hosted.json in this bundle" : `${declared.length} declared`}):`);
+  if (hostedJson !== null) assert(declared.length > 0, "hosted.json declares the routes the app is hosted at (spa)", `${declared.length} routes`);
   for (const route of declared.filter((r) => r !== "/")) {
     const path = route.endsWith("/*") ? `${route.slice(0, -1)}smoke-x` : route;
     const p = await probe(path);
