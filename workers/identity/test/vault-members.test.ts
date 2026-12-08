@@ -519,7 +519,7 @@ describe("sharing a vault by email", { timeout: 60_000 }, () => {
   });
 });
 
-// T-629: the mailed flow's edges, each untested until the beta audit (AUDIT-CLOUD-VAULT-SHARING.md section 5).
+// T-629: the mailed flow's edges, each untested until the beta audit of sharing by email (T-629).
 describe("the mailed invite's edges (T-629)", { timeout: 60_000 }, () => {
   const look = (a: ReturnType<typeof app>, code: string) => a.call("/account/invites/look", { method: "POST", body: { code } });
   const join = (a: ReturnType<typeof app>, code: string) => a.call("/account/invites/join", { method: "POST", body: { code } });

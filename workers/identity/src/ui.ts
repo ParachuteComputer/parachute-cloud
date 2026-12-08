@@ -25,6 +25,7 @@ import {
   tierIntervalPricing,
   trialBannerLine,
   vaultCapMessage,
+  liftedByBeta,
   vaultLimitFor,
   vaultUsageLine,
 } from "./plans.ts";
@@ -2018,11 +2019,12 @@ export function renderConsole(props: ConsoleProps): string {
       : "";
   // The plan-line lead text: the trial banner (with a "Change plan" jump to the
   // cards) when trialing, else the plan's spec line.
+  const limitHolder = { plan, pendingPlan: props.pendingPlan ?? null, vaultLimitOverride: props.vaultLimitOverride ?? null };
   const planLead =
     !openBeta && plan === "trial" && trial
       ? `<span data-testid="trial-banner">${esc(trialBannerLine(trial.tierLabel, trial.isDefault, trial.daysLeft))}</span> <a href="#plans" data-testid="change-plan">Change plan</a>`
       : // the account's own limit (the create gates' number), so a pre-beta Entry plan reads the beta's 5, not 1 (T-629)
-        esc(planLine(plan, mode, vaultLimitFor({ plan, pendingPlan: props.pendingPlan ?? null, vaultLimitOverride: props.vaultLimitOverride ?? null }, mode, props.door)));
+        esc(planLine(plan, mode, vaultLimitFor(limitHolder, mode, props.door), liftedByBeta(limitHolder, mode, props.door)));
   const planHtml = `${planLead}${planUntilHtml}${usageHtml}${manageBillingHtml}`;
   // The always-visible plan cards — for checkout-eligible (trial/expired) users
   // only; a paid tier / live-sub account uses Manage billing and never sees it.

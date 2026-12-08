@@ -58,7 +58,6 @@ import {
   TIER_PRICE_MONTHLY_USD,
   entitlementPlanFor,
   livePlan,
-  activeVaultLimitOverride,
   vaultLimitFor,
   OPEN_BETA_LONG,
   planLabel,

@@ -43,6 +43,7 @@ import {
   tierIntervals,
   planTotalBytes,
   upgradeTeaser,
+  liftedByBeta,
   vaultCapMessage,
   vaultLimitFor,
   vaultUsageLine,
@@ -262,11 +263,16 @@ describe("PLAN_SPECS — the ratified ladder", () => {
     // The refusal and the console's plan line name the beta's ceiling as the beta's, not the plan's.
     expect(vaultCapMessage("entry", "open_beta")).toContain("During the open beta your account includes 5 vaults");
     expect(vaultCapMessage("entry", "paid")).toContain("Your Entry plan includes 1 vault");
-    expect(planLine("entry", "open_beta", 5)).toContain("5 vaults during the open beta");
-    expect(planLine("power", "open_beta", 10)).not.toContain("during the open beta");
+    expect(liftedByBeta(holder("entry"), "open_beta")).toBe(true);
+    expect(planLine("entry", "open_beta", 5, true)).toContain("5 vaults during the open beta");
+    expect(liftedByBeta(holder("power"), "open_beta")).toBe(false);
+    expect(liftedByBeta(holder("entry"), "paid")).toBe(false);
+    // an operator's limit is the account's own, never the beta's
+    expect(liftedByBeta({ ...holder("entry"), vaultLimitOverride: 5 }, "open_beta")).toBe(false);
     // A personal door runs open_beta only to turn billing off: its OWNER_PLAN count is the operator's choice, kept.
     expect(vaultLimitFor(holder("entry"), "open_beta", "personal")).toBe(1);
     expect(vaultLimitFor(holder("standard"), "open_beta", "personal")).toBe(3);
+    expect(liftedByBeta(holder("entry"), "open_beta", "personal")).toBe(false);
     expect(vaultCapMessage("entry", "open_beta", null, null, "personal")).toContain("Your Entry plan includes 1 vault");
     // The copy a beta account reads.
     expect(planLabel("trial", "open_beta")).toBe("Open beta");

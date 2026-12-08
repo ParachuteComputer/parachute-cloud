@@ -51,7 +51,7 @@ import { forwardImport } from "./import-forward.ts";
 import { opsBearerRefusal } from "./ops-daily.ts";
 import type { Env } from "./env.ts";
 import { type OAuthDeps, billingModeOf, doorOf } from "./oauth-shared.ts";
-import { activeVaultLimitOverride, entitlementPlanFor, livePlan, onBetaCeiling, planEntitlement, vaultLimitFor } from "./plans.ts";
+import { activeVaultLimitOverride, entitlementPlanFor, liftedByBeta, planEntitlement, vaultLimitFor } from "./plans.ts";
 import { signAccessToken } from "./tokens.ts";
 import { type User, getUserByEmail } from "./users.ts";
 import { EMAIL_RE } from "./validation.ts";
@@ -162,7 +162,7 @@ export async function handleOpsVaultImportPost(env: Env, req: Request, deps: OAu
     const whose =
       activeVaultLimitOverride(user, billingModeOf(deps)) !== null
         ? `its limit of ${vaultLimit} vaults`
-        : onBetaCeiling(livePlan(user.plan, billingModeOf(deps)), billingModeOf(deps), vaultLimit)
+        : liftedByBeta(user, billingModeOf(deps), doorOf(deps))
           ? `the open beta's ${vaultLimit} vaults`
           : `its plan's ${vaultLimit} vaults`;
     return refuse(409, "vault_cap", `This account is at ${whose}. Nothing changed.`, { vaults_owned: vaultsOwned, vault_limit: vaultLimit });

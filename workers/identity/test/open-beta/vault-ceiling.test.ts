@@ -10,11 +10,14 @@ import worker from "../../src/index.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../../src/account-token.ts";
 import { signAccessToken } from "../../src/tokens.ts";
-import { ISSUER, seedUser } from "../helpers.ts";
+import { ISSUER, seedSession, seedUser } from "../helpers.ts";
+
+let lastId = "";
 
 /** An account on `plan`, and its own account token. */
 async function accountOn(plan: "entry" | "standard", email: string): Promise<string> {
   const { id } = await seedUser(email);
+  lastId = id;
   await env.DB.prepare("UPDATE users SET plan = ?, pending_plan = NULL WHERE id = ?").bind(plan, id).run();
   const s = await signAccessToken(env.DB, { sub: id, scopes: [`account:${id}:admin`], audience: ACCOUNT_TOKEN_AUDIENCE, clientId: ACCOUNT_TOKEN_CLIENT_ID, issuer: ISSUER, vaultScope: [], ttlSeconds: 600, emailVerified: true, authTime: new Date() });
   return `Bearer ${s.token}`;
@@ -42,6 +45,12 @@ describe("the open beta's vault ceiling (T-629)", () => {
     expect(sixth.status).toBe(403);
     expect(sixth.json.error).toBe("vault_limit_reached");
     expect(JSON.stringify(sixth.json)).toContain("During the open beta your account includes 5 vaults");
+    // the console says whose the 5 is
+    const page = await worker.fetch(new Request(`${ISSUER}/console`, { headers: { cookie: `parachute_id_session=${await seedSession(lastId)}` } }), {
+      ...env,
+      VAULT_SERVICE: { fetch: async () => Response.json({ ok: true }) },
+    } as never);
+    expect(await page.text()).toContain("5 vaults during the open beta");
   });
 
   test("a personal door: OWNER_PLAN entry keeps its one vault", async () => {
