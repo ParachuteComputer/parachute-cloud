@@ -507,7 +507,8 @@ export function activeVaultLimitOverride(user: VaultLimitHolder, mode: BillingMo
 /**
  * How many vaults an account may own before a NEW one is refused — the one number every door that makes a vault
  * compares against (`owned >= limit` refuses; existing vaults are never touched), and the number the console, the
- * account summary and the refusals show. The operator's override (T-505) when it applies, else the plan's count.
+ * account summary and the refusals show. The operator's override (T-505) when it applies, else the plan's count, which
+ * in open beta is never below the beta's own ceiling (T-629).
  */
 export function vaultLimitFor(user: VaultLimitHolder, mode: BillingMode): number {
   const override = activeVaultLimitOverride(user, mode);
@@ -592,7 +593,7 @@ export function planLine(plan: PlanId, mode: BillingMode, vaultLimit: number | n
   if (plan === "expired") {
     return "Trial ended — your notes are safe to read and export; pick a plan to write again";
   }
-  // `vaultLimit`: the account's own count when an operator set one (vaultLimitFor); else the plan's.
+  // `vaultLimit`: the account's own limit (vaultLimitFor: an operator's, or the beta's ceiling); else the plan's.
   const count = vaultLimit ?? spec.vault_count;
   const vaults = `${count} vault${count === 1 ? "" : "s"}`;
   // "per vault" (T-476): each vault gets the plan's caps whole and its own Durable Object enforces them against its

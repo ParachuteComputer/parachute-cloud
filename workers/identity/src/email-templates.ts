@@ -242,8 +242,9 @@ function textFooter(unsubscribeUrl: string): string {
 
 /**
  * Day-0 welcome: the vault's three doors. `notesUrl` is the user's first
- * vault's app door when they already have a vault; a user who signed up but
- * hasn't named a vault yet gets the name-your-vault variant instead.
+ * vault's app door when they already have a vault; a person who owns none but
+ * joined one by invite gets that vault's welcome (`shared`); anyone else who
+ * hasn't named a vault yet gets the name-your-vault variant.
  * `connectUrl` is the app's Connect-your-AI surface (post-cutover; vault
  * creation itself still lives in the console, hence `consoleUrl` stays for
  * the no-vault variant).

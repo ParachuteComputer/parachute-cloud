@@ -526,6 +526,13 @@ describe("copy", () => {
     }),
     connectNudgeCopy({ connectUrl: "https://app.example/connect", unsubscribeUrl }),
     feedbackCopy({ unsubscribeUrl }),
+    welcomeCopy({
+      notesUrl: null,
+      consoleUrl: "https://cloud.example/console",
+      connectUrl: "https://app.example/connect",
+      unsubscribeUrl,
+      shared: { vault: "family", openUrl: "https://app.example/" },
+    }),
   ];
 
   test("every email footer carries the unsubscribe link; the PLAINTEXT part stays plain", () => {
@@ -536,7 +543,7 @@ describe("copy", () => {
   });
 
   test("every template's HTML part carries the unsubscribe link + its door link", () => {
-    const [withVault, noVault, nudge, feedback] = allCopies();
+    const [withVault, noVault, nudge, feedback, sharedOnly] = allCopies();
     for (const c of allCopies()) {
       expect(c.html).toContain("<!doctype html>");
       expect(c.html).toContain(unsubscribeUrl); // footer "Stop these emails" link
@@ -548,6 +555,8 @@ describe("copy", () => {
     expect(noVault!.html).toContain("https://cloud.example/console");
     expect(nudge!.html).toContain("https://app.example/connect");
     expect(feedback!.html).toContain("A human reads every reply.");
+    expect(sharedOnly!.html).toContain('href="https://app.example/"');
+    expect(sharedOnly!.html).not.toContain("https://cloud.example/console");
   });
 });
 

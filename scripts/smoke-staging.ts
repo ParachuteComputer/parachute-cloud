@@ -2878,6 +2878,13 @@ async function main() {
     liveCatch("account-mcp: live section", err);
   }
 
+  // --- sharing a vault by email, the whole mailed flow (T-629) ---
+  try {
+    await invitedByEmailFlow();
+  } catch (err) {
+    liveCatch("invite: live section", err);
+  }
+
   // --- summary ---
   // The verdict is decided in scripts/smoke-report.ts: fatals gate (exit 1),
   // advisories are loud but never gate and can never hide a fatal, and a run
@@ -2895,6 +2902,157 @@ async function main() {
     for (const r of results.filter((r) => r.startsWith("  ADVISORY"))) console.log(r);
   }
   process.exit(exitCode);
+}
+
+/**
+ * Sharing a vault by email, as a beta tester and a friend do it (T-629), on the deployed stack: the owner invites an
+ * address → the link (the app's `/invite#<code>`, read from the dev echo header staging exposes) → look → join (the
+ * mailed code, from the dev echo header) → accept from the app's origin, which signs that browser in → Parachute's own
+ * web app gets a vault token for the member, which reads the owner's note → the owner ends their access → the member's
+ * read is refused. Staging has no mail binding, so nothing is sent. Every name is fresh, and the owner's vault is
+ * deleted at the end (its invites and members with it), so runs never pile up open invites or members.
+ */
+async function invitedByEmailFlow(): Promise<void> {
+  const stamp = Date.now();
+  const ownerEmail = `smoke-share+${stamp}@example.com`;
+  const ownerPassword = b64url(crypto.getRandomValues(new Uint8Array(18)));
+  const memberEmail = `smoke-invitee+${stamp}@example.com`;
+  const v = `share-${stamp}`;
+  const marker = `invitesmoke${stamp}`;
+
+  // The owner: a fresh account, a vault, a note in it, and the account token the app's share sheet holds.
+  const su = await passwordSignup(ownerEmail, ownerPassword);
+  if (!su.session) return fail("invite: owner signed up", su.detail);
+  const conGet = await fetch(`${IDENTITY}/console`, { headers: { cookie: `parachute_id_session=${su.session}` }, redirect: "manual" });
+  const csrf = cookieVal(conGet.headers.getSetCookie(), "parachute_id_csrf") ?? su.csrf;
+  const ownerCookie = `parachute_id_session=${su.session}; parachute_id_csrf=${csrf}`;
+  const made = await fetch(`${IDENTITY}/console/vaults`, {
+    method: "POST",
+    headers: { ...FORM, origin: IDENTITY, cookie: ownerCookie },
+    redirect: "manual",
+    body: form({ __csrf: csrf!, name: v }),
+  });
+  if (made.status !== 303) return fail("invite: owner made a vault", `status ${made.status}`);
+  const acct = await fetch(`${IDENTITY}/account/token`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: IDENTITY, cookie: ownerCookie },
+    body: JSON.stringify({ __csrf: csrf }),
+  });
+  const ownerToken = acct.status === 200 ? ((await acct.json()) as { token: string }).token : null;
+  if (!ownerToken) return fail("invite: owner's account token", `status ${acct.status}`);
+  const owner = { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" };
+
+  try {
+    const ownerVault = await authorizeFor(ownerEmail, ownerPassword, v);
+    if (!ownerVault.token) return fail("invite: owner's vault token", ownerVault.error);
+    const seeded = await fetch(`${VAULT}/vault/${v}/api/notes`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerVault.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ content: `shared by email ${marker}` }),
+    });
+    await seeded.text();
+    assert(seeded.status === 201, "invite: owner wrote a note", `status ${seeded.status}`);
+
+    // Invite: 201, and the link is the app's own page with the code in the fragment.
+    const inv = await fetch(`${IDENTITY}/account/vaults/${v}/invites`, {
+      method: "POST",
+      headers: owner,
+      body: JSON.stringify({ email: memberEmail, name: "Smoke friend", can: "read", from: "Smoke owner" }),
+    });
+    const invBody = (await inv.json()) as { id?: string };
+    assert(inv.status === 201 && !!invBody.id, "invite: owner invites an address → 201", `status ${inv.status} ${JSON.stringify(invBody)}`);
+    const link = inv.headers.get("x-parachute-dev-invite-link") ?? "";
+    const linkMatch = /^(https?:\/\/[^/]+)\/invite#([A-Za-z0-9_-]{43})$/.exec(link);
+    if (!linkMatch) return fail("invite: the link is <app>/invite#<43-char code>", link || "no x-parachute-dev-invite-link header");
+    const appOrigin = linkMatch[1]!;
+    const code = linkMatch[2]!;
+    ok("invite: the link is <app>/invite#<43-char code>", appOrigin);
+    const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${IDENTITY}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+    // The app's page answers the link (it is never worker-first).
+    const page = await fetch(`${appOrigin}/invite`, { redirect: "manual" });
+    await page.text();
+    assert(page.status === 200 && (page.headers.get("content-type") ?? "").includes("text/html"), "invite: <app>/invite serves the app's page", `status ${page.status}`);
+
+    const look = await post("/account/invites/look", { code });
+    const lookBody = (await look.json()) as { vault?: string; email?: string };
+    assert(look.status === 200 && lookBody.vault === v && lookBody.email === memberEmail, "invite: look shows the vault and the invited address", `status ${look.status}`);
+
+    const join = await post("/account/invites/join", { code });
+    await join.text();
+    const signin = join.headers.get("x-parachute-dev-magic-code");
+    if (join.status !== 200 || !signin) return fail("invite: join mails a 6-digit code", `status ${join.status} code ${signin ? "yes" : "MISSING"}`);
+    ok("invite: join mails a 6-digit code");
+
+    // Accept from the app's origin: a brand-new account, signed in on that browser.
+    const acc = await post("/account/invites/accept", { code, signin_code: signin }, { origin: appOrigin });
+    const accBody = (await acc.json()) as { vault?: string; signed_in?: boolean };
+    const memberSession = cookieVal(acc.headers.getSetCookie(), "parachute_id_session");
+    assert(
+      acc.status === 200 && accBody.vault === v && accBody.signed_in === true && !!memberSession,
+      "invite: accept from the app's origin → a member, signed in",
+      `status ${acc.status} ${JSON.stringify(accBody)}`,
+    );
+    const again = await post("/account/invites/look", { code });
+    await again.text();
+    assert(again.status === 404, "invite: the link is used up once accepted (look → 404)", `status ${again.status}`);
+    if (!memberSession) return;
+
+    // The member's own web app gets a vault token, as the app does after accept, and reads the owner's note.
+    const memberToken = await ownWebAppVaultToken(memberSession, `vault:${v}:read`);
+    if (!memberToken.token) return fail("invite: Parachute's web app gets the member a token for the shared vault", memberToken.error);
+    ok("invite: Parachute's web app gets the member a token for the shared vault");
+    const read = () => fetch(`${VAULT}/vault/${v}/api/notes?search=${marker}`, { headers: { authorization: `Bearer ${memberToken.token}` } });
+    const r1 = await read();
+    const r1Text = await r1.text();
+    assert(r1.status === 200 && r1Text.includes(marker), "invite: the member reads the shared vault", `status ${r1.status}`);
+
+    // The owner ends their access; the member's next read is refused.
+    const people = (await (await fetch(`${IDENTITY}/account/vaults/${v}/people`, { headers: owner })).json()) as { people?: { id: string; email: string }[] };
+    const member = people.people?.find((p) => p.email === memberEmail);
+    if (!member) return fail("invite: the member is on the owner's list", JSON.stringify(people));
+    const end = await fetch(`${IDENTITY}/account/vaults/${v}/people/${member.id}`, { method: "DELETE", headers: owner });
+    await end.text();
+    assert(end.status === 200, "invite: the owner ends the member's access", `status ${end.status}`);
+    const r2 = await read();
+    await r2.text();
+    assert(r2.status === 401 || r2.status === 403, "invite: the ended member's read is refused", `status ${r2.status}`);
+  } finally {
+    // Leave nothing behind: the vault goes, and its invites and members with it.
+    const del = await fetch(`${IDENTITY}/account/vaults/${v}`, { method: "DELETE", headers: owner, body: JSON.stringify({ confirm: v }) });
+    await del.text();
+    if (del.status !== 200) advisory("invite: cleanup deleted the test vault", `status ${del.status}`);
+  }
+}
+
+/**
+ * Parachute's own web app signing in to `scope` with a browser session, as the app does: it registers its Cloud
+ * callback (DCR answers with the reserved `parachute-web`, which skips the consent page), asks, and redeems the code.
+ */
+async function ownWebAppVaultToken(session: string, scope: string): Promise<{ token?: string; error?: string }> {
+  const callback = `${IDENTITY}/oauth/callback`;
+  const reg = (await (
+    await fetch(`${IDENTITY}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [callback], client_name: "Parachute", token_endpoint_auth_method: "none" }),
+    })
+  ).json()) as { client_id?: string };
+  if (!reg.client_id) return { error: `register: ${JSON.stringify(reg)}` };
+  const { verifier, challenge } = await pkce();
+  const q = form({ client_id: reg.client_id, redirect_uri: callback, response_type: "code", scope, code_challenge: challenge, code_challenge_method: "S256", state: "smoke" });
+  const res = await fetch(`${IDENTITY}/oauth/authorize?${q}`, { headers: { cookie: `parachute_id_session=${session}` }, redirect: "manual" });
+  const target = res.headers.get("location") ?? (res.status === 200 ? bridgeTarget(await res.text()) : null);
+  const code = target ? new URL(target, IDENTITY).searchParams.get("code") : null;
+  if (!code) return { error: `authorize: status ${res.status} → ${target ?? "no redirect"} (client ${reg.client_id})` };
+  const tok = await fetch(`${IDENTITY}/oauth/token`, {
+    method: "POST",
+    headers: FORM,
+    body: form({ grant_type: "authorization_code", code, client_id: reg.client_id, redirect_uri: callback, code_verifier: verifier }),
+  });
+  if (tok.status !== 200) return { error: `token status ${tok.status}` };
+  return { token: ((await tok.json()) as { access_token: string }).access_token };
 }
 
 /**
