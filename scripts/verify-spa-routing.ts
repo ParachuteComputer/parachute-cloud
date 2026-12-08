@@ -9,15 +9,20 @@
  *   IDENTITY=<origin> bun scripts/verify-spa-routing.ts
  *     (default: the staging identity workers.dev origin)
  *
- * THE DISCRIMINATOR: every server-rendered ceremony page carries a
- * `content-security-policy` header (P0.2, attached at the htmlResponse choke
- * point); the SPA shell is served straight from Static Assets and carries NONE.
- * So "has CSP header" ⇒ the worker ran; "no CSP header + <div id=root>" ⇒ the SPA
- * shell. JSON ceremonies are checked by content-type/body.
+ * THE DISCRIMINATOR: every server-rendered ceremony page carries the worker's
+ * own `content-security-policy` (P0.2, attached at the htmlResponse choke point);
+ * the SPA shell carries the SPA's policy, the one both emitters derive with
+ * spaCspFor (dist-assets/_headers for Static Assets since P1.1.5, the worker's `/`
+ * Host-branch). So "<div id=root> + the SPA's policy" ⇒ the SPA shell; a
+ * ceremony page has a CSP that is NOT the SPA's and no root div. JSON
+ * ceremonies are checked by content-type/body. Every route the bundle's
+ * hosted.json declares (`spa`) must reach the same shell: a declared route the
+ * worker claims is drift between the app and this door.
  *
  * Read-only: no writes, safe against any deploy. Exits non-zero on any failure.
  */
 import { STAGING_IDENTITY } from "./staging-origins.ts";
+import { sameCsp, spaCspFor } from "../workers/identity/src/spa-csp.ts";
 const IDENTITY = (process.env.IDENTITY ?? STAGING_IDENTITY).replace(/\/$/, "");
 
 let failures = 0;
@@ -35,6 +40,7 @@ function assert(cond: unknown, label: string, detail = "") {
 interface Probe {
   status: number;
   csp: boolean;
+  cspText: string;
   contentType: string;
   location: string | null;
   challenge: string | null;
@@ -45,15 +51,25 @@ async function probe(path: string, redirect: RequestRedirect = "manual"): Promis
   return {
     status: res.status,
     csp: res.headers.has("content-security-policy"),
+    cspText: res.headers.get("content-security-policy") ?? "",
     contentType: res.headers.get("content-type") ?? "",
     location: res.headers.get("location"),
     challenge: res.headers.get("www-authenticate"),
     body: await res.text(),
   };
 }
-const isSpaShell = (p: Probe) => p.status === 200 && p.contentType.includes("text/html") && !p.csp && p.body.includes('id="root"');
+// The SPA's policy, read from the deployed bundle itself (its page and hosted.json) in main().
+let spaPolicy = "";
+const isSpaShell = (p: Probe) =>
+  p.status === 200 && p.contentType.includes("text/html") && p.csp && sameCsp(p.cspText, spaPolicy) && p.body.includes('id="root"');
 
 async function main() {
+  // The bundle as deployed: the shell (an SPA path no worker route claims) and its hosted.json, if it has one. A missing
+  // hosted.json is answered with the shell by the SPA fallback; hostedCspAsked reads that as "none".
+  const shell = await probe("/some/deep/note-path");
+  const hosted = await probe("/hosted.json");
+  const hostedJson = hosted.status === 200 && hosted.contentType.includes("json") ? hosted.body : null;
+  spaPolicy = await spaCspFor(shell.body, hostedJson);
   console.log(`\nverify-spa-routing → ${IDENTITY}\n`);
 
   // --- CEREMONIES: run_worker_first keeps these server-owned (never the SPA) ---
@@ -69,10 +85,10 @@ async function main() {
   assert(jwks.status === 200 && jwks.contentType.includes("json") && jwks.body.includes('"keys"'), "/.well-known/jwks.json → worker JSON", `status ${jwks.status}`);
 
   const authorize = await probe("/oauth/authorize");
-  assert(authorize.csp && !authorize.body.includes('id="root"'), "/oauth/authorize → server HTML (CSP present, not the SPA shell)", `status ${authorize.status}`);
+  assert(authorize.csp && !sameCsp(authorize.cspText, spaPolicy) && !authorize.body.includes('id="root"'), "/oauth/authorize → server HTML (CSP present, not the SPA shell)", `status ${authorize.status}`);
 
   const login = await probe("/login");
-  assert(login.status === 200 && login.csp && !isSpaShell(login), "/login → server HTML (CSP present, not the SPA shell)");
+  assert(login.status === 200 && login.csp && !sameCsp(login.cspText, spaPolicy) && !isSpaShell(login), "/login → server HTML (CSP present, not the SPA shell)");
 
   const consolePage = await probe("/console");
   assert([301, 302, 303, 307, 308].includes(consolePage.status) && (consolePage.location ?? "").includes("/login"), "/console (signed out) → redirect to /login (ceremony, not SPA)", `→ ${consolePage.location}`);
@@ -105,6 +121,23 @@ async function main() {
   const callback = await probe("/oauth/callback?code=test-code&state=test-state");
   assert(isSpaShell(callback), "/oauth/callback?code=&state= → the SPA shell (PKCE return boots the app)", `status ${callback.status}, csp=${callback.csp}`);
   assert(callback.body === root.body, "the callback shell is byte-identical to / (same index.html)");
+
+  // Every route the app declares it is hosted at (hosted.json `spa`) reaches the same shell.
+  const declared = (() => {
+    try {
+      const spa = (JSON.parse(hostedJson ?? "null") as { spa?: unknown } | null)?.spa;
+      return Array.isArray(spa) ? spa.filter((r): r is string => typeof r === "string" && r.startsWith("/")) : [];
+    } catch {
+      return [];
+    }
+  })();
+  console.log(`\nhosted.json routes (${hostedJson === null ? "no hosted.json in this bundle" : `${declared.length} declared`}):`);
+  if (hostedJson !== null) assert(declared.length > 0, "hosted.json declares the routes the app is hosted at (spa)", `${declared.length} routes`);
+  for (const route of declared.filter((r) => r !== "/")) {
+    const path = route.replace(/\*/g, "smoke-x").replace(/\/:[^/]+/g, "/smoke-x"); // a wildcard or a :param stands for any value
+    const p = await probe(path);
+    assert(isSpaShell(p) && p.body === root.body, `${route} → the SPA shell (declared by the app)`, `${path}: status ${p.status}, csp=${p.csp ? (sameCsp(p.cspText, spaPolicy) ? "the SPA's" : "another") : "none"}`);
+  }
 
   console.log(`\n${failures === 0 ? "\x1b[32mALL PASS\x1b[0m" : `\x1b[31m${failures} FAILURE(S)\x1b[0m`}\n`);
   process.exit(failures === 0 ? 0 : 1);
