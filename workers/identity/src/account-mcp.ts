@@ -696,7 +696,10 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
 /** The query filters that name a person: the vault matches each on the exact stamp. */
 const PERSON_FILTERS = ["created_by", "last_updated_by"] as const;
 
-/** A value the vault takes as a stamp, passed on unchanged: a person's id (a UUID), any `kind:` stamp, the operator. */
+/** A value the vault takes as a stamp, passed on unchanged: a person's id (a UUID), any `kind:` stamp, the operator.
+ *  Anything else is read as a name, on purpose (T-641): an unknown name never falls through to the vault, so a
+ *  refusal stays one answer for every reason. The cost: a colon-less label stamp (a vault imported from a box) can't
+ *  be filtered by at this door; the vault's own door still takes it. */
 const looksLikeStamp = (v: string): boolean =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) || v.includes(":") || v === "operator";
 
@@ -769,8 +772,9 @@ function stampsIn(found: unknown): { people: Set<string>; keys: Set<string> } {
   return { people, keys };
 }
 
-/** The keys behind `keys`, in words, from the vault's own list (GET /api/writers): `{name, kind}`, a person's key apart
- *  from an app's or an AI's. A key the list doesn't name is named for itself. Nothing when the list can't be read. */
+/** The keys behind `keys`, in words, from the vault's own list (GET /api/writers): `{name, kind}`, where kind is
+ *  `person` for a person's own key (their Parachute) and `app` for every other (an app, an AI, a service). A key the
+ *  list doesn't name is named for itself. Nothing when the list can't be read. */
 async function writersFor(ctx: AccountToolContext, vault: string, keys: Set<string>): Promise<Record<string, { name: string; kind: "person" | "app" }>> {
   let listed: { via?: unknown; name?: unknown; kind?: unknown }[] = [];
   try {

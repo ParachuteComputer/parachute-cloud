@@ -22,7 +22,7 @@ import { signAccessToken } from "../src/tokens.ts";
 import { ISSUER, decodeJwtPayload, seedUser, seedVault } from "./helpers.ts";
 
 type Rec = { id: string; path: string; createdBy: string | null; createdVia: string | null; lastUpdatedBy: string | null; lastUpdatedVia: string | null };
-type Hop = { path: string; vault: string; sub: string; args: Record<string, any> | null };
+type Hop = { path: string; vault: string; sub: string; args: Record<string, any> };
 
 function app() {
   const hops: Hop[] = [];
@@ -41,7 +41,7 @@ function app() {
         const body = text ? JSON.parse(text) : null;
         const vault = String(claims.aud ?? "").replace(/^vault\./, "");
         const path = new URL(req.url).pathname;
-        const args = body?.params?.arguments ?? null;
+        const args = body?.params?.arguments ?? {};
         hops.push({ path, vault, sub: String(claims.sub ?? ""), args });
         if (path.endsWith("/api/writers")) return Response.json({ writers: writers.get(vault) ?? [] });
         if (path.endsWith("/mcp")) {
