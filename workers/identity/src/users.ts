@@ -133,6 +133,12 @@ export interface User {
    * POST /admin/users/vault-limit. Read through plans.ts `vaultLimitFor`, never compared directly.
    */
   vaultLimitOverride: number | null;
+  /**
+   * The name the person goes by (migration 0038, T-641); null = none given. Set only by the person
+   * (PUT /account/display-name); shown beside the owner's writes in a vault they share (vault-members.ts namesFor),
+   * never checked.
+   */
+  displayName: string | null;
 }
 
 interface Row {
@@ -158,6 +164,7 @@ interface Row {
   payment_failed_count: number;
   owner_id: string | null;
   vault_limit_override: number | null;
+  display_name?: string | null;
 }
 
 function rowToUser(r: Row): User {
@@ -187,6 +194,7 @@ function rowToUser(r: Row): User {
     paymentFailedCount: r.payment_failed_count,
     ownerId: r.owner_id,
     vaultLimitOverride: r.vault_limit_override ?? null,
+    displayName: r.display_name ?? null,
   };
 }
 
@@ -334,6 +342,7 @@ export async function createUser(
     // initiated (migration 0022); the INSERT omits owner_id (column default NULL).
     ownerId: null,
     vaultLimitOverride: null,
+    displayName: null,
   };
 }
 
@@ -429,6 +438,11 @@ export async function setUserSuspended(db: D1Database, userId: string, suspended
     .prepare("UPDATE users SET suspended_at = ? WHERE id = ?")
     .bind(suspendedAt ? suspendedAt.toISOString() : null, userId)
     .run();
+}
+
+/** Set (a cleaned name) or clear (null) the name the person goes by (migration 0038; account-api.ts). */
+export async function setDisplayName(db: D1Database, userId: string, name: string | null): Promise<void> {
+  await db.prepare("UPDATE users SET display_name = ? WHERE id = ?").bind(name, userId).run();
 }
 
 export async function getUserByEmail(db: D1Database, email: string): Promise<User | null> {
