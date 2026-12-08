@@ -122,7 +122,7 @@ async function main() {
   assert(isSpaShell(callback), "/oauth/callback?code=&state= → the SPA shell (PKCE return boots the app)", `status ${callback.status}, csp=${callback.csp}`);
   assert(callback.body === root.body, "the callback shell is byte-identical to / (same index.html)");
 
-  // Every route the app declares it is hosted at (hosted.json `spa`) reaches the same shell; `*` stands for any rest.
+  // Every route the app declares it is hosted at (hosted.json `spa`) reaches the same shell.
   const declared = (() => {
     try {
       const spa = (JSON.parse(hostedJson ?? "null") as { spa?: unknown } | null)?.spa;
@@ -134,7 +134,7 @@ async function main() {
   console.log(`\nhosted.json routes (${hostedJson === null ? "no hosted.json in this bundle" : `${declared.length} declared`}):`);
   if (hostedJson !== null) assert(declared.length > 0, "hosted.json declares the routes the app is hosted at (spa)", `${declared.length} routes`);
   for (const route of declared.filter((r) => r !== "/")) {
-    const path = route.endsWith("/*") ? `${route.slice(0, -1)}smoke-x` : route;
+    const path = route.replace(/\*/g, "smoke-x").replace(/\/:[^/]+/g, "/smoke-x"); // a wildcard or a :param stands for any value
     const p = await probe(path);
     assert(isSpaShell(p) && p.body === root.body, `${route} → the SPA shell (declared by the app)`, `${path}: status ${p.status}, csp=${p.csp ? (sameCsp(p.cspText, spaPolicy) ? "the SPA's" : "another") : "none"}`);
   }
