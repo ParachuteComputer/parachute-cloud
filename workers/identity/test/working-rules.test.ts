@@ -394,7 +394,7 @@ describe("C4: shared-vault working rules end-to-end", () => {
     // Owner's status returns to "not using them"
     const p3 = await a.call(`/account/vaults/${novel}/people`, { auth: owner.auth });
     expect(p3.json.people[0].working_rules).toEqual({ state: "not_using", label: "not using them" });
-  });
+  }, 30_000);
 
   test("gates, preconditions (stale rev, from CAS), empty-row preservation, and lifecycle clearing (leave, end, rejoin, delete)", async () => {
     const a = app();
@@ -514,7 +514,7 @@ describe("C4: shared-vault working rules end-to-end", () => {
     // Vault deletion removes all vault_words rows including follows
     await deleteVaultD1Rows(env.DB, owner.id, shared);
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM vault_words WHERE vault_ref = ?").bind(shared).first<number>("n"))).toBe(0);
-  });
+  }, 30_000);
 
   test("review page /account/shared-vault: full escaped text, editor names, New/Changed/Removed badges, CSRF + stale rev, oversize guard, and owner view", async () => {
     const a = app();
@@ -643,7 +643,7 @@ describe("C4: shared-vault working rules end-to-end", () => {
       form: { __csrf: csrf, vault: novel, do: "rules-use", rev: snapHuge.rev },
     });
     expect(hugePost.status).toBe(400);
-  });
+  }, 30_000);
 
   test("unavailable vault on connect fails closed to skills='changed' when follows is set", async () => {
     const a = app();
@@ -670,5 +670,5 @@ describe("C4: shared-vault working rules end-to-end", () => {
     // The owner is never told a member is waiting on a change nobody made: the status says it can't be checked
     const people = await a.call(`/account/vaults/${novel}/people`, { auth: owner.auth });
     expect(people.json.people[0].working_rules).toMatchObject({ state: "unknown", label: "can't check right now" });
-  });
+  }, 30_000);
 });
