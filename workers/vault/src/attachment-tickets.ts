@@ -27,7 +27,13 @@ import type {
   AttachmentTicket,
   AttachmentTicketProvider,
 } from "@openparachute/core/src/attachment/tickets.js";
-import { mimeForAttachmentExtension, sanitizeAttachmentExtension } from "@openparachute/core/src/attachment/policy.js";
+import {
+  ATTACHMENT_MIME_TYPES,
+  BLOCKED_ATTACHMENT_EXTENSIONS,
+  BLOCKED_ATTACHMENT_MIME_EXTENSIONS,
+  mimeForAttachmentExtension,
+  sanitizeAttachmentExtension,
+} from "@openparachute/core/src/attachment/policy.js";
 import { isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import type { Attachment, Store } from "@openparachute/core/src/types.js";
 
@@ -60,6 +66,77 @@ interface TicketRow extends Record<string, SqlStorageValue> {
   scoped_tags: string | null;
   /** Upload only (T-641 K0): caller's skill-write standing at mint time; absent fails closed as `"caller-may-not"`. */
   skill_authority: string | null;
+}
+
+/** How long past expiry a staged row stays while a finalize holds it (pruneExpiredStagedRows). */
+const FINALIZE_HOLD_MS = 30 * 60 * 1000;
+
+export type StoredTicketKind = AttachmentTicket["kind"] | "staged_upload";
+
+export interface StagedUploadRow extends Record<string, SqlStorageValue> {
+  ticket_id: string;
+  vault_name: string;
+  note_id: string;
+  filename: string;
+  mime_type: string;
+  expected_size: number;
+  actual_size: number | null;
+  expected_digest: string | null;
+  r2_key: string | null;
+  relative_path: string | null;
+  transcribe: number;
+  grant_id: string | null;
+  scoped_tags: string | null;
+  skill_authority: string;
+  state: string;
+  attachment_json: string | null;
+  created_at: number;
+  expires_at: number;
+}
+
+export interface StagedUploadRecord {
+  ticketId: string;
+  vaultName: string;
+  noteId: string;
+  filename: string;
+  mimeType: string;
+  expectedSize: number;
+  actualSize: number | null;
+  expectedDigest: string | null;
+  r2Key: string | null;
+  relativePath: string | null;
+  transcribe: boolean;
+  grantId: string | null;
+  scopedTags: string[] | null;
+  skillAuthority: SkillAuthority;
+  /** `finalizing`: one Call 2 holds it (claimStagedForFinalize), so a concurrent retry can't store it twice. */
+  state: "pending" | "uploaded" | "finalizing" | "finalized";
+  attachmentJson: string | null;
+  createdAt: number;
+  expiresAt: number;
+}
+
+function rowToStaged(r: StagedUploadRow): StagedUploadRecord {
+  return {
+    ticketId: r.ticket_id,
+    vaultName: r.vault_name,
+    noteId: r.note_id,
+    filename: r.filename,
+    mimeType: r.mime_type,
+    expectedSize: r.expected_size,
+    actualSize: r.actual_size,
+    expectedDigest: r.expected_digest,
+    r2Key: r.r2_key,
+    relativePath: r.relative_path,
+    transcribe: r.transcribe === 1,
+    grantId: r.grant_id,
+    scopedTags: r.scoped_tags ? (JSON.parse(r.scoped_tags) as string[]) : null,
+    skillAuthority: r.skill_authority === "caller-may" ? "caller-may" : "caller-may-not",
+    state: r.state === "uploaded" || r.state === "finalizing" || r.state === "finalized" ? r.state : "pending",
+    attachmentJson: r.attachment_json,
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+  };
 }
 
 function rowToTicket(r: TicketRow): AttachmentTicket {
@@ -123,6 +200,28 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     if (!cols.has("grant_id")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN grant_id TEXT");
     if (!cols.has("scoped_tags")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN scoped_tags TEXT");
     if (!cols.has("skill_authority")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN skill_authority TEXT");
+    this.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS staged_uploads (
+        ticket_id TEXT PRIMARY KEY,
+        vault_name TEXT NOT NULL,
+        note_id TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        expected_size INTEGER NOT NULL,
+        actual_size INTEGER,
+        expected_digest TEXT,
+        r2_key TEXT,
+        relative_path TEXT,
+        transcribe INTEGER NOT NULL DEFAULT 0,
+        grant_id TEXT,
+        scoped_tags TEXT,
+        skill_authority TEXT NOT NULL,
+        state TEXT NOT NULL,
+        attachment_json TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
     this.ready = true;
   }
 
@@ -185,6 +284,181 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       return rowToTicket(row);
     });
   }
+
+  /**
+   * Persist a staged out-of-band upload (`io.modelcontextprotocol/files` Call 1): inserts both the single-use
+   * `attachment_tickets` row (`kind = "staged_upload"`, valid until `uploadExpiresAt`) and the `staged_uploads`
+   * tracking row (valid until `stateExpiresAt`). Returns any expired unfinalized R2 keys pruned so the caller
+   * can delete orphan staged objects from R2.
+   */
+  putStaged(rec: {
+    ticketId: string;
+    vaultName: string;
+    noteId: string;
+    filename: string;
+    mimeType: string;
+    expectedSize: number;
+    expectedDigest: string | null;
+    transcribe: boolean;
+    grantId: string | null;
+    scopedTags: string[] | null;
+    skillAuthority: SkillAuthority;
+    createdAt: number;
+    uploadExpiresAt: number;
+    stateExpiresAt: number;
+  }): string[] {
+    this.ensureTable();
+    const now = Date.now();
+    const orphanKeys: string[] = [];
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec(`DELETE FROM attachment_tickets WHERE expires_at < ?`, now);
+      orphanKeys.push(...this.pruneExpiredStagedRows(now));
+      this.storage.sql.exec(
+        `INSERT INTO attachment_tickets
+           (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority)
+         VALUES (?, 'staged_upload', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+        rec.ticketId,
+        rec.vaultName,
+        rec.createdAt,
+        rec.uploadExpiresAt,
+        rec.mimeType,
+        rec.expectedSize,
+        rec.noteId,
+        rec.filename,
+        rec.transcribe ? 1 : 0,
+        rec.grantId,
+        rec.scopedTags ? JSON.stringify(rec.scopedTags) : null,
+        rec.skillAuthority,
+      );
+      this.storage.sql.exec(
+        `INSERT INTO staged_uploads
+           (ticket_id, vault_name, note_id, filename, mime_type, expected_size, actual_size, expected_digest, r2_key, relative_path, transcribe, grant_id, scoped_tags, skill_authority, state, attachment_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+        rec.ticketId,
+        rec.vaultName,
+        rec.noteId,
+        rec.filename,
+        rec.mimeType,
+        rec.expectedSize,
+        rec.expectedDigest,
+        rec.transcribe ? 1 : 0,
+        rec.grantId,
+        rec.scopedTags ? JSON.stringify(rec.scopedTags) : null,
+        rec.skillAuthority,
+        rec.createdAt,
+        rec.stateExpiresAt,
+      );
+    });
+    return orphanKeys;
+  }
+
+  /** Drop expired staged rows; returns the R2 keys of bytes that landed but were never finalized (the caller deletes them). */
+  private pruneExpiredStagedRows(now: number): string[] {
+    // A row a finalize holds is left alone for a while past expiry (it may be hashing a large file); one whose
+    // finalize died with its isolate goes after that.
+    const where = `expires_at < ? AND (state != 'finalizing' OR expires_at < ?)`;
+    const held = now - FINALIZE_HOLD_MS;
+    const expired = this.storage.sql
+      .exec<{ r2_key: string | null; state: string }>(`SELECT r2_key, state FROM staged_uploads WHERE ${where}`, now, held)
+      .toArray();
+    if (expired.length > 0) this.storage.sql.exec(`DELETE FROM staged_uploads WHERE ${where}`, now, held);
+    return expired.filter((e) => e.state !== "finalized" && e.r2_key).map((e) => e.r2_key!);
+  }
+
+  /** Whether the staged table exists, without creating it (a gate must not add a table to a vault that never staged). */
+  private hasStagedTable(): boolean {
+    if (this.ready) return true;
+    return this.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'staged_uploads'`).toArray().length > 0;
+  }
+
+  /** Prune expired staged uploads; returns orphan R2 keys to delete. A no-op on a vault that never staged. */
+  pruneExpiredStaged(now = Date.now()): string[] {
+    if (!this.hasStagedTable()) return [];
+    this.ensureTable();
+    return this.storage.transactionSync(() => this.pruneExpiredStagedRows(now));
+  }
+
+  /**
+   * Bytes already in R2 for staged uploads not yet finalized (so not yet metered). The storage gates count them (after
+   * a prune, VaultDO.stagedBytesInR2), so uploads a client never finalizes can't take a vault past its cap.
+   */
+  pendingStagedBytes(excludeTicketId?: string): number {
+    if (!this.hasStagedTable()) return 0;
+    const row = this.storage.sql
+      .exec<{ n: number | null }>(
+        `SELECT SUM(actual_size) AS n FROM staged_uploads WHERE state IN ('uploaded', 'finalizing') AND ticket_id != ?`,
+        excludeTicketId ?? "",
+      )
+      .toArray()[0];
+    return Number(row?.n ?? 0);
+  }
+
+  /** Move an uploaded row to `finalizing` atomically; false when another Call 2 already holds it (or it isn't uploaded). */
+  claimStagedForFinalize(ticketId: string): boolean {
+    this.ensureTable();
+    const cur = this.storage.sql.exec(`UPDATE staged_uploads SET state = 'finalizing' WHERE ticket_id = ? AND state = 'uploaded'`, ticketId);
+    cur.toArray();
+    return cur.rowsWritten === 1;
+  }
+
+  /** Delete a row no call holds (pending or uploaded); returns it, so the caller deletes its bytes, or null. */
+  deleteStagedIfUnclaimed(ticketId: string): { r2Key: string | null } | null {
+    this.ensureTable();
+    const row = this.storage.sql
+      .exec<{ r2_key: string | null }>(
+        `DELETE FROM staged_uploads WHERE ticket_id = ? AND state IN ('pending', 'uploaded') RETURNING r2_key`,
+        ticketId,
+      )
+      .toArray()[0];
+    return row ? { r2Key: row.r2_key } : null;
+  }
+
+  /** Give a claim back after a failure that a retry may get past (an R2 error before anything was stored). */
+  releaseStagedClaim(ticketId: string): void {
+    this.ensureTable();
+    this.storage.sql.exec(`UPDATE staged_uploads SET state = 'uploaded' WHERE ticket_id = ? AND state = 'finalizing'`, ticketId);
+  }
+
+  getStaged(ticketId: string): StagedUploadRecord | null {
+    this.ensureTable();
+    const rows = this.storage.sql
+      .exec<StagedUploadRow>(`SELECT * FROM staged_uploads WHERE ticket_id = ?`, ticketId)
+      .toArray();
+    return rows[0] ? rowToStaged(rows[0]) : null;
+  }
+
+  markStagedUploaded(ticketId: string, uploaded: { actualSize: number; r2Key: string; relativePath: string }): boolean {
+    this.ensureTable();
+    return this.storage.transactionSync(() => {
+      const rows = this.storage.sql
+        .exec<{ state: string; expires_at: number }>(`SELECT state, expires_at FROM staged_uploads WHERE ticket_id = ?`, ticketId)
+        .toArray();
+      const row = rows[0];
+      if (!row || row.state !== "pending" || row.expires_at < Date.now()) return false;
+      this.storage.sql.exec(
+        `UPDATE staged_uploads SET state = 'uploaded', actual_size = ?, r2_key = ?, relative_path = ? WHERE ticket_id = ? AND state = 'pending'`,
+        uploaded.actualSize,
+        uploaded.r2Key,
+        uploaded.relativePath,
+        ticketId,
+      );
+      return true;
+    });
+  }
+
+  markStagedFinalized(ticketId: string, attachmentJson: string): void {
+    this.ensureTable();
+    this.storage.sql.exec(
+      `UPDATE staged_uploads SET state = 'finalized', attachment_json = ? WHERE ticket_id = ?`,
+      attachmentJson,
+      ticketId,
+    );
+  }
+
+  deleteStaged(ticketId: string): void {
+    this.ensureTable();
+    this.storage.sql.exec(`DELETE FROM staged_uploads WHERE ticket_id = ?`, ticketId);
+  }
 }
 
 /**
@@ -203,7 +477,9 @@ async function takeValidTicket(
 ): Promise<AttachmentTicket | null> {
   const ticket = await provider.take(id);
   if (!ticket) return null;
-  if (ticket.kind !== kind || ticket.vaultName !== vaultName || ticket.expiresAt < Date.now()) {
+  const kindMatches =
+    ticket.kind === kind || (kind === "upload" && (ticket.kind as StoredTicketKind) === "staged_upload");
+  if (!kindMatches || ticket.vaultName !== vaultName || ticket.expiresAt < Date.now()) {
     return null;
   }
   // A typed key's ticket (T-476): spent only while its grant is in force, and only for a record still in its types.
@@ -258,6 +534,8 @@ export interface TicketSpendDeps {
   markWritten: () => Promise<void>;
   /** Is a typed key's grant still in force (T-476)? A ticket minted under one is spent only while it is. */
   grantInForce?: (grant: string) => boolean;
+  /** Record that a staged out-of-band upload landed in R2 (`io.modelcontextprotocol/files`). */
+  markStagedUploaded?: (ticketId: string, uploaded: { actualSize: number; r2Key: string; relativePath: string }) => boolean;
 }
 
 function r2Key(vaultName: string, relativePath: string): string {
@@ -371,6 +649,19 @@ async function handleUploadSpend(req: Request, ticketId: string, deps: TicketSpe
   const late = await deps.refuseLateWrite(key);
   if (late) return late;
 
+  if ((ticket.kind as StoredTicketKind) === "staged_upload") {
+    if (contentLength === 0) {
+      await deps.attachments.delete(key).catch(() => {});
+      return json({ error: "Empty file is not allowed", error_type: "invalid_query" }, 400);
+    }
+    const marked = deps.markStagedUploaded?.(ticket.id, { actualSize: contentLength, r2Key: key, relativePath }) ?? false;
+    if (!marked) {
+      await deps.attachments.delete(key).catch(() => {});
+      return ticketNotFound();
+    }
+    return json({ uploaded: true, size: contentLength }, 200);
+  }
+
   let attachment: Attachment;
   try {
     attachment = await registerUpload(ticket, relativePath, contentLength, key, deps);
@@ -391,7 +682,7 @@ export type UploadStoreDeps = Omit<TicketSpendDeps, "provider" | "markWritten">;
  * `skillAuthority`), meter the bytes, and arm transcription if requested. The one tail for a spent upload ticket and
  * for `add-attachment` (T-476), so the two can't diverge.
  */
-async function registerUpload(ticket: AttachmentTicket, relativePath: string, size: number, key: string, deps: UploadStoreDeps): Promise<Attachment> {
+export async function registerUpload(ticket: AttachmentTicket, relativePath: string, size: number, key: string, deps: UploadStoreDeps): Promise<Attachment> {
   const noteId = ticket.noteId!;
   const skillAuthority: SkillAuthority = ticket.skillAuthority ?? "caller-may-not";
 
@@ -521,4 +812,229 @@ async function handleDownloadSpend(ticketId: string, deps: TicketSpendDeps): Pro
       "X-Content-Type-Options": "nosniff",
     },
   });
+}
+
+// --- Shared helpers for staged out-of-band + streamed attachment uploads (T-646) ---
+
+export type ValidatedAttachmentMeta =
+  | { ok: true; filename: string; ext: string; mimeType: string; storedContentType: string }
+  | { ok: false; error_type: string; field: string; message: string; extension?: string; how_to?: string };
+
+/**
+ * Validate caller-provided filename + MIME type against core's active-content blocklists
+ * (exact parity with core `add-attachment`, vault#517 + vault#617).
+ */
+export function validateAttachmentNameAndMime(
+  rawFilename: string | undefined,
+  rawMimeType: string | undefined,
+): ValidatedAttachmentMeta {
+  const cleanMime = typeof rawMimeType === "string" ? rawMimeType.trim() : "";
+  const typed = cleanMime.split(";")[0]!.trim().toLowerCase();
+  const blockedType = typed ? BLOCKED_ATTACHMENT_MIME_EXTENSIONS[typed] : undefined;
+  if (blockedType) {
+    return {
+      ok: false,
+      error_type: "blocked_upload_extension",
+      field: "file.mimeType",
+      message: `File type ${typed} not allowed (active/executable content)`,
+      extension: blockedType,
+      how_to: "send it as text/plain or another passive type, or store the content as record text instead",
+    };
+  }
+  const typeExt = typed
+    ? Object.entries(ATTACHMENT_MIME_TYPES).find(([, m]) => m.split(";")[0]!.trim() === typed)?.[0] ?? ""
+    : "";
+  // Reduce caller filename to a safe basename (strip any path components after / or \).
+  const baseName =
+    typeof rawFilename === "string" && rawFilename.trim() !== ""
+      ? rawFilename.trim().replace(/^.*[/\\]/, "").trim()
+      : "";
+  const safeBase = baseName && baseName !== "." && baseName !== ".." ? baseName : "";
+  const filename = safeBase || `file${typeExt}`;
+  const ext = sanitizeAttachmentExtension(filename);
+  if (BLOCKED_ATTACHMENT_EXTENSIONS.has(ext)) {
+    return {
+      ok: false,
+      error_type: "blocked_upload_extension",
+      field: "file.name",
+      message: `File type ${ext} not allowed (active/executable content)`,
+      extension: ext,
+      how_to: "rename with a non-executable extension, or store the content as record text instead",
+    };
+  }
+  const mimeType = ATTACHMENT_MIME_TYPES[ext] ?? (typed === "" ? mimeForAttachmentExtension(ext) : cleanMime);
+  const storedContentType = mimeForAttachmentExtension(ext);
+  return { ok: true, filename, ext, mimeType, storedContentType };
+}
+
+function bytesToBase64url(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+type DigestStreamCtor = new (algorithm: string) => WritableStream<Uint8Array> & { digest: Promise<ArrayBuffer> };
+
+/**
+ * Stream an R2 object through Cloudflare Workers' `crypto.DigestStream("SHA-256")` (with
+ * `crypto.subtle.digest` fallback) to verify its SHA-256 digest without buffering large objects
+ * in DO memory. Accepts base64url (no padding), plain base64, or hex.
+ */
+export async function verifyR2ObjectDigest(
+  attachments: R2Bucket,
+  key: string,
+  expectedDigest: string,
+): Promise<boolean> {
+  const obj = await attachments.get(key);
+  if (!obj) return false;
+  const DigestStreamClass = (crypto as unknown as { DigestStream?: DigestStreamCtor }).DigestStream;
+  let digestBuf: ArrayBuffer;
+  if (typeof DigestStreamClass === "function") {
+    const digestStream = new DigestStreamClass("SHA-256");
+    await obj.body.pipeTo(digestStream);
+    digestBuf = await digestStream.digest;
+  } else {
+    digestBuf = await crypto.subtle.digest("SHA-256", await obj.arrayBuffer());
+  }
+  const sum = new Uint8Array(digestBuf);
+  const want = expectedDigest.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(want)) {
+    return want.toLowerCase() === bytesToHex(sum);
+  }
+  return want.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_") === bytesToBase64url(sum);
+}
+
+export class StreamTooLargeError extends Error {
+  constructor(
+    public readonly limit: number,
+    public readonly got: number,
+  ) {
+    super(`Upload exceeds maximum allowed size (${limit} bytes)`);
+    this.name = "StreamTooLargeError";
+  }
+}
+
+export class StreamEmptyError extends Error {
+  constructor() {
+    super("The file is empty; there is nothing to store");
+    this.name = "StreamEmptyError";
+  }
+}
+
+/** R2 minimum multipart upload part size (5 MiB). */
+const R2_MIN_PART_BYTES = 5 * 1024 * 1024;
+
+function concatChunks(chunks: Uint8Array[], totalLength: number): Uint8Array {
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Stream an incoming `ReadableStream` straight into R2 with a hard `maxBytes` cap, never buffering
+ * unbounded bodies in DO memory:
+ *   - When `declaredLength` is provided (`0 < declaredLength <= maxBytes`), pipes through a counting
+ *     `TransformStream` + `FixedLengthStream(declaredLength)` directly into `attachments.put`.
+ *   - When `declaredLength` is absent (chunked transfer), buffers at most `R2_MIN_PART_BYTES` (5 MiB)
+ *     at a time: files <= 5 MiB land in a single `put`, larger streams escalate lazily to
+ *     `attachments.createMultipartUpload` flushing 5 MiB parts, aborting on cap overflow or error.
+ */
+export async function streamUploadToR2(opts: {
+  attachments: R2Bucket;
+  key: string;
+  body: ReadableStream<Uint8Array>;
+  contentType: string;
+  maxBytes: number;
+  declaredLength: number | null;
+}): Promise<number> {
+  const { attachments, key, body, contentType, maxBytes, declaredLength } = opts;
+
+  if (declaredLength !== null) {
+    if (declaredLength <= 0) throw new StreamEmptyError();
+    if (declaredLength > maxBytes) throw new StreamTooLargeError(maxBytes, declaredLength);
+
+    let seen = 0;
+    const limiter = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        seen += chunk.byteLength;
+        if (seen > declaredLength) {
+          controller.error(new StreamTooLargeError(declaredLength, seen));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    });
+    const fixed = new FixedLengthStream(declaredLength);
+    const putPromise = attachments.put(key, fixed.readable, { httpMetadata: { contentType } });
+    try {
+      await body.pipeThrough(limiter).pipeTo(fixed.writable);
+      await putPromise;
+    } catch (err) {
+      await putPromise.catch(() => {});
+      await attachments.delete(key).catch(() => {});
+      throw err;
+    }
+    return seen;
+  }
+
+  // Unknown length (chunked): stream with at most 5 MiB buffered in memory.
+  const reader = body.getReader();
+  let total = 0;
+  let buffered: Uint8Array[] = [];
+  let bufferedBytes = 0;
+  let multipart: R2MultipartUpload | null = null;
+  const parts: R2UploadedPart[] = [];
+  let partNumber = 1;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new StreamTooLargeError(maxBytes, total);
+      }
+      buffered.push(value);
+      bufferedBytes += value.byteLength;
+      while (bufferedBytes >= R2_MIN_PART_BYTES) {
+        if (!multipart) {
+          multipart = await attachments.createMultipartUpload(key, { httpMetadata: { contentType } });
+        }
+        const merged = concatChunks(buffered, bufferedBytes);
+        const slice = merged.subarray(0, R2_MIN_PART_BYTES);
+        const rest = merged.subarray(R2_MIN_PART_BYTES);
+        const uploaded = await multipart.uploadPart(partNumber++, slice);
+        parts.push(uploaded);
+        buffered = rest.byteLength > 0 ? [rest] : [];
+        bufferedBytes = rest.byteLength;
+      }
+    }
+
+    if (total === 0) throw new StreamEmptyError();
+
+    if (!multipart) {
+      await attachments.put(key, concatChunks(buffered, bufferedBytes), { httpMetadata: { contentType } });
+    } else {
+      if (bufferedBytes > 0) {
+        const uploaded = await multipart.uploadPart(partNumber++, concatChunks(buffered, bufferedBytes));
+        parts.push(uploaded);
+      }
+      await multipart.complete(parts);
+    }
+    return total;
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    if (multipart) await multipart.abort().catch(() => {});
+    throw err;
+  }
 }

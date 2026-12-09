@@ -182,6 +182,7 @@ const API_ROUTES = new Set([
   "notes",
   "tags",
   "storage",
+  "attachments",
   "export",
   "subscribe",
   "vault",

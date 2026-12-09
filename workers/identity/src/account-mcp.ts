@@ -49,8 +49,12 @@ import {
   accountVaultsGrant,
   composedAccountGrant,
 } from "@openparachute/door-contract";
+import { FILES_EXTENSION, MAX_INLINE_ATTACHMENT_BYTES } from "@openparachute/core/src/attachment/inline.js";
+import { MAX_TICKET_UPLOAD_BYTES } from "@openparachute/core/src/attachment/tickets.js";
 import { plainMessage, refusalOfError } from "@openparachute/core/src/mcp-refusal.js";
 import { buildDocsTool, type DocsContext } from "@openparachute/core/src/docs-tool.js";
+import { DOWNLOAD_STREAM_TIMEOUT_MS, DownloadTooLargeError, SafeDownloadError, safeFetchStream, validateSafeDownloadUrl } from "./safe-fetch.ts";
+import { hashToolArguments, signUploadRequestState, verifyUploadRequestState } from "./upload-state.ts";
 import {
   DOCS_TOOL,
   OLD_QUERY_TOOL,
@@ -183,6 +187,52 @@ export class AccountToolError extends Error {
   }
 }
 
+/**
+ * A protocol-level JSON-RPC error returned directly as `{ jsonrpc, id, error }` (used for MCP `-32021`
+ * MissingRequiredClientCapabilityError and `-32602` invalid/expired/mismatched `requestState`, per the
+ * `io.modelcontextprotocol/files` and MRTR specifications).
+ */
+export class AccountRpcError extends Error {
+  constructor(
+    public readonly code: number,
+    message: string,
+    public readonly data?: unknown,
+  ) {
+    super(message);
+    this.name = "AccountRpcError";
+  }
+}
+
+/** Client-declared `io.modelcontextprotocol/files` capabilities from `params._meta["io.modelcontextprotocol/clientCapabilities"]`. */
+export interface ClientFilesCapability {
+  declared: boolean;
+  upload: boolean;
+}
+
+/** Interim result returned on Call 1 of an out-of-band `io.modelcontextprotocol/files` upload. */
+export interface UploadRequiredResult {
+  resultType: "upload_required";
+  content: [];
+  uploads: Array<{
+    fileId: string;
+    url: string;
+    headers: Record<string, string>;
+    credentials: "omit";
+    expiresAt: string;
+  }>;
+  requestState: string;
+}
+
+export function isUploadRequiredResult(value: unknown): value is UploadRequiredResult {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { resultType?: unknown }).resultType === "upload_required" &&
+    Array.isArray((value as { uploads?: unknown }).uploads) &&
+    typeof (value as { requestState?: unknown }).requestState === "string"
+  );
+}
+
 /** The live coverage set for a call: the vaults the grant covers AND the account
  *  CURRENTLY owns. `covered` distinguishes the blanket grant ("all") from a
  *  consent-narrowed one ("listed") for the model's benefit. */
@@ -272,6 +322,12 @@ export interface AccountToolContext {
   keyLabel?: string;
   /** Count one use of an account-door tool name, old or new (T-456; account-mcp-http.ts). */
   countName?: (tool: string, kind: "old" | "new") => void;
+  /** Client-declared `io.modelcontextprotocol/files` capability on this request (T-646). */
+  clientFiles?: ClientFilesCapability;
+  /** True when `params.requestState` was present on this `tools/call` (even if null/empty/malformed). */
+  hasRequestState?: boolean;
+  /** Raw `params.requestState` echoed by the client on a retry (never logged or echoed in errors). */
+  requestState?: unknown;
 }
 
 /**
@@ -298,6 +354,12 @@ export interface AccountMcpTool {
   /** Hints that depend on whether the connection can write somewhere (attachment-url): they win over
    *  `annotations` in {@link toolsFor}. */
   annotationsFor?: (canWrite: boolean) => AccountToolAnnotations;
+  /** Optional client-capability-adapted descriptor for `tools/list` (T-646: Claude `x-mcp-file` vs ChatGPT `openai/fileParams`). */
+  descriptorFor?: (clientFiles: ClientFilesCapability) => {
+    description?: string;
+    inputSchema: Record<string, unknown>;
+    _meta?: Record<string, unknown>;
+  };
   /** The executor returns the vault's own MCP `result` (content blocks), passed through untouched. */
   passThrough?: boolean;
   /** Listed only to a connection that can write somewhere ({@link grantCanWrite}). */
@@ -1127,26 +1189,461 @@ const WRITE_TOOLS: readonly AccountMcpTool[] = RECORD_WRITE_TOOLS.map(writeTool)
 /** The old note-named writes (0.9.1's), still listed through 0.9: the vault's own old tools, answered as before. */
 const OLD_WRITE_TOOLS: readonly AccountMcpTool[] = OLD_VAULT_WRITE_TOOLS.map(writeTool);
 
+// --- add-attachment: zero-token large-file uploads (Claude io.modelcontextprotocol/files + ChatGPT openai/fileParams, T-646) ---
+
+const INVALID_PARAMS_RPC = -32602;
+const MISSING_CAPABILITY_RPC = -32021;
+
+const ADD_ATTACHMENT_CHATGPT_DESCRIPTION =
+  "Attaches a file to a record in a vault. Supports images, PDFs, audio, and other documents. Set transcribe to true to transcribe audio.";
+const ADD_ATTACHMENT_CLAUDE_DESCRIPTION =
+  "Attaches a file to a record in a vault. Supports inline small files and out-of-band uploads for large files. Set transcribe to true to transcribe audio.";
+const ADD_ATTACHMENT_INLINE_DESCRIPTION = `Attaches a file to a record in a vault, sent inline (up to ${MAX_INLINE_ATTACHMENT_BYTES / 1024} KiB). Set transcribe to true to transcribe audio.`;
+
+const ADD_ATTACHMENT_CHATGPT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    vault: VAULT_FIELD,
+    record: { type: "string", description: "Record id or path." },
+    file: {
+      type: "object",
+      description: "File reference.",
+      properties: {
+        download_url: { type: "string" },
+        file_id: { type: "string" },
+        mime_type: { type: "string" },
+        file_name: { type: "string" },
+      },
+      required: ["download_url", "file_id"],
+      additionalProperties: false,
+    },
+    transcribe: { type: "boolean", description: "Audio: transcribe it." },
+  },
+  required: ["vault", "record", "file"],
+};
+
+function claudeFileInputSchema(allowOutOfBand: boolean): Record<string, unknown> {
+  return {
+    type: "object",
+    properties: {
+      vault: VAULT_FIELD,
+      record: { type: "string", description: "Record id or path." },
+      file: {
+        type: "object",
+        "x-mcp-file": { maxSize: allowOutOfBand ? MAX_TICKET_UPLOAD_BYTES : MAX_INLINE_ATTACHMENT_BYTES },
+        properties: {
+          id: { type: "string", minLength: 1, maxLength: 128 },
+          name: { type: "string" },
+          mimeType: { type: "string" },
+          size: { type: "integer", minimum: 0 },
+          digest: {
+            type: "object",
+            properties: {
+              algorithm: { const: "sha-256" },
+              value: { type: "string" },
+            },
+            required: ["algorithm", "value"],
+          },
+          data: { type: "string" },
+        },
+        required: ["id", "mimeType", "size"],
+        // Inline bytes go to the vault's own add-attachment, which checks them against the digest (core inline.ts).
+        dependentRequired: { data: ["digest"] },
+      },
+      transcribe: { type: "boolean", description: "Audio: transcribe it." },
+    },
+    required: ["vault", "record", "file"],
+  };
+}
+
+/** Map a vault REST error Response (4xx/5xx JSON) to an AccountToolError without leaking secrets. */
+async function throwVaultRestRefusal(vault: string, res: Response, fallbackMsg: string): Promise<never> {
+  const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (body && typeof body === "object") {
+    const errorType = typeof body.error_type === "string" ? body.error_type : "vault_error";
+    const msg =
+      typeof body.message === "string"
+        ? body.message
+        : typeof body.error === "string"
+          ? body.error
+          : fallbackMsg;
+    const { error_type: _et, error: _e, message: _m, ...rest } = body;
+    throw new AccountToolError(errorType, `${vault}: ${msg}`, { ...rest, vault });
+  }
+  throw new AccountToolError("vault_unavailable", `${vault}: ${fallbackMsg} (HTTP ${res.status}).`, { vault });
+}
+
+function unwrapSafeDownloadError(err: unknown): SafeDownloadError | null {
+  if (err instanceof SafeDownloadError) return err;
+  if (err && typeof err === "object" && "cause" in err && (err as { cause?: unknown }).cause instanceof SafeDownloadError) {
+    return (err as { cause: SafeDownloadError }).cause;
+  }
+  return null;
+}
+
+const INCOMPLETE_FILE_MESSAGE =
+  "The file reference was incomplete (no downloadable file payload was provided by the client). Please re-attach the file and try again.";
+
+/** An answer of this door's, as an MCP result (add-attachment passes the vault's inline answer through as it is). */
+const textResult = (out: unknown) => ({ content: [{ type: "text", text: JSON.stringify(out, null, 2) }] });
+
+/** The vault's own add-attachment, for bytes sent inline (`file.data`). */
+const inlineAddAttachment = vaultTool(
+  { name: "add-attachment", description: "", inputSchema: { type: "object", properties: {} } },
+  { need: () => "write", annotations: vaultToolAnnotations("add-attachment", true), writeOnly: true },
+);
+
+const addAttachmentTool: AccountMcpTool = {
+  name: "add-attachment",
+  writeOnly: true,
+  passThrough: true,
+  annotations: vaultToolAnnotations("add-attachment", true),
+  description: ADD_ATTACHMENT_CHATGPT_DESCRIPTION,
+  inputSchema: ADD_ATTACHMENT_CHATGPT_SCHEMA,
+  descriptorFor(clientFiles) {
+    if (clientFiles.declared) {
+      return {
+        description: clientFiles.upload ? ADD_ATTACHMENT_CLAUDE_DESCRIPTION : ADD_ATTACHMENT_INLINE_DESCRIPTION,
+        inputSchema: claudeFileInputSchema(clientFiles.upload),
+      };
+    }
+    return {
+      description: ADD_ATTACHMENT_CHATGPT_DESCRIPTION,
+      inputSchema: ADD_ATTACHMENT_CHATGPT_SCHEMA,
+      _meta: { "openai/fileParams": ["file"] },
+    };
+  },
+  async execute(args, ctx) {
+    const attribution = principalAttributionClaims(ctx.principal);
+    const hopAuthOpts = {
+      ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
+      ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
+    };
+
+    // --- Call 2 (Claude io.modelcontextprotocol/files out-of-band retry with requestState) ---
+    if (ctx.hasRequestState) {
+      const vaultArg = typeof args.vault === "string" ? args.vault : "";
+      const argsHash = await hashToolArguments(args);
+      const verified = await verifyUploadRequestState(
+        ctx.db,
+        ctx.requestState,
+        {
+          sub: ctx.accountId,
+          vault: vaultArg,
+          tool: "add-attachment",
+          argsHash,
+          issuer: ctx.deps.issuer,
+        },
+        ctx.deps.now,
+      );
+      if (!verified.ok) {
+        throw new AccountRpcError(INVALID_PARAMS_RPC, "Invalid or expired requestState.");
+      }
+
+      // Re-verify live write permission on the vault (fail closed if permission was revoked between Call 1 and Call 2).
+      const vault = await vaultFor("add-attachment", args, ctx, "write");
+      if (vault !== verified.vault) {
+        throw new AccountRpcError(INVALID_PARAMS_RPC, "Invalid or expired requestState.");
+      }
+
+      const finRes = await callVaultApi(ctx.db, ctx.deps, {
+        userId: ctx.accountId,
+        vaultName: vault,
+        method: "POST",
+        apiPath: `/api/attachments/staged/${encodeURIComponent(verified.ticketId)}/finalize`,
+        verb: "write",
+        clientId: ACCOUNT_TOKEN_CLIENT_ID,
+        signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
+        ...hopAuthOpts,
+      });
+
+      if (!finRes.ok) {
+        const errBody = (await finRes.clone().json().catch(() => null)) as { error_type?: unknown } | null;
+        if (errBody?.error_type === "invalid_state") {
+          throw new AccountRpcError(INVALID_PARAMS_RPC, "Upload state is invalid or expired.");
+        }
+        await throwVaultRestRefusal(vault, finRes, "could not finalize uploaded attachment");
+      }
+
+      // The vault's own add-attachment answer ({attachment, record}), as the inline path gives it.
+      const finalized = (await finRes.json()) as { attachment: unknown; record: string };
+      return textResult({ attachment: finalized.attachment, record: finalized.record });
+    }
+
+    // --- Initial Call (enforce write permission on target vault first) ---
+    const vault = await vaultFor("add-attachment", args, ctx, "write");
+    if (ctx.deps.crossDoor && vault.includes("@")) {
+      throw new AccountToolError(
+        "cross_door_unsupported",
+        `add-attachment is not supported for vaults hosted on another door ("${vault}").`,
+        { vault },
+      );
+    }
+
+    const record = typeof args.record === "string" ? args.record.trim() : "";
+    if (!record) {
+      throw new AccountToolError("missing_required_field", "`record` is required: pass the record's id or path.", {
+        field: "record",
+        vault,
+      });
+    }
+
+    const rawFile = args.file;
+    if (rawFile === undefined || rawFile === null || typeof rawFile !== "object" || Array.isArray(rawFile)) {
+      throw new AccountToolError("incomplete_file_reference", INCOMPLETE_FILE_MESSAGE, { field: "file", vault });
+    }
+    const f = rawFile as Record<string, unknown>;
+
+    // --- Path 1: ChatGPT _meta["openai/fileParams"] ({ download_url, file_id, mime_type?, file_name? }) ---
+    if ("download_url" in f || "file_id" in f) {
+      const rawUrl = f.download_url;
+      if (typeof rawUrl !== "string" || rawUrl.trim() === "" || /^chat_upload\b/i.test(rawUrl.trim())) {
+        throw new AccountToolError("incomplete_file_reference", INCOMPLETE_FILE_MESSAGE, { field: "file", vault });
+      }
+      if (typeof f.file_id !== "string" || f.file_id.trim() === "") {
+        throw new AccountToolError("incomplete_file_reference", INCOMPLETE_FILE_MESSAGE, { field: "file.file_id", vault });
+      }
+
+      // Validate SSRF rules up front before touching the vault or network (never echo download_url).
+      try {
+        validateSafeDownloadUrl(rawUrl);
+      } catch (err) {
+        const sde = unwrapSafeDownloadError(err);
+        if (sde) throw new AccountToolError(sde.errorType, sde.message, { ...(sde.extra ?? {}), vault });
+        throw new AccountToolError("invalid_download_url", "The file download URL is invalid.", { vault });
+      }
+
+      const fileName = typeof f.file_name === "string" && f.file_name.trim() !== "" ? f.file_name.trim() : undefined;
+      const mimeType = typeof f.mime_type === "string" && f.mime_type.trim() !== "" ? f.mime_type.trim() : undefined;
+
+      // 1. Pre-flight check on vault DO (record, tag scope, K0 skillAuthority, blocked ext/MIME, quota) BEFORE remote fetch.
+      const preRes = await callVaultApi(ctx.db, ctx.deps, {
+        userId: ctx.accountId,
+        vaultName: vault,
+        method: "POST",
+        apiPath: "/api/attachments/preflight",
+        verb: "write",
+        clientId: ACCOUNT_TOKEN_CLIENT_ID,
+        jsonBody: {
+          record,
+          ...(fileName !== undefined ? { filename: fileName } : {}),
+          ...(mimeType !== undefined ? { mime_type: mimeType } : {}),
+        },
+        signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
+        ...hopAuthOpts,
+      });
+      if (!preRes.ok) {
+        await throwVaultRestRefusal(vault, preRes, "attachment preflight refused");
+      }
+      const pre = (await preRes.json()) as { max_bytes?: unknown };
+      const maxBytes =
+        typeof pre.max_bytes === "number" && Number.isFinite(pre.max_bytes) && pre.max_bytes > 0
+          ? Math.min(Math.floor(pre.max_bytes), MAX_TICKET_UPLOAD_BYTES)
+          : MAX_TICKET_UPLOAD_BYTES;
+
+      // 2. SSRF-safe streaming fetch from ChatGPT's temporary bearer URL (zero logging/echoing of download_url).
+      let fetched: Awaited<ReturnType<typeof safeFetchStream>>;
+      try {
+        fetched = await safeFetchStream(rawUrl, { maxBytes, fetchFn: ctx.deps.remoteFetch });
+      } catch (err) {
+        const sde = unwrapSafeDownloadError(err);
+        if (sde) throw new AccountToolError(sde.errorType, sde.message, { ...(sde.extra ?? {}), vault });
+        throw new AccountToolError("download_failed", "Could not download the file from the provided host.", { vault });
+      }
+
+      const effectiveName = fileName ?? fetched.filename ?? undefined;
+      // A header carries printable ASCII only; anything else is left out and the vault types the file by its name.
+      const mimeCandidate = mimeType ?? fetched.contentType ?? undefined;
+      const effectiveMime = mimeCandidate !== undefined && /^[\x20-\x7e]+$/.test(mimeCandidate) ? mimeCandidate : undefined;
+
+      // 3. Stream directly into vault DO -> R2 (never buffering unbounded bytes in Worker memory).
+      let streamRes: Response;
+      try {
+        streamRes = await callVaultApi(ctx.db, ctx.deps, {
+          userId: ctx.accountId,
+          vaultName: vault,
+          method: "POST",
+          apiPath: "/api/attachments/stream",
+          verb: "write",
+          clientId: ACCOUNT_TOKEN_CLIENT_ID,
+          rawBody: fetched.stream,
+          extraHeaders: {
+            "x-parachute-record": encodeURIComponent(record),
+            ...(effectiveName ? { "x-parachute-filename": encodeURIComponent(effectiveName) } : {}),
+            ...(effectiveMime ? { "x-parachute-mime-type": effectiveMime } : {}),
+            ...(args.transcribe === true ? { "x-parachute-transcribe": "true" } : {}),
+            ...(fetched.contentLength !== null ? { "content-length": String(fetched.contentLength) } : {}),
+          },
+          signal: AbortSignal.timeout(DOWNLOAD_STREAM_TIMEOUT_MS),
+          ...hopAuthOpts,
+        });
+      } catch (err) {
+        fetched.abort();
+        const sde = fetched.exceeded() ?? unwrapSafeDownloadError(err);
+        if (sde instanceof DownloadTooLargeError) {
+          throw new AccountToolError("file_too_large", sde.message, { ...(sde.extra ?? {}), vault });
+        }
+        if (sde) {
+          throw new AccountToolError(sde.errorType, sde.message, { ...(sde.extra ?? {}), vault });
+        }
+        throw new AccountToolError("upload_failed", `${vault}: streaming file upload failed.`, { vault });
+      }
+
+      if (!streamRes.ok) {
+        // The download went over the cap mid-stream: the vault saw a broken body, but the reason is the size.
+        const over = fetched.exceeded();
+        if (over) throw new AccountToolError("file_too_large", over.message, { ...(over.extra ?? {}), vault });
+        await throwVaultRestRefusal(vault, streamRes, "attachment upload refused");
+      }
+      const stored = (await streamRes.json()) as { attachment: unknown; record: string };
+      return textResult({ attachment: stored.attachment, record: stored.record });
+    }
+
+    // --- Path 2: MCP io.modelcontextprotocol/files FileInput ({ id, name?, mimeType, size, digest?, data? }) ---
+    if ("size" in f || "mimeType" in f || "id" in f || "data" in f) {
+      // Inline small file: the vault's own add-attachment, called as every vault tool is from here (vaultTool: its
+      // refusals in its own words, its answer passed through untouched).
+      if (f.data !== undefined) {
+        return inlineAddAttachment.execute(
+          { vault, record, file: f, ...(args.transcribe !== undefined ? { transcribe: args.transcribe } : {}) },
+          ctx,
+        );
+      }
+
+      // Metadata-only out-of-band upload (Call 1).
+      if (f.size === 0) {
+        // Spec: MUST NOT issue an upload target for empty files.
+        throw new AccountToolError("invalid_query", "The file is empty; there is nothing to store.", {
+          field: "file.size",
+          vault,
+        });
+      }
+      if (typeof f.id !== "string" || f.id.length < 1 || f.id.length > 128) {
+        throw new AccountToolError("invalid_query", "`file.id` must be a string of 1 to 128 characters.", {
+          field: "file.id",
+          vault,
+        });
+      }
+      if (typeof f.mimeType !== "string" || f.mimeType.trim() === "") {
+        throw new AccountToolError("missing_required_field", "`file.mimeType` is required.", {
+          field: "file.mimeType",
+          vault,
+        });
+      }
+      if (typeof f.size !== "number" || !Number.isInteger(f.size) || f.size < 0) {
+        throw new AccountToolError("invalid_query", "`file.size` must be a non-negative integer byte count.", {
+          field: "file.size",
+          vault,
+        });
+      }
+
+      // Spec: metadata-only (size > 0, no data) without client upload capability -> JSON-RPC -32021.
+      if (!ctx.clientFiles?.upload) {
+        throw new AccountRpcError(
+          MISSING_CAPABILITY_RPC,
+          "Missing required client capability: io.modelcontextprotocol/files upload",
+          {
+            requiredCapabilities: {
+              extensions: {
+                [FILES_EXTENSION]: { upload: {} },
+              },
+            },
+          },
+        );
+      }
+
+      const stageRes = await callVaultApi(ctx.db, ctx.deps, {
+        userId: ctx.accountId,
+        vaultName: vault,
+        method: "POST",
+        apiPath: "/api/attachments/staged",
+        verb: "write",
+        clientId: ACCOUNT_TOKEN_CLIENT_ID,
+        jsonBody: {
+          record,
+          ...(f.name !== undefined ? { filename: f.name } : {}),
+          mime_type: f.mimeType,
+          size_bytes: f.size,
+          ...(f.digest !== undefined ? { digest: f.digest } : {}),
+          transcribe: args.transcribe === true,
+        },
+        signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
+        ...hopAuthOpts,
+      });
+      if (!stageRes.ok) {
+        await throwVaultRestRefusal(vault, stageRes, "could not prepare attachment upload");
+      }
+
+      const staged = (await stageRes.json()) as {
+        ticket_id: string;
+        expires_at: string;
+        state_expires_at: string;
+        mime_type: string;
+      };
+      const uploadUrl = `${vaultAdvertisedUrl(vault, ctx.deps)}/tickets/${encodeURIComponent(staged.ticket_id)}`;
+      const argsHash = await hashToolArguments(args);
+      const requestState = await signUploadRequestState(
+        ctx.db,
+        {
+          sub: ctx.accountId,
+          vault,
+          tool: "add-attachment",
+          argsHash,
+          ticketId: staged.ticket_id,
+          expiresAtMs: Date.parse(staged.state_expires_at),
+          issuer: ctx.deps.issuer,
+        },
+        ctx.deps.now,
+      );
+
+      const uploadRequired: UploadRequiredResult = {
+        resultType: "upload_required",
+        content: [],
+        uploads: [
+          {
+            fileId: f.id,
+            url: uploadUrl,
+            headers: { "Content-Type": staged.mime_type },
+            credentials: "omit",
+            expiresAt: staged.expires_at,
+          },
+        ],
+        requestState,
+      };
+      return uploadRequired;
+    }
+
+    throw new AccountToolError("incomplete_file_reference", INCOMPLETE_FILE_MESSAGE, { field: "file", vault });
+  },
+};
+
 /**
  * The rest of a vault's tools (T-573), so a connection at this one address loses nothing it would have at a single
  * vault's: list-types, vault-info, doctor, read-attachment and attachment-url for every connection (each at the level
- * its call needs: attachment-url's upload needs write), and manage-types for one that can
+ * its call needs: attachment-url's upload needs write), and add-attachment + manage-types for one that can
  * write somewhere. Words, schemas and hints are the vault's own (account-vault-tools.ts). `docs` is answered here
  * ({@link docsTool}); it sits where a vault lists it.
  */
 function vaultTools(): AccountMcpTool[] {
-  return [
-    ...VAULT_READ_TOOLS.map((t) =>
-      t.name === DOCS_TOOL.name
-        ? docsTool
-        : vaultTool(t, {
-            need: (args) => vaultToolNeed(t.name, args),
-            annotations: vaultToolAnnotations(t.name, false),
-            annotationsFor: (canWrite) => vaultToolAnnotations(t.name, canWrite),
-          }),
-    ),
-    ...VAULT_WRITE_TOOLS.map((t) => vaultTool(t, { need: () => "write", annotations: vaultToolAnnotations(t.name, true), writeOnly: true })),
-  ];
+  const out: AccountMcpTool[] = [];
+  for (const t of VAULT_READ_TOOLS) {
+    if (t.name === DOCS_TOOL.name) {
+      out.push(docsTool);
+    } else {
+      out.push(
+        vaultTool(t, {
+          need: (args) => vaultToolNeed(t.name, args),
+          annotations: vaultToolAnnotations(t.name, false),
+          annotationsFor: (canWrite) => vaultToolAnnotations(t.name, canWrite),
+        }),
+      );
+      if (t.name === "read-attachment") out.push(addAttachmentTool);
+    }
+  }
+  for (const t of VAULT_WRITE_TOOLS) {
+    out.push(vaultTool(t, { need: () => "write", annotations: vaultToolAnnotations(t.name, true), writeOnly: true }));
+  }
+  return out;
 }
 
 /** Where this door's docs are (env PARACHUTE_DOCS_URL; unset: parachute.computer) and the version it runs. */
