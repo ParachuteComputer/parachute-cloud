@@ -124,7 +124,7 @@ account door there): today it serves one vault, chosen at sign-in, with that vau
 | list-types, doctor, read-attachment | yes | no | no | Read one vault's types, its health check, an attachment |
 | vault-info | yes | no | no | Reads the vault's description and types; changes nothing at any level |
 | attachment-url | yes for a read-only connection, else no | no | no | A download link; a connection that can write may also get an upload link, which adds a file and overwrites nothing |
-| add-attachment (only for a connection that can write) | no | no | no | Adds a file the person attached in ChatGPT to one of their records (`_meta["openai/fileParams"]`): Parachute downloads it once from the link ChatGPT hands over and stores it in that vault; overwrites nothing (T-646) |
+| add-attachment (only for a connection that can write) | no | yes | no | Adds a file the person attached in ChatGPT to one of their records (`_meta["openai/fileParams"]`): Parachute downloads it once from the link ChatGPT hands over and stores it in that vault. The hints are the vault's own for its add-attachment (core `toolAnnotations`), which marks it destructive; it adds a file and overwrites nothing (T-646) |
 | manage-types (only for a connection that can write) | no | yes | no | Makes and changes types; renaming, merging or deleting one needs admin on that vault, which this door never carries, so the vault refuses those |
 | docs | yes | no | yes | Reads Parachute's own docs at parachute.computer, nothing of any vault (the same hints a vault gives it) |
 
