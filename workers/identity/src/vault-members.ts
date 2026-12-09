@@ -61,6 +61,14 @@ import { isUniqueViolation } from "./nostr-auth.ts";
 import { getVault, memberLevel, type Vault } from "./vaults.ts";
 import { doorJoinWays, passOnInvite, routeDoorGuests } from "./door-guests.ts";
 import { DOOR_INVITE_PREFIX, acceptDoorInvite, doorInvitesFor, doorSharedFor } from "./door-shares.ts";
+import {
+  clearAllFollowsForVaultStatements,
+  clearFollowsStatements,
+  fetchVaultSkills,
+  followsForVault,
+  memberRulesStatus,
+  type MemberRulesStatus,
+} from "./vault-words.ts";
 
 /** How long an invite stays open. */
 export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -213,13 +221,14 @@ async function openInvites(db: D1Database, vault: Vault, nowIso: string): Promis
   return res.results ?? [];
 }
 
-const personView = (m: MemberRow) => ({
+const personView = (m: MemberRow, workingRules: MemberRulesStatus) => ({
   id: m.user_id,
   name: m.name,
   email: m.email,
   can: m.can,
   signs_in: m.keyed ? ("key" as const) : ("email" as const),
   since: m.created_at,
+  working_rules: workingRules,
 });
 
 const inviteView = (i: InviteRow) => ({ id: i.id, name: i.name, email: i.to_email, can: i.can, expires_at: i.expires_at });
@@ -280,7 +289,10 @@ async function pushMemberCut(db: D1Database, deps: OAuthDeps, vault: Vault, subj
  */
 async function endReach(db: D1Database, deps: OAuthDeps, vault: Vault, subject: string, nowIso: string): Promise<boolean> {
   const grants = await db.prepare("SELECT client_id, scopes FROM grants WHERE user_id = ?").bind(subject).all<{ client_id: string; scopes: string }>();
-  await db.batch(endOldOwnerReach(db, { oldOwner: subject, vault: vault.name, nowIso, grants: grants.results ?? [] }, { sql: "1 = 1", binds: [] }));
+  await db.batch([
+    ...endOldOwnerReach(db, { oldOwner: subject, vault: vault.name, nowIso, grants: grants.results ?? [] }, { sql: "1 = 1", binds: [] }),
+    ...clearFollowsStatements(db, subject, vault.name, nowIso),
+  ]);
   return pushMemberCut(db, deps, vault, subject, true, nowIso);
 }
 
@@ -317,6 +329,7 @@ export function handoverMemberStatements(db: D1Database, vaultId: string, nowIso
     db
       .prepare(`UPDATE vault_invites SET state = 'taken_back', closed_at = ? WHERE vault_id = ? AND state = 'open' AND ${closedHere.sql}`)
       .bind(nowIso, vaultId, ...closedHere.binds),
+    ...clearAllFollowsForVaultStatements(db, vaultId, nowIso, closedHere),
   ];
 }
 
@@ -342,7 +355,12 @@ export async function endMembershipsOfAccount(db: D1Database, deps: OAuthDeps, u
   for (const r of res.results ?? []) {
     const vault = await getVault(db, r.vault_name);
     if (vault) await endMember(db, deps, vault, userId, "account_deleted");
-    else await db.prepare("UPDATE vault_members SET ended_at = ?, ended_how = 'account_deleted' WHERE vault_name = ? AND user_id = ? AND ended_at IS NULL").bind(nowIso, r.vault_name, userId).run();
+    else {
+      await db.batch([
+        db.prepare("UPDATE vault_members SET ended_at = ?, ended_how = 'account_deleted' WHERE vault_name = ? AND user_id = ? AND ended_at IS NULL").bind(nowIso, r.vault_name, userId),
+        ...clearFollowsStatements(db, userId, r.vault_name, nowIso),
+      ]);
+    }
   }
 }
 
@@ -444,8 +462,12 @@ export async function routeVaultMembers(db: D1Database, req: Request, deps: OAut
 
 async function people(db: D1Database, deps: OAuthDeps, vault: Vault): Promise<Response> {
   const nowIso = nowOf(deps).toISOString();
+  const members = await membersOf(db, vault);
+  const followsMap = members.length > 0 ? await followsForVault(db, vault.name, members.map((m) => m.user_id)) : new Map();
+  const live = followsMap.size > 0 ? await fetchVaultSkills(db, deps, vault.ownerUserId, vault.name) : null;
+  const liveRev = live?.rev ?? null;
   return json(200, {
-    people: (await membersOf(db, vault)).map(personView),
+    people: members.map((m) => personView(m, memberRulesStatus(followsMap.get(m.user_id) ?? null, liveRev))),
     invites: (await openInvites(db, vault, nowIso)).map(inviteView),
     limit: PEOPLE_MAX,
   });
@@ -680,6 +702,10 @@ export async function admitMember(
   const { signedIn, setCookie, bound } = session;
   if (user.id === vault.ownerUserId) return err(409, "that_is_you", `You own ${vault.name} already.`);
 
+  const acceptedHere = {
+    sql: "EXISTS (SELECT 1 FROM vault_invites WHERE id = ? AND accepted_by = ? AND closed_at = ?)",
+    binds: [i.id, user.id, nowIso],
+  };
   const res = await db.batch([
     db
       .prepare(
@@ -691,12 +717,13 @@ export async function admitMember(
     db
       .prepare(
         `INSERT INTO vault_members (vault_id, vault_name, user_id, owner_user_id, name, can, invite_id, created_at)
-         SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM vault_invites WHERE id = ? AND accepted_by = ? AND closed_at = ?)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${acceptedHere.sql}
          ON CONFLICT (vault_id, user_id) DO UPDATE SET vault_name = excluded.vault_name, owner_user_id = excluded.owner_user_id,
            name = excluded.name, can = excluded.can, invite_id = excluded.invite_id, created_at = excluded.created_at,
            ended_at = NULL, ended_how = NULL, ai_can = 'read'`,
       )
-      .bind(vault.vaultId, vault.name, user.id, i.from_user_id, i.name, i.can, i.id, nowIso, i.id, user.id, nowIso),
+      .bind(vault.vaultId, vault.name, user.id, i.from_user_id, i.name, i.can, i.id, nowIso, ...acceptedHere.binds),
+    ...clearFollowsStatements(db, user.id, vault.name, nowIso, acceptedHere),
   ]);
   if ((res[0]?.meta.changes ?? 0) === 0) return noInvite();
   // The vault takes their tokens from now on, whatever it was told of them before (an earlier end, or a handover that

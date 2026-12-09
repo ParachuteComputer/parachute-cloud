@@ -53,7 +53,8 @@ import { UploadRefused } from "./attachment-tickets.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
 import { hasScopeForVault, refineMcpVia, type AuthResult, type VaultVerb } from "./auth.js";
 import { applyOnBehalf } from "./rest/write-stamp.js";
-import { tagScopeFor, tagVisibleInScope } from "./rest/tag-scope.js";
+import { tagScopeFor, tagVisibleInScope, scopedCountFilterWithSkillsPin, type TagScopeCtx } from "./rest/tag-scope.js";
+import { skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
 import { getVaultMap, getVaultStats } from "@openparachute/core/src/notes.js";
 import { applyScopeWrappers, idVisibility, NARROWED_TOOLS, scopeVisibility } from "./mcp-tag-scope.js";
 import { NOTE_TOOL_NAMES, recordWords } from "@openparachute/core/src/mcp-records.js";
@@ -314,22 +315,20 @@ export function serverInstruction(
  */
 export function projectionFor(store: Store, auth: AuthResult, docsOrigin: string | null): VaultProjection {
   // Since T-476 the guide pointer is this door's docs URL (none when docs are off), never a record.
-  const projection = buildVaultProjection(store.db as never, { includeStats: true, docsOrigin });
-  if (!auth.scoped_tags) return projection;
-  const scope = tagScopeFor(store, auth.scoped_tags);
+  const scope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags) : null;
+  const countScope = scopedCountFilterWithSkillsPin(store, scope?.allowed ?? null, scope?.raw ?? null, auth.skills_pin);
+  const projection = buildVaultProjection(store.db as never, {
+    includeStats: true,
+    docsOrigin,
+    ...(countScope ? { countScope, statsScope: countScope } : {}),
+  });
+  if (!scope) return projection;
   const visible = (t: string) => tagVisibleInScope(t, scope.allowed, scope.raw);
-  const tagFilter = new Set(scope.allowed ?? []);
-  for (const r of store.db.prepare("SELECT DISTINCT tag_name FROM note_tags").all() as { tag_name: string }[]) {
-    if (visible(r.tag_name)) tagFilter.add(r.tag_name);
-  }
-  const filter = { tagFilter: [...tagFilter] };
   return {
     ...projection,
     tags: projection.tags.filter((t) => visible(t.name)),
     indexed_fields: projection.indexed_fields.map((f) => ({ ...f, tags: f.tags.filter(visible) })).filter((f) => f.tags.length > 0),
     query_hints: [],
-    map: getVaultMap(store.db as never, filter),
-    stats: getVaultStats(store.db as never, filter),
   };
 }
 
@@ -445,6 +444,9 @@ function overrideVaultInfo(
     ctx: VaultInfoContext;
     /** This door's docs origin (cloudDocs), for `getting_started`; null when docs are off. */
     docsOrigin: string | null;
+    /** T-641 C3: vault store + auth for live skills_pin map/stats filtering and `skills_withheld`. */
+    store: Store;
+    auth: AuthResult;
   },
 ): void {
   const { vaultName, ctx } = opts;
@@ -458,7 +460,15 @@ function overrideVaultInfo(
 
     // `help` is answered by the engine's 0.9 surface (shapeRecordSurface) before this runs.
     const includeStats = Boolean(params.include_stats);
-    const projection = buildVaultProjection(ctx.db, { includeStats, docsOrigin: opts.docsOrigin });
+    const scope = opts.auth.scoped_tags ? tagScopeFor(opts.store, opts.auth.scoped_tags) : null;
+    const skillsPin = opts.auth.skills_pin ?? null;
+    const hidden = Boolean(skillsPin && skillsHiddenForPin(ctx.db as never, skillsPin));
+    const countScope = scopedCountFilterWithSkillsPin(opts.store, scope?.allowed ?? null, scope?.raw ?? null, skillsPin);
+    const projection = buildVaultProjection(ctx.db, {
+      includeStats,
+      docsOrigin: opts.docsOrigin,
+      ...(countScope ? { countScope, statsScope: countScope } : {}),
+    });
 
     // Cloud always knows its public origin (the request arrived through it), so
     // base_url is always absolute — unlike bun's loopback-fallback null case.
@@ -481,6 +491,7 @@ function overrideVaultInfo(
     };
     if (projection.getting_started) result.getting_started = projection.getting_started;
     if (projection.stats) result.stats = projection.stats;
+    if (hidden) result.skills_withheld = true;
     return result;
   };
 }
@@ -583,15 +594,25 @@ function visibleTools(
   const writeContext = { actor: auth.actor, via: refineMcpVia(auth.via) };
   // A typed key (T-476): its types are the session's scope. The engine narrows what it can (search, rollups, links,
   // near walks, if_exists, references, files); mcp-tag-scope.ts wraps the rest; scopedTools lists only what is narrowed.
-  const scope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags) : null;
-  const vis = scope ? scopeVisibility(scope) : undefined;
-  const idVis = scope ? idVisibility(store.db as never, scope) : undefined;
+  const tagScope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags) : null;
+  const skillsPin = auth.skills_pin ?? null;
+  const effectiveScope: TagScopeCtx | null =
+    tagScope || skillsPin
+      ? {
+          allowed: tagScope?.allowed ?? null,
+          raw: tagScope?.raw ?? null,
+          skillsPin,
+          ...(auth.grant || skillsPin ? { noHistory: true } : {}),
+        }
+      : null;
+  const vis = effectiveScope ? scopeVisibility(store.db as never, effectiveScope) : undefined;
+  const idVis = effectiveScope ? idVisibility(store.db as never, effectiveScope) : undefined;
   const toolOpts: Parameters<typeof generateMcpTools>[1] = {
     writeContext,
     // T-476: a write's reply carries the record's (or applet's) ready address in the person's Parachute app, and the
     // applets that open it. A typed key's link is made from the record as it sees it (core app-links.ts).
     app,
-    ...(scope ? { linkTagVisible: (t: string) => tagVisibleInScope(t, scope.allowed, scope.raw) } : {}),
+    ...(tagScope ? { linkTagVisible: (t: string) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw) } : {}),
     ...(vis && idVis
       ? {
           expandVisibility: vis,
@@ -600,12 +621,12 @@ function visibleTools(
           aggregateVisibility: vis,
           // `searchVisibility` scopes the engine's cursor paging (its watermark follows visible records only). A
           // search can't take it: the engine ranks a visible-only search inside a temporary FTS table, which a
-          // Durable Object's SQLite refuses; so a typed key's search runs on a second tool set without it, and
-          // query-notes' wrapper filters its results (mcp-tag-scope.ts, T-476 review r3 and the check after it).
+          // Durable Object's SQLite refuses; so a narrowed/pinned search runs on a second tool set without it, and
+          // query-notes' wrapper filters its results (mcp-tag-scope.ts).
           searchVisibility: vis,
           resolveVisibility: vis,
           ambiguityVisible: idVis,
-          mayChangePublished: () => tagVisibleInScope("publish", scope!.allowed, scope!.raw),
+          ...(tagScope ? { mayChangePublished: () => tagVisibleInScope("publish", tagScope.allowed, tagScope.raw) } : {}),
         }
       : {}),
     // 0.9.3 auto hybrid: a question-shaped search with no search_mode also asks the meaning index (a Workers AI embed
@@ -615,8 +636,10 @@ function visibleTools(
     // T-476: only an admin key adds or changes a skill (core skills.ts mayWriteSkills, the box's rule too): a typed
     // key never, and never a member, whatever its token carries (the brief calls a skill the owner's instructions).
     maySkills: mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member === true }),
+    // T-641 C3: skills_pin on core's MCP write/precondition/hiding hooks.
+    ...(skillsPin ? { skillsPin } : {}),
     // T-476 call 4 (core type-declare.ts): a new type takes the fields its records carry; not for a typed key.
-    declareTypeFields: !scope,
+    declareTypeFields: !tagScope,
     // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
     ...(auth.member === true ? { member: true } : {}),
     attachmentTickets: {
@@ -625,9 +648,11 @@ function visibleTools(
       urlBase: attachmentTickets.urlBase,
       // add-attachment (T-476): bytes sent in the call, stored by the ticket spend's own writer (R2, meter, row).
       ...(attachmentTickets.storeUpload ? { storeUpload: attachmentTickets.storeUpload } : {}),
-      // A typed key's ticket names its grant and scope, and is spent only while both still hold (attachment-tickets.ts).
-      ...(vis ? { noteVisible: vis, scopedTags: auth.scoped_tags! } : {}),
+      // A typed key's or skills_pin ticket names its grant/scope/pin, and is spent only while all still hold.
+      ...(vis ? { noteVisible: vis } : {}),
+      ...(tagScope ? { scopedTags: auth.scoped_tags! } : {}),
       ...(auth.grant ? { grant: auth.grant } : {}),
+      ...(skillsPin ? { skillsPin } : {}),
     },
     // read-attachment (the engine adds the tool only when a door wires bytes): ranged R2 reads. Without it an AI
     // app on this door could list a note's files but not look at one, which it can on a box.
@@ -637,9 +662,9 @@ function visibleTools(
     ...(hasScopeForVault(auth.scopes, vaultName, "admin") ? { eraseHistory: "all" as const } : {}),
   };
   const tools = generateMcpTools(store, toolOpts);
-  if (scope) {
+  if (effectiveScope) {
     const searchOnly = generateMcpTools(store, { ...toolOpts, searchVisibility: undefined }).find((t) => t.name === "query-notes");
-    applyScopeWrappers(tools, store, scope, !!auth.grant, searchOnly ? (p) => Promise.resolve(searchOnly.execute(p)) : undefined);
+    applyScopeWrappers(tools, store, effectiveScope, !!auth.grant, searchOnly ? (p) => Promise.resolve(searchOnly.execute(p)) : undefined);
   }
   return tools;
 }
@@ -1239,7 +1264,7 @@ export async function handleMcp(
   // (core ships placeholder executes — "must be configured by the server layer"),
   // then the 0.9 shape and the scope filter. Parity with bun's mcp-tools.ts:
   // override first, so the record surface wraps the real tools.
-  overrideVaultInfo(all, { vaultName, description: served, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null });
+  overrideVaultInfo(all, { vaultName, description: served, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null, store, auth });
   overrideUpdateVault(all, { vaultName, auth, ctx: vaultInfo, description: served });
   // A skills request reads through query-records, which the client never called: it counts no name use.
   const skillsCall = modern && SKILL_METHODS.has(messages[0]?.method ?? "");
@@ -1249,7 +1274,7 @@ export async function handleMcp(
   applyOnBehalf(tools, auth, (by) => {
     const forBy: AuthResult = { ...auth, actor: by, acts_for: null };
     const twin = visibleTools(store, vaultName, forBy, ticketSeam, tickets.bytes, vaultInfo.hybridAuto, app);
-    overrideVaultInfo(twin, { vaultName, description: served, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null });
+    overrideVaultInfo(twin, { vaultName, description: served, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null, store, auth: forBy });
     overrideUpdateVault(twin, { vaultName, auth: forBy, ctx: vaultInfo, description: served });
     return scopedTools(store, twin, vaultName, forBy, countName, docs);
   });
@@ -1269,6 +1294,7 @@ export async function handleMcp(
       vaultName,
       guideTags: () => guideTagsFor(store, auth),
       queryRecords: tools.find((t) => t.name === "query-records"),
+      isWithheld: () => skillsHiddenForPin(store.db as never, auth.skills_pin),
     });
     return handleModern(messages[0]!, { ...ctx, skills });
   }

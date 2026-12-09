@@ -42,7 +42,7 @@
  */
 import type { Note, Store } from "@openparachute/core/src/types.js";
 import type { DeletedNoteRef, HookEvent, HookRegistry, NoteHookPayload } from "@openparachute/core/src/hooks.js";
-import { noteWithinTagScope, scrubNoteTagsByScope, tagScopeFor } from "../rest/tag-scope.js";
+import { noteVisibleWithSkillsPin, scrubNoteTagsByScope, tagScopeFor } from "../rest/tag-scope.js";
 import type { LiveMatcher } from "@openparachute/core/src/live-match.js";
 
 /** Default per-vault concurrent-subscription cap. Over it → 503. */
@@ -71,6 +71,8 @@ interface Subscription {
   readonly matcher: LiveMatcher;
   readonly tagScopeAllowed: Set<string> | null;
   readonly tagScopeRaw: string[] | null;
+  readonly skillsPin: string | null;
+  readonly held: Set<string> | null;
   /** The grant a typed key's subscription is under (T-476): its id, and whether it is in force now. */
   readonly grant?: { id: string; inForce: () => boolean };
   readonly sink: SubscriptionSink;
@@ -186,6 +188,8 @@ export class SubscriptionManager {
     matcher: LiveMatcher;
     tagScopeAllowed: Set<string> | null;
     tagScopeRaw: string[] | null;
+    skillsPin?: string | null;
+    heldIds?: string[];
     /** A typed key's grant (T-476): the subscription closes on the first event after the grant is no longer in force. */
     grant?: { id: string; inForce: () => boolean };
     sink: SubscriptionSink;
@@ -207,6 +211,8 @@ export class SubscriptionManager {
       matcher: args.matcher,
       tagScopeAllowed: args.tagScopeAllowed,
       tagScopeRaw: args.tagScopeRaw,
+      skillsPin: args.skillsPin ?? null,
+      held: args.tagScopeRaw === null && !args.skillsPin ? null : new Set(args.heldIds ?? []),
       ...(args.grant ? { grant: args.grant } : {}),
       sink: args.sink,
       tracksFlush: args.tracksFlush ?? true,
@@ -285,10 +291,16 @@ export class SubscriptionManager {
       }
 
       if (event === "deleted") {
-        // A narrowed subscription can't tell a hidden record's delete from a visible one's (the event has only its
-        // id), so it isn't told: naming the id would show a hidden record existed.
-        if (sub.tagScopeRaw !== null) continue;
         const ref = payload as DeletedNoteRef;
+        // A narrowed subscription can't tell a hidden record's delete from a visible one's (the event has only its
+        // id), so it is told only for a record it already holds: naming any other id would show a hidden record existed.
+        if (sub.tagScopeRaw !== null || sub.skillsPin) {
+          if (sub.held?.has(ref.id)) {
+            this.emit(sub, "remove", { id: ref.id });
+            sub.held.delete(ref.id);
+          }
+          continue;
+        }
         this.emit(sub, "remove", { id: ref.id });
         continue;
       }
@@ -297,12 +309,14 @@ export class SubscriptionManager {
       // A typed key's scope is read from the hierarchy now, at every event (a subtype moved after it subscribed is
       // seen, or dropped, at once: the box's expandTokenTagScopeNow).
       const allowed = sub.tagScopeRaw === null ? sub.tagScopeAllowed : tagScopeFor(store, sub.tagScopeRaw).allowed;
-      const inScope = noteWithinTagScope(note, allowed, sub.tagScopeRaw);
+      const inScope = noteVisibleWithSkillsPin(store.db as never, note, allowed, sub.tagScopeRaw, sub.skillsPin);
       const matches = sub.matcher.match(note) && inScope;
 
       if (matches) {
+        sub.held?.add(note.id);
         this.emit(sub, "upsert", { note: scrubNoteTagsByScope(note, allowed, sub.tagScopeRaw) });
-      } else if (event === "updated" && inScope) {
+      } else if (event === "updated" && (inScope || sub.held?.has(note.id))) {
+        sub.held?.delete(note.id);
         this.emit(sub, "remove", { id: note.id });
       }
     }

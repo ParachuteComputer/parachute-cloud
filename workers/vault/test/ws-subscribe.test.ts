@@ -425,6 +425,24 @@ describe("ws-subscribe — alarm-wake coexistence (transcription-alarm ↔ hiber
 });
 
 describe("ws-subscribe — simulated eviction (the hibernation gate, local)", () => {
+  it("a pinned socket is still told of a delete after an eviction (T-641: its held set is read again on wake)", async () => {
+    const v = freshVault();
+    const kept = await createNote(v, { content: "held before eviction", tags: ["watch"] });
+    const token = await mintToken({ vault: v, scopes: `vault:${v}:read`, permissions: { skills_pin: "none" } });
+    const { h, snapshot } = await openAuthed(v, "?tag=watch", token);
+    expect(snapshot.some((n: any) => n.id === kept.id)).toBe(true);
+
+    await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
+      await inst.__simulateEviction();
+    });
+
+    const del = await op(v, `/api/notes/${kept.id}`, { method: "DELETE" });
+    expect(del.status).toBe(200);
+    const ev = await h.nextMessage();
+    expect(ev).toMatchObject({ type: "remove", id: kept.id });
+    h.close();
+  });
+
   it("push survives an in-memory wipe: rehydrate-on-write → upsert arrives, no re-snapshot", async () => {
     const v = freshVault();
     const { h } = await openAuthed(v, "?tag=watch");

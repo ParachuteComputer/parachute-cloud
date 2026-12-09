@@ -29,6 +29,7 @@ import { createLocalJWKSet, decodeJwt } from "jose";
 import type { Env } from "./env.js";
 import { APP_KEY_CLIENT_ID } from "./app-keys.js";
 import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
+import { MalformedSkillsPinError, parseSkillsPin } from "@openparachute/core/src/skills-rev.js";
 
 export const SCOPE_READ = "vault:read";
 export const SCOPE_WRITE = "vault:write";
@@ -91,6 +92,11 @@ export interface AuthResult {
    * this result to it, or refuses the request when the grant has ended. Null for a credential with no grant.
    */
   grant?: string | null;
+  /**
+   * Shared-vault working-rules pin (`permissions.skills_pin`, T-641 C3): `"none"` (hide all skills) or a 64-char
+   * lowercase SHA-256 hex digest (hide all skills unless live `skillsRev` matches). Null/undefined = unpinned.
+   */
+  skills_pin?: string | null;
   /** The named key this token is (the `key` claim, or the 0.8 shape's `permissions.app_key`), or null. */
   keyName?: string | null;
   /**
@@ -517,7 +523,7 @@ export function refineMcpVia(via: string | null | undefined): string {
  * (`authenticateVaultToken`). A door that starts enforcing a new key adds it here in the same change: `grant` (T-476,
  * typed keys) is read below and enforced by the vault's grants table (grants.ts).
  */
-const KNOWN_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "app_key", "grant"]);
+const KNOWN_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "app_key", "grant", "skills_pin"]);
 /** A grant's id (core grants.ts GRANT_ID_RE): the key's own name. */
 const GRANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
@@ -559,6 +565,7 @@ export async function authenticateVaultToken(
         // `permissions` claim to read a tag scope out of, and the operator is
         // unscoped by definition. The JWT branch below is the one that parses.
         scoped_tags: null,
+        skills_pin: null,
         actor: "operator",
         via: "operator",
         clientId: null,
@@ -675,6 +682,20 @@ export async function authenticateVaultToken(
     };
   }
 
+  // T-641 C3: parse `permissions.skills_pin` fail-closed. Absent/undefined → null (unpinned);
+  // `"none"` or 64-char lowercase hex → kept and enforced across every read/write/export/live surface;
+  // malformed → 401 (never widen to unpinned).
+  let skillsPin: string | null;
+  try {
+    skillsPin = parseSkillsPin(claims.permissions);
+  } catch (err) {
+    if (err instanceof MalformedSkillsPinError) {
+      console.warn(`[auth] JWT rejected: ${err.message}`);
+      return { ok: false, reason: "unauthorized", message: err.message };
+    }
+    throw err;
+  }
+
 
   // Write-attribution axis 2 — the NIP-98 signing pubkey, when present.
   // Fail-soft; see `parsePrincipalPubkey`.
@@ -759,6 +780,7 @@ export async function authenticateVaultToken(
       acts_for: actsFor,
       member,
       grant,
+      skills_pin: skillsPin,
       keyName,
       writer: stampKey !== null
         ? { key: stampKey, label: keyLabel }

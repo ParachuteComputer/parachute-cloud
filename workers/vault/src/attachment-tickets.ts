@@ -22,7 +22,8 @@
  * placement exactly: the ticket IS the credential, and a bearer-less
  * `curl` must be able to spend it.
  */
-import { noteWithinTagScope, tagScopeFor } from "./rest/tag-scope.js";
+import { noteVisibleWithSkillsPin, tagScopeFor } from "./rest/tag-scope.js";
+import { noteIdHiddenBySkillsPin } from "@openparachute/core/src/skills-rev.js";
 import type {
   AttachmentTicket,
   AttachmentTicketProvider,
@@ -66,6 +67,8 @@ interface TicketRow extends Record<string, SqlStorageValue> {
   scoped_tags: string | null;
   /** Upload only (T-641 K0): caller's skill-write standing at mint time; absent fails closed as `"caller-may-not"`. */
   skill_authority: string | null;
+  /** T-641 C3: minting session's `permissions.skills_pin`, re-checked at spend time. */
+  skills_pin: string | null;
 }
 
 /** How long past expiry a staged row stays while a finalize holds it (pruneExpiredStagedRows). */
@@ -159,6 +162,7 @@ function rowToTicket(r: TicketRow): AttachmentTicket {
     ...(r.grant_id ? { grant: r.grant_id } : {}),
     ...(r.scoped_tags ? { scopedTags: JSON.parse(r.scoped_tags) as string[] } : {}),
     ...(skillAuthority ? { skillAuthority } : {}),
+    ...(r.skills_pin ? { skillsPin: r.skills_pin } : {}),
   };
 }
 
@@ -200,6 +204,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     if (!cols.has("grant_id")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN grant_id TEXT");
     if (!cols.has("scoped_tags")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN scoped_tags TEXT");
     if (!cols.has("skill_authority")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN skill_authority TEXT");
+    if (!cols.has("skills_pin")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN skills_pin TEXT");
     this.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS staged_uploads (
         ticket_id TEXT PRIMARY KEY,
@@ -245,8 +250,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     this.storage.sql.exec(`DELETE FROM attachment_tickets WHERE expires_at < ?`, Date.now());
     this.storage.sql.exec(
       `INSERT INTO attachment_tickets
-         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ticket.id,
       ticket.kind,
       ticket.vaultName,
@@ -261,6 +266,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       ticket.grant ?? null,
       ticket.scopedTags ? JSON.stringify(ticket.scopedTags) : null,
       ticket.skillAuthority ?? null,
+      ticket.skillsPin ?? null,
     );
   }
 
@@ -303,6 +309,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     grantId: string | null;
     scopedTags: string[] | null;
     skillAuthority: SkillAuthority;
+    skillsPin?: string | null;
     createdAt: number;
     uploadExpiresAt: number;
     stateExpiresAt: number;
@@ -315,8 +322,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       orphanKeys.push(...this.pruneExpiredStagedRows(now));
       this.storage.sql.exec(
         `INSERT INTO attachment_tickets
-           (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority)
-         VALUES (?, 'staged_upload', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+           (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin)
+         VALUES (?, 'staged_upload', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
         rec.ticketId,
         rec.vaultName,
         rec.createdAt,
@@ -329,6 +336,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.grantId,
         rec.scopedTags ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
+        rec.skillsPin ?? null,
       );
       this.storage.sql.exec(
         `INSERT INTO staged_uploads
@@ -482,13 +490,16 @@ async function takeValidTicket(
   if (!kindMatches || ticket.vaultName !== vaultName || ticket.expiresAt < Date.now()) {
     return null;
   }
-  // A typed key's ticket (T-476): spent only while its grant is in force, and only for a record still in its types.
+  // A typed key's ticket (T-476) or skills_pin ticket (T-641 C3): spent only while its grant is in force, and only
+  // for a record still visible under both its types and the live skills_pin.
   if (ticket.grant !== undefined && !(deps?.grantInForce?.(ticket.grant) ?? false)) return null;
-  if (ticket.scopedTags !== undefined) {
+  if (ticket.scopedTags !== undefined || ticket.skillsPin !== undefined) {
     // The record the ticket is for: an upload names it; a download names only the file, so find its record through it.
     const noteId = ticket.noteId ?? (ticket.attachmentId && deps?.store ? (await deps.store.getAttachment(ticket.attachmentId))?.noteId : undefined);
     const note = noteId && deps?.store ? await deps.store.getNote(noteId) : null;
-    if (!note || !noteWithinTagScope(note, tagScopeFor(deps!.store, ticket.scopedTags).allowed, ticket.scopedTags)) return null;
+    if (!note || !deps?.store) return null;
+    const allowed = ticket.scopedTags ? tagScopeFor(deps.store, ticket.scopedTags).allowed : null;
+    if (!noteVisibleWithSkillsPin(deps.store.db as never, note, allowed, ticket.scopedTags ?? null, ticket.skillsPin ?? null)) return null;
   }
   return ticket;
 }
@@ -793,6 +804,12 @@ async function handleDownloadSpend(ticketId: string, deps: TicketSpendDeps): Pro
       },
       404,
     );
+  }
+  // TOCTOU barrier (T-641 C3): re-verify skills_pin visibility AFTER reading from R2 so a concurrent skill edit
+  // landing during the R2 read cannot slip unapproved skill attachment bytes out.
+  if (ticket.skillsPin && noteIdHiddenBySkillsPin(deps.store.db as never, attachment.noteId, ticket.skillsPin)) {
+    try { await obj.body?.cancel(); } catch {}
+    return ticketNotFound();
   }
 
   // Streams straight from R2 (native chunk-wise `ReadableStream`, same as

@@ -13,6 +13,12 @@
  * exercise the shim + the four DO SQLite unknowns and are cheap to keep.
  */
 import { allowsSkillWrite, isSkillTags, mayWriteSkills, skillAuthorityFromMay, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
+import {
+  buildSkillsSnapshot,
+  noteIdHiddenBySkillsPin,
+  SKILLS_PIN_NONE,
+  skillsHiddenForPin,
+} from "@openparachute/core/src/skills-rev.js";
 import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "@openparachute/core/src/type-write.js";
 import { mcpHeaderRefusal, restWriteStamp } from "./rest/write-stamp.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
@@ -36,12 +42,24 @@ import {
 } from "./auth.js";
 import { NO_TAG_SCOPE } from "./rest/parse.js";
 import { grantInForce, handleGrants, narrowToGrant } from "./grants.js";
-import { noteWithinTagScope, scopeQueryParams, scrubResponseByScope, tagScopeFor, tagScopeForbidden, tagScopedVaultWideForbidden, tagVisibleInScope, type TagScopeCtx } from "./rest/tag-scope.js";
+import {
+  buildNoteVisibility,
+  filterNotesByVisibility,
+  noteVisibleWithSkillsPin,
+  noteWithinTagScope,
+  scopedCountFilterWithSkillsPin,
+  scopeQueryParams,
+  scrubResponseByScope,
+  tagScopeFor,
+  tagScopeForbidden,
+  tagScopedVaultWideForbidden,
+  tagVisibleInScope,
+  type TagScopeCtx,
+} from "./rest/tag-scope.js";
 import { resolveNote } from "./rest/parse.js";
 import { handleView, VIEW_PATH, viewMethodNotAllowed, viewNotFound } from "./view.js";
 import { normalizePath } from "@openparachute/core/src/paths.js";
-import { validateExtension } from "@openparachute/core/src/notes.js";
-import { filterNotesByTagScope } from "./rest/tag-scope.js";
+import { validateExtension, getVaultStats } from "@openparachute/core/src/notes.js";
 import { withValidators } from "@openparachute/core/src/http-validators.js";
 
 /** One record by id or path, on either REST door: `/vault/<v>/api/notes/<x>` or `/vault/<v>/api/records/<x>`. */
@@ -1305,11 +1323,18 @@ export class VaultDO extends DurableObject {
         return viewNotFound();
       }
       let wholeVault = false;
+      let viewVisible: ((note: import("@openparachute/core/src/types.js").Note) => boolean) | undefined;
       if (request.headers.has("Authorization") || extractApiKey(request) !== null) {
         const vauth = await this.authenticate(request, vaultName);
-        wholeVault = !("error" in vauth) && vauth.scoped_tags === null && hasScopeForVault(vauth.scopes, vaultName, "read");
+        if (!("error" in vauth) && vauth.scoped_tags === null && hasScopeForVault(vauth.scopes, vaultName, "read")) {
+          wholeVault = true;
+          if (vauth.skills_pin) {
+            const pin = vauth.skills_pin;
+            viewVisible = (n) => noteVisibleWithSkillsPin(this.store.db as never, n, null, null, pin);
+          }
+        }
       }
-      return handleView(this.store, idOrPath, wholeVault);
+      return handleView(this.store, idOrPath, wholeVault, viewVisible);
     }
 
     const ticketMatch = rest.match(/^\/tickets\/([^/]+)$/);
@@ -1445,8 +1470,8 @@ export class VaultDO extends DurableObject {
         // Semantic-search capability (C2, EXPERIMENTAL) — same placement +
         // shape as self-host's routes.ts `embeddings` field (capability.ts).
         embeddings: await this.embeddingCapability(),
-        // A typed key (T-476): counted through its types only, as /api/vault does for it.
-        stats: auth.scoped_tags ? await this.scopedStats(this.scopeOf(auth)) : await this.store.getVaultStats(),
+        // A typed key or skills_pin: counted through visible notes only, as /api/vault does for it.
+        stats: auth.scoped_tags || auth.skills_pin ? await this.scopedStats(this.scopeOf(auth)) : await this.store.getVaultStats(),
       });
     }
 
@@ -1477,9 +1502,9 @@ export class VaultDO extends DurableObject {
     if ("refusal" in stamp) return stamp.refusal;
     // A typed key (T-476): it reaches only the routes that are narrowed to its types; every other route acts on the
     // whole vault and refuses it (deny by default, the box's tag-scoped refusal).
-    let scope: TagScopeCtx = NO_TAG_SCOPE;
+    // T-641 C3: scopeOf(auth) also carries skillsPin + noHistory for any pinned session.
+    let scope: TagScopeCtx = this.scopeOf(auth);
     if (auth.scoped_tags) {
-      scope = this.scopeOf(auth);
       const gated = await this.grantedRestGate(request, apiPath, auth, scope);
       if (gated instanceof Response) return gated;
       if (gated) request = gated;
@@ -1628,13 +1653,40 @@ export class VaultDO extends DurableObject {
     // export engine into a tar, also stored to R2 for the backup story (§3.3).
     if (apiPath === "/export") {
       if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
-      return this.handleExport(request, vaultName);
+      return this.handleExport(request, vaultName, auth.skills_pin ?? null);
+    }
+
+    // T-641 C3: GET /api/skills — atomic snapshot { rev, skills } for shared-vault working rules.
+    // Read level; refused for tag-limited keys (403 tag_scope_violation); refused for stale/"none" skills_pin
+    // (403 skills_withheld, withheld: true, zero skill text or live rev leaked).
+    if (apiPath === "/skills") {
+      if (request.method !== "GET") {
+        return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+      }
+      if (auth.scoped_tags !== null) {
+        return tagScopedVaultWideForbidden(auth.scoped_tags);
+      }
+      const snapshot = buildSkillsSnapshot(this.store.db as never);
+      if (auth.skills_pin) {
+        if (auth.skills_pin === SKILLS_PIN_NONE || auth.skills_pin !== snapshot.rev) {
+          return json(
+            {
+              error: "Forbidden",
+              error_type: "skills_withheld",
+              withheld: true,
+              message: "This vault's working rules are withheld for this token until its skills_pin matches the current revision.",
+            },
+            403,
+          );
+        }
+      }
+      return Response.json(snapshot, { status: 200, headers: { "Cache-Control": "no-store" } });
     }
 
     if (apiPath.startsWith("/notes")) {
       return scrubResponseByScope(await handleNotes(request, this.store, apiPath.slice(6), deps, scope, writeCtx), scope);
     }
-    if (isDeletedList) return handleDeletedNotes(request, this.store);
+    if (isDeletedList) return handleDeletedNotes(request, this.store, scope);
     if (request.method === "GET" && apiPath === "/writers") return handleWriters(this.store, scope);
     if (apiPath === "/history/compact") {
       if (request.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
@@ -1644,13 +1696,13 @@ export class VaultDO extends DurableObject {
       return handleTags(request, this.store, apiPath.slice(5), scope, { ...writeCtx, vaultName, ...(typeWriteOnly ? { typeWriteOnly: true } : {}) });
     }
     if (apiPath === "/find-path") {
-      return handleFindPath(request, this.store, NO_TAG_SCOPE);
+      return handleFindPath(request, this.store, scope);
     }
     // Doctor — GET /api/doctor (vault#552; cloud#118 item 3, B4). Read-tier:
     // GET → read via the generic gate above, the same way /find-path is gated.
-    // Cloud has no tag-scoped readers, so the scan is always unscoped.
+    // A typed key or skills_pin reader gets the scan through its scope; every other credential's is unscoped.
     if (apiPath === "/doctor") {
-      return handleDoctor(request, this.store, NO_TAG_SCOPE);
+      return handleDoctor(request, this.store, scope);
     }
     // Seed-pack application — POST /api/packs/<name>. Admin-scoped (isPackApply
     // → verb=admin above, cloud#134 A.1 review follow-up): the applier upserts
@@ -1695,11 +1747,12 @@ export class VaultDO extends DurableObject {
         // self-host's routes.ts declares `embeddings` on /api/vault too.
         await this.embeddingCapability(),
         hasScopeForVault(auth.scopes, vaultName, "admin") ? { hybridAutoDefault: CLOUD_HYBRID_AUTO_DEFAULT } : undefined,
+        scope,
       );
       return res;
     }
     if (apiPath.startsWith("/storage")) {
-      return this.handleStorage(request, apiPath.slice(8), vaultName);
+      return this.handleStorage(request, apiPath.slice(8), vaultName, scope);
     }
     if (apiPath.startsWith("/attachments/")) {
       return this.handleAttachmentsApi(request, apiPath.slice(12), vaultName, auth, scope, writeCtx);
@@ -2023,13 +2076,10 @@ export class VaultDO extends DurableObject {
     return tagScopedVaultWideForbidden(raw);
   }
 
-  /** A typed key's counts: through its types only (and their `/` sub-tags in use), never vault-wide. */
+  /** A typed key's or skills_pin's counts: through visible records only, never vault-wide. */
   private async scopedStats(scope: TagScopeCtx) {
-    const tagFilter = new Set(scope.allowed ?? []);
-    for (const r of this.store.db.prepare("SELECT DISTINCT tag_name FROM note_tags").all() as { tag_name: string }[]) {
-      if (tagVisibleInScope(r.tag_name, scope.allowed, scope.raw)) tagFilter.add(r.tag_name);
-    }
-    return this.store.getVaultStats({ tagFilter: [...tagFilter] });
+    const filter = scopedCountFilterWithSkillsPin(this.store, scope.allowed, scope.raw, scope.skillsPin);
+    return filter ? getVaultStats(this.store.db, filter) : this.store.getVaultStats();
   }
 
   /** `request` with the query's hidden tags rewritten (rest/tag-scope.ts scopeQueryParams); null when none were. */
@@ -2061,9 +2111,13 @@ export class VaultDO extends DurableObject {
     return narrowToGrant(auth, this.store, vaultName);
   }
 
-  /** A typed key's tag scope, read from the hierarchy now; NO_TAG_SCOPE for every other credential. */
+  /** A typed key's tag scope + skills_pin + noHistory, read from the hierarchy now. */
   private scopeOf(auth: AuthResult): TagScopeCtx {
-    return auth.scoped_tags ? tagScopeFor(this.store, auth.scoped_tags) : NO_TAG_SCOPE;
+    const base = auth.scoped_tags ? tagScopeFor(this.store, auth.scoped_tags) : NO_TAG_SCOPE;
+    const skillsPin = auth.skills_pin ?? null;
+    const noHistory = Boolean(auth.grant || skillsPin);
+    if (!skillsPin && !noHistory) return base;
+    return { ...base, skillsPin, noHistory };
   }
 
   /** A typed key's grant, for a live subscription: it closes once the grant is no longer in force. */
@@ -3365,9 +3419,10 @@ export class VaultDO extends DurableObject {
     };
 
     const resolveScopedNote = async (recordRef: string) => {
-      const note = await resolveNote(this.store, recordRef);
+      const vis = buildNoteVisibility(this.store.db as never, scope.allowed, scope.raw, scope.skillsPin);
+      const note = await resolveNote(this.store, recordRef, vis);
       if (!note) return null;
-      if (scope.raw !== null && !noteWithinTagScope(note, scope.allowed, scope.raw)) return null;
+      if (!noteVisibleWithSkillsPin(this.store.db as never, note, scope.allowed, scope.raw, scope.skillsPin)) return null;
       return note;
     };
 
@@ -3482,6 +3537,7 @@ export class VaultDO extends DurableObject {
         grantId: auth.grant ?? null,
         scopedTags: auth.scoped_tags ? [...auth.scoped_tags] : null,
         skillAuthority: callerSkillAuthority,
+        skillsPin: auth.skills_pin ?? null,
         createdAt: now,
         uploadExpiresAt,
         stateExpiresAt,
@@ -3537,7 +3593,7 @@ export class VaultDO extends DurableObject {
       if (!note) {
         return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
       }
-      if (scope.raw !== null && !noteWithinTagScope(note, scope.allowed, scope.raw)) {
+      if (!noteVisibleWithSkillsPin(this.store.db as never, note, scope.allowed, scope.raw, scope.skillsPin)) {
         return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
       }
       if (staged.scopedTags !== null) {
@@ -4026,7 +4082,21 @@ export class VaultDO extends DurableObject {
         this.closeWs(ws, WS_CLOSE.PROTOCOL, "invalid subscription query");
         continue;
       }
-      const handle = this.registerWsSub(ws, matcher, att);
+      // A narrowed socket (a typed key's, or a pinned pass's, T-641) is told of a delete only for a record it holds. The
+      // held set isn't kept across hibernation (an attachment is too small for it), so it is read again: the records
+      // the query matches that this socket may see now, which is what the events since its snapshot left it holding.
+      let heldIds: string[] | undefined;
+      if (att.scoped || att.skillsPin) {
+        try {
+          const scope = att.scoped ? tagScopeFor(this.store, att.scoped) : NO_TAG_SCOPE;
+          const raw = await this.store.queryNotes({ ...matcher.opts, limit: Number.MAX_SAFE_INTEGER, offset: undefined });
+          heldIds = filterNotesByVisibility(this.store.db as never, raw, scope.allowed, scope.raw, att.skillsPin ?? null).map((n) => n.id);
+        } catch {
+          this.closeWs(ws, WS_CLOSE.PROTOCOL, "snapshot query failed");
+          continue;
+        }
+      }
+      const handle = this.registerWsSub(ws, matcher, att, heldIds);
       if (handle) this.wsSubs.set(ws, handle);
       else this.closeWs(ws, WS_CLOSE.PROTOCOL, "could not register subscription");
     }
@@ -4212,7 +4282,7 @@ export class VaultDO extends DurableObject {
     let snapshotNotes;
     try {
       const raw = await this.store.queryNotes({ ...matcher.opts, limit: Number.MAX_SAFE_INTEGER, offset: undefined });
-      snapshotNotes = filterNotesByTagScope(raw, scope.allowed, scope.raw);
+      snapshotNotes = filterNotesByVisibility(this.store.db as never, raw, scope.allowed, scope.raw, scope.skillsPin);
     } catch {
       this.closeWs(ws, WS_CLOSE.PROTOCOL, "snapshot query failed");
       return;
@@ -4234,10 +4304,11 @@ export class VaultDO extends DurableObject {
       grant: auth.grant ?? null,
       keyName: auth.keyName ?? null,
       scoped: auth.scoped_tags,
+      skillsPin: auth.skills_pin ?? null,
     };
     ws.serializeAttachment(ready);
 
-    const handle = this.registerWsSub(ws, matcher, ready);
+    const handle = this.registerWsSub(ws, matcher, ready, snapshotNotes.map((n) => n.id));
     if (!handle) {
       this.closeWs(ws, WS_CLOSE.PROTOCOL, "could not register subscription");
       return;
@@ -4287,6 +4358,10 @@ export class VaultDO extends DurableObject {
       this.closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth changes the key's grant");
       return;
     }
+    if ((auth.skills_pin ?? null) !== (att.skillsPin ?? null)) {
+      this.closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth changes skills_pin");
+      return;
+    }
     if (vaultVerbRank(auth.scopes, vaultName) > vaultVerbRank(att.scopeRaw ?? [], vaultName)) {
       this.closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth widens scope");
       return;
@@ -4307,7 +4382,7 @@ export class VaultDO extends DurableObject {
   /** Register a WS subscription with the manager (no manager-cap accounting — the
    *  WS cap is enforced at upgrade via getWebSockets; no flush tracking — the
    *  runtime bounds the socket's outgoing buffer). */
-  private registerWsSub(ws: WebSocket, matcher: LiveMatcher, att: WsAttachment): SubscriptionHandle | null {
+  private registerWsSub(ws: WebSocket, matcher: LiveMatcher, att: WsAttachment, heldIds?: string[]): SubscriptionHandle | null {
     // A typed key's socket (T-476): the types it is held to, and its grant, kept on the attachment across hibernation.
     const scope = att.scoped ? tagScopeFor(this.store, att.scoped) : NO_TAG_SCOPE;
     const grant = this.liveGrant(att.grant, att.keyName);
@@ -4316,6 +4391,8 @@ export class VaultDO extends DurableObject {
       matcher,
       tagScopeAllowed: scope.allowed,
       tagScopeRaw: scope.raw,
+      skillsPin: att.skillsPin ?? null,
+      ...(heldIds ? { heldIds } : {}),
       ...(grant ? { grant } : {}),
       sink: new WsSink(ws),
       tracksFlush: false,
@@ -5404,7 +5481,7 @@ export class VaultDO extends DurableObject {
   }
 
   /** POST /api/storage/upload · GET /api/storage/<date>/<file> — R2-backed. */
-  private async handleStorage(req: Request, subpath: string, vaultName: string): Promise<Response> {
+  private async handleStorage(req: Request, subpath: string, vaultName: string, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
     if (req.method === "POST" && subpath === "/upload") {
       // Refusal bodies carry the same `error_type` (and fields) as the box's (parachute-core routes.ts
       // handleStorage), so a client branches on one vocabulary at every door.
@@ -5470,6 +5547,26 @@ export class VaultDO extends DurableObject {
       const reqPath = `${fileMatch[1]}/${fileMatch[2]}`;
       // Traversal guard (R2 keys are flat, but reject `..` segments for parity).
       if (reqPath.split("/").some((seg) => seg === "..")) return json({ error: "Invalid path", error_type: "invalid_path" }, 403);
+      // T-641 C3: tag-scope and skills_pin gate on raw byte-serve, matching box routes.ts handleStorage.
+      let skillOwnedCheck: (() => Promise<boolean>) | null = null;
+      if (tagScope.raw !== null || Boolean(tagScope.skillsPin)) {
+        const rows = await this.store.getAttachmentsByPath(reqPath);
+        const owningVisible = async (): Promise<boolean> => {
+          for (const att of rows) {
+            const note = await this.store.getNote(att.noteId);
+            if (note && noteVisibleWithSkillsPin(this.store.db as never, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        if (!(await owningVisible())) {
+          return json({ error: "Not found", error_type: "not_found" }, 404);
+        }
+        if (tagScope.skillsPin && rows.some((att) => noteIdHiddenBySkillsPin(this.store.db as never, att.noteId, "none"))) {
+          skillOwnedCheck = owningVisible;
+        }
+      }
       const key = r2Key(vaultName, reqPath);
       // A single `Range: bytes=a-b` gets that part (206), as on a box: a client reads the head of a large file, or
       // seeks in audio, without pulling all of it. Anything else (no header, malformed, several ranges, a start
@@ -5490,6 +5587,11 @@ export class VaultDO extends DurableObject {
       }
       if (!obj) obj = await this.env.ATTACHMENTS.get(key);
       if (!obj) return json({ error: "Not found", error_type: "not_found" }, 404);
+      // TOCTOU barrier (T-641 C3): re-verify skills_pin visibility after reading from R2 for skill-owned files.
+      if (skillOwnedCheck && !(await skillOwnedCheck())) {
+        try { await obj.body?.cancel(); } catch {}
+        return json({ error: "Not found", error_type: "not_found" }, 404);
+      }
       const ext = extLower(reqPath);
       // Extension ONLY, never R2 httpMetadata — the same rule as the ticket
       // download spend and bun's GET /storage/ (vault#617). Pre-#255 ticket
@@ -5545,18 +5647,31 @@ export class VaultDO extends DurableObject {
    *  binaries included, streamed straight out of R2 — never whole-buffered;
    *  the DO has a 128 MB ceiling and voice attachments run tens of MB), store
    *  it to R2 (the backup artifact, §3.3), and return it as a download. */
-  private async handleExport(request: Request, vaultName: string): Promise<Response> {
+  private async handleExport(request: Request, vaultName: string, skillsPin: string | null = null): Promise<Response> {
     const url = new URL(request.url);
     const since = url.searchParams.get("since") ?? undefined;
     const exportedAt = url.searchParams.get("exported_at") ?? undefined;
     // One R2 list pass builds the attachment size index (tar headers + the
     // fixed-length R2 write both need every size before any byte flows).
     const attachments = await buildAttachmentIndex(this.env.ATTACHMENTS, vaultName);
-    const { entries } = await collectExportEntries(
+    const excludeSkills = (n: import("@openparachute/core/src/types.js").Note) =>
+      isSkillTags(n.tags, skillTypeNames(this.store.db));
+    const baseOpts = this.exportOpts(vaultName, { since, exportedAt });
+    let skillsWithheld = Boolean(skillsPin && skillsHiddenForPin(this.store.db as never, skillsPin));
+    let { entries } = await collectExportEntries(
       this.store,
-      this.exportOpts(vaultName, { since, exportedAt }),
+      skillsWithheld ? { ...baseOpts, excludeNote: excludeSkills } : baseOpts,
       attachments,
     );
+    // TOCTOU barrier (T-641 C3): if a skill edit landed while assembling a pinned export, re-assemble without skills.
+    if (!skillsWithheld && skillsPin && skillsHiddenForPin(this.store.db as never, skillsPin)) {
+      skillsWithheld = true;
+      ({ entries } = await collectExportEntries(
+        this.store,
+        { ...baseOpts, excludeNote: excludeSkills },
+        attachments,
+      ));
+    }
     const total = tarSize(entries);
     // The R2 key is ALWAYS server-time-derived (fixed-width ISO with `:`/`.`
     // mapped to `-`, so lexicographic key order is chronological). The
@@ -5567,6 +5682,23 @@ export class VaultDO extends DurableObject {
     // below. Two exports inside the same millisecond overwrite one key —
     // benign: last-write-wins between equivalent backup artifacts.
     const ts = new Date().toISOString().replace(/[:.]/g, "-");
+    // A skills-withheld export must never overwrite the owner's backup tarballs in R2 `exports/`: stream directly.
+    if (skillsWithheld) {
+      const fixed = new FixedLengthStream(total);
+      const streamPromise = streamTar(entries, fixed.writable, (k) => this.env.ATTACHMENTS.get(k));
+      // Keep the promise observed so any mid-stream error aborts cleanly without an unhandled rejection.
+      streamPromise.catch((e) => console.error(`[export ${vaultName}] withheld stream failed: ${errText(e)}`));
+      return new Response(fixed.readable, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/x-tar",
+          "Content-Disposition": `attachment; filename="vault-${vaultName}-${ts}.tar"`,
+          "Content-Length": String(total),
+          "Cache-Control": "no-store",
+          "X-Parachute-Skills-Withheld": "true",
+        },
+      });
+    }
     const key = `${exportPrefix(vaultName)}${ts}.tar`;
     // Export tarballs are operational backup artifacts, NOT user content: they
     // are deliberately EXCLUDED from the r2_bytes cap meter (no meterAdd here),

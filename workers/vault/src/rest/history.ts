@@ -1,6 +1,7 @@
 import type { Store } from "@openparachute/core/src/types.js";
+import { skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
 import { BodyTooLargeError, readCappedBody } from "../restore.js";
-import { json } from "./parse.js";
+import { json, NO_TAG_SCOPE, type TagScopeCtx } from "./parse.js";
 
 const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024;
 
@@ -39,10 +40,14 @@ export async function handleHistoryCompact(req: Request, store: Store): Promise<
 
 /**
  * GET /api/history/deleted — deleted notes that still have history, newest deletion first (T-412). Write (T-476), gated at
- * the DO dispatch boundary; cloud has no tag-scoped passes. Same shape and bounds as the bun door
+ * the DO dispatch boundary. A typed key's pass, or a pinned pass while skills are withheld (T-641), gets a 404: a
+ * deleted record's path could name a skill it never read. Same shape, bounds and refusals as the bun door
  * (packages/vault/src/routes.ts handleDeletedNotes).
  */
-export async function handleDeletedNotes(req: Request, store: Store): Promise<Response> {
+export async function handleDeletedNotes(req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
+  if (tagScope.raw !== null || Boolean(tagScope.skillsPin && skillsHiddenForPin(store.db as never, tagScope.skillsPin))) {
+    return json({ error: "Not found", error_type: "not_found" }, 404);
+  }
   const url = new URL(req.url);
   const num = (name: string, dflt: number) => {
     const raw = url.searchParams.get(name);

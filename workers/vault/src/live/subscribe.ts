@@ -19,7 +19,7 @@
  */
 import type { Store, QueryOpts } from "@openparachute/core/src/types.js";
 import { parseNotesQueryOpts } from "../rest/parse.js";
-import { type TagScopeCtx, filterNotesByTagScope } from "../rest/tag-scope.js";
+import { type TagScopeCtx, filterNotesByVisibility } from "../rest/tag-scope.js";
 import { buildLiveMatcher, unsupportedSubscriptionReason } from "@openparachute/core/src/live-match.js";
 import { snapshotFrame, SseSink, type SubscriptionManager } from "./subscriptions.js";
 
@@ -101,7 +101,7 @@ export async function handleSubscribe(
   let snapshotNotes;
   try {
     const raw = await store.queryNotes(snapshotOpts);
-    snapshotNotes = filterNotesByTagScope(raw, tagScope.allowed, tagScope.raw);
+    snapshotNotes = filterNotesByVisibility(store.db as never, raw, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
   } catch (e: any) {
     if (e && e.name === "QueryError") {
       return json({ error: e.message, code: e.code ?? "INVALID_QUERY" }, 400);
@@ -190,6 +190,8 @@ export async function handleSubscribe(
         matcher,
         tagScopeAllowed: tagScope.allowed,
         tagScopeRaw: tagScope.raw,
+        skillsPin: tagScope.skillsPin ?? null,
+        heldIds: snapshotNotes.map((n) => n.id),
         ...(grant ? { grant } : {}),
         sink,
       });

@@ -101,6 +101,8 @@ export interface WsAttachment {
   grant?: string | null;
   keyName?: string | null;
   scoped?: string[] | null;
+  /** T-641 C3: `permissions.skills_pin` frozen for this socket across hibernation & re-auth. */
+  skillsPin?: string | null;
   /** epoch ms the socket was accepted (the pending-auth deadline base). */
   connectedAt: number;
   /** Opaque per-socket id (logging / debugging). */

@@ -63,6 +63,11 @@ export interface VaultSkillsInput {
   guideTags: () => VaultProjection["tags"];
   /** This connection's `query-records`, or undefined when it can't see it. */
   queryRecords: McpToolDef | undefined;
+  /**
+   * T-641 C3: live `skills_pin` check. When it returns true, vault skill records (`skill://vault/...`) are withheld
+   * across `skills/list`, `skills/get`, `resources/list`, and `resources/read`. Server skills remain available.
+   */
+  isWithheld?: () => boolean;
 }
 
 /** A skills method's answer: a result, or a JSON-RPC error (`code`, `message`, optional `data`), as the SDK says it. */
@@ -79,10 +84,14 @@ export function vaultSkillMethods(input: VaultSkillsInput): (method: string, par
   let server: Promise<BuiltSkill[]> | null = null;
   let vault: Promise<BuiltSkill[]> | null = null;
   const serverOwn = () => (server ??= buildServerSkills(input));
-  const vaultOwn = () => (vault ??= buildVaultSkills(input));
+  const vaultOwn = async () => (input.isWithheld?.() ? [] : await (vault ??= buildVaultSkills(input)));
   const all = async () => [...(await serverOwn()), ...(await vaultOwn())];
   const holding = (uri: string) =>
-    uri.startsWith(`skill://${SERVER_PREFIX}/`) ? serverOwn() : uri.startsWith(`skill://${VAULT_PREFIX}/`) ? vaultOwn() : Promise.resolve([]);
+    uri.startsWith(`skill://${SERVER_PREFIX}/`)
+      ? serverOwn()
+      : uri.startsWith(`skill://${VAULT_PREFIX}/`)
+        ? vaultOwn()
+        : Promise.resolve([]);
   return async (method, params) => {
     const uri = params?.uri;
     switch (method) {
@@ -92,7 +101,7 @@ export function vaultSkillMethods(input: VaultSkillsInput): (method: string, par
       case "skills/get": {
         if (typeof uri !== "string") return invalid(`Invalid params for skills/get: uri: Invalid input: expected string, received ${kindOf(uri)}`);
         const skill = (await holding(uri)).find((s) => s.entry.uri === uri)?.entry;
-        if (!skill) return invalid(`No skill is served at ${uri}`);
+        if (!skill || (uri.startsWith(`skill://${VAULT_PREFIX}/`) && input.isWithheld?.())) return invalid(`No skill is served at ${uri}`);
         return { result: { skill, ...NO_CACHE } };
       }
       case "resources/list":
@@ -114,7 +123,10 @@ export function vaultSkillMethods(input: VaultSkillsInput): (method: string, par
         if (typeof uri !== "string") return invalid(`Invalid params for resources/read: uri: Invalid input: expected string, received ${kindOf(uri)}`);
         for (const s of await holding(uri)) {
           const text = s.files.get(uri);
-          if (text !== undefined) return { result: { contents: [{ uri, mimeType: mimeTypeOf(uri), text }], ...NO_CACHE } };
+          if (text !== undefined) {
+            if (uri.startsWith(`skill://${VAULT_PREFIX}/`) && input.isWithheld?.()) break;
+            return { result: { contents: [{ uri, mimeType: mimeTypeOf(uri), text }], ...NO_CACHE } };
+          }
         }
         return { error: { code: INVALID_PARAMS, message: `Resource not found: ${uri}`, data: { uri } } };
       }
