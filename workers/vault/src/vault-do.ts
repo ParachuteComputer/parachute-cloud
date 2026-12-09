@@ -3297,7 +3297,7 @@ export class VaultDO extends DurableObject {
    */
   private attachmentMintGate(declaredBytes: number, excludeStaged?: string): Response | null {
     if (this.isFrozen()) return planRequiredResponse();
-    const r2Used = this.r2Bytes + this.attachmentTickets.pendingStagedBytes(excludeStaged);
+    const r2Used = this.r2Bytes + this.stagedBytesInR2(excludeStaged);
     const caps = this.planCaps();
     if (caps) {
       if (caps.attachment_bytes === 0) return attachmentsNotIncludedResponse();
@@ -3312,10 +3312,22 @@ export class VaultDO extends DurableObject {
     return null;
   }
 
+  /**
+   * Bytes of staged uploads in R2 but not yet on the meter (T-646). Expired ones are pruned first, here, so what the
+   * gates count and what R2 holds can't drift apart; their objects are deleted after the answer (waitUntil).
+   */
+  private stagedBytesInR2(excludeStaged?: string): number {
+    const orphans = this.attachmentTickets.pruneExpiredStaged();
+    if (orphans.length > 0) {
+      this.ctx.waitUntil(Promise.all(orphans.map((k) => this.env.ATTACHMENTS.delete(k).catch(() => {}))));
+    }
+    return this.attachmentTickets.pendingStagedBytes(excludeStaged);
+  }
+
   /** Remaining attachment byte budget in this vault (0 when frozen or full). */
   private remainingAttachmentBytes(): number {
     if (this.isFrozen()) return 0;
-    const r2Used = this.r2Bytes + this.attachmentTickets.pendingStagedBytes();
+    const r2Used = this.r2Bytes + this.stagedBytesInR2();
     const caps = this.planCaps();
     if (caps) return Math.max(0, caps.attachment_bytes - r2Used);
     const used = usedBytes(Number(this.raw().databaseSize), r2Used);
@@ -3336,7 +3348,7 @@ export class VaultDO extends DurableObject {
     writeCtx: { actor: string | null; via: string | null; maySkills: boolean; member?: boolean },
   ): Promise<Response> {
     if (request.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
-    // Staged uploads a client never finalized: drop their rows and bytes before any gate counts them.
+    // Staged uploads a client never finalized (or whose finalize died holding the row): gone before anything reads them.
     for (const orphanKey of this.attachmentTickets.pruneExpiredStaged()) {
       await this.env.ATTACHMENTS.delete(orphanKey).catch(() => {});
     }
@@ -3504,24 +3516,18 @@ export class VaultDO extends DurableObject {
         json({ error: "This upload is being stored by another call; retry in a moment.", error_type: "finalize_in_progress" }, 409);
       const finalizedAnswer = (body: string) => new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
       if (!staged || staged.vaultName !== vaultName) return invalidState();
-      // Another call holds this row (claimStagedForFinalize): never touch its bytes from here.
-      if (staged.state === "finalizing") return inProgress();
-      if (staged.expiresAt < Date.now()) {
-        if (staged.state !== "finalized") {
-          if (staged.r2Key) await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
-          this.attachmentTickets.deleteStaged(ticketId);
-        }
-        return invalidState();
-      }
 
-      // Drop an unclaimed row and its bytes along with a refusal (pending/uploaded only: a finalized one stays).
+      // Drop the row and its bytes with a refusal, only while no call holds it (the row as it is now, not as read above:
+      // a concurrent Call 2 may have claimed it across an await). A finalized or held row stays.
       const failAndCleanup = async (body: Record<string, unknown>, status: number): Promise<Response> => {
-        if (staged.state === "pending" || staged.state === "uploaded") {
-          if (staged.r2Key) await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
-          this.attachmentTickets.deleteStaged(ticketId);
-        }
+        const dropped = this.attachmentTickets.deleteStagedIfUnclaimed(ticketId);
+        if (dropped?.r2Key) await this.env.ATTACHMENTS.delete(dropped.r2Key).catch(() => {});
         return json(body, status);
       };
+      // A held row past its time is pruned above; one that expired unheld is gone.
+      if (staged.state !== "finalizing" && staged.state !== "finalized" && staged.expiresAt < Date.now()) {
+        return failAndCleanup({ error: "Upload state is invalid or expired", error_type: "invalid_state" }, 400);
+      }
 
       // Re-check grant & record scope before returning even an idempotent result.
       if (staged.grantId && grantInForce(this.store, staged.grantId, staged.grantId) === null) {
@@ -3543,6 +3549,8 @@ export class VaultDO extends DurableObject {
 
       // Idempotent completion on Call 2 retry: return the already-finalized attachment without double-storing.
       if (staged.state === "finalized" && staged.attachmentJson) return finalizedAnswer(staged.attachmentJson);
+      // Another call holds this row (claimStagedForFinalize).
+      if (staged.state === "finalizing") return inProgress();
 
       if (staged.state !== "uploaded" || !staged.r2Key || !staged.relativePath) {
         return json(
@@ -3645,7 +3653,14 @@ export class VaultDO extends DurableObject {
       } catch (e: any) {
         // The row may be written already (a later step, like the transcribe stamp, threw): then it is stored, and a
         // retry must get it rather than upload the file again.
-        const written = (await this.store.getAttachments(staged.noteId).catch(() => [])).find((a) => a.path === relativePath);
+        let written: Attachment | undefined;
+        try {
+          written = (await this.store.getAttachments(staged.noteId)).find((a) => a.path === relativePath);
+        } catch {
+          // Can't tell whether it was written: keep the row for a retry rather than lose track of it.
+          this.attachmentTickets.releaseStagedClaim(ticketId);
+          throw e;
+        }
         if (written) {
           const out = answer(written);
           this.attachmentTickets.markStagedFinalized(ticketId, JSON.stringify(out));

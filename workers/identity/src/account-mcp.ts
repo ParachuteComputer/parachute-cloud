@@ -1365,8 +1365,9 @@ const addAttachmentTool: AccountMcpTool = {
         await throwVaultRestRefusal(vault, finRes, "could not finalize uploaded attachment");
       }
 
+      // The vault's own add-attachment answer ({attachment, record}), as the inline path gives it.
       const finalized = (await finRes.json()) as { attachment: unknown; record: string };
-      return textResult({ vault, record: finalized.record, attachment: finalized.attachment });
+      return textResult({ attachment: finalized.attachment, record: finalized.record });
     }
 
     // --- Initial Call (enforce write permission on target vault first) ---
@@ -1495,7 +1496,7 @@ const addAttachmentTool: AccountMcpTool = {
         await throwVaultRestRefusal(vault, streamRes, "attachment upload refused");
       }
       const stored = (await streamRes.json()) as { attachment: unknown; record: string };
-      return textResult({ vault, record: stored.record, attachment: stored.attachment });
+      return textResult({ attachment: stored.attachment, record: stored.record });
     }
 
     // --- Path 2: MCP io.modelcontextprotocol/files FileInput ({ id, name?, mimeType, size, digest?, data? }) ---

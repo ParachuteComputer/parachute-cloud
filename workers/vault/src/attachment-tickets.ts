@@ -379,16 +379,15 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
   }
 
   /**
-   * Bytes already in R2 for staged uploads not yet finalized (so not yet metered). The storage gates count them, so
-   * uploads a client never finalizes can't take a vault past its cap; they leave with the next prune.
+   * Bytes already in R2 for staged uploads not yet finalized (so not yet metered). The storage gates count them (after
+   * a prune, VaultDO.stagedBytesInR2), so uploads a client never finalizes can't take a vault past its cap.
    */
   pendingStagedBytes(excludeTicketId?: string): number {
     if (!this.hasStagedTable()) return 0;
     const row = this.storage.sql
       .exec<{ n: number | null }>(
-        `SELECT SUM(actual_size) AS n FROM staged_uploads WHERE state IN ('uploaded', 'finalizing') AND ticket_id != ? AND (expires_at >= ? OR state = 'finalizing')`,
+        `SELECT SUM(actual_size) AS n FROM staged_uploads WHERE state IN ('uploaded', 'finalizing') AND ticket_id != ?`,
         excludeTicketId ?? "",
-        Date.now(),
       )
       .toArray()[0];
     return Number(row?.n ?? 0);
@@ -400,6 +399,18 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     const cur = this.storage.sql.exec(`UPDATE staged_uploads SET state = 'finalizing' WHERE ticket_id = ? AND state = 'uploaded'`, ticketId);
     cur.toArray();
     return cur.rowsWritten === 1;
+  }
+
+  /** Delete a row no call holds (pending or uploaded); returns it, so the caller deletes its bytes, or null. */
+  deleteStagedIfUnclaimed(ticketId: string): { r2Key: string | null } | null {
+    this.ensureTable();
+    const row = this.storage.sql
+      .exec<{ r2_key: string | null }>(
+        `DELETE FROM staged_uploads WHERE ticket_id = ? AND state IN ('pending', 'uploaded') RETURNING r2_key`,
+        ticketId,
+      )
+      .toArray()[0];
+    return row ? { r2Key: row.r2_key } : null;
   }
 
   /** Give a claim back after a failure that a retry may get past (an R2 error before anything was stored). */

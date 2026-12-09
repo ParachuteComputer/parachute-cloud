@@ -465,7 +465,8 @@ describe("Claude io.modelcontextprotocol/files two-round-trip upload on /mcp", (
     expect(c2.result.resultType).toBe("complete");
     expect(c2.result.isError).toBeFalsy();
     const out = JSON.parse(c2.result.content[0].text);
-    expect(out.vault).toBe(vaultName);
+    // The vault's own add-attachment answer, the same whichever way the file came.
+    expect(Object.keys(out).sort()).toEqual(["attachment", "record"]);
     expect(out.record).toBe("rec-42");
     expect(out.attachment.size).toBe(payloadBytes.byteLength);
     expect(backend.storedAttachments).toHaveLength(1);
@@ -744,7 +745,8 @@ describe("ChatGPT _meta[\"openai/fileParams\"] server-side fetch-to-R2 on /mcp",
       const body = JSON.parse(rawText);
       expect(body.result.isError).toBeFalsy();
       const out = JSON.parse(body.result.content[0].text);
-      expect(out.vault).toBe(vaultName);
+      // The vault's own add-attachment answer, the same whichever way the file came.
+      expect(Object.keys(out).sort()).toEqual(["attachment", "record"]);
       expect(out.record).toBe("rec-99");
       expect(out.attachment.size).toBe(fileBytes.byteLength);
       expect(backend.storedAttachments).toHaveLength(1);
