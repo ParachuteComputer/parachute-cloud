@@ -3105,7 +3105,7 @@ async function workingRulesFlow(o: {
   const promoted = (await promote.json().catch(() => ({}))) as { updatedAt?: string; skills_rev_after?: string };
   const rev1 = promoted.skills_rev_after ?? "";
   assert(
-    promote.status === 200 && /^[0-9a-f]{64}$/.test(rev1) && rev1 !== s0.body.rev,
+    promote.status === 200 && /^[0-9a-f]{64}$/.test(rev1) && rev1 !== s0.body.rev && !!promoted.updatedAt,
     "working rules: owner promotes a note (if_updated_at + if_skills_rev) → skills_rev_after",
     `status ${promote.status} ${JSON.stringify(promoted).slice(0, 160)}`,
   );
