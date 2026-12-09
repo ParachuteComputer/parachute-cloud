@@ -163,10 +163,14 @@ describe("T-592: /mcp tools/list serves real core schemas for record tools", () 
     // query-records: full core schema + optional vault (NOT required, NOT additionalProperties: false).
     const qr = by.get("query-records")!;
     expect(qr).toBeTruthy();
-    // the engine's words, then the account door's one addition (T-641): what `people` and `writers` on its rows are
+    // the engine's words, then the account door's one factual addition (T-641 / T-573): what `people` and `writers` on its rows are
     expect(qr.description).toBe(
-      `${RECORD_DESCRIPTIONS["query-records"]} In a vault other people write, \`people\` says who each \`createdBy\` and \`lastUpdatedBy\` is, and marks the person you work for; \`writers\` names the app or key behind each \`createdVia\`. Who made a record is always recorded: don't add tags, fields or text to mark it.`,
+      `${RECORD_DESCRIPTIONS["query-records"]} In a vault other people write, \`people\` identifies each \`createdBy\` and \`lastUpdatedBy\` (marking the caller with \`you\`), and \`writers\` names the app or key behind each \`createdVia\`. Authorship is recorded automatically on every record.`,
     );
+    // Plain-descriptions guard (T-573): no imperative directive in any tool description on /mcp.
+    for (const t of listed) {
+      expect(t.description, t.name).not.toMatch(/\bdon't\b|\bdo not\b|\bmust not\b|\bnever\b/i);
+    }
     const coreQr = recordSchema("query-notes", SHORT_TOOLS["query-notes"]!.inputSchema as Record<string, unknown>);
     for (const [prop, def] of Object.entries(coreQr.properties as Record<string, unknown>)) {
       expect(qr.inputSchema.properties[prop], `query-records.${prop}`).toEqual(def);

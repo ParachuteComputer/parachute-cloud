@@ -11,6 +11,7 @@
  *     records the row but does not enqueue a scribe job (no scribe in cloud).
  */
 import type { Store, Note, Attachment } from "@openparachute/core/src/types.js";
+import { isSkillTags, skillAuthorityFromMay, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import { isNoteIdShape } from "@openparachute/core/src/ulid.js";
 import { getImportedVersion, importStorageIndex, parseHistorySelector, projectHistoryRow, ImportedHistoryUnrecoverableError } from "@openparachute/core/src/history-import.js";
 import { latestTombstone } from "@openparachute/core/src/history.js";
@@ -208,7 +209,7 @@ const NON_RETRIABLE_ERROR_CODES = new Set(["audio_too_large", "audio_too_long", 
  * monthly minutes, size ceiling) — a retry never bypasses them; a still-over-
  * budget memo just re-terminals with the limit marker.
  */
-async function handleRetryTranscription(store: Store, note: Note, deps: RestDeps): Promise<Response> {
+async function handleRetryTranscription(store: Store, note: Note, deps: RestDeps, skillAuthority: SkillAuthority): Promise<Response> {
   const atts = await store.getAttachments(note.id);
   const attMeta = (a: Attachment) => (a.metadata as Record<string, unknown> | undefined) ?? {};
   const failed = atts.filter((a) => attMeta(a).transcribe_status === "failed");
@@ -238,12 +239,15 @@ async function handleRetryTranscription(store: Store, note: Note, deps: RestDeps
     m.transcribe_status = "pending";
     m.transcribe_requested_at = new Date().toISOString();
     m.transcribe_origin = typeof m.transcribe_origin === "string" ? m.transcribe_origin : "legacy";
+    // T-641: the run this retry starts carries the retrying caller's standing, never an earlier uploader's.
+    if (skillAuthority === "caller-may") m.transcribe_skill_authority = "caller-may";
+    else delete m.transcribe_skill_authority;
     delete m.transcribe_attempts;
     delete m.transcribe_backoff_until;
     delete m.transcribe_error;
     delete m.transcribe_error_code;
     delete m.transcribe_done_at;
-    await store.setAttachmentMetadata(att.id, m);
+    await store.setAttachmentMetadata(att.id, m, { skillAuthority });
   }
 
   // Restore each retried part's pending marker in the note body (replacing the
@@ -252,8 +256,11 @@ async function handleRetryTranscription(store: Store, note: Note, deps: RestDeps
   // all restorations + one write, OC-guarded with a single conflict-retry;
   // best-effort (the attachments are already reset, so a lost body write only
   // costs the restored spinner, never the re-transcription itself).
+  // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
+  // so its stub is not re-armed.
+  const isSkill = isSkillTags(note.tags, skillTypeNames(store.db));
   const parts = retriable.map((a) => segmentPart(attMeta(a)));
-  for (let attempt = 0; attempt < 2; attempt++) {
+  if (!isSkill) for (let attempt = 0; attempt < 2; attempt++) {
     const fresh = await store.getNote(note.id);
     if (!fresh) break;
     const meta = (fresh.metadata as Record<string, unknown> | undefined) ?? {};
@@ -265,6 +272,7 @@ async function handleRetryTranscription(store: Store, note: Note, deps: RestDeps
         metadata: { ...meta, transcribe_stub: true },
         skipUpdatedAt: true,
         if_updated_at: fresh.updatedAt,
+        skillAuthority,
       });
       break;
     } catch (err: any) {
@@ -447,6 +455,7 @@ async function handleNotesInner(
   const url = new URL(req.url);
   const method = req.method;
   const db = store.db;
+  const callerSkillAuthority = skillAuthorityFromMay(writeCtx.maySkills);
 
   // ---- Collection routes (no ID in path) ----
   if (subpath === "") {
@@ -1152,7 +1161,7 @@ async function handleNotesInner(
             ...linkOptFor(db, tagScope),
             actor: writeCtx.actor,
             via: writeCtx.via,
-            maySkills: writeCtx.maySkills === true,
+            skillAuthority: callerSkillAuthority,
           });
         }
 
@@ -1165,11 +1174,11 @@ async function handleNotesInner(
         }
 
         if (incomingTags.length > 0) {
-          await store.tagNote(result.id, incomingTags);
+          await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority });
           // Redundant with the outer batch loop's applySchemaDefaults (this
           // note isn't in `noMutateIds` — only "ignore" hits are), but harmless
           // (idempotent) — kept so the update/replace branch is self-contained.
-          await applySchemaDefaults(store, db, [result.id], incomingTags);
+          await applySchemaDefaults(store, db, [result.id], incomingTags, callerSkillAuthority);
         }
 
         if (item.links) {
@@ -1217,6 +1226,7 @@ async function handleNotesInner(
               // Write-attribution (vault#298) — REST batch create.
               actor: writeCtx.actor,
               via: writeCtx.via,
+              skillAuthority: callerSkillAuthority,
             });
           } catch (err: any) {
             // Race backstop (vault#555): a concurrent writer's INSERT
@@ -1304,7 +1314,7 @@ async function handleNotesInner(
         // note predates — skip them entirely.
         if (noMutateIds.has(note.id)) continue;
         if (note.tags?.length) {
-          for (const id of await applySchemaDefaults(store, db, [note.id], note.tags)) mutatedIds.add(id);
+          for (const id of await applySchemaDefaults(store, db, [note.id], note.tags, callerSkillAuthority)) mutatedIds.add(id);
         }
       }
       const refreshed =
@@ -1387,17 +1397,23 @@ async function handleNotesInner(
             transcribe_status: "pending" as const,
             transcribe_requested_at: new Date().toISOString(),
             transcribe_origin: "legacy" as const,
+            ...(callerSkillAuthority === "caller-may" ? { transcribe_skill_authority: "caller-may" as const } : {}),
             ...(validSegment ? { segment_index: segIdx } : {}),
           }
         : undefined;
-      const attachment = await store.addAttachment(note.id, body.path, body.mimeType, attMeta);
+      const attachment = await store.addAttachment(note.id, body.path, body.mimeType, attMeta, { skillAuthority: callerSkillAuthority });
       if (optIn) {
-        const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
-        if (noteMeta.transcribe_stub !== true) {
-          await store.updateNote(note.id, {
-            metadata: { ...noteMeta, transcribe_stub: true },
-            skipUpdatedAt: true,
-          });
+        // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
+        // so never stamp `transcribe_stub` on a skill record.
+        if (!isSkillTags(note.tags, skillTypeNames(db))) {
+          const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
+          if (noteMeta.transcribe_stub !== true) {
+            await store.updateNote(note.id, {
+              metadata: { ...noteMeta, transcribe_stub: true },
+              skipUpdatedAt: true,
+              skillAuthority: callerSkillAuthority,
+            });
+          }
         }
         await deps.scheduleTranscription();
       }
@@ -1422,7 +1438,7 @@ async function handleNotesInner(
     const note = await resolveNote(store, idOrPath);
     if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
     if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) return json({ error: "Not found", error_type: "not_found" }, 404);
-    return handleRetryTranscription(store, note, deps);
+    return handleRetryTranscription(store, note, deps, callerSkillAuthority);
   }
 
   const attMatch = sub.match(/^\/attachments\/([^/]+)$/);
@@ -1432,7 +1448,7 @@ async function handleNotesInner(
       const note = await resolveNote(store, idOrPath);
       if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
       if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) return json({ error: "Not found", error_type: "not_found" }, 404);
-      const result = await store.deleteAttachment(note.id, attId);
+      const result = await store.deleteAttachment(note.id, attId, { skillAuthority: callerSkillAuthority });
       if (!result.deleted) return json({ error: "Not found", error_type: "not_found" }, 404);
       // Orphan-delete the R2 object only when no other attachment references it
       // (bun unlinks the fs file here; cloud deletes the R2 key AND decrements
@@ -1472,7 +1488,7 @@ async function handleNotesInner(
         return json({ versions: versions.map(row => projectHistoryProvenance(projectHistoryRow(row), tagScope.allowed !== null)), total: await store.countNoteVersions(id) });
       }
       if (method === "DELETE") {
-        const result = await store.eraseNoteHistory(id);
+        const result = await store.eraseNoteHistory(id, { skillAuthority: callerSkillAuthority });
         return json({ erased: true, id, versions_deleted: result.versionsDeleted, blobs_deleted: result.blobsDeleted });
       }
     } else if (importMatch && method === "GET") {
@@ -1501,6 +1517,7 @@ async function handleNotesInner(
         const restored = await store.restoreNoteVersion(id, storageIndex, {
           actor: writeCtx.actor, via: writeCtx.via,
           ...(body.if_updated_at !== undefined ? { if_updated_at: body.if_updated_at as string } : {}),
+          skillAuthority: callerSkillAuthority,
         });
         return json({ ...attachValidationStatus(store, db, restored), restored_from: "import_ix" in selector ? selector : selector.version_ix, recreated: !note });
       } catch (e: any) {
@@ -1599,6 +1616,7 @@ async function handleNotesInner(
             ...(createExt !== undefined ? { extension: createExt } : {}),
             actor: writeCtx.actor,
             via: writeCtx.via,
+            skillAuthority: callerSkillAuthority,
           };
           const content = (body.content as string | undefined) ?? "";
           gateStrictWrite(store, writeCtx, {
@@ -1608,7 +1626,7 @@ async function handleNotesInner(
             defaultTags: createOpts.tags,
           }, tagScope);
           const createdNote = await store.createNote(content, { ...createOpts, ...linkOptFor(db, tagScope) });
-          if (tagsArr.length > 0) await applySchemaDefaults(store, db, [createdNote.id], tagsArr);
+          if (tagsArr.length > 0) await applySchemaDefaults(store, db, [createdNote.id], tagsArr, callerSkillAuthority);
           const linksAdd = (body.links as any)?.add as { target: string; relationship: string; metadata?: Record<string, unknown> }[] | undefined;
           // `unresolved_link` / `ambiguous_link` warnings (vault#555, vault#570)
           // — a target that doesn't resolve is queued for lazy resolution
@@ -1879,7 +1897,7 @@ async function handleNotesInner(
       if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
         updates.actor = writeCtx.actor;
         updates.via = writeCtx.via;
-        await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), maySkills: writeCtx.maySkills === true });
+        await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
       }
 
       for (const { targetId, relationship } of resolvedLinksToRemove) {
@@ -1887,11 +1905,11 @@ async function handleNotesInner(
       }
 
       if (body.tags?.add?.length) {
-        await store.tagNote(note.id, body.tags.add);
-        await applySchemaDefaults(store, db, [note.id], body.tags.add);
+        await store.tagNote(note.id, body.tags.add, { skillAuthority: callerSkillAuthority });
+        await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority);
       }
       if (body.tags?.remove?.length) {
-        await store.untagNote(note.id, body.tags.remove);
+        await store.untagNote(note.id, body.tags.remove, { skillAuthority: callerSkillAuthority });
       }
 
       // Add links. `unresolved_link` / `ambiguous_link` warnings (vault#555,
@@ -2048,11 +2066,11 @@ async function handleNotesInner(
     if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
     if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) return json({ error: "Not found", error_type: "not_found" }, 404);
     if (erase === "true") {
-      const r = await store.forgetNote(note.id, { actor: writeCtx.actor, via: writeCtx.via });
+      const r = await store.forgetNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
       return json({ deleted: true, id: note.id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
     }
     // The delete revision carries the write stamp, as on the box (routes.ts).
-    await store.deleteNote(note.id, { actor: writeCtx.actor, via: writeCtx.via });
+    await store.deleteNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
     return json({ deleted: true, id: note.id });
   }
 

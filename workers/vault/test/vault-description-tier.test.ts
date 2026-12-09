@@ -5,8 +5,9 @@
  * refused a write token (mcp.test.ts); REST `PATCH /api/vault` took any write
  * token, so a write key could plant a lasting prompt injection.
  *
- * T-476 (11-30, core type-write.ts): a write token may set a description the vault lacks, or replace only the
- * starter text a new vault is given; replacing or clearing a real one stays admin.
+ * T-573: the write-sets-starter-description loophole is removed. Setting, replacing,
+ * or clearing the vault description ALWAYS requires unscoped, non-member `vault:admin`
+ * on both REST (`PATCH /api/vault`) and MCP (`update-vault`).
  *
  * Only the description moves to admin. A PATCH carrying only `config`
  * (audio_retention, auto_transcribe) stays at write: the Notes app connects
@@ -84,13 +85,27 @@ describe("PATCH /api/vault: the description is admin-only (L3-01)", () => {
     expect(((await get.json()) as any).config.audio_retention).toBe("keep");
   });
 
-  it("a write token replaces the starter text a new vault is given, once (T-476, 11-30)", async () => {
+  it("a write token cannot replace even the starter text a new vault is given (T-573)", async () => {
     const v = freshVault("desc");
     const admin = await ADMIN(v);
     const res = await patchVault(v, await WRITE(v), { description: "A made-up reading list." });
-    expect(res.status).toBe(200);
-    expect(await instructions(v, admin)).toContain("A made-up reading list.");
-    expect((await patchVault(v, await WRITE(v), { description: "Another." })).status).toBe(403);
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as any;
+    expect(body.error_type).toBe("insufficient_scope");
+    expect(body.required_scope).toBe("vault:admin");
+    expect(await instructions(v, admin)).not.toContain("A made-up reading list.");
+  });
+
+  it("a member token cannot set the vault description (write gets 403, forged member+admin gets 401) (T-573)", async () => {
+    const v = freshVault("desc");
+    const memberWrite = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read`, member: true });
+    const resWrite = await patchVault(v, memberWrite, { description: "Member hijack." });
+    expect(resWrite.status).toBe(403);
+    const body = (await resWrite.json()) as any;
+    expect(body.error_type).toBe("insufficient_scope");
+    const memberAdmin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read`, member: true });
+    expect((await patchVault(v, memberAdmin, { description: "Member admin hijack." })).status).toBe(401);
+    expect(await instructions(v, await ADMIN(v))).not.toContain("Member");
   });
 
   it("a write token's first description beside config.search is refused whole: search settings are admin's", async () => {

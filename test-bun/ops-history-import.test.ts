@@ -44,18 +44,18 @@ const big = (i: number) => "made-up prose that compacts. ".repeat(200) + `#${i}`
 async function makeBox(opts: { complete?: boolean; secondRun?: boolean } = {}): Promise<Database> {
   const db = new Database(":memory:");
   const store = new SqliteStore(db as never);
-  await store.createNote("plain", { id: "n-0-no-history", path: "None" });
-  await store.createNote("a0", { id: "n-1-a", path: "A" });
-  await store.updateNote("n-1-a", { content: "a1" });
-  await store.createNote("b now", { id: "n-2-b", path: "B" });
-  await store.createNote(big(0), { id: "n-3-c", path: "C" });
-  for (let i = 1; i < 13; i++) await store.updateNote("n-3-c", { content: big(i) });
+  await store.createNote("plain", { id: "n-0-no-history", path: "None", skillAuthority: "owner-below-door" });
+  await store.createNote("a0", { id: "n-1-a", path: "A", skillAuthority: "owner-below-door" });
+  await store.updateNote("n-1-a", { content: "a1", skillAuthority: "owner-below-door" });
+  await store.createNote("b now", { id: "n-2-b", path: "B", skillAuthority: "owner-below-door" });
+  await store.createNote(big(0), { id: "n-3-c", path: "C", skillAuthority: "owner-below-door" });
+  for (let i = 1; i < 13; i++) await store.updateNote("n-3-c", { content: big(i), skillAuthority: "owner-below-door" });
   store.compactHistory({ noteId: "n-3-c", budgetMs: 5000, maxNotes: 1 });
-  await store.createNote("d0", { id: "n-4-d", path: "D" });
-  await store.updateNote("n-4-d", { content: "d1" });
-  await store.createNote("gone", { id: "n-5-gone", path: "Gone" });
-  await store.updateNote("n-5-gone", { content: "gone 2" });
-  await store.deleteNote("n-5-gone");
+  await store.createNote("d0", { id: "n-4-d", path: "D", skillAuthority: "owner-below-door" });
+  await store.updateNote("n-4-d", { content: "d1", skillAuthority: "owner-below-door" });
+  await store.createNote("gone", { id: "n-5-gone", path: "Gone", skillAuthority: "owner-below-door" });
+  await store.updateNote("n-5-gone", { content: "gone 2", skillAuthority: "owner-below-door" });
+  await store.deleteNote("n-5-gone", { skillAuthority: "owner-below-door" });
   beginImportRun(db as never, RUN);
   for (const [id, bodies] of [["n-1-a", ["a old 1", "a old 2"]], ["n-2-b", ["b old"]]] as const) {
     applyImportedNote(db as never, {
@@ -109,7 +109,7 @@ async function makeCloud(box: Database): Promise<Database> {
   const db = new Database(":memory:");
   const store = new SqliteStore(db as never);
   for (const row of box.prepare("SELECT id, content, path FROM notes ORDER BY id").all() as { id: string; content: string; path: string }[]) {
-    await store.createNote(row.content, { id: row.id, path: row.path });
+    await store.createNote(row.content, { id: row.id, path: row.path, skillAuthority: "owner-below-door" });
   }
   return db;
 }
@@ -325,8 +325,8 @@ async function boxFile(notes = BATCH_MAX_NOTES + 1): Promise<string> {
   const store = new SqliteStore(db as never);
   for (let i = 0; i < notes; i++) {
     const id = `n-${String(i).padStart(4, "0")}`;
-    await store.createNote(`${id} first`, { id, path: id });
-    await store.updateNote(id, { content: `${id} now` });
+    await store.createNote(`${id} first`, { id, path: id, skillAuthority: "owner-below-door" });
+    await store.updateNote(id, { content: `${id} now`, skillAuthority: "owner-below-door" });
   }
   beginImportRun(db as never, RUN);
   db.prepare("UPDATE history_import_runs SET status = 'complete'").run();

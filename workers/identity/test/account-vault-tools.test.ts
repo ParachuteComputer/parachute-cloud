@@ -86,18 +86,20 @@ describe("tools/list: a vault's tools at the account door", () => {
     for (const t of listed.filter((x) => x.name !== "create-vault")) expect({ tool: t.name, readOnly: t.annotations.readOnlyHint }).toEqual({ tool: t.name, readOnly: true });
   });
 
-  test("a write connection also lists manage-types; vault-info and attachment-url say they can change the vault", async () => {
+  test("a write connection also lists manage-types; vault-info stays read-only, update-vault is never listed, and attachment-url says it can change the vault", async () => {
     const a = app();
     const p = await person(1);
     for (const verb of ["write", "admin"]) {
       const by = new Map((await a.tools(await p.sign([`account:${p.id}:vaults:*:${verb}`]))).map((t) => [t.name, t]));
+      expect(by.has("update-vault"), verb).toBe(false);
       expect(by.get("manage-types")?.annotations, verb).toEqual({ title: "Manage types", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
-      expect(by.get("vault-info")!.annotations).toEqual({ title: "Vault info", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-      expect(by.get("attachment-url")!.annotations).toEqual({ title: "Attachment upload/download URL", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+      expect(by.get("vault-info")!.annotations, verb).toEqual({ title: "Vault info", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      expect(by.get("attachment-url")!.annotations, verb).toEqual({ title: "Attachment upload/download URL", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
     }
     // A connection write on one vault and read on another is a writer: the hints are the safe side's.
     const mixed = new Map((await a.tools(await p.sign([`account:${p.id}:vaults:${p.names[0]}:write`]))).map((t) => [t.name, t]));
     expect(mixed.has("manage-types")).toBe(true);
+    expect(mixed.has("update-vault")).toBe(false);
   });
 
   test("each vault tool names its vault (required); docs names none; the whole writer's list stays small", async () => {
@@ -240,7 +242,6 @@ describe("a vault's tools: one named vault, at the level the call needs there", 
       ["manage-types", { action: "merge", sources: ["receipt"], target: "bill" }],
       ["manage-types", { action: "migrate", name: "bill", field: "amount", transform: { kind: "to_int" }, apply: true }],
       ["manage-types", { action: "delete", name: "unused_draft" }],
-      ["vault-info", { description: "A made-up vault." }],
       ["attachment-url", { action: "upload", record: "r1", filename: "a.txt", size_bytes: 3 }],
       // No action at all is not a read: only a plain download is.
       ["attachment-url", { record: "r1", filename: "a.txt", size_bytes: 3 }],

@@ -575,6 +575,77 @@ describe("account MCP — create-vault", () => {
     await seedVault("taken-name", id);
     expect(refused(await call("taken-name"), "vault_taken").message).toBe("That vault name is already taken.");
   });
+
+  test("optional description is trimmed, persisted via PATCH /api/vault, and returned; invalid shapes refused (T-573)", async () => {
+    const id = await seedOwner("cv-desc@example.com", "power");
+    const { token } = await mintVaultsToken(id, { blanket: true });
+    const seen: { method: string; url: string; path: string; body: unknown }[] = [];
+    const vaultFetch: OAuthDeps["vaultFetch"] = async (input, init) => {
+      const req = new Request(input, init);
+      const text = await req.clone().text();
+      seen.push({ method: req.method, url: req.url, path: new URL(req.url).pathname, body: text ? JSON.parse(text) : null });
+      return Response.json({ ok: true });
+    };
+
+    // Valid description: trimmed, PATCHed to /api/vault, returned in response.
+    const res = await handleAccountMcp(
+      db(),
+      mcpReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "garden", description: "  Seasonal planting notes.  " } })),
+      mcpDeps({ vaultFetch }),
+    );
+    const out = toolPayload((await callJson(res)).body);
+    expect(out.name).toBe("garden");
+    expect(out.description).toBe("Seasonal planting notes.");
+    const patch = seen.find((s) => s.method === "PATCH" && s.path.endsWith("/api/vault") && s.url.includes("garden"));
+    expect(patch?.body).toEqual({ description: "Seasonal planting notes." });
+
+    // Whitespace-only description: omitted from result and no PATCH sent.
+    seen.length = 0;
+    const blank = await handleAccountMcp(
+      db(),
+      mcpReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "blankdesc", description: "   " } })),
+      mcpDeps({ vaultFetch }),
+    );
+    const blankOut = toolPayload((await callJson(blank)).body);
+    expect(blankOut.name).toBe("blankdesc");
+    expect("description" in blankOut).toBe(false);
+    expect(seen.some((s) => s.method === "PATCH" && s.path.endsWith("/api/vault"))).toBe(false);
+
+    // Non-string and >10,000-char descriptions are refused before creating the vault.
+    seen.length = 0;
+    const nonStr = await handleAccountMcp(
+      db(),
+      mcpReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "badtype", description: 42 } })),
+      mcpDeps({ vaultFetch }),
+    );
+    refused((await callJson(nonStr)).body, "invalid_description");
+    const tooLong = await handleAccountMcp(
+      db(),
+      mcpReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "toolong", description: "a".repeat(10_001) } })),
+      mcpDeps({ vaultFetch }),
+    );
+    refused((await callJson(tooLong)).body, "invalid_description");
+    expect(seen).toHaveLength(0);
+
+    // If PATCH /api/vault fails, the vault still exists: create-vault answers success, says the description did not
+    // take (never claims it landed), and does not refuse (a refusal makes an AI retry into a second vault).
+    const failPatch: OAuthDeps["vaultFetch"] = async (input, init) => {
+      const req = new Request(input, init);
+      if (req.method === "PATCH" && new URL(req.url).pathname.endsWith("/api/vault")) {
+        return new Response("boom", { status: 500 });
+      }
+      return Response.json({ ok: true });
+    };
+    const failed = await handleAccountMcp(
+      db(),
+      mcpReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "patchfail", description: "Will fail patch" } })),
+      mcpDeps({ vaultFetch: failPatch }),
+    );
+    const failedOut = toolPayload((await callJson(failed)).body);
+    expect(failedOut.name).toBe("patchfail");
+    expect(failedOut.description_set).toBe(false);
+    expect("description" in failedOut).toBe(false);
+  });
 });
 
 // --- no token EVER in any tool result ----------------------------------------

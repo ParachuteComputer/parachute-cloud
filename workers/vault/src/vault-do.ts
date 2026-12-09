@@ -12,8 +12,8 @@
  * fts) so the spike conformance suite (test/spike.test.ts) keeps passing — they
  * exercise the shim + the four DO SQLite unknowns and are cheap to keep.
  */
-import { mayWriteSkills } from "@openparachute/core/src/skills.js";
-import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER, writeMaySetVaultDescription } from "@openparachute/core/src/type-write.js";
+import { isSkillTags, mayWriteSkills, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
+import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "@openparachute/core/src/type-write.js";
 import { mcpHeaderRefusal, restWriteStamp } from "./rest/write-stamp.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
 import { DurableObject } from "cloudflare:workers";
@@ -122,6 +122,7 @@ import { WELCOME_SEEDED_KEY, withCloudGuideText } from "./welcome.js";
 import {
   SEED_PACK_NAMES,
   applySeedPack,
+  currentStarterDescription,
   getSeedPack,
   DEFAULT_VAULT_DESCRIPTION,
   IMPORTED_VAULT_DESCRIPTION,
@@ -1412,7 +1413,7 @@ export class VaultDO extends DurableObject {
       const caps = this.capsCapability();
       return json({
         name: this.config!.name,
-        description: this.config!.description,
+        description: typeof this.config!.description === "string" ? currentStarterDescription(this.config!.description) : null,
         createdAt: this.config!.createdAt,
         // Legacy back-compat: the SUMMED effective cap (notes + attachment).
         cap_bytes: this.capBytes(),
@@ -1506,23 +1507,24 @@ export class VaultDO extends DurableObject {
     const isHistoryCompact = request.method === "POST" && apiPath === "/history/compact";
     const isDeletedList = request.method === "GET" && apiPath === "/history/deleted";
     // The description is what every connected AI reads as its instructions (MCP initialize), so writing it is
-    // curation: admin, as MCP vault-info already required (T-419, audit L3-01; same rule as the bun vault). A PATCH
-    // with only `config` stays at write: the Notes app connects with vault:read vault:write and sets audio retention
-    // there. The gate reads a clone of the body with the same Request.json() the handler uses; a body that doesn't
-    // parse isn't a description write (the handler then fails on it, as before).
+    // curation: unscoped non-member admin only (T-419, audit L3-01; T-573, matching MCP `update-vault` and the bun
+    // vault). A PATCH with only `config` (without `config.search`) stays at write: the Notes app connects with
+    // vault:read vault:write and sets audio retention there. The gate reads a clone of the body with the same
+    // Request.json() the handler uses; a body that doesn't parse isn't a description write (the handler then fails on
+    // it, as before).
     let namesDescription = false;
     const isDescriptionWrite = request.method === "PATCH" && apiPath === "/vault" &&
       await request.clone().json().then(
         // The vault's search settings are vault-wide too (config.search, 0.9.3): admin, as on a box.
         (b: unknown) =>
           b !== null && typeof b === "object" && !Array.isArray(b) && ((namesDescription = "description" in b), true) &&
-          ("description" in b || ((b as { config?: unknown }).config !== null && typeof (b as { config?: unknown }).config === "object" && "search" in ((b as { config: object }).config))) &&
-          // T-476 (11-30, core type-write.ts): write with no tag scope may set a description the vault lacks (or replace
-          // only its starter text), as on a box; any other description write stays admin.
-          !((b as { config?: { search?: unknown } }).config?.search === undefined && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
-            writeMaySetVaultDescription(this.config!.description, (b as { description?: unknown }).description, { member: auth.member === true })),
+          ("description" in b || ((b as { config?: unknown }).config !== null && typeof (b as { config?: unknown }).config === "object" && "search" in ((b as { config: object }).config))),
         () => false,
       );
+    // A member (T-476, T-573): the description is the owner's, and no level a member can hold changes that.
+    if (isDescriptionWrite && namesDescription && auth.member === true) {
+      return json({ error: "Forbidden", error_type: "insufficient_scope", message: VAULT_DESCRIPTION_MEMBER, hint: MEMBER_HINT, granted_scopes: auth.scopes }, 403);
+    }
     // T-476 / T-581 (docs/contracts/write-defines-types.md, "REST"): `/api/types/*` (the record door) takes the rule
     // MCP's manage-types has: an unscoped owner write credential without admin may perform lossless schema evolution
     // (update, rename, merge, migrate, empty delete). The handler judges each change (core type-write.ts).
@@ -1535,10 +1537,6 @@ export class VaultDO extends DurableObject {
       ? "admin"
       : isDeletedList ? "write" : verbForMethod(request.method);
     if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
-      // A member (T-476): the description is the owner's, and no level a member can hold changes that.
-      if (isDescriptionWrite && namesDescription && auth.member === true) {
-        return json({ error: "Forbidden", error_type: "insufficient_scope", message: VAULT_DESCRIPTION_MEMBER, hint: MEMBER_HINT, granted_scopes: auth.scopes }, 403);
-      }
       return insufficientScope(requiredVerb, vaultName, auth.scopes);
     }
 
@@ -4408,6 +4406,19 @@ export class VaultDO extends DurableObject {
     const fresh = (await this.store.getAttachment(attachment.id)) ?? attachment;
     const meta: Record<string, unknown> = { ...(fresh.metadata ?? {}) };
     if (meta.transcribe_status !== "pending") return;
+    // T-641: the uploader's skill standing, stamped on the attachment by the door at upload/retry (never from the
+    // caller's body). It governs this attachment's status writes; note body writes always pass "caller-may-not", so
+    // a recording never writes into a skill's instructions.
+    const attSkillAuthority: SkillAuthority = meta.transcribe_skill_authority === "caller-may" ? "caller-may" : "caller-may-not";
+    // A recording on a skill from someone without skill standing (attached before T-641, or before the record became
+    // a skill) is not transcribed: mark it failed so it leaves the pending queue and the provider is never called.
+    if (attSkillAuthority === "caller-may-not") {
+      const owner = await this.store.getNote(fresh.noteId);
+      if (owner && isSkillTags(owner.tags, skillTypeNames(this.store.db))) {
+        await this.markSkillRefused(attachment, meta);
+        return;
+      }
+    }
     const attempts = typeof meta.transcribe_attempts === "number" ? meta.transcribe_attempts : 0;
     // Per-segment slot (voice W2): a segmented attachment resolves into its
     // OWN `(part N)` marker in the shared note body; an un-segmented one keeps
@@ -4420,12 +4431,12 @@ export class VaultDO extends DurableObject {
     // --- Entitlement gate: no plan voice → honest terminal, no eternal spinner.
     const ent = this.config?.transcription;
     if (!ent?.enabled) {
-      await this.markTerminal(vaultName, attachment, meta, "voice not enabled for this plan", unavailable);
+      await this.markTerminal(vaultName, attachment, meta, "voice not enabled for this plan", unavailable, attSkillAuthority);
       return;
     }
     // --- Soft cap: out of monthly minutes → limit marker, never touch text.
     if (ent.minutes_limit - this.usedMinutesThisMonth() <= 0) {
-      await this.markTerminal(vaultName, attachment, meta, "monthly voice limit reached", TRANSCRIPT_LIMIT_REACHED);
+      await this.markTerminal(vaultName, attachment, meta, "monthly voice limit reached", TRANSCRIPT_LIMIT_REACHED, attSkillAuthority);
       return;
     }
 
@@ -4448,13 +4459,14 @@ export class VaultDO extends DurableObject {
         { ...meta, transcribe_error_code: "audio_too_large" },
         `audio too large (${head.size} bytes)`,
         unavailable,
+        attSkillAuthority,
       );
       return;
     }
     const obj = await this.env.ATTACHMENTS.get(key);
     if (!obj) {
       // Audio gone — nothing to transcribe. Terminal (never loops).
-      await this.markTerminal(vaultName, attachment, meta, "audio file not found", unavailable);
+      await this.markTerminal(vaultName, attachment, meta, "audio file not found", unavailable, attSkillAuthority);
       return;
     }
     const audio = new Uint8Array(await obj.arrayBuffer());
@@ -4489,19 +4501,32 @@ export class VaultDO extends DurableObject {
           { ...meta, transcribe_attempts: nextAttempts, ...(apiErr?.code ? { transcribe_error_code: apiErr.code } : {}) },
           errMsg,
           unavailable,
+          attSkillAuthority,
         );
         return;
       }
       // Exponential backoff (30s, 2m, …), re-checked when the alarm re-fires.
       const backoffMs = 30_000 * Math.pow(4, nextAttempts - 1);
       const backoffUntil = new Date(Date.now() + backoffMs).toISOString();
-      await this.store.setAttachmentMetadata(attachment.id, {
-        ...meta,
-        transcribe_status: "pending",
-        transcribe_attempts: nextAttempts,
-        transcribe_backoff_until: backoffUntil,
-        transcribe_error: errMsg,
-      });
+      try {
+        await this.store.setAttachmentMetadata(
+          attachment.id,
+          {
+            ...meta,
+            transcribe_status: "pending",
+            transcribe_attempts: nextAttempts,
+            transcribe_backoff_until: backoffUntil,
+            transcribe_error: errMsg,
+          },
+          { skillAuthority: attSkillAuthority },
+        );
+      } catch (e: any) {
+        if (e?.code === "SKILL_NEEDS_ADMIN") {
+          await this.markSkillRefused(attachment, meta);
+          return;
+        }
+        throw e;
+      }
       return;
     }
 
@@ -4561,10 +4586,24 @@ export class VaultDO extends DurableObject {
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
     delete doneMeta.transcribe_error_code;
-    await this.store.setAttachmentMetadata(attachment.id, doneMeta);
+    try {
+      await this.store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: attSkillAuthority });
+    } catch (e: any) {
+      // Note became a skill while transcription was in flight: mark cleanly failed so the queue never loops. The
+      // transcript stays on the attachment (never in the skill's body): the raw is always preserved. The provider did
+      // the work, so its minutes are metered here too (once: the attachment leaves the pending queue).
+      if (e?.code === "SKILL_NEEDS_ADMIN") {
+        const { transcribe_done_at: _done, ...kept } = doneMeta;
+        await this.markSkillRefused(attachment, kept);
+        if (typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
+        return;
+      }
+      throw e;
+    }
 
-    // --- Meter the audio duration (the plan concern). No duration reported →
-    // don't meter (a follow-on could fall back to a byte-rate estimate).
+    // --- Meter the audio duration (the plan concern), once the status write took (a failed write leaves the
+    // attachment pending and the alarm runs it again). No duration reported → don't meter (a follow-on could fall
+    // back to a byte-rate estimate).
     if (typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
 
     // --- Retention: drop the R2 audio (+ decrement the storage meter) on
@@ -4576,6 +4615,25 @@ export class VaultDO extends DurableObject {
         console.warn(`[transcribe ${vaultName}] retention delete failed:`, errText(e));
       }
     }
+  }
+
+  /**
+   * T-641: mark a pending attachment on a skill whose uploader lacked skill standing as cleanly failed
+   * (`skill_needs_admin`) so it leaves the pending queue without infinite retries. This one status write is the
+   * server recording its own refusal, so it goes below the door; an admin's retry re-arms it with admin standing.
+   */
+  private async markSkillRefused(attachment: Attachment, meta: Record<string, unknown>): Promise<void> {
+    const why = "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)";
+    await this.store.setAttachmentMetadata(
+      attachment.id,
+      {
+        ...meta,
+        transcribe_status: "failed",
+        transcribe_error: why,
+        transcribe_error_code: "skill_needs_admin",
+      },
+      { skillAuthority: "owner-below-door" },
+    );
   }
 
   /**
@@ -4591,12 +4649,25 @@ export class VaultDO extends DurableObject {
     meta: Record<string, unknown>,
     error: string,
     marker: string,
+    skillAuthority: SkillAuthority,
   ): Promise<void> {
-    await this.store.setAttachmentMetadata(attachment.id, {
-      ...meta,
-      transcribe_status: "failed",
-      transcribe_error: error,
-    });
+    try {
+      await this.store.setAttachmentMetadata(
+        attachment.id,
+        {
+          ...meta,
+          transcribe_status: "failed",
+          transcribe_error: error,
+        },
+        { skillAuthority },
+      );
+    } catch (e: any) {
+      if (e?.code === "SKILL_NEEDS_ADMIN") {
+        await this.markSkillRefused(attachment, meta);
+        return;
+      }
+      throw e;
+    }
     // `part` scopes the body replace to this segment's slot; the marker STRING
     // is already parted (or the un-parted limit marker) by the caller. Keep the
     // note's stub alive while sibling segments are still pending (this
@@ -4655,6 +4726,9 @@ export class VaultDO extends DurableObject {
       for (let attempt = 0; attempt < 2; attempt++) {
         const note = await this.store.getNote(noteId);
         if (!note) return;
+        // T-641: transcription never writes into a skill's body (even for an admin's recording; the transcript stays
+        // on the attachment). The store write below also passes "caller-may-not" as defense-in-depth.
+        if (isSkillTags(note.tags, skillTypeNames(this.store.db))) return;
         const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
         if (noteMeta.transcribe_stub !== true) return; // opted out / not a stub note
         const body = transform(note.content);
@@ -4667,6 +4741,7 @@ export class VaultDO extends DurableObject {
             metadata: nextMeta,
             skipUpdatedAt: true,
             if_updated_at: note.updatedAt,
+            skillAuthority: "caller-may-not",
           });
           return;
         } catch (err: any) {
@@ -5098,17 +5173,18 @@ export class VaultDO extends DurableObject {
         path: "greetings/hello",
         tags: ["greeting"],
         metadata: { mood: "warm" },
+        skillAuthority: "caller-may-not",
       });
       steps.push({ step: "create", ok: !!created.id, detail: { id: created.id, tags: created.tags } });
 
       const read = await this.store.getNote(created.id);
       steps.push({ step: "read", ok: read?.content === "hello [[world]] #greeting", detail: { tags: read?.tags } });
 
-      const updated = await this.store.updateNote(created.id, { content: "goodbye", metadata: { mood: "cool" } });
+      const updated = await this.store.updateNote(created.id, { content: "goodbye", metadata: { mood: "cool" }, skillAuthority: "caller-may-not" });
       steps.push({ step: "update", ok: updated.content === "goodbye" && (updated.metadata as { mood?: string })?.mood === "cool" });
 
       const tagRowsBefore = this.raw().exec("SELECT COUNT(*) AS n FROM note_tags WHERE note_id = ?", created.id).one().n;
-      await this.store.deleteNote(created.id);
+      await this.store.deleteNote(created.id, { skillAuthority: "caller-may-not" });
       const gone = (await this.store.getNote(created.id)) === null;
       const tagRowsAfter = this.raw().exec("SELECT COUNT(*) AS n FROM note_tags WHERE note_id = ?", created.id).one().n;
       steps.push({
@@ -5130,8 +5206,8 @@ export class VaultDO extends DurableObject {
       await this.store.upsertTagRecord("meeting", { fields: { priority: { type: "integer", indexed: true } } });
       steps.push({ step: "declare-indexed-field", ok: colPresent(), detail: { generatedColumnCreated: colPresent() } });
 
-      const n = await this.store.createNote("standup", { tags: ["meeting"], metadata: { priority: 5 } });
-      await this.store.createNote("retro", { tags: ["meeting"], metadata: { priority: 1 } });
+      const n = await this.store.createNote("standup", { tags: ["meeting"], metadata: { priority: 5 }, skillAuthority: "caller-may-not" });
+      await this.store.createNote("retro", { tags: ["meeting"], metadata: { priority: 1 }, skillAuthority: "caller-may-not" });
 
       const hi = await this.store.queryNotes({ tags: ["meeting"], metadata: { priority: { gte: 3 } } });
       steps.push({
@@ -5154,19 +5230,19 @@ export class VaultDO extends DurableObject {
   async returningOC() {
     const steps: StepResult[] = [];
     try {
-      const n = await this.store.createNote("v1");
+      const n = await this.store.createNote("v1", { skillAuthority: "caller-may-not" });
       const stamp = n.updatedAt ?? n.createdAt;
 
-      await this.store.updateNote(n.id, { skipUpdatedAt: true, if_updated_at: stamp });
+      await this.store.updateNote(n.id, { skipUpdatedAt: true, if_updated_at: stamp, skillAuthority: "caller-may-not" });
       steps.push({ step: "noop-oc-probe(RETURNING id)", ok: true });
 
-      const okUpd = await this.store.updateNote(n.id, { content: "v2", if_updated_at: stamp });
+      const okUpd = await this.store.updateNote(n.id, { content: "v2", if_updated_at: stamp, skillAuthority: "caller-may-not" });
       steps.push({ step: "conditional-update-matched(RETURNING id)", ok: okUpd.content === "v2" });
 
       let conflict = false;
       let conflictText = "";
       try {
-        await this.store.updateNote(n.id, { content: "v3", if_updated_at: "2000-01-01T00:00:00.000Z" });
+        await this.store.updateNote(n.id, { content: "v3", if_updated_at: "2000-01-01T00:00:00.000Z", skillAuthority: "caller-may-not" });
       } catch (e) {
         conflict = true;
         conflictText = errText(e);
@@ -5181,7 +5257,7 @@ export class VaultDO extends DurableObject {
   async renameTagReturning() {
     const steps: StepResult[] = [];
     try {
-      const n = await this.store.createNote("tagged", { tags: ["projectx"] });
+      const n = await this.store.createNote("tagged", { tags: ["projectx"], skillAuthority: "caller-may-not" });
       const result = await this.store.renameTag("projectx", "projecty");
       steps.push({ step: "renameTag(RETURNING note_id)", ok: "renamed" in result, detail: result });
 

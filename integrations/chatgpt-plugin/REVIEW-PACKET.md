@@ -118,11 +118,11 @@ account door there): today it serves one vault, chosen at sign-in, with that vau
 | Tool | read-only | destructive | open world | Why |
 |---|---|---|---|---|
 | list-vaults, query-records, query-notes | yes | no | no | Reads the person's own vaults only |
-| create-vault | no | no | no | Adds a vault; overwrites nothing |
+| create-vault | no | no | no | Adds a vault, with an optional description; overwrites nothing |
 | create-record, create-note, update-record, update-note | no | yes | no | `create-record` with `if_exists: "update"/"replace"` and every update can overwrite a record's text or fields |
 | delete-record, delete-note | no | yes | no | Removes a record |
 | list-types, doctor, read-attachment | yes | no | no | Read one vault's types, its health check, an attachment |
-| vault-info | yes for a read-only connection, else no | no | no | Reads the vault's description and types; a connection that can write may set a description the vault lacks |
+| vault-info | yes | no | no | Reads the vault's description and types; changes nothing at any level |
 | attachment-url | yes for a read-only connection, else no | no | no | A download link; a connection that can write may also get an upload link, which adds a file and overwrites nothing |
 | manage-types (only for a connection that can write) | no | yes | no | Makes and changes types; renaming, merging or deleting one needs admin on that vault, which this door never carries, so the vault refuses those |
 | docs | yes | no | yes | Reads Parachute's own docs at parachute.computer, nothing of any vault (the same hints a vault gives it) |

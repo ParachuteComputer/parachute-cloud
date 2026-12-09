@@ -115,8 +115,10 @@ describe("door/0.9 MCP: the record door", () => {
     const both = await call(v, "vault-info", { help: "query-records", description: "x" });
     expect(both.ok).toBe(false);
     expect(both.out.error_type).toBe("invalid_query");
-    expect(both.out.message).toContain("help or description");
-    expect((await call(v, "vault-info", { help: "query-records", description: null })).ok).toBe(true);
+    expect(both.out.message).toContain("update-vault");
+    const withNull = await call(v, "vault-info", { help: "query-records", description: null });
+    expect(withNull.ok).toBe(false);
+    expect(withNull.out.error_type).toBe("invalid_query");
     const mt = await call(v, "vault-info", { help: "manage-types" });
     expect(Object.keys(mt.out.actions)).toEqual(["update", "rename", "merge", "delete", "prune", "migrate"]);
   });

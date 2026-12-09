@@ -71,6 +71,7 @@ async function seedSkills(v: string, notes: { path: string; content: string; des
         path: n.path,
         tags: n.tags ?? ["skill"],
         ...(n.description ? { metadata: { description: n.description } } : {}),
+        skillAuthority: "owner-below-door",
       });
     }
     markTypes(inst.store.db, ["skill"]); // `skill` is a type, as create-record { types: ["skill"] } makes it

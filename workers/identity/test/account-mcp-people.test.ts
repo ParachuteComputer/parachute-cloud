@@ -207,12 +207,13 @@ describe("people and writers on a shared vault's answer", () => {
     expect((await a.tool(narrowed, "query-records", { vault: alone })).raw).toBe(before(alone));
   });
 
-  test("query-records tells the AI what people and writers are, and not to mark authorship itself", async () => {
+  test("query-records describes people and writers in plain factual language without imperative directives", async () => {
     const { a, bo } = await scene();
     const listed = await a.toolsList(await aiBearer(bo.id));
     const q = listed.find((t) => t.name === "query-records")!;
-    expect(q.description).toContain("`people` says who each `createdBy` and `lastUpdatedBy` is, and marks the person you work for");
-    expect(q.description).toContain("Who made a record is always recorded: don't add tags, fields or text to mark it.");
+    expect(q.description).toContain("`people` identifies each `createdBy` and `lastUpdatedBy` (marking the caller with `you`)");
+    expect(q.description).toContain("Authorship is recorded automatically on every record.");
+    expect(q.description).not.toMatch(/don't add tags/i);
   });
 });
 

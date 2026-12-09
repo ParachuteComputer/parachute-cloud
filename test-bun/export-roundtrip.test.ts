@@ -98,8 +98,9 @@ describe("cloud export → self-host importPortableVault round-trip", () => {
         id: "n-voice",
         path: "notes/voice",
         tags: ["project"],
+        skillAuthority: "owner-below-door",
       });
-      const plain = await source.createNote("no attachments here", { id: "n-plain", path: "notes/plain" });
+      const plain = await source.createNote("no attachments here", { id: "n-plain", path: "notes/plain", skillAuthority: "owner-below-door" });
 
       // Two binaries: non-UTF8 audio-ish bytes + a second file, nested paths
       // exactly like the cloud storage door mints them (<date>/<file>).
@@ -107,8 +108,8 @@ describe("cloud export → self-host importPortableVault round-trip", () => {
       const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
       const wavPath = "2026-07-04/memo.wav";
       const pngPath = "2026-07-04/pic.png";
-      await source.addAttachment(note.id, wavPath, "audio/wav");
-      await source.addAttachment(note.id, pngPath, "image/png");
+      await source.addAttachment(note.id, wavPath, "audio/wav", undefined, { skillAuthority: "owner-below-door" });
+      await source.addAttachment(note.id, pngPath, "image/png", undefined, { skillAuthority: "owner-below-door" });
 
       const { index, getObject } = fakeR2(
         new Map([
