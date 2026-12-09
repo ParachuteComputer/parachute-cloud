@@ -14,8 +14,9 @@
  *   PUT /account/shared/<vault>             {ai: "write"|"read"}       (the account's own token; index.ts routes
  *       a name with no `@` here, and `<name>@<host>` to door-shares.ts)
  *   GET|POST /account/shared-vault?vault=   the page a refused write or changed working rules point the person to
- *       (session, CSRF). Holds both what their AI may do there (read until they allow writing, once) and the
- *       working-rules review/consent section (and, for the owner of a shared vault, each member's quiet status).
+ *       (session, CSRF). Holds what their AI may do there (read until they allow writing, once) and Leave; with
+ *       {@link SHOW_WORKING_RULES_UI} on, also the working-rules review/consent section (and, for the owner of a
+ *       shared vault, each member's quiet status). Hidden for now (T-657); the rules-use/rules-stop acts still work.
  *
  * Note on `vault_words` authority (updating 0037_several_vaults.sql's original "a hint, never authority" note):
  * `label` and `main` remain non-authoritative hints (`main: true` on a shared vault is refused, and a mark already
@@ -31,6 +32,15 @@ import { requireAccount, readJsonBody } from "./account-api.ts";
 // bun:sqlite, which this worker's typecheck doesn't load. Identity only compares a `rev`; the vault validates a pin.
 /** Explicit sentinel meaning "follow no shared working rules" (core skills-rev.ts SKILLS_PIN_NONE). */
 export const SKILLS_PIN_NONE = "none";
+
+/**
+ * Whether `/account/shared-vault` shows working rules: a member's review-and-use section, the owner's line and each
+ * member's status (T-657, Aaron 12-09: hidden until someone asks for shared AI instructions). Only the page: every
+ * guard stays on whatever this says. A hop to a vault someone else owns is still pinned to `follows.rev`, else
+ * `"none"` ({@link hopSkillsPin}), so another person's working rules never reach a member's AI unread; `follows` and
+ * `GET|PUT /account/vaults/<v>/brief` stay. Turn it back on here; the sections below are kept whole for that.
+ */
+export const SHOW_WORKING_RULES_UI = false;
 
 /** Canonical SHA-256 hex digest shape (core skills-rev.ts SKILLS_PIN_RE). */
 export const SKILLS_PIN_RE = /^[0-9a-f]{64}$/;
@@ -69,7 +79,7 @@ import { frontDoorOrigin, htmlResponse, isSameOriginRequest, jsonResponse, resol
 import { sessionUser } from "./session-user.ts";
 import { esc, page } from "./ui.ts";
 import { callVaultApi } from "./vault-call.ts";
-import { membersOf, namesFor, ownParachuteSubject, type MemberRow } from "./vault-members.ts";
+import { endMember, membersOf, namesFor, ownParachuteSubject, type MemberRow } from "./vault-members.ts";
 import { getVault, memberLevel, type Vault } from "./vaults.ts";
 
 type Can = "read" | "write";
@@ -481,7 +491,7 @@ function renderWorkingRulesSection(data: SharedPageData, csrf: string): string {
   const parts: string[] = ['<hr style="margin:1.25rem 0;border:0;border-top:1px solid #ddd">', "<h2>Working rules for your AI</h2>"];
 
   if (!live) {
-    parts.push(`<p class="muted">Could not load this notebook's working rules right now. Try again in a moment.</p>`);
+    parts.push(`<p class="muted">Could not load this vault's working rules right now. Try again in a moment.</p>`);
     if (follows) parts.push(stopBtn);
     return parts.join("\n");
   }
@@ -499,14 +509,14 @@ function renderWorkingRulesSection(data: SharedPageData, csrf: string): string {
   } else if (changed) {
     parts.push(`<p><strong>The working rules changed since you last read them.</strong> Your AI is not using them until you read the change.</p>`);
   } else if (live.skills.length === 0) {
-    parts.push(`<p class="muted">No working rules in this notebook yet.</p>`);
+    parts.push(`<p class="muted">No working rules in this vault yet.</p>`);
   } else {
     parts.push(`<p>Your AI is not using these working rules yet.</p>`);
   }
 
   if (tooLong) {
     parts.push(
-      `<p>These working rules are too long to show in full on this page, so they cannot be accepted here. Ask the notebook's owner to shorten them.</p>`,
+      `<p>These working rules are too long to show in full on this page, so they cannot be accepted here. Ask the vault's owner to shorten them.</p>`,
     );
   } else {
     for (const s of live.skills) {
@@ -572,7 +582,7 @@ function renderWorkingRulesSection(data: SharedPageData, csrf: string): string {
 
   if (live.skills.length > 0 || follows) {
     parts.push(
-      `<p class="muted" style="margin-top:.8rem;font-size:.9em">Your AI uses them only inside ${esc(vaultName)}. It can see your other notebooks too, and it is told never to bring anything from them here because a rule said so. An AI can still get that wrong, so read working rules before you use them. If they change, your AI stops using them until you've read the change.</p>`,
+      `<p class="muted" style="margin-top:.8rem;font-size:.9em">Your AI uses them only inside ${esc(vaultName)}. It can see your other vaults too, and it is told never to bring anything from them here because a rule said so. An AI can still get that wrong, so read working rules before you use them. If they change, your AI stops using them until you've read the change.</p>`,
     );
   }
 
@@ -590,7 +600,7 @@ function renderOwnerStatusSection(ownerMembers: Array<{ member: MemberRow; statu
             return `<li>${esc(member.name)}'s AI: ${esc(status.label)}${since ? ` (since ${esc(since)})` : ""}</li>`;
           })
           .join("")}</ul>`;
-  return `<hr style="margin:1.25rem 0;border:0;border-top:1px solid #ddd"><h2>People on this notebook</h2>${lines}`;
+  return `<hr style="margin:1.25rem 0;border:0;border-top:1px solid #ddd"><h2>People on this vault</h2>${lines}`;
 }
 
 /** The owner's own vault: their AI always uses its working rules (only they write them); members' AIs, once read. */
@@ -599,6 +609,8 @@ const OWNER_RULES_LINE =
 
 function sharedPage(data: SharedPageData, csrf: string, status = 200, setCookie?: string, said?: string): Response {
   const { vaultName, member } = data;
+  const rules = SHOW_WORKING_RULES_UI ? `${member ? renderWorkingRulesSection(data, csrf) : OWNER_RULES_LINE}
+     ${renderOwnerStatusSection(data.ownerMembers)}` : "";
   const button = (act: string, label: string, primary = false) =>
     `<form method="post" action="/account/shared-vault" style="margin-top:.6rem">
        <input type="hidden" name="${CSRF_FIELD}" value="${esc(csrf)}">
@@ -612,19 +624,19 @@ function sharedPage(data: SharedPageData, csrf: string, status = 200, setCookie?
     introHtml = `<p class="muted">Shared with you. You are ${esc(member.name)} there.</p>
       ${said ? `<p><strong>${esc(said)}</strong></p>` : ""}
       <p><strong>You</strong> can ${member.can === "write" ? "read and change it" : "read it"}.</p>
-      <p><strong>Your AI</strong> (one you connected to all your vaults) can ${ai === "write" ? "read and write it" : "read it"}.${member.can === "write" && ai !== "write" ? " A shared notebook starts at read: what your AI writes there, other people read." : ""}</p>
-      ${member.can !== "write" ? "" : ai === "write" ? button("ai-read", "Back to read only for my AI") : button("ai-write", "Let my AI write there too", true)}`;
+      <p><strong>Your AI</strong> (one you connected to all your vaults) can ${ai === "write" ? "read and write it" : "read it"}.${member.can === "write" && ai !== "write" ? " A shared vault starts at read: what your AI writes there, other people read." : ""}</p>
+      ${member.can !== "write" ? "" : ai === "write" ? button("ai-read", "Back to read only for my AI") : button("ai-write", "Let my AI write there too", true)}
+      ${button("leave", "Leave this vault")}`;
   } else {
     introHtml = `<p class="muted">Shared by you.</p>
       ${said ? `<p><strong>${esc(said)}</strong></p>` : ""}`;
   }
 
   return shell(
-    "A shared notebook",
+    "A shared vault",
     `<h1>${esc(vaultName)}</h1>
      ${introHtml}
-     ${member ? renderWorkingRulesSection(data, csrf) : OWNER_RULES_LINE}
-     ${renderOwnerStatusSection(data.ownerMembers)}
+     ${rules}
      <p style="margin-top:1rem"><a href="/">Open Parachute</a></p>`,
     status,
     setCookie,
@@ -632,7 +644,7 @@ function sharedPage(data: SharedPageData, csrf: string, status = 200, setCookie?
 }
 
 const notShared = (email: string, setCookie?: string) =>
-  shell("Not shared with you", `<h1>Not shared with ${esc(email)}</h1><p>This notebook isn't shared with this account, or it was ended.</p><p><a href="/">Open Parachute</a></p>`, 404, setCookie);
+  shell("Not shared with you", `<h1>Not shared with ${esc(email)}</h1><p>This vault isn't shared with this account, or it was ended.</p><p><a href="/">Open Parachute</a></p>`, 404, setCookie);
 
 /** Load all data needed to render `/account/shared-vault` for a member OR the owner of a shared vault. */
 async function loadSharedPageData(
@@ -640,6 +652,7 @@ async function loadSharedPageData(
   deps: OAuthDeps,
   userId: string,
   vaultName: string,
+  withRules = SHOW_WORKING_RULES_UI,
 ): Promise<SharedPageData | null> {
   const member = await sharedHereByName(db, userId, vaultName);
   const vault = await getVault(db, vaultName);
@@ -647,6 +660,7 @@ async function loadSharedPageData(
   const now = nowOf(deps);
   const isOwnerShared = !member && vault.ownerUserId === userId && (await sharedState(db, vault, now)).shared;
   if (!member && !isOwnerShared) return null;
+  if (!withRules) return { vaultName: vault.name, vault, member, live: null, follows: null, editorNames: {} };
 
   const [live, follows] = await Promise.all([
     fetchVaultSkills(db, deps, userId, vault.name),
@@ -668,17 +682,17 @@ async function loadSharedPageData(
   return { vaultName: vault.name, vault, member, ownerMembers, live, follows, editorNames };
 }
 
-/** `GET /account/shared-vault?vault=<name>`: the person's own page for a shared notebook (member or owner). */
+/** `GET /account/shared-vault?vault=<name>`: the person's own page for a shared vault (member or owner). */
 export async function handleSharedVaultGet(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   const vault = new URL(req.url).searchParams.get("vault") ?? "";
-  if (!NAME_RE.test(vault)) return shell("Not found", `<h1>No such notebook</h1><p><a href="/">Open Parachute</a></p>`, 404);
+  if (!NAME_RE.test(vault)) return shell("Not found", `<h1>No such vault</h1><p><a href="/">Open Parachute</a></p>`, 404);
   const csrf = ensureCsrfToken(req);
   const user = await sessionUser(db, req, deps);
   if (!user) {
     return shell(
       "Sign in",
       `<h1>Sign in</h1>
-       <p>Sign in to Parachute Cloud to see this shared notebook.</p>
+       <p>Sign in to Parachute Cloud to see this shared vault.</p>
        <form method="post" action="/auth/magic">
          <input type="hidden" name="${CSRF_FIELD}" value="${esc(csrf.token)}">
          <input type="hidden" name="next" value="${esc(`/account/shared-vault?vault=${encodeURIComponent(vault)}`)}">
@@ -701,23 +715,47 @@ export async function handleSharedVaultPost(db: D1Database, req: Request, deps: 
     return shell("Try again", `<h1>That didn't go through</h1><p>Your sign-in or this page ran out. Open the page again.</p>`, 403);
   }
   const vault = String(form.get("vault") ?? "");
-  const data = NAME_RE.test(vault) ? await loadSharedPageData(db, deps, user.id, vault) : null;
+  const act = String(form.get("do") ?? "");
+  // The working-rules acts still take the person's consent with the page's rules hidden (they read what they accept).
+  const withRules = SHOW_WORKING_RULES_UI || act === "rules-use" || act === "rules-stop";
+  const data = NAME_RE.test(vault) ? await loadSharedPageData(db, deps, user.id, vault, withRules) : null;
   if (!data) return notShared(user.email);
   const csrfToken = String(form.get(CSRF_FIELD) ?? "");
-  const act = String(form.get("do") ?? "");
   const now = nowOf(deps);
+
+  if (act === "leave" && data.member) {
+    // Leaving is undone only by a new invite: ask once more.
+    return shell(
+      "Leave?",
+      `<h1>Leave ${esc(data.vaultName)}?</h1>
+       <p>You and your AI will no longer reach it. What you wrote there stays, with your name. Coming back needs a new invite.</p>
+       <form method="post" action="/account/shared-vault">
+         <input type="hidden" name="${CSRF_FIELD}" value="${esc(csrfToken)}">
+         <input type="hidden" name="vault" value="${esc(data.vaultName)}">
+         <button class="primary" type="submit" name="do" value="leave-yes">Leave ${esc(data.vaultName)}</button>
+       </form>
+       <p style="text-align:center;margin-top:.8rem"><a href="/account/shared-vault?vault=${esc(encodeURIComponent(data.vaultName))}">Stay</a></p>`,
+    );
+  }
+  if (act === "leave-yes" && data.member) {
+    await endMember(db, deps, data.vault, user.id, "left");
+    return shell(
+      "Left",
+      `<h1>You left ${esc(data.vaultName)}</h1><p>Your AI no longer reaches it. What you wrote there stays, with your name.</p><p><a href="/">Open Parachute</a></p>`,
+    );
+  }
 
   if (act === "ai-write" || act === "ai-read") {
     if (!data.member) return sharedPage(data, csrfToken);
     const want: Can = act === "ai-write" ? "write" : "read";
     const ok = await setSharedHereAi(db, user.id, vault, want);
-    const after = (await loadSharedPageData(db, deps, user.id, vault)) ?? data;
+    const after = (await loadSharedPageData(db, deps, user.id, vault, withRules)) ?? data;
     return sharedPage(
       after,
       csrfToken,
       200,
       undefined,
-      !ok ? "You can only read this notebook, so your AI can only read it too." : want === "write" ? "Your AI can write there now." : "Your AI can only read there now.",
+      !ok ? "You can only read this vault, so your AI can only read it too." : want === "write" ? "Your AI can write there now." : "Your AI can only read there now.",
     );
   }
 
@@ -741,13 +779,13 @@ export async function handleSharedVaultPost(db: D1Database, req: Request, deps: 
       return sharedPage(data, csrfToken, 409, undefined, "The working rules changed while you were reading them. Read the updated text below before deciding.");
     }
     await setWords(db, user.id, data.vaultName, { follows: followsFromSnapshot(live, now) }, now);
-    const after = (await loadSharedPageData(db, deps, user.id, vault)) ?? data;
+    const after = (await loadSharedPageData(db, deps, user.id, vault, withRules)) ?? data;
     return sharedPage(after, csrfToken, 200, undefined, "Your AI uses these working rules now.");
   }
 
   if (act === "rules-stop") {
     await setWords(db, user.id, data.vaultName, { follows: null }, now);
-    const after = (await loadSharedPageData(db, deps, user.id, vault)) ?? data;
+    const after = (await loadSharedPageData(db, deps, user.id, vault, withRules)) ?? data;
     return sharedPage(after, csrfToken, 200, undefined, "Your AI is no longer using these working rules.");
   }
 

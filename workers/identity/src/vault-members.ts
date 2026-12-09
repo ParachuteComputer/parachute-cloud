@@ -565,7 +565,7 @@ async function invite(db: D1Database, req: Request, deps: OAuthDeps, sender: Ema
 }
 
 /**
- * Where the notebook is once they've joined: the app, where the invite's link opens (the join-code mail says it, T-629).
+ * Where the vault is once they've joined: the app, where the invite's link opens (the join-code mail says it, T-629).
  * Only Cloud mails a code; a single-owner door refuses `join` (`no_mail`).
  */
 const joinedHome = (deps: OAuthDeps): string => deps.appOrigin.replace(/\/$/, "");

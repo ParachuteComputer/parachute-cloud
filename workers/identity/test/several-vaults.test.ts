@@ -340,7 +340,7 @@ describe("several vaults: an AI in a vault shared with the person (5b, 5c)", () 
     const jar = `parachute_id_session=${await seedSession(ari.id)}; parachute_id_csrf=${csrf}`;
     const page = await a.call(`/account/shared-vault?vault=${family}`, { cookie: jar });
     expect(page.text).toContain("Let my AI write there too");
-    expect(page.text).toContain("A shared notebook starts at read");
+    expect(page.text).toContain("A shared vault starts at read");
     // without the page's token the post is refused too
     expect((await a.call("/account/shared-vault", { method: "POST", cookie: jar, origin: ISSUER, form: { vault: family, do: "ai-write" } })).status).toBe(403);
     // a post from another site is refused
