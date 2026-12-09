@@ -5,9 +5,11 @@
  * the bun per-vault→global→true chain.
  */
 import type { Store } from "@openparachute/core/src/types.js";
-import { getVaultMap } from "@openparachute/core/src/notes.js";
+import { getVaultMap, getVaultStats } from "@openparachute/core/src/notes.js";
 import { currentStarterDescription } from "@openparachute/core/src/seed-packs.js";
-import { json, parseBool, parseQuery } from "./parse.js";
+import { skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
+import { json, NO_TAG_SCOPE, parseBool, parseQuery, type TagScopeCtx } from "./parse.js";
+import { scopedCountFilterWithSkillsPin } from "./tag-scope.js";
 
 export type VaultConfigLike = {
   name: string;
@@ -54,6 +56,7 @@ export async function handleVault(
   embeddings?: { enabled: boolean; provider?: string; model?: string },
   /** An admin's GET also shows the vault's search settings (as a box's does); the effective auto hybrid value. */
   admin?: { hybridAutoDefault: boolean },
+  tagScope: TagScopeCtx = NO_TAG_SCOPE,
 ): Promise<Response> {
   const url = new URL(req.url);
 
@@ -62,13 +65,15 @@ export async function handleVault(
     if (transcription) result.transcription = transcription;
     if (embeddings) result.embeddings = embeddings;
     if (admin) result.search = { auto_hybrid: vaultConfig.search?.auto_hybrid ?? admin.hybridAutoDefault };
-    // Front-door structural map — ALWAYS included, mirroring bun's handleVault
-    // (routes.ts, contracts-brief C1.2). Cloud has no tag-scoped tokens
-    // (NO_TAG_SCOPE everywhere), so the unscoped call is always correct here.
-    result.map = getVaultMap(store.db);
+    // Front-door structural map — ALWAYS included, mirroring bun's handleVault (routes.ts, contracts-brief C1.2).
+    // A typed key or skills_pin counts only what it can see (the scoped count filter); the unscoped call is the full map.
+    const hidden = Boolean(tagScope.skillsPin && skillsHiddenForPin(store.db as never, tagScope.skillsPin));
+    const countScope = scopedCountFilterWithSkillsPin(store, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
+    result.map = getVaultMap(store.db, countScope);
     if (parseBool(parseQuery(url, "include_stats"), false)) {
-      result.stats = await store.getVaultStats();
+      result.stats = countScope ? getVaultStats(store.db, countScope) : await store.getVaultStats();
     }
+    if (hidden) result.skills_withheld = true;
     return json(result);
   }
 

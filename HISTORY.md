@@ -46,6 +46,9 @@ frozen-account and storage-cap checks. Historical editor provenance is retained
 for unrestricted readers. Cloud still rejects tag-scoped credentials entirely;
 this change does not enable partial tag-scope support. The REST projection uses
 the shared restricted-reader helper for future fully supported scoped access.
+A pass that carries `permissions.skills_pin` (a member's AI in a shared vault,
+T-641) reads no version history at all: versions don't record their types yet,
+so a past version could hold working-rule text the member never read.
 
 `DELETE /api/notes/:id/versions` permanently erases history and requires admin.
 It is deliberately separate from ordinary restore. `POST /api/history/compact`

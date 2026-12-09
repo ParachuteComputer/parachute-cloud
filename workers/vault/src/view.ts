@@ -40,16 +40,23 @@ export function viewMethodNotAllowed(): Response {
  * Anything that fails to resolve (missing, ambiguous, a bad name) is the same 404 a private record gets: an
  * ambiguity would otherwise name the candidates' ids to a stranger.
  */
-export async function handleView(store: Store, idOrPath: string, wholeVault: boolean): Promise<Response> {
+export async function handleView(
+  store: Store,
+  idOrPath: string,
+  wholeVault: boolean,
+  visible?: (note: Note) => boolean,
+): Promise<Response> {
+  const canRead = (n: Note): boolean => (wholeVault ? (visible ? visible(n) : true) : isPublished(n));
   let note: Note | null = null;
   try {
-    note = wholeVault
-      ? await resolveNote(store, idOrPath)
-      : resolveVisibleNote(store.db as unknown as Parameters<typeof resolveVisibleNote>[0], idOrPath, isPublished);
+    note =
+      wholeVault && !visible
+        ? await resolveNote(store, idOrPath)
+        : resolveVisibleNote(store.db as unknown as Parameters<typeof resolveVisibleNote>[0], idOrPath, canRead);
   } catch {
     note = null;
   }
-  if (!note || (!wholeVault && !isPublished(note))) return viewNotFound();
+  if (!note || !canRead(note)) return viewNotFound();
 
   const title = note.path?.split("/").pop()?.replace(/\.[^.]+$/, "") ?? note.id;
   const html = `<!DOCTYPE html>

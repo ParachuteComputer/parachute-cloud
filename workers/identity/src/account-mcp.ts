@@ -72,7 +72,18 @@ import {
 import { ACCOUNT_DOCS } from "./docs.ts";
 import { unknownParams } from "@openparachute/core/src/mcp-short.js";
 import { type BriefVault, CREATE_VAULT_RULE, cleanLabel, mainOf } from "@openparachute/core/src/account-brief.js";
-import { aiLevelHere, sharedHereByName, sharedHereFor, sharedStates, sharedVaultPage, wordsFor, type SharedHere } from "./vault-words.ts";
+import {
+  SKILLS_PIN_NONE,
+  aiLevelHere,
+  fetchVaultSkills,
+  followsForUserVault,
+  sharedHereByName,
+  sharedHereFor,
+  sharedStates,
+  sharedVaultPage,
+  wordsFor,
+  type SharedHere,
+} from "./vault-words.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { type AttributionPrincipal, principalAttributionClaims } from "./tokens.ts";
 import { type OAuthDeps, billingModeOf, doorOf, vaultAdvertisedUrl } from "./oauth-shared.ts";
@@ -370,12 +381,39 @@ export interface AccountMcpTool {
 // --- list-vaults -------------------------------------------------------------
 
 /**
+ * `permissions.skills_pin` for one account-door hop to a vault on THIS door (T-641, C4). A vault someone else owns and
+ * shared with the person: the revision of its working rules they read and follow (`vault_words.follows.rev`), else
+ * `"none"`, so the vault withholds every skill from their AI. The person's own vault, shared or not: no pin. Only its
+ * owner can write its skills (core K0's store rule), so they are the owner's own instructions, as the brief tells the
+ * owner's AI (core account-brief.ts: "the skills in a vault that is theirs (alone or shared)"); a pin there could only
+ * hide the owner's own rules from them.
+ */
+async function hopSkillsPin(ctx: AccountToolContext, vaultName: string): Promise<string | undefined> {
+  const vault = await getVault(ctx.db, vaultName);
+  if (vault && vault.ownerUserId === ctx.accountId) return undefined;
+  if (!vault) return SKILLS_PIN_NONE;
+  const follows = await followsForUserVault(ctx.db, ctx.accountId, vault.name);
+  return follows?.rev ?? SKILLS_PIN_NONE;
+}
+
+/** Merge principal attribution permissions (if any) with `skills_pin` (if any); never replace existing keys. */
+function mergeHopPermissions(
+  attribution: ReturnType<typeof principalAttributionClaims>,
+  skillsPin: string | undefined,
+): Record<string, unknown> | undefined {
+  const base = attribution?.permissions;
+  if (skillsPin === undefined) return base;
+  return { ...(base ?? {}), skills_pin: skillsPin };
+}
+
+/**
  * What this connection is told about each vault it reaches (T-476 several vaults; the box's twin is parachute-core
  * packages/hub/src/account-mcp.ts briefRows): its level there, whether other people read it, the person's own line on
- * what it is for, and which one is main. The connect brief and `list-vaults` are both built from these rows, so they
- * never disagree. A vault shared with the person (on this door, or on another) is a row only for a connection that
- * reaches it ({@link sharedTarget}, {@link doorTarget}), named as a tool's `vault` names it. A vault's own description
- * is never read here: another person can write it.
+ * what it is for, which one is main, and (for shared vaults with `follows` set, T-641 C4) whether its working rules
+ * still match the revision the person read (`"followed"`) or changed (`"changed"`). The connect brief and `list-vaults`
+ * are both built from these rows, so they never disagree. A vault shared with the person (on this door, or on another)
+ * is a row only for a connection that reaches it ({@link sharedTarget}, {@link doorTarget}), named as a tool's `vault`
+ * names it. A vault's own description is never read here: another person can write it.
  */
 export async function briefRows(ctx: AccountToolContext, coverage?: Coverage, here?: SharedHere[]): Promise<BriefVault[]> {
   const cov = coverage ?? (await resolveCoverage(ctx.db, ctx.accountId, ctx.grant));
@@ -400,6 +438,23 @@ export async function briefRows(ctx: AccountToolContext, coverage?: Coverage, he
       }
     }
   }
+  // T-641 C4: for every local shared vault where this person has `follows`, verify live GET /api/skills.
+  // Never on the person's own vault: its working rules are theirs, and its hops carry no pin (hopSkillsPin).
+  const toCheck = rows.filter((r) => r.shared && r.owned !== true && !r.name.includes("@") && words.get(r.name)?.follows != null);
+  if (toCheck.length > 0) {
+    const liveRevs = new Map<string, string | null>();
+    await Promise.all(
+      toCheck.map(async (r) => {
+        const snap = await fetchVaultSkills(ctx.db, ctx.deps, ctx.accountId, r.name);
+        liveRevs.set(r.name, snap?.rev ?? null);
+      }),
+    );
+    for (const r of toCheck) {
+      const follows = words.get(r.name)!.follows!;
+      const liveRev = liveRevs.get(r.name) ?? null;
+      r.skills = liveRev !== null && liveRev === follows.rev ? "followed" : "changed";
+    }
+  }
   const hint = [...words].find(([, w]) => w.main)?.[0] ?? null;
   const main = mainOf(rows, hint);
   return rows.map((r) => ({ ...r, main: r.name === main }));
@@ -407,6 +462,10 @@ export async function briefRows(ctx: AccountToolContext, coverage?: Coverage, he
 
 /** What a vault shared with the person says to an AI that may only read it but could be allowed to write. */
 export const toWrite = (page: string) => `only the person can allow writing for this vault (once): give them this link, do not open it yourself: ${page}`;
+
+/** What a shared vault whose working rules changed says to an AI (T-641 C4, shape of {@link toWrite}). */
+export const toReview = (page: string) =>
+  `the working rules changed since the person last read them: give them this link to read and accept them, do not open it yourself: ${page}`;
 
 const listVaultsTool: AccountMcpTool = {
   name: "list-vaults",
@@ -425,7 +484,15 @@ const listVaultsTool: AccountMcpTool = {
     const told = new Map((await briefRows(ctx, coverage, hereRows)).map((r) => [r.name, r]));
     const words = (name: string) => {
       const r = told.get(name);
-      return r ? { main: r.main, shared: r.shared, ...(r.for ? { for: r.for } : {}) } : {};
+      return r
+        ? {
+            main: r.main,
+            shared: r.shared,
+            ...(r.for ? { for: r.for } : {}),
+            ...(r.skills ? { skills: r.skills } : {}),
+            ...(r.skills === "changed" && !name.includes("@") ? { to_review: toReview(sharedVaultPage(ctx.deps, name)) } : {}),
+          }
+        : {};
     };
     const vaults = coverage.vaults.map((v) => {
       const row = usage.get(v.name);
@@ -729,6 +796,8 @@ async function queryOneVault(
     }
   }
   const attribution = principalAttributionClaims(ctx.principal);
+  const skillsPin = await hopSkillsPin(ctx, vault);
+  const permissions = mergeHopPermissions(attribution, skillsPin);
   const res = await callVaultApi(ctx.db, ctx.deps, {
     userId: ctx.accountId,
     vaultName: vault,
@@ -739,7 +808,7 @@ async function queryOneVault(
     extraHeaders: accept,
     jsonBody: rpc,
     signal: AbortSignal.timeout(FANOUT_TIMEOUT_MS),
-    ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
+    ...(permissions !== undefined ? { permissions } : {}),
     ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
   });
   // Each answer is read up to a bound, so a large one (or many vaults' bodies) can't fill this worker's memory.
@@ -895,6 +964,8 @@ function stampsIn(found: unknown): { people: Set<string>; keys: Set<string> } {
 async function writersFor(ctx: AccountToolContext, vault: string, keys: Set<string>): Promise<Record<string, { name: string; kind: "person" | "app" }>> {
   let listed: { via?: unknown; name?: unknown; kind?: unknown }[] = [];
   try {
+    const skillsPin = await hopSkillsPin(ctx, vault);
+    const permissions = mergeHopPermissions(principalAttributionClaims(ctx.principal), skillsPin);
     const res = await callVaultApi(ctx.db, ctx.deps, {
       userId: ctx.accountId,
       vaultName: vault,
@@ -903,6 +974,7 @@ async function writersFor(ctx: AccountToolContext, vault: string, keys: Set<stri
       verb: "read",
       clientId: ACCOUNT_TOKEN_CLIENT_ID,
       signal: AbortSignal.timeout(FANOUT_TIMEOUT_MS),
+      ...(permissions !== undefined ? { permissions } : {}),
     });
     const body = (await readDoorJson(res, DOOR_ANSWER_MAX_BYTES)) as { writers?: unknown } | null;
     if (!res.ok || !Array.isArray(body?.writers)) return {};
@@ -1107,6 +1179,8 @@ function vaultTool(
           throw new AccountToolError(error_type, message, { ...fields, vault });
         }
       }
+      const skillsPin = there ? undefined : await hopSkillsPin(ctx, vault);
+      const permissions = mergeHopPermissions(attribution, skillsPin);
       const res = there
         ? await callDoorVault(ctx.db, ctx.deps, ctx.user, there.m, {
             method: "POST",
@@ -1126,7 +1200,7 @@ function vaultTool(
             extraHeaders: { accept: "application/json, text/event-stream" },
             jsonBody: rpc,
             signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
-            ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
+            ...(permissions !== undefined ? { permissions } : {}),
             ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
           });
       type RpcAnswer = {
@@ -1315,9 +1389,12 @@ const addAttachmentTool: AccountMcpTool = {
   },
   async execute(args, ctx) {
     const attribution = principalAttributionClaims(ctx.principal);
-    const hopAuthOpts = {
-      ...(attribution?.permissions !== undefined ? { permissions: attribution.permissions } : {}),
-      ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
+    const hopAuthOptsFor = async (targetVault: string) => {
+      const permissions = mergeHopPermissions(attribution, await hopSkillsPin(ctx, targetVault));
+      return {
+        ...(permissions !== undefined ? { permissions } : {}),
+        ...(ctx.key ? { key: ctx.key, ...(ctx.keyLabel ? { keyLabel: ctx.keyLabel } : {}) } : {}),
+      };
     };
 
     // --- Call 2 (Claude io.modelcontextprotocol/files out-of-band retry with requestState) ---
@@ -1354,7 +1431,7 @@ const addAttachmentTool: AccountMcpTool = {
         verb: "write",
         clientId: ACCOUNT_TOKEN_CLIENT_ID,
         signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
-        ...hopAuthOpts,
+        ...(await hopAuthOptsFor(vault)),
       });
 
       if (!finRes.ok) {
@@ -1379,6 +1456,7 @@ const addAttachmentTool: AccountMcpTool = {
         { vault },
       );
     }
+    const hopAuthOpts = await hopAuthOptsFor(vault);
 
     const record = typeof args.record === "string" ? args.record.trim() : "";
     if (!record) {

@@ -1,4 +1,5 @@
 import { getNoteByTitle } from "@openparachute/core/src/notes.js";
+import { resolveVisibleNote } from "@openparachute/core/src/mcp.js";
 /**
  * Pure query-param / body parsing for the REST surface — ported verbatim from
  * parachute-vault/src/routes.ts (the wire contract lives in the parser, so we
@@ -23,7 +24,7 @@ import {
   type ExpandMode,
 } from "@openparachute/core/src/expand.js";
 import type { QueryWarning } from "@openparachute/core/src/query-warnings.js";
-import { type TagScopeCtx, NO_TAG_SCOPE, buildExpandVisibility } from "./tag-scope.js";
+import { type TagScopeCtx, NO_TAG_SCOPE, buildNoteVisibility } from "./tag-scope.js";
 
 export { type TagScopeCtx, NO_TAG_SCOPE } from "./tag-scope.js";
 
@@ -597,7 +598,7 @@ export function parseExpandParams(
     0,
     Math.min(parseInt10(parseQuery(url, "expand_depth")) ?? DEFAULT_EXPAND_DEPTH, MAX_EXPAND_DEPTH),
   );
-  const isVisible = buildExpandVisibility(tagScope.allowed, tagScope.raw);
+  const isVisible = buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
   return { ctx: { db, mode, expanded: new Set(), ...(isVisible ? { isVisible } : {}) }, depth };
 }
 
@@ -621,7 +622,8 @@ export function parseExpandParams(
  * published.test.ts) that only implements `getNote`/`getNoteByPath`; this
  * fallback must never turn that into a crash.
  */
-export async function resolveNote(store: Store, idOrPath: string): Promise<Note | null> {
+export async function resolveNote(store: Store, idOrPath: string, visible?: (note: Note) => boolean): Promise<Note | null> {
+  if (visible && store.db) return resolveVisibleNote(store.db as unknown as Parameters<typeof resolveVisibleNote>[0], idOrPath, visible);
   const byId = await store.getNote(idOrPath);
   if (byId) return byId;
   const extMatch = idOrPath.match(/^(.*)\.([a-z0-9]{1,16})$/i);

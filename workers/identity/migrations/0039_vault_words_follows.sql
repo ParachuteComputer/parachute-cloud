@@ -1,0 +1,16 @@
+-- Shared-vault working-rules opt-in (T-641, C4): records the exact revision of a shared vault's
+-- working rules (skill records) that a person has explicitly read and chosen to let their AI use.
+--
+-- Superseding 0037_several_vaults.sql's "a hint, never authority" comment for this column:
+-- `label` and `main` remain non-authoritative hints, whereas `follows` IS the person's explicit
+-- consent record. Every account-door hop to a shared vault carries `permissions.skills_pin` from
+-- `follows.rev` (or `"none"` when NULL), and the vault worker enforces that pin fail-closed.
+--
+-- Shape (JSON object, nullable):
+--   { "rev": "<64-hex>", "skills": { "<record-id>": "<64-hex>" }, "at": "<ISO-8601>" }
+-- NULL means the person has not opted into working rules on this vault (or stopped / left / rejoined).
+--
+-- Additive: one nullable column; an older worker reads and writes `label` and `main` as before. It does not know the
+-- column, though: its empty-row cleanup (`label IS NULL AND main = 0`) deletes a row that holds only `follows`, so
+-- rolling identity back drops those consents and those members' AIs fall back to "none" until they read the rules again.
+ALTER TABLE vault_words ADD COLUMN follows TEXT;

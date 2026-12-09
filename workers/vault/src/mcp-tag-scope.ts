@@ -29,12 +29,16 @@ import { anyWordFallbackQuery } from "@openparachute/core/src/hybrid.js";
 import { searchAnyWordWarning } from "@openparachute/core/src/query-warnings.js";
 import { mergeTypesIntoTags } from "@openparachute/core/src/tag-kind.js";
 import type { Note, Store } from "@openparachute/core/src/types.js";
+import { queryAsksForSkills, skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
 import {
-  noteWithinTagScope,
+  buildNoteVisibility,
+  doctorScopeWithSkillsPin,
+  filterHydratedLinksByVisibility,
+  noteVisibleWithSkillsPin,
   projectTagUpdate,
   scrubNoteTagsByScope,
+  scrubTagCountsForHiddenSkills,
   scrubValidationStatusByScope,
-  filterHydratedLinksByTagScope,
   tagsWithinScope,
   tagVisibleInScope,
   type TagScopeCtx,
@@ -57,16 +61,22 @@ const OUT_OF_SCOPE_QUERY_TAG = "\u0000out-of-scope";
 
 type Db = Parameters<typeof resolveNote>[0];
 
-/** The engine's visibility predicate for a scope, with the per-tag rule its SQL arms use (core notes.ts NoteVisible). */
-export function scopeVisibility(scope: TagScopeCtx): NoteVisible {
-  const visible = ((note: Note) => noteWithinTagScope(note, scope.allowed, scope.raw)) as NoteVisible;
-  visible.byTag = (tag: string) => ({ admits: tagVisibleInScope(tag, scope.allowed, scope.raw), denies: false });
-  return visible;
+/** The engine's visibility predicate for a scope + skills_pin, with the per-tag rule its SQL arms use (core notes.ts NoteVisible). */
+export function scopeVisibility(db: Db, scope: TagScopeCtx): NoteVisible | undefined {
+  return buildNoteVisibility(db as never, scope.allowed, scope.raw, scope.skillsPin);
 }
 
-/** By id: is the record visible under this scope? */
-export function idVisibility(db: Db, scope: TagScopeCtx): (noteId: string) => boolean {
-  return (noteId: string) => noteWithinTagScope({ tags: getNoteTags(db as Parameters<typeof getNoteTags>[0], noteId) }, scope.allowed, scope.raw);
+/** By id: is the record visible under this scope + skills_pin? */
+export function idVisibility(db: Db, scope: TagScopeCtx): ((noteId: string) => boolean) | undefined {
+  if (scope.raw === null && !scope.skillsPin) return undefined;
+  return (noteId: string) =>
+    noteVisibleWithSkillsPin(
+      db as never,
+      { tags: getNoteTags(db as Parameters<typeof getNoteTags>[0], noteId) },
+      scope.allowed,
+      scope.raw,
+      scope.skillsPin,
+    );
 }
 
 function wrap(
@@ -80,7 +90,7 @@ function wrap(
   tool.execute = (params) => wrapper((p) => Promise.resolve(orig(p)), params);
 }
 
-/** Wrap the note tools for a session narrowed to `scope` (see the module note). `grant`: the session is a typed key's. */
+/** Wrap the note tools for a session narrowed to `scope` (see the module note) and/or pinned by `scope.skillsPin`. `grant`: the session is a typed key's. */
 export function applyScopeWrappers(
   tools: McpToolDef[],
   store: Store,
@@ -89,16 +99,18 @@ export function applyScopeWrappers(
   /** query-notes built without the engine's searchVisibility: a search (text or meaning) runs there, filtered after. */
   searchQuery?: (params: Record<string, unknown>) => Promise<unknown>,
 ): void {
-  if (scope.raw === null) return;
-  const { allowed, raw } = scope;
+  const { allowed, raw, skillsPin } = scope;
+  const scoped = raw !== null;
+  if (!scoped && !skillsPin) return;
   const db = store.db as unknown as Db;
-  const visible = (n: Note) => noteWithinTagScope(n, allowed, raw);
+  const visible = (n: Note) => noteVisibleWithSkillsPin(db as never, n, allowed, raw, skillsPin);
+  const skillsHiddenNow = () => Boolean(skillsPin && skillsHiddenForPin(db as never, skillsPin));
   const notFound = (id: unknown) => ({ error: "Note not found", error_type: "not_found", id: id ?? null });
   const forbidden = (msg: string) => ({
     error: "Forbidden",
     error_type: "tag_scope_violation",
-    message: `${msg} (this key is held to: ${raw.join(", ")})`,
-    scoped_tags: raw,
+    message: raw ? `${msg} (this key is held to: ${raw.join(", ")})` : msg,
+    ...(raw ? { scoped_tags: raw } : {}),
   });
   const resolveVisible = (ref: string): Note | null => {
     try {
@@ -109,14 +121,16 @@ export function applyScopeWrappers(
     }
   };
   const scrub = (n: any): any => {
-    if (n && Array.isArray(n.links)) n.links = filterHydratedLinksByTagScope(n.links, allowed, raw);
-    if (n && Array.isArray(n.warnings)) delete n.warnings;
-    if (n && n.validation_status) {
+    if (n && Array.isArray(n.links)) n.links = filterHydratedLinksByVisibility(db as never, n.links, allowed, raw, skillsPin);
+    if (scoped || skillsHiddenNow()) {
+      if (n && Array.isArray(n.warnings)) delete n.warnings;
+    }
+    if (scoped && n && n.validation_status) {
       const v = scrubValidationStatusByScope(n.validation_status, allowed, raw);
       if (v === undefined) delete n.validation_status;
       else n.validation_status = v;
     }
-    return scrubNoteTagsByScope(n, allowed, raw);
+    return scoped ? scrubNoteTagsByScope(n, allowed, raw) : n;
   };
   const scrubWrite = (result: any): any => {
     if (!result || typeof result !== "object") return result;
@@ -137,7 +151,7 @@ export function applyScopeWrappers(
     const historyRef = p?.versions?.note_id;
     if (typeof historyRef === "string") {
       if (!resolveVisible(historyRef)) return notFound(historyRef);
-      if (grant) {
+      if (grant || Boolean(skillsPin)) {
         const v = p.versions;
         if (v.version_ix !== undefined || v.import_ix !== undefined || v.origin !== undefined) return { error: "Version not found", error_type: "not_found", id: historyRef };
         return { versions: [], total: 0 };
@@ -149,28 +163,47 @@ export function applyScopeWrappers(
     if (typeof p?.near?.note_id === "string" && !resolveVisible(p.near.note_id)) {
       return { error: "Anchor note not found", error_type: "not_found", note_id: p.near.note_id };
     }
+    // T-641 C3: explicit query for skill records while skills_pin withholds them returns empty + one withheld indicator.
+    if (
+      skillsHiddenNow() &&
+      p?.id === undefined &&
+      !p?.versions &&
+      p?.aggregate === undefined &&
+      queryAsksForSkills(db as never, p?.type, p?.tag)
+    ) {
+      return { notes: [], withheld: true };
+    }
     let next: Record<string, unknown> = params;
-    for (const key of ["tag", "type", "exclude_tags", "excludeTags", "exclude_tag"]) {
-      if (p?.[key] === undefined) continue;
-      const scoped = scopeQueryTag(p[key]);
-      if (JSON.stringify(scoped) !== JSON.stringify(p[key])) next = { ...next, [key]: scoped };
+    if (scoped) {
+      for (const key of ["tag", "type", "exclude_tags", "excludeTags", "exclude_tag"]) {
+        if (p?.[key] === undefined) continue;
+        const scopedVal = scopeQueryTag(p[key]);
+        if (JSON.stringify(scopedVal) !== JSON.stringify(p[key])) next = { ...next, [key]: scopedVal };
+      }
     }
     // A search runs without the engine's visible-only ranking (a temporary FTS table the Durable Object refuses) and
     // is filtered below; everything else (lists, cursor pages) keeps the engine's visibility.
     const isSearch = (typeof p?.search === "string" && p.search !== "") || p?.near_text !== undefined;
-    if (isSearch && p?.cursor !== undefined) return { error: "A search with a cursor isn't available to a key held to some types; ask for a higher limit instead.", error_type: "invalid_query", field: "cursor" };
+    if (scoped && isSearch && p?.cursor !== undefined) return { error: "A search with a cursor isn't available to a key held to some types; ask for a higher limit instead.", error_type: "invalid_query", field: "cursor" };
     const result: any = await (isSearch && searchQuery ? searchQuery(next) : orig(next));
     if (p?.aggregate && Array.isArray(result) && result.every((r: any) => r && typeof r === "object" && "group" in r && "value" in r && !("id" in r))) {
-      return p.aggregate?.group_by === "tag" ? result.filter((r: any) => typeof r.group === "string" && tagVisibleInScope(r.group, allowed, raw)) : result;
+      return scoped && p.aggregate?.group_by === "tag" ? result.filter((r: any) => typeof r.group === "string" && tagVisibleInScope(r.group, allowed, raw)) : result;
     }
-    if (result && typeof result === "object" && "versions" in result && Array.isArray(result.versions)) return { versions: [], total: 0 };
+    if (result && typeof result === "object" && "versions" in result && Array.isArray(result.versions)) {
+      if (grant || Boolean(skillsPin)) return { versions: [], total: 0 };
+      return result;
+    }
     const isList = Array.isArray(result);
     if (isList || (result && typeof result === "object" && Array.isArray(result.notes))) {
       const engineWarnings: unknown[] = !isList && Array.isArray(result.warnings) ? result.warnings : [];
       const raws: any[] = isList ? result : result.notes;
       let notes: any[] = raws.filter(visible);
+      const hiddenAfter = skillsHiddenNow();
       // In the engine's order (search_any_word before scan, as on a box); search_any_word only over visible records.
-      const warnings = engineWarnings.filter((w) => SCOPE_SAFE.includes(warningCode(w) as string) || (warningCode(w) === "search_any_word" && notes.length > 0));
+      const warnings =
+        scoped || hiddenAfter
+          ? engineWarnings.filter((w) => SCOPE_SAFE.includes(warningCode(w) as string) || (warningCode(w) === "search_any_word" && notes.length > 0))
+          : engineWarnings;
       const fellBack = engineWarnings.some((w) => warningCode(w) === "search_any_word");
       const literal = p?.search_mode === undefined || p?.search_mode === "literal";
       // Only when the page wasn't full: a full page of hidden records may have crowded out a visible one holding every
@@ -200,33 +233,80 @@ export function applyScopeWrappers(
   });
 
   wrap(tools, "list-tags", async (orig, params) => {
-    const single = typeof (params as any).tag === "string" ? ((params as any).tag as string) : null;
-    if (single !== null && !tagVisibleInScope(single.replace(/^#/, ""), allowed, raw)) {
-      return { error: "Tag not found", error_type: "tag_not_found", tag: single };
+    if (scoped) {
+      const single = typeof (params as any).tag === "string" ? ((params as any).tag as string) : null;
+      if (single !== null && !tagVisibleInScope(single.replace(/^#/, ""), allowed, raw)) {
+        return { error: "Tag not found", error_type: "tag_not_found", tag: single };
+      }
     }
     const result: any = await orig(params);
-    if (Array.isArray(result)) return result.filter((t: any) => typeof t?.name === "string" && tagVisibleInScope(t.name, allowed, raw));
-    if (result && typeof result === "object" && result.error_type === "tag_not_found" && "did_you_mean" in result) {
+    if (Array.isArray(result)) {
+      const afterScope = scoped ? result.filter((t: any) => typeof t?.name === "string" && tagVisibleInScope(t.name, allowed, raw)) : result;
+      return await scrubTagCountsForHiddenSkills(store, afterScope, skillsPin);
+    }
+    if (skillsPin && result && typeof result === "object" && typeof result.count === "number" && typeof result.name === "string") {
+      const [scrubbed] = await scrubTagCountsForHiddenSkills(store, [result], skillsPin);
+      return scrubbed;
+    }
+    if (scoped && result && typeof result === "object" && result.error_type === "tag_not_found" && "did_you_mean" in result) {
       const { did_you_mean: _hidden, ...rest } = result;
       return rest;
     }
     return result;
   });
 
-  wrap(tools, "create-note", async (orig, params) => {
-    const items = Array.isArray((params as any).notes) ? (params as any).notes : [params];
-    for (const rawItem of items) {
-      const item = mergeTypesIntoTags(rawItem as Record<string, unknown>, "create") as any;
-      const tags = Array.isArray(item.tags) ? (item.tags as string[]) : [];
-      if (!tagsWithinScope(tags, allowed, raw)) return forbidden("create: a record must carry a type this key may write, and only those");
+  wrap(tools, "find-path", async (orig, params) => {
+    let result: any;
+    try {
+      result = await orig(params);
+    } catch (e: any) {
+      if (e?.error_type === "not_found") return null;
+      throw e;
     }
-    return scrubWrite(await orig(params));
+    if (!result || typeof result !== "object" || !Array.isArray(result.path)) return result;
+    for (const id of result.path as string[]) {
+      const note = await store.getNote(id);
+      if (!note || !visible(note)) return null;
+    }
+    return result;
   });
+
+  wrap(tools, "doctor", async (orig, params) => {
+    if ((params as any)?.deep) {
+      return { error: "Forbidden", error_type: "insufficient_scope", message: "deep history audit requires an unrestricted session" };
+    }
+    const docScope = doctorScopeWithSkillsPin(db as never, allowed, raw, skillsPin);
+    if (!docScope) return await orig(params);
+    return await store.doctor({ allowedTags: docScope.allowedTags, noteTagsInScope: docScope.noteTagsInScope });
+  });
+
+  if (scoped) {
+    wrap(tools, "create-note", async (orig, params) => {
+      const items = Array.isArray((params as any).notes) ? (params as any).notes : [params];
+      for (const rawItem of items) {
+        const item = mergeTypesIntoTags(rawItem as Record<string, unknown>, "create") as any;
+        const tags = Array.isArray(item.tags) ? (item.tags as string[]) : [];
+        if (!tagsWithinScope(tags, allowed, raw)) return forbidden("create: a record must carry a type this key may write, and only those");
+      }
+      return scrubWrite(await orig(params));
+    });
+  }
 
   wrap(tools, "update-note", async (orig, params) => {
     const items = Array.isArray((params as any).notes) ? (params as any).notes : [params];
     for (const rawItem of items) {
       const item = mergeTypesIntoTags(rawItem as Record<string, unknown>, "update") as any;
+      if (!scoped) {
+        // A pinned pass only (T-641), as on the box (mcp-tools.ts update-note): a record that exists and is hidden reads
+        // as not found. Anything else is the engine's: it resolves a path through the same visibility, and a missing
+        // record may be created (`if_missing: "create"`).
+        const id = item.id ?? item.note_id;
+        if (typeof id === "string" && id) {
+          const hidden = await store.getNote(id);
+          if (hidden && !visible(hidden)) return notFound(id);
+        }
+        continue;
+      }
       const ref = item.id ?? item.note_id ?? item.path;
       if (typeof ref !== "string" || !ref) continue;
       const existing = resolveVisible(ref);

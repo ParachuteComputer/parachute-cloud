@@ -1,7 +1,9 @@
 /**
  * Tag scope for the cloud runtime: what a narrowed credential may see and change.
  *
- * Cloud has one kind of narrowed credential: a key held to some types by a grant the vault keeps (T-476, typed keys:
+ * Cloud has two kinds of narrowed credential. A pass with `permissions.skills_pin` (T-641, core skills-rev.ts) sees
+ * every record but the skills while its pin doesn't match their live revision (`noteVisibleWithSkillsPin` and its kin
+ * below). The other is a key held to some types by a grant the vault keeps (T-476, typed keys:
  * core docs/SPEC-1.0-grants.md §7.3, vault grants.ts). Its grant's types become the token's tag scope, exactly as the
  * box narrows a typed key (core packages/vault/src/auth.ts underGrant → `scoped_tags`), and the rules here are the
  * box's (core packages/vault/src/tag-scope.ts), minus `private_tags`, which Cloud vaults don't have:
@@ -17,13 +19,22 @@
  * Unscoped (`raw === null`) is every other credential: every helper is a passthrough for it.
  */
 import type { Note, Store } from "@openparachute/core/src/types.js";
+import type { NoteVisible } from "@openparachute/core/src/notes.js";
 import { getTagExpansion } from "@openparachute/core/src/tag-hierarchy.js";
+import { isSkillTypeName } from "@openparachute/core/src/skills.js";
+import { noteHiddenBySkillsPin, skillsHiddenForPin, skillTypeNamesInUse } from "@openparachute/core/src/skills-rev.js";
 
 /**
- * Tag-scope context threaded through handlers. Both null = unscoped; `allowed` is the expanded scope (granted types,
- * their subtypes), `raw` the granted roots themselves.
+ * Tag-scope + skills_pin context threaded through handlers. Both null = unscoped; `allowed` is the expanded scope
+ * (granted types, their subtypes), `raw` the granted roots themselves. `noHistory` hides version history (set for
+ * grants and skills_pin); `skillsPin` holds `permissions.skills_pin` ("none" or 64-char sha256 hex).
  */
-export type TagScopeCtx = { allowed: Set<string> | null; raw: string[] | null };
+export type TagScopeCtx = {
+  allowed: Set<string> | null;
+  raw: string[] | null;
+  noHistory?: boolean;
+  skillsPin?: string | null;
+};
 
 export const NO_TAG_SCOPE: TagScopeCtx = { allowed: null, raw: null };
 
@@ -251,4 +262,176 @@ export function scopeQueryParams(params: URLSearchParams, scope: TagScopeCtx): U
     for (const v of scoped) out.append(key, v);
   }
   return changed ? out : params;
+}
+
+// ---------------------------------------------------------------------------
+// Unified tag-scope + skills_pin visibility (T-641 C3, box parity with core K2)
+// ---------------------------------------------------------------------------
+
+type DbLike = Parameters<typeof noteHiddenBySkillsPin>[0];
+
+/** Note visibility combining tag scope AND live `skills_pin` check (fail-closed). */
+export function noteVisibleWithSkillsPin(
+  db: DbLike,
+  note: { tags?: readonly string[] },
+  allowed: Set<string> | null,
+  rawRoots: string[] | null,
+  skillsPin?: string | null,
+): boolean {
+  if (!noteWithinTagScope(note as { tags?: string[] }, allowed, rawRoots)) return false;
+  if (skillsPin && noteHiddenBySkillsPin(db, note, skillsPin)) return false;
+  return true;
+}
+
+/** Filter notes by both tag scope and live `skills_pin`, scrubbing hidden tags if tag-scoped. */
+export function filterNotesByVisibility<T extends { tags?: string[]; types?: string[] }>(
+  db: DbLike,
+  notes: T[],
+  allowed: Set<string> | null,
+  rawRoots: string[] | null,
+  skillsPin?: string | null,
+): T[] {
+  if (rawRoots === null && !skillsPin) return notes;
+  const kept = notes.filter((n) => noteVisibleWithSkillsPin(db, n, allowed, rawRoots, skillsPin));
+  return rawRoots === null ? kept : kept.map((n) => scrubNoteTagsByScope(n, allowed, rawRoots));
+}
+
+/**
+ * Unified `NoteVisible` predicate combining tag scope and live `skills_pin`.
+ * Returns `undefined` when unscoped and unpinned. Attaches `.byTag` only when tag-scoped
+ * (an un-tag-scoped `skills_pin` token must still see untagged notes in FTS search).
+ */
+export function buildNoteVisibility(
+  db: DbLike,
+  allowed: Set<string> | null,
+  rawRoots: string[] | null,
+  skillsPin?: string | null,
+): NoteVisible | undefined {
+  if (rawRoots === null && !skillsPin) return undefined;
+  const visible = ((note: Note) => noteVisibleWithSkillsPin(db, note, allowed, rawRoots, skillsPin)) as NoteVisible;
+  if (rawRoots !== null) {
+    visible.byTag = (tag: string) => ({
+      admits: tagVisibleInScope(tag, allowed, rawRoots),
+      denies: Boolean(skillsPin) && skillsHiddenForPin(db, skillsPin) && isSkillTypeName(db, tag),
+    });
+  }
+  return visible;
+}
+
+/** Filter hydrated links by both tag scope and live `skills_pin`, scrubbing surviving summaries' tags if tag-scoped. */
+export function filterHydratedLinksByVisibility<T>(
+  db: DbLike,
+  links: T[],
+  allowed: Set<string> | null,
+  rawRoots: string[] | null,
+  skillsPin?: string | null,
+): T[] {
+  if (rawRoots === null && !skillsPin) return links;
+  const visible = (end: LinkEnd) => !end || noteVisibleWithSkillsPin(db, end, allowed, rawRoots, skillsPin);
+  return links
+    .filter((l) => {
+      const link = l as unknown as { sourceNote?: LinkEnd; targetNote?: LinkEnd };
+      if (rawRoots !== null && (!link.sourceNote || !link.targetNote)) return false;
+      return visible(link.sourceNote) && visible(link.targetNote);
+    })
+    .map((l) => {
+      if (rawRoots === null) return l;
+      const link = l as unknown as { sourceNote?: { tags?: string[] }; targetNote?: { tags?: string[] } };
+      return {
+        ...link,
+        ...(link.sourceNote ? { sourceNote: scrubNoteTagsByScope(link.sourceNote, allowed, rawRoots) } : {}),
+        ...(link.targetNote ? { targetNote: scrubNoteTagsByScope(link.targetNote, allowed, rawRoots) } : {}),
+      } as unknown as T;
+    });
+}
+
+/** Count/stats filter combining tag scope and withheld skills (`excludeTags`). `undefined` when unrestricted. */
+export function scopedCountFilterWithSkillsPin(
+  store: Store,
+  allowed: Set<string> | null,
+  rawRoots: string[] | null,
+  skillsPin?: string | null,
+): { tagFilter?: string[]; excludeTags?: string[] } | undefined {
+  const db = store.db as unknown as DbLike;
+  const hideSkills = Boolean(skillsPin && skillsHiddenForPin(db, skillsPin));
+  if (rawRoots === null && !hideSkills) return undefined;
+  const skillExcludes = hideSkills ? skillTypeNamesInUse(db) : [];
+  if (rawRoots === null) {
+    return skillExcludes.length > 0 ? { excludeTags: skillExcludes } : undefined;
+  }
+  const tagFilter = new Set(allowed ?? []);
+  for (const r of store.db.prepare("SELECT DISTINCT tag_name FROM note_tags").all() as { tag_name: string }[]) {
+    if (tagVisibleInScope(r.tag_name, allowed, rawRoots)) tagFilter.add(r.tag_name);
+  }
+  return {
+    tagFilter: [...tagFilter],
+    ...(skillExcludes.length > 0 ? { excludeTags: skillExcludes } : {}),
+  };
+}
+
+/** Subtract hidden skill notes from `list-tags` / `GET /api/tags` counts when `skillsPin` withholds skills. */
+export async function scrubTagCountsForHiddenSkills<T extends { name: string; count: number; expanded_count?: number }>(
+  store: Store,
+  tags: T[],
+  skillsPin?: string | null,
+): Promise<T[]> {
+  const db = store.db as unknown as DbLike;
+  if (!skillsPin || !skillsHiddenForPin(db, skillsPin)) return tags;
+  const skillSet = new Set(skillTypeNamesInUse(db));
+  if (skillSet.size === 0) return tags;
+  const ph = [...skillSet].map(() => "?").join(", ");
+  const rows = store.db
+    .prepare(`SELECT note_id, tag_name FROM note_tags WHERE note_id IN (SELECT note_id FROM note_tags WHERE tag_name IN (${ph}))`)
+    .all(...skillSet) as { note_id: string; tag_name: string }[];
+  const byNote = new Map<string, string[]>();
+  for (const r of rows) {
+    const l = byNote.get(r.note_id);
+    if (l) l.push(r.tag_name);
+    else byNote.set(r.note_id, [r.tag_name]);
+  }
+  const hidden = [...byNote.values()].filter((ts) => ts.some((t) => skillSet.has(t)));
+  if (hidden.length === 0) return tags;
+  const out: T[] = [];
+  for (const t of tags) {
+    const exact = hidden.filter((ts) => ts.includes(t.name)).length;
+    let next = { ...t, count: Math.max(0, t.count - exact) };
+    if (typeof t.expanded_count === "number") {
+      const expansion = await store.expandTagsWithDescendants([t.name]);
+      const under = hidden.filter((ts) => ts.some((x) => expansion.has(x))).length;
+      next = { ...next, expanded_count: Math.max(0, t.expanded_count - under) };
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+/** Doctor note predicate combining tag scope and live `skills_pin`. */
+export function doctorNoteTagsPredicateWithSkillsPin(
+  db: DbLike,
+  allowed: Set<string> | null,
+  rawRoots: string[] | null,
+  skillsPin?: string | null,
+): ((tags: string[]) => boolean) | undefined {
+  if (rawRoots === null && !skillsPin) return undefined;
+  return (tags: string[]) => noteVisibleWithSkillsPin(db, { tags }, allowed, rawRoots, skillsPin);
+}
+
+/**
+ * Doctor scope combining tag scope and withheld skills (`null` when unrestricted). Core's doctor runs its per-note
+ * predicate only when `allowedTags` is set, so an un-tag-scoped withheld pin passes every non-skill tag plus the
+ * per-note predicate.
+ */
+export function doctorScopeWithSkillsPin(
+  db: DbLike,
+  allowed: Set<string> | null,
+  rawRoots: string[] | null,
+  skillsPin?: string | null,
+): { allowedTags: Set<string>; noteTagsInScope: (tags: string[]) => boolean } | null {
+  const hidden = Boolean(skillsPin && skillsHiddenForPin(db, skillsPin));
+  if (allowed === null && !hidden) return null;
+  const noteTagsInScope = doctorNoteTagsPredicateWithSkillsPin(db, allowed, rawRoots, skillsPin)!;
+  if (!hidden) return { allowedTags: allowed!, noteTagsInScope };
+  const names = allowed ?? new Set((db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name));
+  const kept = new Set([...names].filter((t) => !isSkillTypeName(db, t)));
+  return { allowedTags: kept, noteTagsInScope };
 }

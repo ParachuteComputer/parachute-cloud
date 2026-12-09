@@ -7,6 +7,7 @@
  */
 import type { Store } from "@openparachute/core/src/types.js";
 import { json, type TagScopeCtx, NO_TAG_SCOPE } from "./parse.js";
+import { doctorScopeWithSkillsPin } from "./tag-scope.js";
 
 export async function handleDoctor(
   req: Request,
@@ -18,13 +19,23 @@ export async function handleDoctor(
   const q = new URL(req.url).searchParams;
   if (q.has("deep") && !["true", "false"].includes(q.get("deep")!)) return json({ error: "deep must be true or false" }, 400);
   const deep = q.get("deep") === "true";
-  if (deep && tagScope.allowed !== null) return json({ error: "deep history audit requires an unrestricted session" }, 403);
+  if (deep && (tagScope.allowed !== null || Boolean(tagScope.skillsPin))) {
+    return json({ error: "deep history audit requires an unrestricted session" }, 403);
+  }
   const after = q.get("history_after") ?? undefined;
   const maxBlobs = q.has("history_max_blobs") ? Number(q.get("history_max_blobs")) : undefined;
   const budgetMs = q.has("history_budget_ms") ? Number(q.get("history_budget_ms")) : undefined;
   if ((after !== undefined && !/^[a-f0-9]{64}$/.test(after)) ||
       (maxBlobs !== undefined && (!Number.isInteger(maxBlobs) || maxBlobs < 1 || maxBlobs > 500)) ||
       (budgetMs !== undefined && (!Number.isInteger(budgetMs) || budgetMs < 1 || budgetMs > 1000))) return json({ error: "invalid history audit bounds or cursor" }, 400);
-  const report = await store.doctor({ allowedTags: tagScope.allowed, deep, history_after: after, history_max_blobs: maxBlobs, history_budget_ms: budgetMs });
+  const docScope = doctorScopeWithSkillsPin(store.db as never, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
+  const report = await store.doctor({
+    allowedTags: docScope?.allowedTags ?? null,
+    noteTagsInScope: docScope?.noteTagsInScope,
+    deep,
+    history_after: after,
+    history_max_blobs: maxBlobs,
+    history_budget_ms: budgetMs,
+  });
   return json(report);
 }

@@ -37,7 +37,7 @@ import {
   type TagScopeCtx,
   NO_TAG_SCOPE,
 } from "./parse.js";
-import { noteWithinTagScope, tagScopeForbidden } from "./tag-scope.js";
+import { buildNoteVisibility, noteVisibleWithSkillsPin, scrubTagCountsForHiddenSkills, tagScopeForbidden } from "./tag-scope.js";
 import { findTokensReferencingTag, logStrictBypass } from "./shims.js";
 import { HINT_SCHEMA_VALIDATION } from "./refusal-hints.js";
 import { cloudTagChangeGuard, forceFlag, parentsChange, type TagChange } from "../tag-change-guard.js";
@@ -82,7 +82,7 @@ export async function handleTags(
       if (tagScope.allowed && !tagScope.allowed.has(singleTag)) {
         return json({ error: "Tag not found", error_type: "tag_not_found", tag: singleTag }, 404);
       }
-      const allTags = await store.listTags();
+      const allTags = await scrubTagCountsForHiddenSkills(store, await store.listTags(), tagScope.skillsPin);
       const found = allTags.find((t) => t.name === singleTag);
       const record = await store.getTagRecord(singleTag);
       // cloud#113 / cloud#157, porting vault#550 — a name with no identity row
@@ -129,7 +129,7 @@ export async function handleTags(
       });
     }
 
-    const tags = await store.listTags();
+    const tags = await scrubTagCountsForHiddenSkills(store, await store.listTags(), tagScope.skillsPin);
     const filtered = tagScope.allowed ? tags.filter((t) => tagScope.allowed!.has(t.name)) : tags;
     if (parseBool(parseQuery(url, "include_schema"), false)) {
       const records = new Map((await store.listTagRecords()).map((r) => [r.tag, r] as const));
@@ -331,7 +331,7 @@ export async function handleTags(
     if (tagScope.allowed && !tagScope.allowed.has(tagName)) {
       return json({ error: "Tag not found", error_type: "tag_not_found", tag: tagName }, 404);
     }
-    const allTags = await store.listTags();
+    const allTags = await scrubTagCountsForHiddenSkills(store, await store.listTags(), tagScope.skillsPin);
     const found = allTags.find((t) => t.name === tagName);
     const record = await store.getTagRecord(tagName);
     // cloud#113 / cloud#157 — see the `?tag=` form above for the rationale
@@ -625,24 +625,25 @@ export async function handleFindPath(
   }
 
   const db = store.db;
+  const visible = (n: { tags?: readonly string[] }) =>
+    noteVisibleWithSkillsPin(db as never, n, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
+  const pathVisible = buildNoteVisibility(db as never, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
   try {
-    const sourceNote = await resolveNote(store, source);
-    if (!sourceNote) return json({ error: `Note not found: "${source}"`, error_type: "not_found", note_id: source }, 404);
-    if (!noteWithinTagScope(sourceNote, tagScope.allowed, tagScope.raw)) {
+    const sourceNote = await resolveNote(store, source, pathVisible);
+    if (!sourceNote || !visible(sourceNote)) {
       return json({ error: `Note not found: "${source}"`, error_type: "not_found", note_id: source }, 404);
     }
-    const targetNote = await resolveNote(store, target);
-    if (!targetNote) return json({ error: `Note not found: "${target}"`, error_type: "not_found", note_id: target }, 404);
-    if (!noteWithinTagScope(targetNote, tagScope.allowed, tagScope.raw)) {
+    const targetNote = await resolveNote(store, target, pathVisible);
+    if (!targetNote || !visible(targetNote)) {
       return json({ error: `Note not found: "${target}"`, error_type: "not_found", note_id: target }, 404);
     }
     const maxDepth = Math.min(parseInt10(parseQuery(url, "max_depth")) ?? 5, 10);
 
     const result = linkOps.findPath(db, sourceNote.id, targetNote.id, { max_depth: maxDepth });
-    if (result && tagScope.allowed) {
+    if (result && (tagScope.allowed || tagScope.skillsPin)) {
       for (const id of result.path) {
         const hop = await store.getNote(id);
-        if (!hop || !noteWithinTagScope(hop, tagScope.allowed, tagScope.raw)) return json(null);
+        if (!hop || !visible(hop)) return json(null);
       }
     }
     return json(result);
