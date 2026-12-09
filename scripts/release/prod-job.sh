@@ -3,7 +3,8 @@
 # Cloud's trunk from the 0.9 move on (Aaron, 11-14), this way: a short-lived key per job on Aaron's card. deploy-prod.yml
 # has no working key (its standing token was refused on 11-17, and production keeps no standing key in GitHub).
 # It ships the commit staging proved to both production workers through scripts/deploy-prod.sh unchanged (its health
-# gate, D1 migrations, identity then vault, the edge-propagation wait), then read-only checks and smoke-prod.ts. Any
+# gate, the vault worker first, then D1 migrations and identity (T-641: the new
+# identity mints skills_pin tokens an old vault refuses), the edge-propagation wait), then read-only checks and smoke-prod.ts. Any
 # failure after a worker changed rolls BOTH back to the versions production ran before (EXPECT_LIVE_*; it refuses to
 # start if production is on anything else). Run inside a sealed job card (payload: d1-write + workers-scripts-write,
 # 600 s), after the staging card's SUMMARY.txt is all PASS:
@@ -23,7 +24,8 @@
 # CUTOVER_DROP_MCP_ROUTES=1: one-shot T-573 route-cutover mode (or call scripts/release/cutover-mcp-routes.sh run ...);
 # verifies the sole trigger diff from PROD_LIVE is the two removed my.parachute.computer /mcp* routes on vault, deploys
 # identity first, deletes those two exact routes under sealed workers-routes-write, deploys vault, runs smoke-prod with
-# EXPECT_MY_MCP=account, and restores those two routes FIRST before worker rollback if anything fails. Its card's
+# EXPECT_MY_MCP=account, and restores those two routes FIRST before worker rollback if anything fails. It ran once (T-573)
+# and keeps its own identity-first order (identity had to serve /mcp before the routes went); the normal path is vault first. Its card's
 # payload must also allow the workers-routes-write template (Zone Workers Routes edit on parachute.computer; set
 # CF_ZONE_ID on the card, or the key also needs Zone read to find the zone), and its rollback keeps 270 s.
 # HEALTH_GATE_ACK: worse findings someone has already looked at and judged not to be this deploy's business, one
@@ -129,7 +131,8 @@ echo "before: parachute-vault-do ${LV:-?}, parachute-identity ${LI:-?}, edge ${E
 [ "$LV" = "$OLD_VAULT" ] && [ "$LI" = "$OLD_ID" ] && [ "$E0" = "$OLD_ID" ] \
   || refuse "production is not on ${PROD_LIVE}'s versions (vault $OLD_VAULT, identity $OLD_ID): look first; set EXPECT_LIVE_VAULT/EXPECT_LIVE_IDENTITY only after checking"
 
-# rollback <why>: both workers back to PROD_LIVE's versions under ONE key (vault first: the deploy's order, reversed),
+# rollback <why>: both workers back to PROD_LIVE's versions under ONE key (identity first: the deploy's order, reversed,
+# so an old vault never meets the new identity's skills_pin tokens),
 # no reads before it (rolling back a worker that never moved is a harmless new deployment of the same version), then
 # proof: the edge serves the old identity and the vault reads back old. Exit 1 when proven, 4 when not.
 rollback() {
@@ -157,7 +160,7 @@ rollback() {
         sleep 5
       done
       [ $done_ = 1 ] || echo "!! ROLLBACK FAILED for $1: by hand: wrangler rollback $2 --name $1"
-    done' "$CLOUD/workers" "$RBX" "parachute-vault-do $OLD_VAULT vault" "parachute-identity $OLD_ID identity" 2>&1)"
+    done' "$CLOUD/workers" "$RBX" "parachute-identity $OLD_ID identity" "parachute-vault-do $OLD_VAULT vault" 2>&1)"
   echo "$out" | grep -E "rolled back|ROLLBACK FAILED|refused|minted" | tee -a "$EVID/rollback.txt"
   grep -q "parachute-vault-do rolled back" <<<"$out" || echo "!! ROLLBACK FAILED for parachute-vault-do (no key, or wrangler refused): by hand: wrangler rollback $OLD_VAULT --name parachute-vault-do" | tee -a "$EVID/rollback.txt"
   grep -q "parachute-identity rolled back" <<<"$out" || echo "!! ROLLBACK FAILED for parachute-identity (no key, or wrangler refused): by hand: wrangler rollback $OLD_ID --name parachute-identity" | tee -a "$EVID/rollback.txt"
@@ -257,7 +260,7 @@ else
   echo "after deploy-prod.sh (exit $DEP): vault ${NV:-?}, identity ${NI:-?}" | tee -a "$EVID/log.txt"
   if [ $DEP != 0 ]; then
     if [ "$NV" = "$OLD_VAULT" ] && [ "$NI" = "$OLD_ID" ] && ! grep -q '^Uploaded ' "$EVID/deploy-prod.txt"; then
-      step "deploy-prod.sh failed before any worker changed (D1 migrations may have applied: additive). Nothing to roll back"; exit 1
+      step "deploy-prod.sh failed before any worker changed (the vault deploys first, D1 migrations after it). Nothing to roll back"; exit 1
     fi
     # Only "the edge has not moved yet" earns more time: both workers new, and the edge still serving the OLD version.
     if [ -n "$NV" ] && [ -n "$NI" ] && [ "$NV" != "$OLD_VAULT" ] && [ "$NI" != "$OLD_ID" ] && { E1="$(edge)"; [ "$E1" = "$OLD_ID" ] || [ "$E1" = "$NI" ]; } \

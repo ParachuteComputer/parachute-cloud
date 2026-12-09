@@ -113,7 +113,11 @@ function makeRehearsal(name: string, opts: {
   /** Cloudflare deletes this route but the answer never arrives (curl times out): the delete is committed. */
   lostDeletePattern?: string;
   failVaultDeploy?: boolean;
+  /** The identity upload fails (after the vault deployed, on the normal path). */
+  failIdentityDeploy?: boolean;
   failSmokeProd?: boolean;
+  /** The normal release (no route cutover): the new commit changes no trigger, and the real deploy-prod.sh runs. */
+  normal?: boolean;
   routes?: Array<{ id: string; pattern: string; script: string }>;
 } = {}) {
   const root = join(tmp, `rehearsal-${name}`);
@@ -185,6 +189,11 @@ function makeRehearsal(name: string, opts: {
     writeFileSync(dst, readFileSync(join(ROOT, "scripts/release", f), "utf8"));
     chmodSync(dst, f.endsWith(".py") ? 0o644 : 0o755);
   }
+  if (opts.normal) {
+    const dst = join(cloud, "scripts/deploy-prod.sh");
+    writeFileSync(dst, readFileSync(join(ROOT, "scripts/deploy-prod.sh"), "utf8"));
+    chmodSync(dst, 0o755);
+  }
   // Minimal no-op materialize/build scripts inside the test cloud checkout.
   for (const s of ["materialize-vault-core.sh", "materialize-door-contract.sh", "build-spa.sh"]) {
     const p = join(cloud, "scripts", s);
@@ -207,9 +216,10 @@ function makeRehearsal(name: string, opts: {
   runGit(cloud, ["commit", "-q", "-m", "prod-live"]);
   const prodLive = runGit(cloud, ["rev-parse", "HEAD"]);
 
-  writeFileSync(join(cloud, "workers/vault/wrangler.toml"), VAULT_TOML_CUTOVER);
+  if (opts.normal) writeFileSync(join(cloud, "README.md"), "a release that changes no trigger\n");
+  else writeFileSync(join(cloud, "workers/vault/wrangler.toml"), VAULT_TOML_CUTOVER);
   runGit(cloud, ["add", "."]);
-  runGit(cloud, ["commit", "-q", "-m", "t573-cutover"]);
+  runGit(cloud, ["commit", "-q", "-m", opts.normal ? "release" : "t573-cutover"]);
   const wantSha = runGit(cloud, ["rev-parse", "HEAD"]);
 
   // Bare origin remote so `git fetch origin` and `git branch -r --contains $WANT` pass.
@@ -276,6 +286,7 @@ sub = args[1:]
 events_path = ${JSON.stringify(eventsFile)}
 live_path = ${JSON.stringify(liveVersionsFile)}
 fail_vault = ${opts.failVaultDeploy ? "True" : "False"}
+fail_identity = ${opts.failIdentityDeploy ? "True" : "False"}
 
 def log(line):
     with open(events_path, "a") as f:
@@ -313,6 +324,9 @@ if sub[:2] == ["versions", "upload"]:
     log(f"WRANGLER:versions-upload:{w}")
     if fail_vault and w == "parachute-vault-do":
         sys.stderr.write("ERROR simulated vault upload failure\\n")
+        sys.exit(1)
+    if fail_identity and w == "parachute-identity":
+        sys.stderr.write("ERROR simulated identity upload failure\\n")
         sys.exit(1)
     vid = ${JSON.stringify(NEW_ID)} if w == "parachute-identity" else ${JSON.stringify(NEW_VAULT)}
     print(f"Version ID: {vid}")
@@ -480,7 +494,7 @@ if "api.cloudflare.com" in url:
 # Production HTTP checks from prod-job.sh
 live = json.load(open(live_path))
 if url == "https://cloud.parachute.computer/health":
-    print(json.dumps({"version": live["edge"]}))
+    print(json.dumps({"version": live["edge"]}, separators=(",", ":")))  # compact, as the worker answers (deploy-prod.sh greps it)
     sys.exit(0)
 if url == "https://my.parachute.computer/.well-known/parachute-account":
     print(json.dumps({"billing_mode": "open_beta", "capabilities": ["account_delete", "connections"]}))
@@ -743,9 +757,10 @@ describe("T-573 full cutover rehearsal through prod-job.sh", () => {
     expect(idxDel2).toBeGreaterThan(-1);
     expect(idxPost1).toBeGreaterThan(idxDel2);
     expect(idxPost2).toBeGreaterThan(idxPost1);
-    // Routes MUST be restored STRICTLY BEFORE either worker rolls back.
-    expect(idxRbVault).toBeGreaterThan(idxPost2);
-    expect(idxRbId).toBeGreaterThan(idxRbVault);
+    // Routes MUST be restored STRICTLY BEFORE either worker rolls back; then identity, then vault (T-641: an old vault
+    // never meets the new identity's skills_pin tokens).
+    expect(idxRbId).toBeGreaterThan(idxPost2);
+    expect(idxRbVault).toBeGreaterThan(idxRbId);
 
     // Final zone routes contain all 3 original patterns pointing to parachute-vault-do.
     expect(fx.routes().map((x) => [x.pattern, x.script]).sort()).toEqual([
@@ -774,12 +789,74 @@ describe("T-573 full cutover rehearsal through prod-job.sh", () => {
     expect(idxSmoke).toBeGreaterThan(-1);
     expect(idxPost1).toBeGreaterThan(idxSmoke);
     expect(idxPost2).toBeGreaterThan(idxPost1);
-    expect(idxRbVault).toBeGreaterThan(idxPost2);
-    expect(idxRbId).toBeGreaterThan(idxRbVault);
+    expect(idxRbId).toBeGreaterThan(idxPost2);
+    expect(idxRbVault).toBeGreaterThan(idxRbId);
     expect(fx.routes().map((x) => [x.pattern, x.script]).sort()).toEqual([
       [ROUTE_2, "parachute-vault-do"],
       [ROUTE_1, "parachute-vault-do"],
       [KEEP_ROUTE, "parachute-vault-do"],
     ]);
   });
+});
+
+// The normal release (no route cutover): prod-job.sh runs the real deploy-prod.sh, which deploys the vault worker
+// FIRST, then D1 migrations and the identity worker (T-641: the new identity mints skills_pin tokens an old vault
+// refuses 401). A rollback goes the other way: identity, then vault.
+describe("prod-job.sh normal release through the real deploy-prod.sh", () => {
+  const runJob = (fx: ReturnType<typeof makeRehearsal>) =>
+    Bun.spawnSync(["bash", join(fx.cloud, "scripts/release/prod-job.sh"), fx.cloud, fx.wantSha, fx.evid, fx.stg], {
+      env: fx.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  const out = (r: ReturnType<typeof runJob>) => `stdout:\n${r.stdout.toString()}\nstderr:\n${r.stderr.toString()}`;
+
+  it("ships: vault upload+deploy, then D1 migrations, then identity upload+deploy, then smoke-prod", () => {
+    const fx = makeRehearsal("normal-happy", { normal: true });
+    const r = runJob(fx);
+    expect(r.exitCode, out(r)).toBe(0);
+    const ev = fx.events();
+    const vUp = ev.indexOf("WRANGLER:versions-upload:parachute-vault-do");
+    const vDep = ev.indexOf(`WRANGLER:versions-deploy:parachute-vault-do:${NEW_VAULT}`);
+    const mig = ev.indexOf("WRANGLER:d1-migrations");
+    const iUp = ev.indexOf("WRANGLER:versions-upload:parachute-identity");
+    const iDep = ev.indexOf(`WRANGLER:versions-deploy:parachute-identity:${NEW_ID}`);
+    const smoke = ev.indexOf("BUN:smoke-prod:EXPECT_MY_MCP=");
+    expect(ev.indexOf("BUN:health-report")).toBeGreaterThan(-1);
+    expect(vUp).toBeGreaterThan(ev.indexOf("BUN:health-report"));
+    expect(vDep).toBeGreaterThan(vUp);
+    expect(mig).toBeGreaterThan(vDep);
+    expect(iUp).toBeGreaterThan(mig);
+    expect(iDep).toBeGreaterThan(iUp);
+    expect(smoke).toBeGreaterThan(iDep);
+    expect(ev.some((e) => e.startsWith("WRANGLER:rollback"))).toBe(false);
+    expect(ev.some((e) => e.startsWith("CF:"))).toBe(false); // no route is touched outside the cutover
+  }, 60_000);
+
+  it("identity fails after the vault deployed: rolls back both, identity first, and proves it (exit 1)", () => {
+    const fx = makeRehearsal("normal-identity-fail", { normal: true, failIdentityDeploy: true });
+    const r = runJob(fx);
+    expect(r.exitCode, out(r)).toBe(1);
+    const ev = fx.events();
+    const vDep = ev.indexOf(`WRANGLER:versions-deploy:parachute-vault-do:${NEW_VAULT}`);
+    const rbId = ev.indexOf(`WRANGLER:rollback:parachute-identity:${OLD_ID}`);
+    const rbVault = ev.indexOf(`WRANGLER:rollback:parachute-vault-do:${OLD_VAULT}`);
+    expect(vDep).toBeGreaterThan(-1);
+    expect(ev.indexOf(`WRANGLER:versions-deploy:parachute-identity:${NEW_ID}`)).toBe(-1);
+    expect(rbId).toBeGreaterThan(vDep);
+    expect(rbVault).toBeGreaterThan(rbId);
+    expect(readFileSync(join(fx.evid, "log.txt"), "utf8")).toContain("rolled back: production is on");
+  }, 60_000);
+
+  it("the vault upload fails: nothing reaches D1 or identity, and nothing needs rolling back (exit 1)", () => {
+    const fx = makeRehearsal("normal-vault-fail", { normal: true, failVaultDeploy: true });
+    const r = runJob(fx);
+    expect(r.exitCode, out(r)).toBe(1);
+    const ev = fx.events();
+    expect(ev).toContain("WRANGLER:versions-upload:parachute-vault-do");
+    expect(ev).not.toContain("WRANGLER:d1-migrations");
+    expect(ev.some((e) => e.includes("parachute-identity") && e.startsWith("WRANGLER:versions"))).toBe(false);
+    expect(ev.some((e) => e.startsWith("WRANGLER:rollback"))).toBe(false);
+    expect(readFileSync(join(fx.evid, "log.txt"), "utf8")).toContain("failed before any worker changed");
+  }, 60_000);
 });
