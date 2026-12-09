@@ -208,24 +208,24 @@ async function main() {
 
   // 1. Identity discovery.
   {
-    const md = await (await fetch(`${IDENTITY}/.well-known/oauth-authorization-server`)).json();
+    const md = (await (await fetch(`${IDENTITY}/.well-known/oauth-authorization-server`)).json()) as any;
     assert(md.issuer === IDENTITY, "identity AS metadata issuer", md.issuer);
     assert(Array.isArray(md.code_challenge_methods_supported) && md.code_challenge_methods_supported.includes("S256"), "PKCE S256 advertised");
-    const prm = await (await fetch(`${IDENTITY}/.well-known/oauth-protected-resource`)).json();
+    const prm = (await (await fetch(`${IDENTITY}/.well-known/oauth-protected-resource`)).json()) as any;
     assert(prm.resource === IDENTITY, "identity PRM resource", prm.resource);
-    const jwks = await (await fetch(`${IDENTITY}/.well-known/jwks.json`)).json();
+    const jwks = (await (await fetch(`${IDENTITY}/.well-known/jwks.json`)).json()) as any;
     assert(Array.isArray(jwks.keys) && jwks.keys.length >= 1 && jwks.keys[0].kty === "RSA", "JWKS advertises an RS256 key", `${jwks.keys?.length} key(s)`);
   }
 
   // 2. DCR — register a public client.
   const scope = `vault:${VAULT_NAME}:read vault:${VAULT_NAME}:write`;
-  const reg = await (
+  const reg = (await (
     await fetch(`${IDENTITY}/oauth/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ redirect_uris: [REDIRECT_URI], client_name: "dev-smoke", scope }),
     })
-  ).json();
+  ).json()) as any;
   assert(typeof reg.client_id === "string", "DCR registered a public client", reg.client_id);
   const clientId: string = reg.client_id;
 
@@ -2548,7 +2548,7 @@ async function main() {
     // "Any vault, read & write, + create new vaults" → the composed wildcard set:
     // `account:<id>:vaults:*:write` (every owned vault, current + future) plus the
     // separate `account:<id>:vault-create` capability.
-    const blanket = await accountVaultsAuthorize(amEmail, amPassword, { mode: "wildcard", verb: "write", create: true });
+    const blanket = await accountVaultsAuthorize({ email: amEmail, password: amPassword }, { mode: "wildcard", verb: "write", create: true });
     assert(!!blanket.access, "account-mcp: composed wildcard consent (any vault · read & write · + create) → account token minted", blanket.error ?? "");
     if (blanket.access) {
       const bClaims = decodeJwt(blanket.access);
@@ -2686,7 +2686,7 @@ async function main() {
         method: "tools/call",
         params: { name: "query-notes", arguments: { search: sharedTok } },
       });
-      const qSharedPayload = JSON.parse((await qShared.json()).result?.content?.[0]?.text ?? "{}");
+      const qSharedPayload = JSON.parse(((await qShared.json()) as any).result?.content?.[0]?.text ?? "{}");
       const queried = [...(qSharedPayload.vaults_queried ?? [])].sort();
       const entryA = (qSharedPayload.results ?? []).find((r: any) => r.vault === vaultA);
       const entryB = (qSharedPayload.results ?? []).find((r: any) => r.vault === vaultB);
@@ -2711,7 +2711,7 @@ async function main() {
         method: "tools/call",
         params: { name: "query-notes", arguments: { search: uniqA } },
       });
-      const qUniqAPayload = JSON.parse((await qUniqA.json()).result?.content?.[0]?.text ?? "{}");
+      const qUniqAPayload = JSON.parse(((await qUniqA.json()) as any).result?.content?.[0]?.text ?? "{}");
       const uA = (qUniqAPayload.results ?? []).find((r: any) => r.vault === vaultA);
       const uB = (qUniqAPayload.results ?? []).find((r: any) => r.vault === vaultB);
       const listA = noteList(uA?.notes);
@@ -2770,7 +2770,7 @@ async function main() {
           method: "tools/call",
           params: { name: "list-vaults", arguments: {} },
         });
-        const listAfterPayload = JSON.parse((await listAfter.json()).result?.content?.[0]?.text ?? "{}");
+        const listAfterPayload = JSON.parse(((await listAfter.json()) as any).result?.content?.[0]?.text ?? "{}");
         const coveredNames = (listAfterPayload.vaults ?? []).map((v: any) => v.name);
         assert(
           listAfterPayload.covered === "all" &&
@@ -2784,7 +2784,7 @@ async function main() {
 
       // SPECIFIC re-consent (only vaultA in the set — vaultB and vaultC excluded) →
       // the new grant EXCLUDES the unchecked vaults from list AND query.
-      const narrowed = await accountVaultsAuthorize(amEmail, amPassword, { mode: "specific", verb: "write", include: [vaultA] });
+      const narrowed = await accountVaultsAuthorize({ email: amEmail, password: amPassword }, { mode: "specific", verb: "write", include: [vaultA] });
       assert(!!narrowed.access, "account-mcp: specific re-consent (only vaultA in the set) → token minted", narrowed.error ?? "");
       if (narrowed.access) {
         const nClaims = decodeJwt(narrowed.access);
@@ -2799,7 +2799,7 @@ async function main() {
           method: "tools/call",
           params: { name: "list-vaults", arguments: {} },
         });
-        const listNPayload = JSON.parse((await listN.json()).result?.content?.[0]?.text ?? "{}");
+        const listNPayload = JSON.parse(((await listN.json()) as any).result?.content?.[0]?.text ?? "{}");
         const nNames = (listNPayload.vaults ?? []).map((v: any) => v.name);
         assert(
           listNPayload.covered === "listed" && nNames.includes(vaultA) && !nNames.includes(vaultB) && !nNames.includes(vaultC),
@@ -2812,7 +2812,7 @@ async function main() {
           method: "tools/call",
           params: { name: "query-notes", arguments: { search: sharedTok } },
         });
-        const qNQueried = JSON.parse((await qN.json()).result?.content?.[0]?.text ?? "{}").vaults_queried ?? [];
+        const qNQueried = JSON.parse(((await qN.json()) as any).result?.content?.[0]?.text ?? "{}").vaults_queried ?? [];
         assert(
           qNQueried.length === 1 && qNQueried[0] === vaultA,
           "account-mcp: query-notes under the narrowed grant reaches ONLY vaultA (B, C excluded)",
@@ -2824,7 +2824,7 @@ async function main() {
       // `account:<id>:vaults:*:read`, NO vault-create. It can list + query across
       // every vault, but create-vault is REFUSED (create_not_granted) — the composed
       // create capability is a separate box that read-only consent leaves unchecked.
-      const readOnly = await accountVaultsAuthorize(amEmail, amPassword, { mode: "wildcard", verb: "read", create: false });
+      const readOnly = await accountVaultsAuthorize({ email: amEmail, password: amPassword }, { mode: "wildcard", verb: "read", create: false });
       assert(!!readOnly.access, "account-mcp: read-only composed consent (any vault · read only · no create) → token minted", readOnly.error ?? "");
       if (readOnly.access) {
         assert(
@@ -2839,7 +2839,7 @@ async function main() {
           method: "tools/call",
           params: { name: "list-vaults", arguments: {} },
         });
-        const listROPayload = JSON.parse((await listRO.json()).result?.content?.[0]?.text ?? "{}");
+        const listROPayload = JSON.parse(((await listRO.json()) as any).result?.content?.[0]?.text ?? "{}");
         const roNames = (listROPayload.vaults ?? []).map((v: any) => v.name);
         assert(
           listRO.status === 200 && listROPayload.covered === "all" && roNames.includes(vaultA) && roNames.includes(vaultB),
@@ -2853,7 +2853,7 @@ async function main() {
           method: "tools/call",
           params: { name: "query-notes", arguments: { search: sharedTok } },
         });
-        const qROQueried = JSON.parse((await qRO.json()).result?.content?.[0]?.text ?? "{}").vaults_queried ?? [];
+        const qROQueried = JSON.parse(((await qRO.json()) as any).result?.content?.[0]?.text ?? "{}").vaults_queried ?? [];
         assert(
           qRO.status === 200 && qROQueried.length >= 2,
           "account-mcp: read-only composed grant can query-notes across vaults",
@@ -2951,8 +2951,8 @@ async function invitedByEmailFlow(): Promise<void> {
       headers: { authorization: `Bearer ${ownerVault.token}`, "content-type": "application/json" },
       body: JSON.stringify({ content: `shared by email ${marker}` }),
     });
-    await seeded.text();
-    assert(seeded.status === 201, "invite: owner wrote a note", `status ${seeded.status}`);
+    const seededNote = (await seeded.json().catch(() => ({}))) as { id?: string };
+    assert(seeded.status === 201 && !!seededNote.id, "invite: owner wrote a note", `status ${seeded.status}`);
 
     // Invite: 201, and the link is the app's own page with the code in the fragment.
     const inv = await fetch(`${IDENTITY}/account/vaults/${v}/invites`, {
@@ -3009,6 +3009,19 @@ async function invitedByEmailFlow(): Promise<void> {
     const r1Text = await r1.text();
     assert(r1.status === 200 && r1Text.includes(marker), "invite: the member reads the shared vault", `status ${r1.status}`);
 
+    // While the member is in: the working rules as each of them sees them (T-641), and a file through the owner's AI
+    // connection (T-646). Each its own section, so one going wrong can't take the other or the end-access checks dark.
+    try {
+      await workingRulesFlow({ v, ownerEmail, ownerPassword, ownerToken, memberEmail, memberSession, memberVaultToken: memberToken.token! });
+    } catch (err) {
+      liveCatch("working rules: live section", err);
+    }
+    try {
+      await addAttachmentFlow({ v, ownerEmail, ownerPassword, record: seededNote.id ?? "" });
+    } catch (err) {
+      liveCatch("add-attachment: live section", err);
+    }
+
     // The owner ends their access; the member's next read is refused.
     const people = (await (await fetch(`${IDENTITY}/account/vaults/${v}/people`, { headers: owner })).json()) as { people?: { id: string; email: string }[] };
     const member = people.people?.find((p) => p.email === memberEmail);
@@ -3025,6 +3038,225 @@ async function invitedByEmailFlow(): Promise<void> {
     await del.text();
     if (del.status !== 200 && del.status !== 403) advisory("invite: cleanup deleted the test vault", `status ${del.status}`);
   }
+}
+
+/**
+ * Working rules in a shared vault (T-641 C3/C4), on the deployed stack, as the owner and a member live them: the owner
+ * makes a note the vault's working rules (the app's "Use as working rules": one admin PATCH guarded by `if_updated_at`
+ * and `if_skills_rev`); the member's AI (the account door, a connection given every vault) is not given them until the
+ * member reads and follows that exact revision with their own Parachute (`PUT /account/vaults/<v>/brief {follow}`);
+ * an edit by the owner withholds them again at once, and the owner's people list says it waits for the member; the
+ * member reads the change and follows it (`from` the old revision), and their AI has the new rule. The owner has
+ * nothing to follow (409 own_vault). Runs inside {@link invitedByEmailFlow}, whose `finally` deletes the vault.
+ */
+async function workingRulesFlow(o: {
+  v: string;
+  ownerEmail: string;
+  ownerPassword: string;
+  ownerToken: string;
+  memberEmail: string;
+  memberSession: string;
+  memberVaultToken: string;
+}): Promise<void> {
+  const { v } = o;
+  const stamp = Date.now();
+  const RULE_V1 = `rulesmokeone${stamp}`;
+  const RULE_V2 = `rulesmoketwo${stamp}`;
+  const owner = { authorization: `Bearer ${o.ownerToken}`, "content-type": "application/json" };
+  const memberVault = { authorization: `Bearer ${o.memberVaultToken}`, "content-type": "application/json" };
+
+  // The owner manages the vault (admin), as the app's managing sign-in does for "Use as working rules".
+  const admin = await authorizeFor(o.ownerEmail, o.ownerPassword, v, ["read", "write", "admin"]);
+  if (!admin.token) return fail("working rules: owner's admin token", admin.error);
+  const ownerAdmin = { authorization: `Bearer ${admin.token}`, "content-type": "application/json" };
+  const skills = async (headers: Record<string, string>) => {
+    const r = await fetch(`${VAULT}/vault/${v}/api/skills`, { headers });
+    return { status: r.status, body: (await r.json().catch(() => ({}))) as { rev?: string; skills?: { body?: string }[] } };
+  };
+  const workingRules = async (): Promise<string | undefined> => {
+    const r = await fetch(`${IDENTITY}/account/vaults/${v}/people`, { headers: owner });
+    const j = (await r.json().catch(() => ({}))) as { people?: { email: string; working_rules?: { state?: string } }[] };
+    return j.people?.find((p) => p.email === o.memberEmail)?.working_rules?.state;
+  };
+  const follow = (body: Record<string, unknown>, headers: Record<string, string> = memberVault) =>
+    fetch(`${IDENTITY}/account/vaults/${v}/brief`, { method: "PUT", headers, body: JSON.stringify(body) });
+
+  // The owner writes a note and makes it the vault's working rules.
+  const made = await fetch(`${VAULT}/vault/${v}/api/notes`, {
+    method: "POST",
+    headers: ownerAdmin,
+    body: JSON.stringify({ path: `Rules/How we work ${stamp}`, content: `Write in short sentences. ${RULE_V1}` }),
+  });
+  const note = (await made.json().catch(() => ({}))) as { id?: string; updatedAt?: string; createdAt?: string };
+  if (made.status !== 201 || !note.id) return fail("working rules: owner wrote the note to promote", `status ${made.status}`);
+  const s0 = await skills(ownerAdmin);
+  if (s0.status !== 200 || !s0.body.rev) return fail("working rules: owner reads GET /api/skills", `status ${s0.status}`);
+  const promote = await fetch(`${VAULT}/vault/${v}/api/notes/${encodeURIComponent(note.id)}`, {
+    method: "PATCH",
+    headers: ownerAdmin,
+    body: JSON.stringify({
+      content: `Write in short sentences. ${RULE_V1}`,
+      metadata: { description: "How we work here" },
+      tags: { add: ["skill"] },
+      if_updated_at: note.updatedAt ?? note.createdAt,
+      if_skills_rev: s0.body.rev,
+    }),
+  });
+  const promoted = (await promote.json().catch(() => ({}))) as { updatedAt?: string; skills_rev_after?: string };
+  const rev1 = promoted.skills_rev_after ?? "";
+  assert(
+    promote.status === 200 && /^[0-9a-f]{64}$/.test(rev1) && rev1 !== s0.body.rev && !!promoted.updatedAt,
+    "working rules: owner promotes a note (if_updated_at + if_skills_rev) → skills_rev_after",
+    `status ${promote.status} ${JSON.stringify(promoted).slice(0, 160)}`,
+  );
+  if (!rev1) return;
+
+  // The member's AI: a connection given every vault, which reaches the vaults shared with them.
+  const ai = await accountVaultsAuthorize({ session: o.memberSession }, { mode: "wildcard", verb: "read" });
+  if (!ai.access) return fail("working rules: the member's AI connects to the account door (every vault)", ai.error);
+  const askRules = async () => {
+    const r = await accountMcpCall(ai.access!, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      // `tag`, not `type`: in a fresh vault `skill` is a plain tag ("not a type" refuses a type filter)
+      params: { name: "query-records", arguments: { vault: v, tag: "skill", include_body: true } },
+    }, "/mcp");
+    const j = (await r.json().catch(() => ({}))) as any;
+    const text: string = j.result?.content?.[0]?.text ?? "";
+    let payload: any = {};
+    try { payload = JSON.parse(text); } catch {}
+    return { status: r.status, text, withheld: payload.results?.[0]?.records?.withheld === true };
+  };
+  const listed = async () => {
+    const r = await accountMcpCall(ai.access!, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list-vaults", arguments: {} } }, "/mcp");
+    const j = (await r.json().catch(() => ({}))) as any;
+    let payload: any = {};
+    try { payload = JSON.parse(j.result?.content?.[0]?.text ?? "{}"); } catch {}
+    return (payload.shared ?? []).find((x: any) => x.name === v) as { skills?: string } | undefined;
+  };
+
+  // Not followed yet: the rules are withheld, and the owner sees "not using them".
+  const q0 = await askRules();
+  assert(q0.status === 200 && q0.withheld && !q0.text.includes(RULE_V1), "working rules: before following, the member's AI is not given them (withheld)", q0.text.slice(0, 200));
+  assert((await workingRules()) === "not_using", "working rules: owner's people list says the member is not using them");
+  const b0 = await fetch(`${IDENTITY}/account/vaults/${v}/brief`, { headers: memberVault });
+  const b0j = (await b0.json().catch(() => ({}))) as { skills?: { state?: string; rev?: string } };
+  assert(b0.status === 200 && b0j.skills?.state === "not_followed" && b0j.skills?.rev === rev1, "working rules: the member's brief says not_followed, at the live revision", JSON.stringify(b0j).slice(0, 200));
+
+  // The member reads them with their own Parachute and follows that revision.
+  const m1 = await skills(memberVault);
+  assert(m1.status === 200 && m1.body.rev === rev1 && JSON.stringify(m1.body.skills ?? []).includes(RULE_V1), "working rules: the member reads GET /api/skills", `status ${m1.status}`);
+  const f1 = await follow({ follow: rev1 });
+  const f1j = (await f1.json().catch(() => ({}))) as { skills?: { state?: string } };
+  assert(f1.status === 200 && f1j.skills?.state === "followed", "working rules: the member follows the revision they read (PUT brief {follow})", `status ${f1.status} ${JSON.stringify(f1j).slice(0, 160)}`);
+  assert((await workingRules()) === "using", "working rules: owner's people list says the member uses them");
+  const q1 = await askRules();
+  assert(q1.status === 200 && !q1.withheld && q1.text.includes(RULE_V1), "working rules: once followed, the member's AI is given them", q1.text.slice(0, 200));
+  assert((await listed())?.skills === "followed", "working rules: list-vaults says followed");
+
+  // The owner has nothing to follow in their own vault.
+  const own = await follow({ follow: rev1 }, owner);
+  const ownj = (await own.json().catch(() => ({}))) as { error?: string; error_type?: string };
+  assert(own.status === 409 && (ownj.error === "own_vault" || ownj.error_type === "own_vault"), "working rules: the owner following their own vault → 409 own_vault", `status ${own.status} ${JSON.stringify(ownj).slice(0, 160)}`);
+
+  // The owner edits the rule: withheld again at once, and the owner's list says it waits for the member.
+  const edit = await fetch(`${VAULT}/vault/${v}/api/notes/${encodeURIComponent(note.id)}`, {
+    method: "PATCH",
+    headers: ownerAdmin,
+    body: JSON.stringify({ content: `Write in short sentences. Say why. ${RULE_V2}`, if_updated_at: promoted.updatedAt, if_skills_rev: rev1 }),
+  });
+  const edited = (await edit.json().catch(() => ({}))) as { skills_rev_after?: string };
+  const rev2 = edited.skills_rev_after ?? "";
+  assert(edit.status === 200 && /^[0-9a-f]{64}$/.test(rev2) && rev2 !== rev1, "working rules: owner edits the rule → a new skills_rev_after", `status ${edit.status} ${JSON.stringify(edited).slice(0, 160)}`);
+  const q2 = await askRules();
+  assert(q2.status === 200 && q2.withheld && !q2.text.includes(RULE_V1) && !q2.text.includes(RULE_V2), "working rules: after the owner's edit, the member's AI is not given them (withheld again)", q2.text.slice(0, 200));
+  assert((await workingRules()) === "changed", "working rules: owner's people list says it waits for the member to read the change");
+  assert((await listed())?.skills === "changed", "working rules: list-vaults says changed");
+  if (!rev2) return;
+
+  // The member reads the change and follows it from the revision they had.
+  const m2 = await skills(memberVault);
+  assert(m2.status === 200 && m2.body.rev === rev2 && JSON.stringify(m2.body.skills ?? []).includes(RULE_V2), "working rules: the member reads the changed rules", `status ${m2.status}`);
+  const f2 = await follow({ follow: rev2, from: rev1 });
+  const f2j = (await f2.json().catch(() => ({}))) as { skills?: { state?: string; rev?: string } };
+  assert(
+    f2.status === 200 && f2j.skills?.state === "followed" && f2j.skills?.rev === rev2,
+    "working rules: the member follows the change (PUT brief {follow, from})",
+    `status ${f2.status} ${JSON.stringify(f2j).slice(0, 160)}`,
+  );
+  assert((await workingRules()) === "using", "working rules: owner's people list says the member uses them again");
+  const q3 = await askRules();
+  assert(q3.status === 200 && !q3.withheld && q3.text.includes(RULE_V2) && !q3.text.includes(RULE_V1), "working rules: the member's AI is given the changed rule", q3.text.slice(0, 200));
+}
+
+/**
+ * A file through the account door (T-646), as Claude sends one: the owner's AI (a connection given every vault, on
+ * `/mcp`, with the modern protocol's `io.modelcontextprotocol/files` capability) calls `add-attachment` with the file's
+ * metadata only; the door answers `upload_required` with a single-use ticket URL on the vault host and a signed
+ * `requestState`; the bytes go to the ticket; the same call with `requestState` finishes it onto the record; and
+ * `read-attachment` gives the same bytes back. Runs inside {@link invitedByEmailFlow}, whose `finally` deletes the vault.
+ */
+async function addAttachmentFlow(o: { v: string; ownerEmail: string; ownerPassword: string; record: string }): Promise<void> {
+  const { v, record } = o;
+  if (!record) return fail("add-attachment: a record to attach to", "the invite flow's note has no id");
+  const ai = await accountVaultsAuthorize({ email: o.ownerEmail, password: o.ownerPassword }, { mode: "wildcard", verb: "write" });
+  if (!ai.access) return fail("add-attachment: the owner's AI connects to the account door (every vault, write)", ai.error);
+  const MODERN = "2026-07-28";
+  const FILES = "io.modelcontextprotocol/files";
+  const meta = {
+    "io.modelcontextprotocol/protocolVersion": MODERN,
+    "io.modelcontextprotocol/clientInfo": { name: "smoke-staging", version: "1" },
+    "io.modelcontextprotocol/clientCapabilities": { extensions: { [FILES]: { upload: {} } } },
+  };
+  const call = async (id: number, name: string, args: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+    const r = await accountMcpCall(
+      ai.access!,
+      { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, ...extra, _meta: meta } },
+      "/mcp",
+      { "mcp-protocol-version": MODERN, "mcp-method": "tools/call", "mcp-name": name },
+    );
+    return { status: r.status, json: (await r.json().catch(() => ({}))) as any };
+  };
+  const payload = `smoke attachment ${Date.now()} ${b64url(crypto.getRandomValues(new Uint8Array(12)))}\n`;
+  const bytes = new TextEncoder().encode(payload);
+  const args = { vault: v, record, file: { id: "smoke-file-1", name: "smoke.txt", mimeType: "text/plain", size: bytes.byteLength } };
+
+  const c1 = await call(1, "add-attachment", args);
+  const up = c1.json.result?.uploads?.[0] as { url?: string; headers?: Record<string, string> } | undefined;
+  const requestState: unknown = c1.json.result?.requestState;
+  assert(
+    c1.status === 200 && c1.json.result?.resultType === "upload_required" && typeof up?.url === "string" &&
+      new URL(up.url).pathname.startsWith(`/vault/${v}/tickets/`) && typeof requestState === "string",
+    "add-attachment: metadata only, with the files capability → upload_required, a ticket URL and a requestState",
+    JSON.stringify(c1.json).slice(0, 240),
+  );
+  if (!up?.url || typeof requestState !== "string") return;
+
+  const put = await fetch(up.url, { method: "PUT", headers: { ...(up.headers ?? {}), "content-length": String(bytes.byteLength) }, body: bytes });
+  await put.text();
+  assert(put.status >= 200 && put.status < 300, "add-attachment: the bytes go to the ticket URL (PUT)", `status ${put.status}`);
+
+  const c2 = await call(2, "add-attachment", args, { requestState });
+  let out: { attachment?: { id?: string; size?: number }; record?: string } = {};
+  try { out = JSON.parse(c2.json.result?.content?.[0]?.text ?? "{}"); } catch {}
+  assert(
+    c2.status === 200 && c2.json.result?.resultType === "complete" && !c2.json.result?.isError && out.record === record &&
+      typeof out.attachment?.id === "string" && out.attachment?.size === bytes.byteLength,
+    "add-attachment: the same call with requestState → attached to the record",
+    JSON.stringify(c2.json).slice(0, 240),
+  );
+  if (!out.attachment?.id) return;
+
+  const rd = await call(3, "read-attachment", { vault: v, attachment_id: out.attachment.id });
+  const text: string = rd.json.result?.content?.[0]?.text ?? "";
+  let content: unknown;
+  try { content = JSON.parse(text).content; } catch {}
+  assert(
+    rd.status === 200 && !rd.json.result?.isError && (content === payload || text.includes(payload.trim())),
+    "add-attachment: read-attachment gives back the bytes that were uploaded",
+    text.slice(0, 200),
+  );
 }
 
 /**
@@ -3077,13 +3309,13 @@ async function authorizeFor(
   verbs: readonly ("read" | "write" | "admin")[] = ["read", "write"],
 ): Promise<{ token?: string; error?: string }> {
   const scope = verbs.map((v) => `vault:${vaultName}:${v}`).join(" ");
-  const reg = await (
+  const reg = (await (
     await fetch(`${IDENTITY}/oauth/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ redirect_uris: [REDIRECT_URI], client_name: "smoke-console", scope }),
     })
-  ).json();
+  ).json()) as any;
   const clientId: string = reg.client_id;
   const { verifier, challenge } = await pkce();
   const shared = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope, code_challenge: challenge, code_challenge_method: "S256" };
@@ -3139,7 +3371,7 @@ async function authorizeFor(
 
 /**
  * Run the account-vaults COMPOSED consent flow (MCP Phase 2 PR3) for
- * `email`/`password`, driving the four consent controls directly:
+ * `who` (a password, or a session already signed in), driving the four consent controls directly:
  *   - `mode` — the vault-set radio: "wildcard" (any vault, current + future →
  *     one `account:<id>:vaults:*:<verb>`) or "specific" (a fixed set → one 5-part
  *     `account:<id>:vaults:<vault>:<verb>` per `include` box);
@@ -3150,31 +3382,43 @@ async function authorizeFor(
  * re-renders consent (never skip-consent), so no standing-grant surprises.
  */
 async function accountVaultsAuthorize(
-  email: string,
-  password: string,
+  who: { email: string; password: string } | { session: string },
   opts: { mode: "wildcard" | "specific"; verb: "read" | "write"; create?: boolean; include?: string[] },
 ): Promise<{ access?: string; refresh?: string; scope?: string; clientId?: string; error?: string }> {
   const scope = "account:vaults";
-  const reg = await (
+  const reg = (await (
     await fetch(`${IDENTITY}/oauth/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ redirect_uris: [REDIRECT_URI], client_name: "smoke-account-mcp", scope }),
     })
-  ).json();
+  ).json()) as any;
   const clientId: string = reg.client_id;
   const { verifier, challenge } = await pkce();
   const shared = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope, code_challenge: challenge, code_challenge_method: "S256" };
-  const loginPage = await fetch(`${IDENTITY}/oauth/authorize?${form(shared)}`, { redirect: "manual" });
+  // Signed in already (a session, e.g. a member who joined by a mailed code and has no password): the authorize page
+  // goes straight to consent. Else the password login first.
+  const signedIn = "session" in who ? `parachute_id_session=${who.session}` : undefined;
+  const loginPage = await fetch(`${IDENTITY}/oauth/authorize?${form(shared)}`, { redirect: "manual", headers: signedIn ? { cookie: signedIn } : {} });
+  const page = await loginPage.text();
   const csrf = cookieVal(loginPage.headers.getSetCookie(), "parachute_id_csrf");
-  const loginRes = await fetch(`${IDENTITY}/oauth/authorize`, {
-    method: "POST",
-    headers: { ...FORM, cookie: `parachute_id_csrf=${csrf}`, origin: IDENTITY },
-    redirect: "manual",
-    body: form({ __action: "login", __csrf: csrf!, email, password, ...shared }),
-  });
-  if (loginRes.status !== 200) return { error: `login status ${loginRes.status}` };
-  const session = cookieVal(loginRes.headers.getSetCookie(), "parachute_id_session");
+  let session: string | null;
+  if ("session" in who) {
+    // A session that isn't signed in gets the login page (also a 200 with a csrf cookie): say so here.
+    if (loginPage.status !== 200 || !csrf || !page.includes('name="__action" value="consent"')) {
+      return { error: `the session is not signed in: no consent page (status ${loginPage.status})` };
+    }
+    session = who.session;
+  } else {
+    const loginRes = await fetch(`${IDENTITY}/oauth/authorize`, {
+      method: "POST",
+      headers: { ...FORM, cookie: `parachute_id_csrf=${csrf}`, origin: IDENTITY },
+      redirect: "manual",
+      body: form({ __action: "login", __csrf: csrf!, email: who.email, password: who.password, ...shared }),
+    });
+    if (loginRes.status !== 200) return { error: `login status ${loginRes.status}` };
+    session = cookieVal(loginRes.headers.getSetCookie(), "parachute_id_session");
+  }
   // Consent — approve, carrying the composed controls: the vault-set mode + the
   // access verb (+ the optional create checkbox + the per-vault include boxes for
   // specific mode). The submit handler emits the composed scope grammar from these.
@@ -3205,14 +3449,20 @@ async function accountVaultsAuthorize(
   return { access: tok.access_token, refresh: tok.refresh_token, scope: tok.scope, clientId };
 }
 
-/** POST a JSON-RPC body to the account-MCP endpoint with an account bearer (`/account/mcp`, or the root `/mcp`). */
-async function accountMcpCall(token: string, body: unknown, path: "/account/mcp" | "/mcp" = "/account/mcp"): Promise<Response> {
+/** POST a JSON-RPC body to the account-MCP endpoint with an account bearer (`/account/mcp`, or the root `/mcp`), and any MCP headers. */
+async function accountMcpCall(
+  token: string,
+  body: unknown,
+  path: "/account/mcp" | "/mcp" = "/account/mcp",
+  headers: Record<string, string> = {},
+): Promise<Response> {
   return fetch(`${IDENTITY}${path}`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
+      ...headers,
     },
     body: JSON.stringify(body),
   });

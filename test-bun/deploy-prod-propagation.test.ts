@@ -88,7 +88,9 @@ describe("deploy-prod.sh — the propagation gate exists and is wired to prod", 
 
   it("captures the baseline BEFORE the identity deploy — after it, unchanged and unpropagated are indistinguishable", () => {
     const baselineAt = PROD.indexOf("BASELINE_VERSION=");
-    const identityDeployAt = PROD.indexOf('bunx wrangler deploy --env=""');
+    // The vault deploys before identity (T-641; deploy-prod-order.test.ts), so the identity deploy is the last one.
+    const identityDeployAt = PROD.lastIndexOf('bunx wrangler deploy --env=""');
+    expect(identityDeployAt).toBeGreaterThan(PROD.lastIndexOf('cd "$ROOT/workers/vault"'));
     const pollAt = PROD.indexOf("Waiting for the new version to actually propagate");
     expect(baselineAt).toBeGreaterThan(-1);
     expect(baselineAt).toBeLessThan(identityDeployAt); // baseline, then deploy

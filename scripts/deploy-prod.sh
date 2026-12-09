@@ -57,13 +57,9 @@ bash "$ROOT/scripts/materialize-door-contract.sh"
 # Workers Static Assets INTO workers/identity/dist-assets BEFORE its deploy (the
 # [assets].directory must exist at `wrangler deploy` time). The workflow fetches
 # the exact commit in scripts/spa-source.env; build-spa.sh verifies and builds it
-# at the origin root before the identity deploy below.
+# at the origin root before either worker deploys below.
 bash "$ROOT/scripts/build-spa.sh"
 
-# --- identity worker (OAuth issuer on the production D1) ---------------------
-# `--env=""` targets the TOP-LEVEL (production) config explicitly, so wrangler
-# doesn't warn that [env.staging] also exists.
-cd "$ROOT/workers/identity"
 # The health gate (T-411): before changing anything, read the health report
 # (D1 SELECTs; scripts/health-report.ts). If something already got worse for a
 # real user since yesterday or since the last deploy, stop: a new deploy on top
@@ -94,8 +90,29 @@ elif [ "$HEALTH_RC" != 0 ] && [ "$HEALTH_RC" != 3 ]; then
   echo "WARNING: the health report could not be read (exit $HEALTH_RC); deploying without the gate." >&2
 fi
 
-bunx wrangler d1 migrations apply parachute-identity --remote --env=""
+# --- D1 migrations (production D1), before either worker changes -------------
+# Additive: the identity worker on the edge runs on the migrated tables until
+# its own deploy below, as it always has. Run first so a failed migration stops
+# the deploy with no worker changed (the vault worker doesn't read D1).
+(cd "$ROOT/workers/identity" && bunx wrangler d1 migrations apply parachute-identity --remote --env="")
 # NO seed step (see the header: the operator login already exists in prod).
+
+# --- vault DO worker before identity (DO SQLite + R2 + scope-guard) ----------
+# Vault before identity, as deploy-staging.sh does. The new identity worker mints tokens the
+# old vault worker doesn't know (T-641: `permissions.skills_pin` on a hop to a
+# vault shared with you, which an old vault refuses 401), while the new vault
+# worker takes both the old identity's tokens and the new one's. So the vault
+# goes first: in the gap between the two deploys every token in flight is one
+# the vault on the edge accepts. `--env=""` targets the TOP-LEVEL (production)
+# config explicitly, so wrangler doesn't warn that [env.staging] also exists.
+cd "$ROOT/workers/vault"
+# DO SQLite migration (new_sqlite_classes) applies automatically on deploy.
+# ISSUER_ORIGIN (baked into [vars]) must match the identity issuer so token
+# `iss` + JWKS validate.
+bunx wrangler deploy --env=""
+
+# --- identity worker (OAuth issuer on the production D1) ---------------------
+cd "$ROOT/workers/identity"
 
 # Capture the PRE-deploy edge version so the propagation gate at the bottom of
 # this script has a baseline to poll away from (cloud#183). Must be read BEFORE
@@ -109,13 +126,6 @@ BASELINE_VERSION="$(identity_health_version || true)"
 echo "Pre-deploy edge version at ${ISSUER_ORIGIN}: ${BASELINE_VERSION:-<none>}"
 
 # ISSUER + VAULT_ORIGIN are baked into the top-level [vars] (self-contained).
-bunx wrangler deploy --env=""
-
-# --- vault DO worker (DO SQLite + R2 + scope-guard against identity) ---------
-cd "$ROOT/workers/vault"
-# DO SQLite migration (new_sqlite_classes) applies automatically on deploy.
-# ISSUER_ORIGIN (baked into [vars]) must match the identity issuer so token
-# `iss` + JWKS validate.
 bunx wrangler deploy --env=""
 
 # --- propagation guard (cloud#183 — staging's cloud#174 fix, ported) ---------
@@ -135,7 +145,7 @@ bunx wrangler deploy --env=""
 # see [version_metadata] in workers/identity/wrangler.toml) is the ground truth
 # for "which version is THIS PoP actually running". Poll it until it moves off
 # the pre-deploy baseline before handing off to smoke-prod.ts. Runs AFTER both
-# worker deploys so the vault deploy's own duration counts toward propagation.
+# worker deploys (identity is the second).
 echo
 echo "Waiting for the new version to actually propagate to the edge before smoke..."
 DEPLOY_WAIT_SECS=90
