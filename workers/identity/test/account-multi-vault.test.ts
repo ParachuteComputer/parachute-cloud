@@ -297,8 +297,8 @@ describe("the account door on record names (T-456)", () => {
     // The record names first, then the old names, kept through 0.9.
     expect(names).toEqual([
       "list-vaults", "create-vault", "query-records", "create-record", "update-record", "delete-record",
-      // T-573: the rest of a vault's tools, in the order a vault lists them.
-      "list-types", "vault-info", "docs", "doctor", "read-attachment", "attachment-url", "manage-types",
+      // T-573 + T-646: the rest of a vault's tools, in the order a vault lists them.
+      "list-types", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types",
       "query-notes", "create-note", "update-note", "delete-note",
     ]);
 

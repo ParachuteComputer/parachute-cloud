@@ -12,7 +12,7 @@
  * fts) so the spike conformance suite (test/spike.test.ts) keeps passing — they
  * exercise the shim + the four DO SQLite unknowns and are cheap to keep.
  */
-import { isSkillTags, mayWriteSkills, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
+import { allowsSkillWrite, isSkillTags, mayWriteSkills, skillAuthorityFromMay, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "@openparachute/core/src/type-write.js";
 import { mcpHeaderRefusal, restWriteStamp } from "./rest/write-stamp.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
@@ -156,12 +156,23 @@ import { embeddingsExplicitlyDisabled } from "./embedding/select.js";
 import { capEmbedText, embedSplitting, planEmbedBatches } from "./embedding/batches.js";
 import {
   DoAttachmentTicketProvider,
+  StreamEmptyError,
+  StreamTooLargeError,
   handleTicketSpend,
+  registerUpload,
   storeTicketUpload,
+  streamUploadToR2,
   ticketNotFound,
+  validateAttachmentNameAndMime,
+  verifyR2ObjectDigest,
   type TicketSpendDeps,
 } from "./attachment-tickets.js";
-import type { AttachmentTicketProvider } from "@openparachute/core/src/attachment/tickets.js";
+import {
+  MAX_TICKET_UPLOAD_BYTES,
+  computeTicketTtlMs,
+  generateTicketId,
+  type AttachmentTicket,
+} from "@openparachute/core/src/attachment/tickets.js";
 
 function errText(e: unknown): string {
   if (e instanceof Error) return `${e.name}: ${e.message}`;
@@ -683,7 +694,7 @@ export class VaultDO extends DurableObject {
    * upload` / `-download` are always present in this door's `tools/list`
    * (core's `generateMcpTools` omits them only when NO provider is passed).
    */
-  private readonly attachmentTickets: AttachmentTicketProvider;
+  private readonly attachmentTickets: DoAttachmentTicketProvider;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1325,6 +1336,7 @@ export class VaultDO extends DurableObject {
         markWritten: () => this.markWritten(),
         // The grant id is the key's own name (identity files it so): in force for that key, here, now.
         grantInForce: (grant) => grantInForce(this.store, grant, grant) !== null,
+        markStagedUploaded: (id, uploaded) => this.attachmentTickets.markStagedUploaded(id, uploaded),
       });
     }
 
@@ -1598,7 +1610,8 @@ export class VaultDO extends DurableObject {
     // upload runs its own precise (file-size-aware) check.
     if (
       (request.method === "POST" || request.method === "PATCH" || request.method === "PUT") &&
-      !apiPath.startsWith("/storage")
+      !apiPath.startsWith("/storage") &&
+      !apiPath.startsWith("/attachments/")
     ) {
       const over = this.capBlockIfFull();
       if (over) return over;
@@ -1687,6 +1700,9 @@ export class VaultDO extends DurableObject {
     }
     if (apiPath.startsWith("/storage")) {
       return this.handleStorage(request, apiPath.slice(8), vaultName);
+    }
+    if (apiPath.startsWith("/attachments/")) {
+      return this.handleAttachmentsApi(request, apiPath.slice(12), vaultName, auth, scope, writeCtx);
     }
     if (apiPath === "/health") {
       return json({ status: "ok", vault: vaultName });
@@ -1992,6 +2008,8 @@ export class VaultDO extends DurableObject {
     if (request.method === "GET" && apiPath === "/tags") return null;
     // Who wrote (T-476 picks): nothing for a typed key, as versions strip who wrote for it (the box's handleWriters).
     if (request.method === "GET" && apiPath === "/writers") return json({ writers: [] });
+    // Staged and streamed attachment uploads (T-646): each handler checks noteWithinTagScope on the target record.
+    if (apiPath.startsWith("/attachments/")) return null;
     // Live (SSE): a hidden tag in the subscription's query matches nothing, as on the list.
     if (request.method === "GET" && apiPath === "/subscribe") return this.scopedQueryRequest(request, new URL(request.url), scope);
     if (request.method === "GET" && apiPath === "/vault") {
@@ -3274,21 +3292,582 @@ export class VaultDO extends DurableObject {
    *   3. LEGACY: db + r2 + declaredBytes against the single summed cap → 413.
    * Deliberately separate from {@link capBlockIfFull} (the NOTES meter) —
    * an attachment write must never be checked against the wrong budget.
+   * Staged out-of-band uploads that landed but aren't finalized yet (T-646) count as used: they are in R2 but not on
+   * the meter until Call 2; `excludeStaged` leaves out the one being finalized, whose bytes are `declaredBytes`.
    */
-  private attachmentMintGate(declaredBytes: number): Response | null {
+  private attachmentMintGate(declaredBytes: number, excludeStaged?: string): Response | null {
     if (this.isFrozen()) return planRequiredResponse();
+    const r2Used = this.r2Bytes + this.attachmentTickets.pendingStagedBytes(excludeStaged);
     const caps = this.planCaps();
     if (caps) {
       if (caps.attachment_bytes === 0) return attachmentsNotIncludedResponse();
-      if (this.r2Bytes + declaredBytes > caps.attachment_bytes) {
-        return capExceededResponse(this.r2Bytes, caps.attachment_bytes, declaredBytes, "attachments");
+      if (r2Used + declaredBytes > caps.attachment_bytes) {
+        return capExceededResponse(r2Used, caps.attachment_bytes, declaredBytes, "attachments");
       }
       return null;
     }
-    const used = usedBytes(Number(this.raw().databaseSize), this.r2Bytes);
+    const used = usedBytes(Number(this.raw().databaseSize), r2Used);
     const cap = this.capBytes();
     if (used + declaredBytes > cap) return capExceededResponse(used, cap, declaredBytes);
     return null;
+  }
+
+  /** Remaining attachment byte budget in this vault (0 when frozen or full). */
+  private remainingAttachmentBytes(): number {
+    if (this.isFrozen()) return 0;
+    const r2Used = this.r2Bytes + this.attachmentTickets.pendingStagedBytes();
+    const caps = this.planCaps();
+    if (caps) return Math.max(0, caps.attachment_bytes - r2Used);
+    const used = usedBytes(Number(this.raw().databaseSize), r2Used);
+    return Math.max(0, this.capBytes() - used);
+  }
+
+  /**
+   * Out-of-band staged uploads (`io.modelcontextprotocol/files`) and streamed attachment uploads
+   * (ChatGPT `_meta["openai/fileParams"]`), dispatched under `/api/attachments/*` (T-646).
+   * Auth (`write` verb), closed-vault lock, and tag-scope gate have already run in `fetch()`.
+   */
+  private async handleAttachmentsApi(
+    request: Request,
+    subpath: string,
+    vaultName: string,
+    auth: AuthResult,
+    scope: TagScopeCtx,
+    writeCtx: { actor: string | null; via: string | null; maySkills: boolean; member?: boolean },
+  ): Promise<Response> {
+    if (request.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    // Staged uploads a client never finalized: drop their rows and bytes before any gate counts them.
+    for (const orphanKey of this.attachmentTickets.pruneExpiredStaged()) {
+      await this.env.ATTACHMENTS.delete(orphanKey).catch(() => {});
+    }
+
+    const callerSkillAuthority: SkillAuthority = skillAuthorityFromMay(writeCtx.maySkills);
+    const uploadStoreDeps = {
+      vaultName,
+      store: this.store,
+      attachments: this.env.ATTACHMENTS,
+      mintGate: (declaredBytes: number) => this.attachmentMintGate(declaredBytes),
+      meterAdd: (n: number) => this.meterAdd(n),
+      refuseLateWrite: (key: string) => this.refuseLateWrite(vaultName, key),
+      scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
+    };
+
+    const resolveScopedNote = async (recordRef: string) => {
+      const note = await resolveNote(this.store, recordRef);
+      if (!note) return null;
+      if (scope.raw !== null && !noteWithinTagScope(note, scope.allowed, scope.raw)) return null;
+      return note;
+    };
+
+    const skillForbidden = () =>
+      json(
+        {
+          error: "Forbidden",
+          error_type: "skill_needs_admin",
+          message: "Adding an attachment to a skill requires admin permission on this vault.",
+        },
+        403,
+      );
+
+    // 1. POST /api/attachments/staged — Call 1 of Claude io.modelcontextprotocol/files upload.
+    if (subpath === "/staged") {
+      let body: Record<string, unknown>;
+      try {
+        const parsed = await request.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return json({ error: "Invalid JSON body", error_type: "invalid_query" }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return json({ error: "Invalid JSON body", error_type: "invalid_query" }, 400);
+      }
+
+      const recordRef = typeof body.record === "string" ? body.record.trim() : "";
+      if (!recordRef) {
+        return json({ error: "`record` is required", error_type: "missing_required_field", field: "record" }, 400);
+      }
+
+      const sizeBytes = body.size_bytes;
+      if (typeof sizeBytes !== "number" || !Number.isInteger(sizeBytes) || sizeBytes <= 0) {
+        return json(
+          { error: "`file.size` must be a positive integer byte count", error_type: "invalid_query", field: "file.size" },
+          400,
+        );
+      }
+      if (sizeBytes > MAX_TICKET_UPLOAD_BYTES) {
+        return json(
+          {
+            error: `File size (${sizeBytes} bytes) exceeds maximum upload limit (${MAX_TICKET_UPLOAD_BYTES} bytes)`,
+            error_type: "file_too_large",
+            field: "file.size",
+            limit: MAX_TICKET_UPLOAD_BYTES,
+            got: sizeBytes,
+          },
+          413,
+        );
+      }
+
+      const rawMime = typeof body.mime_type === "string" ? body.mime_type.trim() : "";
+      if (!rawMime) {
+        return json({ error: "`file.mimeType` is required", error_type: "missing_required_field", field: "file.mimeType" }, 400);
+      }
+      const rawName = body.filename === undefined ? undefined : typeof body.filename === "string" ? body.filename : null;
+      if (rawName === null) {
+        return json({ error: "`file.name` must be a string", error_type: "invalid_query", field: "file.name" }, 400);
+      }
+
+      let expectedDigest: string | null = null;
+      if (body.digest !== undefined) {
+        const d = body.digest as Record<string, unknown> | null;
+        if (!d || typeof d !== "object" || Array.isArray(d) || d.algorithm !== "sha-256" || typeof d.value !== "string" || d.value.trim() === "") {
+          return json(
+            { error: '`file.digest` must be {algorithm: "sha-256", value: "<sha-256>"}', error_type: "invalid_query", field: "file.digest" },
+            400,
+          );
+        }
+        expectedDigest = d.value.trim();
+      }
+
+      const gated = this.attachmentMintGate(sizeBytes);
+      if (gated) return gated;
+
+      const note = await resolveScopedNote(recordRef);
+      if (!note) {
+        return json({ error: `Note not found: "${recordRef}"`, error_type: "not_found", field: "record" }, 404);
+      }
+      if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
+        return skillForbidden();
+      }
+
+      const validated = validateAttachmentNameAndMime(rawName, rawMime);
+      if (!validated.ok) {
+        return json(
+          {
+            error: validated.message,
+            error_type: validated.error_type,
+            field: validated.field,
+            ...(validated.extension ? { extension: validated.extension } : {}),
+            ...(validated.how_to ? { how_to: validated.how_to } : {}),
+          },
+          400,
+        );
+      }
+
+      const now = Date.now();
+      const uploadExpiresAt = now + computeTicketTtlMs(sizeBytes);
+      // Give requestState 5 extra minutes past uploadExpiresAt so a transfer started near expiry can complete Call 2.
+      const stateExpiresAt = uploadExpiresAt + 5 * 60 * 1000;
+      const ticketId = generateTicketId();
+      const orphanKeys = this.attachmentTickets.putStaged({
+        ticketId,
+        vaultName,
+        noteId: note.id,
+        filename: validated.filename,
+        mimeType: validated.mimeType,
+        expectedSize: sizeBytes,
+        expectedDigest,
+        transcribe: body.transcribe === true,
+        grantId: auth.grant ?? null,
+        scopedTags: auth.scoped_tags ? [...auth.scoped_tags] : null,
+        skillAuthority: callerSkillAuthority,
+        createdAt: now,
+        uploadExpiresAt,
+        stateExpiresAt,
+      });
+      for (const orphanKey of orphanKeys) {
+        await this.env.ATTACHMENTS.delete(orphanKey).catch(() => {});
+      }
+
+      return json(
+        {
+          ticket_id: ticketId,
+          upload_path: `/vault/${vaultName}/tickets/${ticketId}`,
+          expires_at: new Date(uploadExpiresAt).toISOString(),
+          state_expires_at: new Date(stateExpiresAt).toISOString(),
+          mime_type: validated.mimeType,
+          filename: validated.filename,
+          record: note.id,
+        },
+        201,
+      );
+    }
+
+    // 2. POST /api/attachments/staged/:ticketId/finalize — Call 2 of Claude io.modelcontextprotocol/files upload.
+    const finalizeMatch = /^\/staged\/([^/]+)\/finalize$/.exec(subpath);
+    if (finalizeMatch) {
+      const ticketId = safeDecode(finalizeMatch[1]!);
+      if (!ticketId) return json({ error: "Invalid upload state", error_type: "invalid_state" }, 400);
+
+      const staged = this.attachmentTickets.getStaged(ticketId);
+      if (!staged || staged.vaultName !== vaultName || staged.expiresAt < Date.now()) {
+        if (staged && staged.state !== "finalized" && staged.r2Key) {
+          await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
+        }
+        if (staged && staged.state !== "finalized") this.attachmentTickets.deleteStaged(ticketId);
+        return json({ error: "Upload state is invalid or expired", error_type: "invalid_state" }, 400);
+      }
+
+      const failAndCleanup = async (body: Record<string, unknown>, status: number): Promise<Response> => {
+        if (staged.state !== "finalized") {
+          if (staged.r2Key) await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
+          this.attachmentTickets.deleteStaged(ticketId);
+        }
+        return json(body, status);
+      };
+
+      // Re-check grant & record scope before returning even an idempotent result.
+      if (staged.grantId && grantInForce(this.store, staged.grantId, staged.grantId) === null) {
+        return failAndCleanup({ error: "Not found", error_type: "not_found" }, 404);
+      }
+      const note = await this.store.getNote(staged.noteId);
+      if (!note) {
+        return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
+      }
+      if (scope.raw !== null && !noteWithinTagScope(note, scope.allowed, scope.raw)) {
+        return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
+      }
+      if (staged.scopedTags !== null) {
+        const ticketScope = tagScopeFor(this.store, staged.scopedTags);
+        if (!noteWithinTagScope(note, ticketScope.allowed, staged.scopedTags)) {
+          return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
+        }
+      }
+
+      // Idempotent completion on Call 2 retry: return the already-finalized attachment without double-storing.
+      if (staged.state === "finalized" && staged.attachmentJson) {
+        return new Response(staged.attachmentJson, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+
+      if (staged.state === "finalizing") {
+        return json(
+          { error: "This upload is being stored by another call; retry in a moment.", error_type: "finalize_in_progress" },
+          409,
+        );
+      }
+      if (staged.state !== "uploaded" || !staged.r2Key || !staged.relativePath) {
+        return json(
+          {
+            error: "Uploaded file bytes have not arrived; complete the upload to the target URL before retrying.",
+            error_type: "upload_not_received",
+          },
+          409,
+        );
+      }
+      // Claim the row before the first await below: R2 calls let a concurrent retry in, and only the holder stores.
+      if (!this.attachmentTickets.claimStagedForFinalize(ticketId)) {
+        const now = this.attachmentTickets.getStaged(ticketId);
+        if (now?.state === "finalized" && now.attachmentJson) {
+          return new Response(now.attachmentJson, { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return json(
+          { error: "This upload is being stored by another call; retry in a moment.", error_type: "finalize_in_progress" },
+          409,
+        );
+      }
+
+      const head = await this.env.ATTACHMENTS.head(staged.r2Key);
+      if (!head) {
+        this.attachmentTickets.deleteStaged(ticketId);
+        return json(
+          {
+            error: "Uploaded file bytes were not found in storage.",
+            error_type: "upload_not_received",
+          },
+          409,
+        );
+      }
+
+      if (head.size !== staged.expectedSize) {
+        return failAndCleanup(
+          {
+            error: `Uploaded file size (${head.size} bytes) does not match declared size (${staged.expectedSize} bytes).`,
+            error_type: "size_mismatch",
+            expected: staged.expectedSize,
+            got: head.size,
+          },
+          400,
+        );
+      }
+
+      if (staged.expectedDigest) {
+        const ok = await verifyR2ObjectDigest(this.env.ATTACHMENTS, staged.r2Key, staged.expectedDigest);
+        if (!ok) {
+          return failAndCleanup(
+            {
+              error: "Uploaded file bytes do not match declared SHA-256 digest.",
+              error_type: "digest_mismatch",
+              field: "file.digest",
+            },
+            400,
+          );
+        }
+      }
+
+      const gated = this.attachmentMintGate(head.size, ticketId);
+      if (gated) {
+        await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
+        this.attachmentTickets.deleteStaged(ticketId);
+        return gated;
+      }
+
+      // Fail-closed K0 skillAuthority: both mint-time and live finalize-time callers must have skill standing.
+      const effectiveSkillAuthority: SkillAuthority =
+        staged.skillAuthority === "caller-may" && callerSkillAuthority === "caller-may"
+          ? "caller-may"
+          : "caller-may-not";
+      if (!allowsSkillWrite(effectiveSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
+        return failAndCleanup(
+          {
+            error: "Forbidden",
+            error_type: "skill_needs_admin",
+            message: "Adding an attachment to a skill requires admin permission on this vault.",
+          },
+          403,
+        );
+      }
+
+      const ticket: AttachmentTicket = {
+        id: staged.ticketId,
+        kind: "upload",
+        vaultName,
+        createdAt: staged.createdAt,
+        expiresAt: staged.expiresAt,
+        noteId: staged.noteId,
+        filename: staged.filename,
+        mimeType: staged.mimeType,
+        sizeBytes: head.size,
+        transcribe: staged.transcribe,
+        ...(staged.scopedTags ? { scopedTags: staged.scopedTags } : {}),
+        ...(staged.grantId ? { grant: staged.grantId } : {}),
+        skillAuthority: effectiveSkillAuthority,
+      };
+
+      let attachment: Attachment;
+      try {
+        attachment = await registerUpload(ticket, staged.relativePath, head.size, staged.r2Key, uploadStoreDeps);
+      } catch (e: any) {
+        // registerUpload already deleted the bytes if the row wasn't written; a retry must not store it twice either way.
+        this.attachmentTickets.deleteStaged(ticketId);
+        if (e && e.code === "SKILL_NEEDS_ADMIN") {
+          return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+        }
+        throw e;
+      }
+
+      const out = {
+        attachment: { id: attachment.id, path: attachment.path, mime_type: attachment.mimeType, size: head.size },
+        record: staged.noteId,
+      };
+      this.attachmentTickets.markStagedFinalized(ticketId, JSON.stringify(out));
+      return json(out, 200);
+    }
+
+    // 3. POST /api/attachments/preflight — pre-fetch validation for ChatGPT openai/fileParams.
+    if (subpath === "/preflight") {
+      let body: Record<string, unknown>;
+      try {
+        const parsed = await request.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return json({ error: "Invalid JSON body", error_type: "invalid_query" }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return json({ error: "Invalid JSON body", error_type: "invalid_query" }, 400);
+      }
+
+      const recordRef = typeof body.record === "string" ? body.record.trim() : "";
+      if (!recordRef) {
+        return json({ error: "`record` is required", error_type: "missing_required_field", field: "record" }, 400);
+      }
+
+      const gated = this.attachmentMintGate(1);
+      if (gated) return gated;
+
+      const note = await resolveScopedNote(recordRef);
+      if (!note) {
+        return json({ error: `Note not found: "${recordRef}"`, error_type: "not_found", field: "record" }, 404);
+      }
+      if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
+        return skillForbidden();
+      }
+
+      const rawName = typeof body.filename === "string" ? body.filename : undefined;
+      const rawMime = typeof body.mime_type === "string" ? body.mime_type : undefined;
+      if (rawName !== undefined || rawMime !== undefined) {
+        const validated = validateAttachmentNameAndMime(rawName, rawMime);
+        if (!validated.ok) {
+          return json(
+            {
+              error: validated.message,
+              error_type: validated.error_type,
+              field: validated.field,
+              ...(validated.extension ? { extension: validated.extension } : {}),
+              ...(validated.how_to ? { how_to: validated.how_to } : {}),
+            },
+            400,
+          );
+        }
+      }
+
+      const maxBytes = Math.min(MAX_TICKET_UPLOAD_BYTES, this.remainingAttachmentBytes());
+      return json({ ok: true, note_id: note.id, max_bytes: maxBytes }, 200);
+    }
+
+    // 4. POST /api/attachments/stream — streamed bytes straight to R2 + attachment row (ChatGPT fileParams).
+    if (subpath === "/stream") {
+      const rawRecord = request.headers.get("x-parachute-record");
+      const recordRef = rawRecord ? safeDecode(rawRecord)?.trim() ?? "" : "";
+      if (!recordRef) {
+        return json({ error: "`record` is required", error_type: "missing_required_field", field: "record" }, 400);
+      }
+      const rawFilenameHeader = request.headers.get("x-parachute-filename");
+      const rawFilename = rawFilenameHeader ? safeDecode(rawFilenameHeader) ?? undefined : undefined;
+      const rawMime = request.headers.get("x-parachute-mime-type") ?? undefined;
+      const transcribe = request.headers.get("x-parachute-transcribe") === "true";
+
+      const note = await resolveScopedNote(recordRef);
+      if (!note) {
+        return json({ error: `Note not found: "${recordRef}"`, error_type: "not_found", field: "record" }, 404);
+      }
+      if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
+        return skillForbidden();
+      }
+
+      const validated = validateAttachmentNameAndMime(rawFilename, rawMime);
+      if (!validated.ok) {
+        return json(
+          {
+            error: validated.message,
+            error_type: validated.error_type,
+            field: validated.field,
+            ...(validated.extension ? { extension: validated.extension } : {}),
+            ...(validated.how_to ? { how_to: validated.how_to } : {}),
+          },
+          400,
+        );
+      }
+
+      const clHeader = request.headers.get("content-length");
+      let declaredLength: number | null = null;
+      if (clHeader !== null && clHeader.trim() !== "") {
+        const parsedLen = Number(clHeader);
+        if (!Number.isInteger(parsedLen) || parsedLen < 0) {
+          return json({ error: "Invalid Content-Length header", error_type: "invalid_content_length" }, 400);
+        }
+        if (parsedLen === 0) {
+          return json({ error: "The file is empty; there is nothing to store", error_type: "invalid_query" }, 400);
+        }
+        if (parsedLen > MAX_TICKET_UPLOAD_BYTES) {
+          return json(
+            {
+              error: `Upload exceeds maximum allowed size (${MAX_TICKET_UPLOAD_BYTES} bytes)`,
+              error_type: "file_too_large",
+              limit: MAX_TICKET_UPLOAD_BYTES,
+              got: parsedLen,
+            },
+            413,
+          );
+        }
+        const gated = this.attachmentMintGate(parsedLen);
+        if (gated) return gated;
+        declaredLength = parsedLen;
+      } else {
+        const gated = this.attachmentMintGate(1);
+        if (gated) return gated;
+      }
+
+      if (!request.body) {
+        return json({ error: "Request body is required", error_type: "missing_body" }, 400);
+      }
+
+      const maxBytes = Math.min(MAX_TICKET_UPLOAD_BYTES, this.remainingAttachmentBytes());
+      const date = new Date().toISOString().split("T")[0]!;
+      const relativePath = `${date}/${Date.now()}-${crypto.randomUUID()}${validated.ext}`;
+      const key = r2Key(vaultName, relativePath);
+
+      let actualSize: number;
+      try {
+        actualSize = await streamUploadToR2({
+          attachments: this.env.ATTACHMENTS,
+          key,
+          body: request.body,
+          contentType: validated.storedContentType,
+          maxBytes,
+          declaredLength,
+        });
+      } catch (err) {
+        if (err instanceof StreamEmptyError) {
+          return json({ error: err.message, error_type: "invalid_query" }, 400);
+        }
+        if (err instanceof StreamTooLargeError) {
+          if (err.got > MAX_TICKET_UPLOAD_BYTES) {
+            return json(
+              {
+                error: `Upload exceeds maximum allowed size (${MAX_TICKET_UPLOAD_BYTES} bytes)`,
+                error_type: "file_too_large",
+                limit: MAX_TICKET_UPLOAD_BYTES,
+                got: err.got,
+              },
+              413,
+            );
+          }
+          const gated = this.attachmentMintGate(err.got);
+          if (gated) return gated;
+          return json(
+            { error: err.message, error_type: "file_too_large", limit: err.limit, got: err.got },
+            413,
+          );
+        }
+        console.error(`[attachment-stream ${vaultName}] failed: ${errText(err)}`);
+        return json({ error: "Upload failed", error_type: "upload_failed" }, 500);
+      }
+
+      const late = await this.refuseLateWrite(vaultName, key);
+      if (late) return late;
+
+      const postGate = this.attachmentMintGate(actualSize);
+      if (postGate) {
+        await this.env.ATTACHMENTS.delete(key).catch(() => {});
+        return postGate;
+      }
+
+      const now = Date.now();
+      const ticket: AttachmentTicket = {
+        id: generateTicketId(),
+        kind: "upload",
+        vaultName,
+        createdAt: now,
+        expiresAt: now + computeTicketTtlMs(actualSize),
+        noteId: note.id,
+        filename: validated.filename,
+        mimeType: validated.mimeType,
+        sizeBytes: actualSize,
+        transcribe,
+        ...(auth.scoped_tags ? { scopedTags: [...auth.scoped_tags] } : {}),
+        ...(auth.grant ? { grant: auth.grant } : {}),
+        skillAuthority: callerSkillAuthority,
+      };
+
+      let attachment: Attachment;
+      try {
+        attachment = await registerUpload(ticket, relativePath, actualSize, key, uploadStoreDeps);
+      } catch (e: any) {
+        if (e && e.code === "SKILL_NEEDS_ADMIN") {
+          return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+        }
+        throw e;
+      }
+
+      return json(
+        {
+          attachment: { id: attachment.id, path: attachment.path, mime_type: attachment.mimeType, size: actualSize },
+          record: note.id,
+        },
+        201,
+      );
+    }
+
+    return json({ error: "Not found", error_type: "not_found" }, 404);
   }
 
   /**

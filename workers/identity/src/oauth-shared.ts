@@ -80,6 +80,11 @@ export interface OAuthDeps {
    */
   vaultFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   /**
+   * Optional fetch override for outbound remote file downloads (`openai/fileParams` `download_url`, T-646).
+   * Omitted in production (uses global `fetch`); tests can inject a stub independent of `vaultFetch`.
+   */
+  remoteFetch?: typeof fetch;
+  /**
    * True when the full Stripe config is present (billing-config.ts) — the
    * console renders Upgrade / Manage billing only then; while false the
    * whole billing feature degrades invisibly (teaser copy, 503 routes).

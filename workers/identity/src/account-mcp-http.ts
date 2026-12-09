@@ -37,15 +37,19 @@ import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "@openparachute/core/src/mcp-refusal.js";
 import { withRefusalDocs } from "@openparachute/core/src/docs-tool.js";
 import { accountBrief } from "@openparachute/core/src/account-brief.js";
+import { FILES_EXTENSION, MAX_INLINE_ATTACHMENT_BYTES } from "@openparachute/core/src/attachment/inline.js";
 import { validateAccountToken } from "./account-auth.ts";
 import {
   ACCOUNT_OLD_NAMES,
+  AccountRpcError,
   toolsFor,
   briefRows,
   docsOf,
   grantCanWrite,
+  isUploadRequiredResult,
   type AccountConnectionGrant,
   type AccountToolContext,
+  type ClientFilesCapability,
   AccountToolError,
   buildAccountConnectionGrant,
 } from "./account-mcp.ts";
@@ -307,6 +311,25 @@ function authFailure(status: 401 | 403, error: string, message: string, deps: OA
 
 // --- JSON-RPC dispatch -------------------------------------------------------
 
+/**
+ * Inspect `params._meta["io.modelcontextprotocol/clientCapabilities"].extensions["io.modelcontextprotocol/files"]`
+ * (MCP 2026-07-28 `io.modelcontextprotocol/files` extension, T-646).
+ */
+export function readClientFilesCapability(meta: unknown): ClientFilesCapability {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return { declared: false, upload: false };
+  const caps = (meta as Record<string, unknown>)[META_CLIENT_CAPABILITIES];
+  if (!caps || typeof caps !== "object" || Array.isArray(caps)) return { declared: false, upload: false };
+  const exts = (caps as Record<string, unknown>).extensions;
+  if (!exts || typeof exts !== "object" || Array.isArray(exts)) return { declared: false, upload: false };
+  const files = (exts as Record<string, unknown>)[FILES_EXTENSION];
+  if (!files || typeof files !== "object" || Array.isArray(files)) return { declared: false, upload: false };
+  const f = files as Record<string, unknown>;
+  // Spec: a peer receiving an unknown extension revision should not enable the extension.
+  if (f.revision !== undefined) return { declared: false, upload: false };
+  const upload = f.upload !== undefined && f.upload !== null && typeof f.upload === "object" && !Array.isArray(f.upload);
+  return { declared: true, upload };
+}
+
 async function handleToolCall(
   id: JsonRpcId,
   params: Record<string, unknown> | undefined,
@@ -319,15 +342,28 @@ async function handleToolCall(
   // with structuredContent {error_type, message, ...}, never a JSON-RPC error; a vault's own refusal comes back as the
   // vault said it. Unknown tool → `unknown_tool`, the same as the vault door: "hidden" and "no such tool" look alike.
   if (!tool) return result(id, refusalResult(unknownToolRefusal(name)));
+  const hasRequestState = params !== undefined && Object.hasOwn(params, "requestState");
+  if (hasRequestState && name !== "add-attachment") {
+    return rpcError(id, INVALID_PARAMS, "Invalid requestState for tool.");
+  }
   // Name use (T-456): the old note names and their record names, counted so 1.0 can drop the old ones on real use.
   if (ACCOUNT_OLD_NAMES[name]) ctx.countName?.(name, "old");
   else if (Object.values(ACCOUNT_OLD_NAMES).includes(name)) ctx.countName?.(name, "new");
+  const callCtx: AccountToolContext = {
+    ...ctx,
+    clientFiles: readClientFilesCapability(params?._meta),
+    ...(hasRequestState ? { hasRequestState: true, requestState: params?.requestState } : {}),
+  };
   try {
-    const out = await tool.execute(args, ctx);
+    const out = await tool.execute(args, callCtx);
+    // Out-of-band file upload interim result (`upload_required`, T-646): returned directly as the MCP result.
+    if (isUploadRequiredResult(out)) return result(id, out);
     // A write tool hands back the vault's own MCP result (its content blocks, or its isError refusal), untouched.
     if (tool.passThrough) return result(id, out);
     return result(id, { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] });
   } catch (err) {
+    // Protocol-level JSON-RPC errors (-32021 MissingRequiredClientCapabilityError, -32602 invalid requestState).
+    if (err instanceof AccountRpcError) return rpcError(id, err.code, err.message, err.data);
     // A refusal this door makes (or an older vault's, kept with its own error_type: account-mcp.ts writeTool), with its
     // fields; anything else is `internal_error`.
     if (err instanceof AccountToolError) return result(id, refusalResult(refusal(err.errorType, err.message, err.extra)));
@@ -360,16 +396,22 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
           instructions: await instructions(ctx),
         });
       }
-      case "tools/list":
+      case "tools/list": {
+        const clientFiles = readClientFilesCapability(params?._meta);
         return result(id, {
-          tools: toolsFor(ctx.grant, docsOf(ctx.deps)).map((t) => ({
-            name: t.name,
-            title: t.annotations.title,
-            description: t.description,
-            inputSchema: t.inputSchema,
-            annotations: t.annotations,
-          })),
+          tools: toolsFor(ctx.grant, docsOf(ctx.deps)).map((t) => {
+            const shaped = t.descriptorFor?.(clientFiles);
+            return {
+              name: t.name,
+              title: t.annotations.title,
+              description: shaped?.description ?? t.description,
+              inputSchema: shaped?.inputSchema ?? t.inputSchema,
+              annotations: t.annotations,
+              ...(shaped?._meta ? { _meta: shaped._meta } : {}),
+            };
+          }),
         });
+      }
       case "tools/call":
         // `await` (not a bare return) so a rejected tool-call promise unwinds
         // INTO this try/catch and becomes a JSON-RPC INTERNAL_ERROR — a bare
@@ -498,7 +540,19 @@ async function handleModern(m: JsonRpcMessage, ctx: AccountToolContext): Promise
     case "server/discover":
       reply = result(id, {
         supportedVersions: ALL_SUPPORTED_VERSIONS,
-        capabilities: { tools: {} },
+        capabilities: {
+          tools: {},
+          ...(grantCanWrite(ctx.grant)
+            ? {
+                extensions: {
+                  [FILES_EXTENSION]: {
+                    upload: {},
+                    maxInlineBytes: MAX_INLINE_ATTACHMENT_BYTES,
+                  },
+                },
+              }
+            : {}),
+        },
         instructions: await instructions(ctx),
         ttlMs: MODERN_CACHE_TTL_MS,
         cacheScope: "private",
