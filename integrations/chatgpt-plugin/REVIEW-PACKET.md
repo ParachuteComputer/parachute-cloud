@@ -88,7 +88,7 @@ Every line is from parachute.computer (home page, Start, privacy, terms) or the 
 Run these against the reviewer account (section 5) before submitting. Tool names are the **account door's**
 (`workers/identity/src/account-mcp.ts`): `list-vaults`, `query-records`, `create-record`, `update-record`,
 `delete-record`, `create-vault`, and a vault's other tools with `vault` named (`list-types`, `vault-info`, `doctor`,
-`read-attachment`, `attachment-url`, `manage-types` for a connection that can write), plus `docs`, which names no vault
+`read-attachment`, `attachment-url`, and `add-attachment` and `manage-types` for a connection that can write), plus `docs`, which names no vault
 (T-573; plus the old names `query-notes`, `create-note`, `update-note`, `delete-note`, listed until 1.0).
 **Production's `https://my.parachute.computer/mcp` is not that door until `door/0.9` deploys** (#496 made it the
 account door there): today it serves one vault, chosen at sign-in, with that vault's own tools, and no `list-vaults`.
@@ -124,10 +124,11 @@ account door there): today it serves one vault, chosen at sign-in, with that vau
 | list-types, doctor, read-attachment | yes | no | no | Read one vault's types, its health check, an attachment |
 | vault-info | yes | no | no | Reads the vault's description and types; changes nothing at any level |
 | attachment-url | yes for a read-only connection, else no | no | no | A download link; a connection that can write may also get an upload link, which adds a file and overwrites nothing |
+| add-attachment (only for a connection that can write) | no | no | no | Adds a file the person attached in ChatGPT to one of their records (`_meta["openai/fileParams"]`): Parachute downloads it once from the link ChatGPT hands over and stores it in that vault; overwrites nothing (T-646) |
 | manage-types (only for a connection that can write) | no | yes | no | Makes and changes types; renaming, merging or deleting one needs admin on that vault, which this door never carries, so the vault refuses those |
 | docs | yes | no | yes | Reads Parachute's own docs at parachute.computer, nothing of any vault (the same hints a vault gives it) |
 
-Only `docs` reaches past the person's vaults, and only to Parachute's public docs.
+Only `docs` reaches past the person's vaults, and only to Parachute's public docs. `add-attachment` downloads only the file ChatGPT hands it for this call, over HTTPS, and never keeps or shows the link.
 
 ## 4. Release notes (v1.0.0, in `plugin.json` → `publication.release_notes`)
 
