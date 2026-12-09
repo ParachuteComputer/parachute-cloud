@@ -374,9 +374,13 @@ async function restoreDescription(env: Env, deps: OAuthDeps, vault: Vault, descr
     }).catch(() => null);
   const patched = await call("PATCH", { description });
   if (!patched?.ok) return false;
+  // The vault serves an older starter text in its current wording (core seed-packs.ts currentStarterDescription,
+  // T-573), so the read-back may match the description the PATCH itself answered rather than the text sent.
+  const served = ((await patched.json().catch(() => ({}))) as { description?: unknown }).description;
   const back = await call("GET");
   if (!back?.ok) return false;
-  return ((await back.json().catch(() => ({}))) as { description?: unknown }).description === description;
+  const read = ((await back.json().catch(() => ({}))) as { description?: unknown }).description;
+  return read === description || (typeof served === "string" && read === served);
 }
 
 export async function handleOpsVaultImportStatus(env: Env, req: Request, deps: OAuthDeps): Promise<Response | null> {

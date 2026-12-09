@@ -6,6 +6,7 @@
  */
 import type { Store } from "@openparachute/core/src/types.js";
 import { getVaultMap } from "@openparachute/core/src/notes.js";
+import { currentStarterDescription } from "@openparachute/core/src/seed-packs.js";
 import { json, parseBool, parseQuery } from "./parse.js";
 
 export type VaultConfigLike = {
@@ -22,7 +23,7 @@ const VALID_AUDIO_RETENTION = ["keep", "until_transcribed", "never"] as const;
 function vaultResponse(vaultConfig: VaultConfigLike): Record<string, unknown> {
   return {
     name: vaultConfig.name,
-    description: vaultConfig.description ?? null,
+    description: typeof vaultConfig.description === "string" ? currentStarterDescription(vaultConfig.description) : null,
     config: {
       audio_retention: vaultConfig.audio_retention ?? "keep",
       auto_transcribe: { enabled: vaultConfig.auto_transcribe?.enabled ?? false },

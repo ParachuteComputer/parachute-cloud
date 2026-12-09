@@ -511,78 +511,132 @@ describe("MCP — vault-info (server-layer override)", () => {
     expect(after.stats.totalNotes).toBe(proj.stats.totalNotes + 1);
   });
 
-  it("description update: admin token persists; a later read reflects it", async () => {
-    const v = freshVault();
-    const updated = await callVaultInfo(v, await ADMIN(v), { description: "A curated research vault." });
-    expect(updated.description).toBe("A curated research vault.");
-    // Persisted across calls — a read-only token sees it too.
-    const reread = await callVaultInfo(v, await READ(v), {});
-    expect(reread.description).toBe("A curated research vault.");
-  });
+  async function callUpdateVault(vault: string, token: string, args: Record<string, unknown> = {}): Promise<any> {
+    const res = await mcpPost(vault, token, {
+      jsonrpc: "2.0",
+      id: 30,
+      method: "tools/call",
+      params: { name: "update-vault", arguments: args },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    if (body.error) throw new Error(`update-vault → JSON-RPC error: ${JSON.stringify(body.error)}`);
+    if (body.result?.isError) throw new Error(`update-vault → tool error: ${JSON.stringify(body.result)}`);
+    return JSON.parse(body.result.content[0].text);
+  }
 
-  // The description-write branch is ADMIN-tier (vault 0.7.1 re-tier: vault
-  // curation, not content authorship — bun mcp-tools.ts overrideVaultInfo
-  // parity). Refusal is pinned for BOTH lower tiers: the read token (the
-  // outer-gate bypass) and the write token (the write/admin collapse,
-  // cloud#134 A.2 — a credential minted at write must never confer admin).
-  // T-476 (11-30, core type-write.ts): a write token may set a description the vault lacks, or replace only its
-  // starter text (below); so here the vault already has a real one.
-  for (const [tier, mint] of [["read-only", READ], ["write", WRITE]] as const) {
-    it(`description update: ${tier} token → refused (Forbidden / vault:admin), description unchanged`, async () => {
-      const v = freshVault();
-      await callVaultInfo(v, await ADMIN(v), { description: "A curated research vault." });
-      const res = await mcpPost(v, await mint(v), {
+  it("vault-info is strictly read-only at every level and refuses description (T-573)", async () => {
+    const v = freshVault();
+    for (const [tier, mint] of [["read", READ], ["write", WRITE], ["admin", ADMIN]] as const) {
+      const token = await mint(v);
+      const list = (await (await mcpPost(v, token, { jsonrpc: "2.0", id: 29, method: "tools/list" })).json()) as any;
+      const vi = list.result.tools.find((t: any) => t.name === "vault-info");
+      expect(vi?.annotations, `${tier} vault-info annotations`).toMatchObject({
+        title: "Vault info",
+        readOnlyHint: true,
+        destructiveHint: false,
+      });
+      const res = await mcpPost(v, token, {
         jsonrpc: "2.0",
         id: 31,
         method: "tools/call",
         params: { name: "vault-info", arguments: { description: "should not stick" } },
       });
-      const body = (await res.json()) as any;
-      // The inner admin-scope check throws → an insufficient_scope refusal (a box's word for it since T-476).
-      const text = refused(body, "insufficient_scope").message as string;
-      expect(text).toContain("Forbidden");
-      expect(text).toContain("vault:admin");
-      // And nothing was persisted — still the admin's.
-      const proj = await callVaultInfo(v, OP, {});
-      expect(proj.description).toBe("A curated research vault.");
-    });
-  }
-
-  it("description update: a write token replaces the starter text once (T-476, 11-30); then it is refused", async () => {
-    const v = freshVault();
+      const r = refused((await res.json()) as any, "invalid_query");
+      expect(r.message).toContain("update-vault");
+    }
+    // Nothing was persisted — still the fresh-vault default.
     expect((await callVaultInfo(v, OP, {})).description).toBe(DEFAULT_VAULT_DESCRIPTION);
-    const set = await callVaultInfo(v, await WRITE(v), { description: "Films and books (made up)." });
-    expect(set.description).toBe("Films and books (made up).");
-    const res = await mcpPost(v, await WRITE(v), {
-      jsonrpc: "2.0",
-      id: 32,
-      method: "tools/call",
-      params: { name: "vault-info", arguments: { description: "should not stick" } },
-    });
-    const text = refused((await res.json()) as any, "insufficient_scope").message as string;
-    expect(text).toContain("while it has none");
-    expect((await callVaultInfo(v, OP, {})).description).toBe("Films and books (made up).");
   });
 
-  it("FROZEN vault: a description update is refused by the #82 write gate (402 plan_required); a READ still works", async () => {
+  it("in one batch, vault-info after update-vault reads the new description (T-573)", async () => {
+    const v = freshVault();
+    const res = await mcpPost(v, await ADMIN(v), [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "update-vault", arguments: { description: "Batched words." } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "vault-info", arguments: {} } },
+    ]);
+    const out = (await res.json()) as any[];
+    const info = out.find((m) => m.id === 2);
+    expect(JSON.parse(info.result.content[0].text).description).toBe("Batched words.");
+  });
+
+  it("update-vault is listed ONLY for unscoped non-member admin (T-573)", async () => {
+    const v = freshVault();
+    const listNames = async (token: string) => {
+      const res = await mcpPost(v, token, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+      return ((await res.json()) as any).result.tools.map((t: any) => t.name) as string[];
+    };
+    const adminList = (await (await mcpPost(v, await ADMIN(v), { jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as any;
+    const uv = adminList.result.tools.find((t: any) => t.name === "update-vault");
+    expect(uv?.annotations).toEqual({
+      title: "Update vault",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(await listNames(await READ(v))).not.toContain("update-vault");
+    expect(await listNames(await WRITE(v))).not.toContain("update-vault");
+    const memberWrite = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read`, member: true });
+    expect(await listNames(memberWrite)).not.toContain("update-vault");
+    // A forged member+admin token is refused 401 at auth before reaching MCP.
+    const memberAdmin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read`, member: true });
+    expect((await mcpPost(v, memberAdmin, { jsonrpc: "2.0", id: 2, method: "tools/list" })).status).toBe(401);
+    // Direct call by non-admin or member is refused cleanly.
+    for (const tok of [await READ(v), await WRITE(v), memberWrite]) {
+      const res = await mcpPost(v, tok, {
+        jsonrpc: "2.0",
+        id: 32,
+        method: "tools/call",
+        params: { name: "update-vault", arguments: { description: "should not stick" } },
+      });
+      refused((await res.json()) as any, "unknown_tool");
+    }
+    expect((await callVaultInfo(v, OP, {})).description).toBe(DEFAULT_VAULT_DESCRIPTION);
+  });
+
+  it("update-vault: admin token persists; a later vault-info read reflects it", async () => {
+    const v = freshVault();
+    const updated = await callUpdateVault(v, await ADMIN(v), { description: "A curated research vault." });
+    expect(updated).toEqual({ name: v, description: "A curated research vault." });
+    // Persisted across calls — a read-only token sees it too.
+    const reread = await callVaultInfo(v, await READ(v), {});
+    expect(reread.description).toBe("A curated research vault.");
+  });
+
+  it("legacy starter description is served in updated wording without vault-info { description } (T-573)", async () => {
+    const v = freshVault();
+    const admin = await ADMIN(v);
+    const oldStarter =
+      'This is a brand-new personal vault — empty so far; the person it belongs to is probably new to Parachute. For how Parachute works, use the `docs` tool or read https://parachute.computer/docs/. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
+    await callUpdateVault(v, admin, { description: oldStarter });
+    const proj = await callVaultInfo(v, await READ(v), {});
+    expect(proj.description).toBe(DEFAULT_VAULT_DESCRIPTION);
+    expect(proj.description).not.toContain("vault-info { description");
+    const init = (await (await mcpPost(v, await READ(v), initBody)).json()) as any;
+    expect(init.result.instructions).toContain(DEFAULT_VAULT_DESCRIPTION);
+    expect(init.result.instructions).not.toContain("vault-info { description");
+  });
+
+  it("FROZEN vault: update-vault is refused by the #82 write gate (402 plan_required); vault-info READ still works", async () => {
     const v = freshVault();
     await createNote(v, { content: "seed before the freeze" });
     const froze = await putConfig(v, await firstPartyToken(v), { frozen: true });
     expect(froze.status).toBe(200);
-    const writeToken = await WRITE(v);
+    const adminToken = await ADMIN(v);
 
-    // UPDATE (description present) → gated as a write → JSON-RPC 402-mirror.
-    const blocked = await mcpPost(v, writeToken, {
+    // update-vault → gated as a write → plan_required refusal.
+    const blocked = await mcpPost(v, adminToken, {
       jsonrpc: "2.0",
       id: 32,
       method: "tools/call",
-      params: { name: "vault-info", arguments: { description: "frozen — no write" } },
+      params: { name: "update-vault", arguments: { description: "frozen — no write" } },
     });
     const berr = (await blocked.json()) as any;
     refused(berr, "plan_required");
 
-    // READ (no description) is sacred — vault-info still works on a frozen vault.
-    const proj = await callVaultInfo(v, writeToken, { include_stats: true });
+    // READ (vault-info) is sacred — still works on a frozen vault.
+    const proj = await callVaultInfo(v, await WRITE(v), { include_stats: true });
     expect(proj.name).toBe(v);
     expect(proj.stats.totalNotes).toBeGreaterThan(0);
     // The blocked update never landed — still the fresh-vault default.
@@ -602,27 +656,14 @@ describe("MCP — vault-info (server-layer override)", () => {
     }
   });
 
-  /**
-   * cloud#87 — the description write path had an unchecked `as string` cast, so
-   * an admin-scoped caller could persist a NON-string description. The damage is
-   * not at the write: `serverInstruction()` does `description?.trim()`, so the
-   * poison detonates on the NEXT MCP `initialize` (INTERNAL_ERROR -32603 on
-   * connect) and the vault stays unconnectable until repaired — the connected AI
-   * can't even reach a tool to fix it, because `initialize` is the first frame.
-   *
-   * Both halves are pinned here: (a) the write is refused with the tool's normal
-   * validation shape, and (b) `initialize` survives the attempt. `null` stays
-   * legal (clearing a description). The REST half of the same door is pinned in
-   * conformance.test.ts ("PATCH /api/vault rejects a non-string description").
-   */
-  describe("description type guard (cloud#87)", () => {
-    /** Attempt a description write; returns the raw JSON-RPC body. */
+  describe("description type guard on update-vault (cloud#87 / T-573)", () => {
+    /** Attempt a description write via update-vault; returns the raw JSON-RPC body. */
     async function attemptDescription(vault: string, token: string, description: unknown): Promise<any> {
       const res = await mcpPost(vault, token, {
         jsonrpc: "2.0",
         id: 35,
         method: "tools/call",
-        params: { name: "vault-info", arguments: { description } },
+        params: { name: "update-vault", arguments: { description } },
       });
       return res.json();
     }
@@ -638,10 +679,6 @@ describe("MCP — vault-info (server-layer override)", () => {
       it(`description: ${label} → invalid_description refusal, nothing persisted`, async () => {
         const v = freshVault();
         const body = await attemptDescription(v, await ADMIN(v), value);
-        // The tool's NORMAL validation path — a refusal with `error_type` and
-        // its fields, the same shape every other core validation leaf takes
-        // through the engine's refusalOfError. NOT a raw throw that degrades
-        // to internal_error.
         expect(refused(body, "invalid_description").field).toBe("description");
         // Nothing landed — still the fresh-vault default.
         const proj = await callVaultInfo(v, OP, {});
@@ -653,9 +690,6 @@ describe("MCP — vault-info (server-layer override)", () => {
       const v = freshVault();
       const admin = await ADMIN(v);
       await attemptDescription(v, admin, 123);
-      // The detonation site: serverInstruction(vaultName, description) →
-      // `description?.trim()`. If a number ever reached the config store this
-      // is a -32603 INTERNAL_ERROR and the vault is unconnectable.
       const init = await mcpPost(v, admin, initBody);
       expect(init.status).toBe(200);
       const body = (await init.json()) as any;
@@ -667,7 +701,7 @@ describe("MCP — vault-info (server-layer override)", () => {
     it("description: null is still accepted (clears the description); initialize still works", async () => {
       const v = freshVault();
       const admin = await ADMIN(v);
-      const cleared = await callVaultInfo(v, admin, { description: null });
+      const cleared = await callUpdateVault(v, admin, { description: null });
       expect(cleared.description).toBeNull();
       const reread = await callVaultInfo(v, OP, {});
       expect(reread.description).toBeNull();
@@ -679,7 +713,7 @@ describe("MCP — vault-info (server-layer override)", () => {
 
     it("description: a string still persists (the guard does not over-reject)", async () => {
       const v = freshVault();
-      const updated = await callVaultInfo(v, await ADMIN(v), { description: "  padded  " });
+      const updated = await callUpdateVault(v, await ADMIN(v), { description: "  padded  " });
       expect(updated.description).toBe("  padded  ");
     });
 
@@ -722,12 +756,10 @@ describe("MCP — docs for this version (T-476)", () => {
     expect(docs?.annotations).toEqual({ title: "Parachute docs", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
   });
 
-  it("a writer refused the vault's description gets the person's step and the fix page; the tool reads that page", async () => {
+  it("a writer refused an admin-only action gets the person's step and the fix page; the tool reads that page", async () => {
     const v = freshVault();
-    // T-476 (11-30): write may replace only the starter text, so the vault has a real description first.
-    await call(v, await mintToken({ vault: v, scopes: `vault:${v}:admin` }), "vault-info", { description: "A curated vault (made up)." });
     const token = await mintToken({ vault: v, scopes: `vault:${v}:write` });
-    const body = await call(v, token, "vault-info", { description: "Films and books" });
+    const body = await call(v, token, "manage-types", { action: "prune" });
     const r = refused(body, "insufficient_scope");
     // (the engine's words since core #182: no box named by its label, which Cloud's page for a vault's own address lacks)
     expect(r.hint).toBe("Only the person can grant it, when they connect: they remove this AI in their AI app, add it back, and choose admin on Parachute's approval page if it offers it (it starts off); a reconnect that shows no such page keeps the old level. A page with no admin choice can't give this connection admin: say so, don't send them looking for one, and tell them what you were trying and that it needs admin. For a script: a key made with that level.");

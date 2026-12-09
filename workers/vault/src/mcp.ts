@@ -37,7 +37,8 @@
  * an agent keys off the same discriminators on either runtime.
  */
 import { mayWriteSkills } from "@openparachute/core/src/skills.js";
-import { MEMBER_HINT, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY } from "@openparachute/core/src/type-write.js";
+import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "@openparachute/core/src/type-write.js";
+import { currentStarterDescription } from "@openparachute/core/src/seed-packs.js";
 import type { Database } from "bun:sqlite";
 import { generateMcpTools, type McpToolDef } from "@openparachute/core/src/mcp.js";
 import { buildVaultProjection, connectionReach, projectionToMarkdown, resolveTagInheritance, type VaultProjection } from "@openparachute/core/src/vault-projection.js";
@@ -56,7 +57,7 @@ import { tagScopeFor, tagVisibleInScope } from "./rest/tag-scope.js";
 import { getVaultMap, getVaultStats } from "@openparachute/core/src/notes.js";
 import { applyScopeWrappers, idVisibility, NARROWED_TOOLS, scopeVisibility } from "./mcp-tag-scope.js";
 import { NOTE_TOOL_NAMES, recordWords } from "@openparachute/core/src/mcp-records.js";
-import { recordErrorData, shapeRecordSurface } from "@openparachute/core/src/mcp-surface.js";
+import { recordErrorData, shapeRecordSurface, vaultInfoDescriptionRefusal } from "@openparachute/core/src/mcp-surface.js";
 import { latestRelease, newerRelease, withRefusalDocs, withWarningDocs, type DocsContext } from "@openparachute/core/src/docs-tool.js";
 import { toolAnnotations, type McpLevel } from "@openparachute/core/src/mcp-annotations.js";
 import { mcpCallResult } from "@openparachute/core/src/mcp-result.js";
@@ -184,8 +185,9 @@ export type McpWriteGate = () => Response | null;
  *     readable, exportable and able to delete its way back down.
  *
  * A tool that dispatches on `action` is classed per action (manage-types defaults to `update`, as the engine does).
- * vault-info is a read unless the call carries `description`. A tool or action this table doesn't name is gated as
- * `notes`: a new write can't slip past the paywall, and test/write-gate.test.ts fails until it is named here.
+ * `vault-info` is strictly read-only (`open`); `update-vault` is an admin write (`notes`). A tool or action this table
+ * doesn't name is gated as `notes`: a new write can't slip past the paywall, and test/write-gate.test.ts fails until
+ * it is named here.
  */
 export type WriteGateClass = "notes" | "attachments" | "open";
 export const WRITE_GATES: Readonly<Record<string, WriteGateClass | Readonly<Record<string, WriteGateClass>>>> = {
@@ -194,6 +196,8 @@ export const WRITE_GATES: Readonly<Record<string, WriteGateClass | Readonly<Reco
   "update-record": "notes",
   "delete-record": "open",
   "list-types": "open",
+  "vault-info": "open",
+  "update-vault": "notes",
   doctor: "open",
   docs: "open", // T-476: reads the docs site, nothing of the vault: a frozen vault's AI can still read how to fix it
   "read-attachment": "open",
@@ -219,7 +223,6 @@ export const WRITE_GATES: Readonly<Record<string, WriteGateClass | Readonly<Reco
 /** Which gate a call meets (see {@link WRITE_GATES}). */
 const GATE_CLASSES: ReadonlySet<unknown> = new Set<WriteGateClass>(["notes", "attachments", "open"]);
 export function writeGateFor(name: string, args: Record<string, unknown>): WriteGateClass {
-  if (name === "vault-info") return args.description !== undefined ? "notes" : "open";
   // Own properties only, and only one of the three classes: `constructor` or `__proto__` must never read as open.
   const entry = Object.hasOwn(WRITE_GATES, name) ? WRITE_GATES[name] : undefined;
   if (typeof entry === "string") return GATE_CLASSES.has(entry) ? entry : "notes";
@@ -426,102 +429,34 @@ function publicOrigin(req: Request): string {
  * core's `buildVaultProjection` (ZERO fork) for tags-with-schemas (own + effective
  * inheritance), the indexed-metadata-field catalog, query hints, the
  * getting-started pointer, and optional stats; the door adds its own vault NAME,
- * public coordinates, and the description get/update.
+ * public coordinates, and the served description.
  *
- * The description-UPDATE branch is a write: it (1) requires `vault:admin` for THIS
- * vault (the inner check here — vault-info stays `requiredVerb: "read"` so
- * read-only callers keep the stats projection; admin, not write, per the 0.7.1
- * write/admin re-tier — description is curation) and (2) is separately routed
- * through the #82 write gate at the dispatch layer (`writeGateFor` treats
- * vault-info-with-`description` as a gated write → a frozen vault refuses with the
- * SAME 402 `plan_required` shape as create-note; a plain read carries no
- * `description`, skips the gate, and works on a frozen vault — reads stay sacred).
+ * Strictly read-only at every level (T-573): refuses `description` cleanly so no
+ * caller can mutate state through `vault-info`. Setting or clearing the vault
+ * description lives on the admin-only `update-vault` tool ({@link overrideUpdateVault}).
  */
 function overrideVaultInfo(
   tools: McpToolDef[],
   opts: {
     vaultName: string;
-    auth: AuthResult;
-    description: string | null;
+    /** The served description, shared with update-vault so a later call in the same batch reads the new one. */
+    description: { current: string | null };
     origin: string;
     ctx: VaultInfoContext;
     /** This door's docs origin (cloudDocs), for `getting_started`; null when docs are off. */
     docsOrigin: string | null;
   },
 ): void {
-  const { vaultName, auth, ctx } = opts;
+  const { vaultName, ctx } = opts;
   const vaultInfo = tools.find((t) => t.name === "vault-info");
   if (!vaultInfo) return;
 
   vaultInfo.execute = async (params) => {
+    // T-573: vault-info is strictly read-only at every level. Refuse `description` cleanly
+    // (defense-in-depth alongside core mcp-surface.ts) so no caller can mutate state here.
+    if (params.description !== undefined) throw vaultInfoDescriptionRefusal();
+
     // `help` is answered by the engine's 0.9 surface (shapeRecordSurface) before this runs.
-    let description = opts.description;
-
-    if (params.description !== undefined) {
-      // Inner scope check (parity with bun's overrideVaultInfo): vault-info is
-      // read-gated so read-only callers can fetch stats, but MUTATING the
-      // description requires ADMIN for THIS vault (was `write` — tightened by
-      // the vault 0.7.1 write/admin re-tier: the vault's own description is
-      // curation, same class as update-tag et al, not content authorship).
-      // Without this a `vault:read`/`vault:write` token could slip a
-      // higher-tier mutation past a tool the outer gate considers a read.
-      // (The frozen/cap paywall is applied at the dispatch layer — see
-      // writeGateFor/handleToolCall — so this only guards SCOPE.)
-      //
-      // The REST door matches since T-419 (audit L3-01): `PATCH /api/vault` with a `description` needs admin too
-      // (vault-do.ts), so this check is a real boundary, not an advisory one.
-      // Tagged `insufficient_scope`, as a box's is since T-476 (core packages/vault/src/mcp-tools.ts), so it is a
-      // refusal, not an `internal_error`.
-      // T-476 (11-30, core type-write.ts): write with no tag scope may set a description the vault lacks, or replace only
-      // its starter text, as on a box (core packages/vault/src/mcp-tools.ts); the refusal says so to a writer.
-      const typed = !!auth.scoped_tags && auth.scoped_tags.length > 0;
-      const writes = hasScopeForVault(auth.scopes, vaultName, "write");
-      const writeMay = writes && !typed && writeMaySetVaultDescription(opts.description, params.description, { member: auth.member === true });
-      // A member (T-476): the description is the owner's, and no level a member can hold changes that.
-      if (!writeMay && auth.member === true && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
-        throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
-      }
-      if (!writeMay && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
-        throw Object.assign(
-          new Error(
-            `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth.scopes.join(" ") || "(none)"}.${writes ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : ""}`,
-          ),
-          { error_type: "insufficient_scope" },
-        );
-      }
-      // cloud#87 — the RUNTIME type guard the old `as string` cast stood in
-      // for. `params` is untyped JSON off the wire, so the cast was a claim, not
-      // a check: an admin-scoped caller could persist a non-string description
-      // into the DO config, and it then detonated on the NEXT `initialize` in
-      // serverInstruction()'s `description?.trim()` → -32603 INTERNAL_ERROR on
-      // connect, with no reachable repair path.
-      //
-      // Refused through the tool's NORMAL validation channel — a duck-typed
-      // `error_type` error, which the engine's refusal mapping (core
-      // mcp-refusal.ts refusalOfError) answers as an isError refusal with its
-      // fields. That is the SAME shape core's own validation leaves take
-      // (core/src/mcp.ts `structuredError`, e.g. update-tag's
-      // `invalid_parent_names`); no new error family, and deliberately NOT a
-      // bare throw, which would answer `internal_error`.
-      //
-      // `null` stays legal — it CLEARS the description.
-      const next = params.description;
-      if (next !== null && typeof next !== "string") {
-        const got = Array.isArray(next) ? "array" : typeof next;
-        throw Object.assign(
-          new Error(`vault-info: description must be a string, or null to clear it (got ${got}).`),
-          {
-            error_type: "invalid_description",
-            field: "description",
-            got: next,
-            hint: "pass a string, or null to clear the description",
-          },
-        );
-      }
-      description = next;
-      await ctx.updateDescription(description);
-    }
-
     const includeStats = Boolean(params.include_stats);
     const projection = buildVaultProjection(ctx.db, { includeStats, docsOrigin: opts.docsOrigin });
 
@@ -530,7 +465,7 @@ function overrideVaultInfo(
     const base = opts.origin.replace(/\/$/, "");
     const result: Record<string, unknown> = {
       name: vaultName,
-      description: description ?? null,
+      description: opts.description.current,
       coordinates: {
         name: vaultName,
         base_url: `${base}/vault/${vaultName}`,
@@ -547,6 +482,69 @@ function overrideVaultInfo(
     if (projection.getting_started) result.getting_started = projection.getting_started;
     if (projection.stats) result.stats = projection.stats;
     return result;
+  };
+}
+
+/**
+ * Override core's placeholder `update-vault` `execute` — mirroring bun's
+ * `overrideUpdateVault` (parachute-vault/src/mcp-tools.ts, T-573). Listed and
+ * callable ONLY for unscoped, non-member `admin` connections; gated as a write
+ * in `WRITE_GATES` (frozen/full vault refuses).
+ */
+function overrideUpdateVault(
+  tools: McpToolDef[],
+  opts: {
+    vaultName: string;
+    auth: AuthResult;
+    ctx: VaultInfoContext;
+    description: { current: string | null };
+  },
+): void {
+  const { vaultName, auth, ctx } = opts;
+  const updateVault = tools.find((t) => t.name === "update-vault");
+  if (!updateVault) return;
+
+  updateVault.execute = async (params) => {
+    // T-573: defense-in-depth alongside scopedTools visibility filtering. Only
+    // unscoped, non-member admin connections may set or clear the vault description.
+    if (auth.member === true) {
+      throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
+    }
+    if (!hasScopeForVault(auth.scopes, vaultName, "admin")) {
+      throw Object.assign(
+        new Error(
+          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth.scopes.join(" ") || "(none)"}.`,
+        ),
+        { error_type: "insufficient_scope" },
+      );
+    }
+    // T-419 (audit L3-01): the description is vault-wide (every AI connection's
+    // `initialize` carries it), so a tag-scoped admin session can't set it either.
+    if (auth.scoped_tags != null) {
+      throw Object.assign(
+        new Error(
+          `Forbidden: this token is restricted to tags: ${auth.scoped_tags.join(", ")}. The vault description is vault-wide and needs a token with no tag restriction.`,
+        ),
+        { error_type: "tag_scope_violation" },
+      );
+    }
+
+    // cloud#87 / vault#669: runtime type guard — reject non-string/non-null so a
+    // caller cannot persist a non-string description and poison the next MCP
+    // initialize. `null` stays legal: it clears the description.
+    const next = params.description;
+    if (next !== null && typeof next !== "string") {
+      throw Object.assign(new Error("description must be a string or null"), {
+        error_type: "invalid_description",
+        field: "description",
+        got: next,
+        hint: "pass a string, or null to clear the description",
+      });
+    }
+
+    await ctx.updateDescription(next);
+    opts.description.current = next === null ? null : currentStarterDescription(next);
+    return { name: vaultName, description: opts.description.current };
   };
 }
 
@@ -723,7 +721,15 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
     // Old and new names, as a box counts them (`mcp <tool>`, `mcp <tool> <param>`): the DO adds the client.
     ...(countName ? { onUse: (name: string, kind: "old" | "new") => countName(`mcp ${name}`, kind) } : {}),
   });
-  return shaped.filter((t) => hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t)) && (!auth.scoped_tags || NARROWED_TOOLS.has(t.name)));
+  const tagScoped = auth.scoped_tags != null;
+  const isMember = auth.member === true;
+  return shaped.filter((t) => {
+    if (!hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t))) return false;
+    if (auth.scoped_tags && !NARROWED_TOOLS.has(t.name)) return false;
+    // T-573: update-vault is unscoped, non-member admin only (never listed for read, write, tag-scoped, or members).
+    if (t.name === "update-vault" && (tagScoped || isMember)) return false;
+    return true;
+  });
 }
 
 /**
@@ -854,10 +860,8 @@ async function handleOne(
   m: JsonRpcMessage,
   ctx: {
     tools: McpToolDef[];
-    /** The connection's level on this vault, for the tools' MCP annotations (two tools' hints follow it). */
+    /** The connection's level on this vault, for the tools' MCP annotations (attachment-url follows it). */
     level: McpLevel;
-    /** May this connection set the vault's description now? If not, vault-info only reads for it (core mcp-annotations.ts). */
-    describes?: boolean;
     vaultName: string;
     description: string | null;
     /** The connect-time brief (`serverInstruction`), built only when a client asks for it. */
@@ -897,7 +901,7 @@ async function handleOne(
           // T-476: a file argument is marked `x-mcp-file` only for a client that declared the file-transfer extension,
           // as a box lists it (core src/mcp-http.ts).
           tools: ctx.tools.map((t) => {
-            const annotations = toolAnnotations(t.name, ctx.level, ctx.describes);
+            const annotations = toolAnnotations(t.name, ctx.level);
             return {
               name: t.name,
               title: annotations.title,
@@ -1228,12 +1232,15 @@ export async function handleMcp(
   const ticketUrlBase = `${origin.replace(/\/$/, "")}/vault/${vaultName}`;
   const ticketSeam = { provider: tickets.provider, urlBase: ticketUrlBase, storeUpload: tickets.storeUpload };
   const app = appAddress(vaultInfo.appOrigin, vaultName);
+  // A stored description that is not a string (an old config shape) serves as none rather than failing every call.
+  const served = { current: typeof description === "string" ? currentStarterDescription(description) : null };
   const all = visibleTools(store, vaultName, auth, ticketSeam, tickets.bytes, vaultInfo.hybridAuto, app);
-  // Wire the server-layer vault-info override onto core's tools (core ships a
-  // placeholder execute — "must be configured by the server layer"), then the
-  // 0.9 shape and the scope filter. Parity with bun's mcp-tools.ts: override
-  // first, so the record surface wraps the real vault-info.
-  overrideVaultInfo(all, { vaultName, auth, description, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null });
+  // Wire the server-layer vault-info and update-vault overrides onto core's tools
+  // (core ships placeholder executes — "must be configured by the server layer"),
+  // then the 0.9 shape and the scope filter. Parity with bun's mcp-tools.ts:
+  // override first, so the record surface wraps the real tools.
+  overrideVaultInfo(all, { vaultName, description: served, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null });
+  overrideUpdateVault(all, { vaultName, auth, ctx: vaultInfo, description: served });
   // A skills request reads through query-records, which the client never called: it counts no name use.
   const skillsCall = modern && SKILL_METHODS.has(messages[0]?.method ?? "");
   const tools = scopedTools(store, all, vaultName, auth, skillsCall ? undefined : countName, docs);
@@ -1242,22 +1249,19 @@ export async function handleMcp(
   applyOnBehalf(tools, auth, (by) => {
     const forBy: AuthResult = { ...auth, actor: by, acts_for: null };
     const twin = visibleTools(store, vaultName, forBy, ticketSeam, tickets.bytes, vaultInfo.hybridAuto, app);
-    overrideVaultInfo(twin, { vaultName, auth: forBy, description, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null });
+    overrideVaultInfo(twin, { vaultName, description: served, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null });
+    overrideUpdateVault(twin, { vaultName, auth: forBy, ctx: vaultInfo, description: served });
     return scopedTools(store, twin, vaultName, forBy, countName, docs);
   });
   const instructions = () =>
-    serverInstruction(vaultName, description, connectionReachFor(auth, vaultName), projectionFor(store, auth, docs?.origin ?? null), {
+    serverInstruction(vaultName, served.current, connectionReachFor(auth, vaultName), projectionFor(store, auth, docs?.origin ?? null), {
       readEnabled: tickets.bytes !== undefined,
       // As a box says it (core src/mcp-tools.ts): the brief names add-attachment where this connection lists it.
       addEnabled: tools.some((t) => t.name === ATTACHMENT_INLINE_TOOL),
     }, docs);
   // The connection's level here (cloud has no tag-scoped passes, so an admin scope is a vault-wide admin).
   const level: McpLevel = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
-  // May this connection set the vault's description now (core mcp-annotations.ts toolAnnotations' `describes`)? A typed
-  // key never; a writer while the vault has none (core type-write.ts). If not, vault-info only reads for it.
-  const typed = !!auth.scoped_tags && auth.scoped_tags.length > 0;
-  const describes = !typed && (level === "admin" || (level === "write" && writeMaySetVaultDescription(description, "a description", { member: auth.member === true })));
-  const ctx = { tools, level, describes, vaultName, description, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
+  const ctx = { tools, level, vaultName, description: served.current, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
   if (modern) {
     // The Skills extension reads through this connection's own query-records and projection, so a key sees only the
     // skill records it could read anyway, and only this vault's (the store is this Durable Object's).

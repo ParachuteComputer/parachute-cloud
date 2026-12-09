@@ -28,6 +28,7 @@ import type {
   AttachmentTicketProvider,
 } from "@openparachute/core/src/attachment/tickets.js";
 import { mimeForAttachmentExtension, sanitizeAttachmentExtension } from "@openparachute/core/src/attachment/policy.js";
+import { isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import type { Attachment, Store } from "@openparachute/core/src/types.js";
 
 function json(data: unknown, status = 200): Response {
@@ -57,9 +58,15 @@ interface TicketRow extends Record<string, SqlStorageValue> {
   /** A typed key's ticket (T-476): its grant id, and its types as JSON. Absent on a table made before them. */
   grant_id: string | null;
   scoped_tags: string | null;
+  /** Upload only (T-641 K0): caller's skill-write standing at mint time; absent fails closed as `"caller-may-not"`. */
+  skill_authority: string | null;
 }
 
 function rowToTicket(r: TicketRow): AttachmentTicket {
+  const skillAuthority: SkillAuthority | undefined =
+    r.skill_authority === "caller-may" || r.skill_authority === "caller-may-not"
+      ? r.skill_authority
+      : undefined;
   return {
     id: r.id,
     kind: r.kind as AttachmentTicket["kind"],
@@ -74,6 +81,7 @@ function rowToTicket(r: TicketRow): AttachmentTicket {
     ...(r.attachment_id !== null ? { attachmentId: r.attachment_id } : {}),
     ...(r.grant_id ? { grant: r.grant_id } : {}),
     ...(r.scoped_tags ? { scopedTags: JSON.parse(r.scoped_tags) as string[] } : {}),
+    ...(skillAuthority ? { skillAuthority } : {}),
   };
 }
 
@@ -114,6 +122,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     const cols = new Set(this.storage.sql.exec<{ name: string }>("PRAGMA table_info(attachment_tickets)").toArray().map((c) => c.name));
     if (!cols.has("grant_id")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN grant_id TEXT");
     if (!cols.has("scoped_tags")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN scoped_tags TEXT");
+    if (!cols.has("skill_authority")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN skill_authority TEXT");
     this.ready = true;
   }
 
@@ -137,8 +146,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     this.storage.sql.exec(`DELETE FROM attachment_tickets WHERE expires_at < ?`, Date.now());
     this.storage.sql.exec(
       `INSERT INTO attachment_tickets
-         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ticket.id,
       ticket.kind,
       ticket.vaultName,
@@ -152,6 +161,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       ticket.attachmentId ?? null,
       ticket.grant ?? null,
       ticket.scopedTags ? JSON.stringify(ticket.scopedTags) : null,
+      ticket.skillAuthority ?? null,
     );
   }
 
@@ -361,7 +371,15 @@ async function handleUploadSpend(req: Request, ticketId: string, deps: TicketSpe
   const late = await deps.refuseLateWrite(key);
   if (late) return late;
 
-  const attachment = await registerUpload(ticket, relativePath, contentLength, deps);
+  let attachment: Attachment;
+  try {
+    attachment = await registerUpload(ticket, relativePath, contentLength, key, deps);
+  } catch (e: any) {
+    if (e && e.code === "SKILL_NEEDS_ADMIN") {
+      return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+    }
+    throw e;
+  }
   return json(attachment, 201);
 }
 
@@ -369,13 +387,13 @@ async function handleUploadSpend(req: Request, ticketId: string, deps: TicketSpe
 export type UploadStoreDeps = Omit<TicketSpendDeps, "provider" | "markWritten">;
 
 /**
- * After the bytes are in R2 and the late-write check passed: meter them, then the attachment row and the
- * transcription decision. The one tail for a spent upload ticket and for `add-attachment` (T-476), so the two can't
- * diverge.
+ * After the bytes are in R2 and the late-write check passed: register the attachment row (enforcing K0
+ * `skillAuthority`), meter the bytes, and arm transcription if requested. The one tail for a spent upload ticket and
+ * for `add-attachment` (T-476), so the two can't diverge.
  */
-async function registerUpload(ticket: AttachmentTicket, relativePath: string, size: number, deps: UploadStoreDeps): Promise<Attachment> {
+async function registerUpload(ticket: AttachmentTicket, relativePath: string, size: number, key: string, deps: UploadStoreDeps): Promise<Attachment> {
   const noteId = ticket.noteId!;
-  await deps.meterAdd(size);
+  const skillAuthority: SkillAuthority = ticket.skillAuthority ?? "caller-may-not";
 
   // Mirrors cloud REST's OWN `POST /notes/:id/attachments` transcribe
   // decision exactly (rest/notes.ts) — explicit `transcribe: true` at mint
@@ -388,20 +406,31 @@ async function registerUpload(ticket: AttachmentTicket, relativePath: string, si
     attMeta.transcribe_status = "pending";
     attMeta.transcribe_requested_at = new Date().toISOString();
     attMeta.transcribe_origin = "legacy";
+    if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
   }
 
   // Ticket mint + register in one shot (vs REST's two-step upload-then-
   // attach) — the spend response is the attachment row itself.
-  const attachment = await deps.store.addAttachment(noteId, relativePath, ticket.mimeType!, attMeta);
+  let attachment: Attachment;
+  try {
+    attachment = await deps.store.addAttachment(noteId, relativePath, ticket.mimeType!, attMeta, { skillAuthority });
+  } catch (err) {
+    try { await deps.attachments.delete(key); } catch {}
+    throw err;
+  }
+  await deps.meterAdd(size);
 
   if (explicitOptIn) {
     const note = await deps.store.getNote(noteId);
-    if (note) {
+    // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
+    // so never stamp `transcribe_stub` on a skill record.
+    if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db))) {
       const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
       if (noteMeta.transcribe_stub !== true) {
         await deps.store.updateNote(noteId, {
           metadata: { ...noteMeta, transcribe_stub: true },
           skipUpdatedAt: true,
+          skillAuthority,
         });
       }
     }
@@ -451,7 +480,7 @@ export async function storeTicketUpload(ticket: AttachmentTicket, bytes: Uint8Ar
   }
   const late = await deps.refuseLateWrite(key);
   if (late) throw await refusalError(late);
-  return registerUpload(ticket, relativePath, bytes.length, deps);
+  return registerUpload(ticket, relativePath, bytes.length, key, deps);
 }
 
 async function handleDownloadSpend(ticketId: string, deps: TicketSpendDeps): Promise<Response> {

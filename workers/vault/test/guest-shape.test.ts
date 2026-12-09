@@ -50,11 +50,13 @@ describe("a member can't shape the vault", () => {
     const rest = await patch(v, bo, { description: PLANT });
     expect(rest.status).toBe(403);
     expect(((await rest.json()) as { message: string }).message).toMatch(/owner/);
+    // T-573: vault-info refuses description everywhere; update-vault is hidden from non-admins and members.
     const mcp = await tool(v, bo, "vault-info", { description: PLANT });
     expect(mcp.ok).toBe(false);
-    expect(mcp.body).toMatchObject({ error_type: "insufficient_scope" });
-    expect(mcp.body.message).toMatch(/owner/);
-    expect(mcp.body.hint).toMatch(/owner/);
+    expect(mcp.body).toMatchObject({ error_type: "invalid_query" });
+    const uv = await tool(v, bo, "update-vault", { description: PLANT });
+    expect(uv.ok).toBe(false);
+    expect(uv.body).toMatchObject({ error_type: "unknown_tool" });
     expect(await described(v)).toBe(before);
 
     for (const args of [
@@ -98,25 +100,25 @@ describe("a member can't shape the vault", () => {
   it("a member claim the vault can't read is a member's", async () => {
     const v = freshVault("guest");
     for (const claim of ["false", 1, {}, ["other-vault", 5]]) {
+      expect((await tool(v, await writer(v, BO, claim), "manage-types", { action: "update", tag: "planted", fields: { x: { type: "string" } } })).ok, JSON.stringify(claim)).toBe(false);
       expect((await patch(v, await writer(v, BO, claim), { description: PLANT })).status, JSON.stringify(claim)).toBe(403);
     }
-    // false, or a list that names other vaults only, is the vault's own person (a blank description: write may set it)
-    expect((await patch(v, await writer(v, OWNER, ["other-vault"]), { description: "Mine." })).status).toBe(200);
+    // false, or a list that names other vaults only, is the vault's own person (may still shape types)
+    expect((await tool(v, await writer(v, OWNER, ["other-vault"]), "manage-types", { action: "update", tag: "book", fields: { title: { type: "string" } } })).ok).toBe(true);
   });
 });
 
 describe("the description is the owner's", () => {
-  it("a member is never the first writer; the owner's write connection sets a blank one, and a real one stays admin's", async () => {
+  it("neither a member nor an owner's write connection can set the description; only unscoped admin can (T-573)", async () => {
     const v = freshVault("guest");
     const before = await described(v);
-    // a member's token has been here, and tried: nothing about the vault changes what the owner's connection may do
+    // a member's token and an owner's write token are both refused on REST and MCP
     expect((await patch(v, await writer(v, BO, true), { description: PLANT })).status).toBe(403);
     expect(await described(v)).toBe(before);
     const ada = await writer(v, OWNER);
-    expect((await patch(v, ada, { description: "Mine." })).status).toBe(200);
-    // set: changing it is admin's, for the owner's write connection too (record text can't talk it into a replacement)
-    expect((await patch(v, ada, { description: "Another." })).status).toBe(403);
-    expect((await tool(v, ada, "vault-info", { description: "Another." })).ok).toBe(false);
+    expect((await patch(v, ada, { description: "Mine." })).status).toBe(403);
+    expect((await tool(v, ada, "vault-info", { description: "Mine." })).ok).toBe(false);
+    expect((await tool(v, ada, "update-vault", { description: "Mine." })).ok).toBe(false);
     expect((await patch(v, await admin(v), { description: "Admin's." })).status).toBe(200);
     expect(await described(v)).toBe("Admin's.");
   });

@@ -49,6 +49,10 @@ interface VaultScript {
 }
 
 /** Records every call to the vault worker and answers as a healthy one would. */
+/** One of core's older starter descriptions (seed-packs.ts PREVIOUS_STARTER_DESCRIPTIONS), which a vault serves reworded. */
+const OLD_STARTER =
+  'This is a brand-new personal vault — empty so far; the person it belongs to is probably new to Parachute. For how Parachute works, use the `docs` tool or read https://parachute.computer/docs/. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
+
 function fakeVault(script: VaultScript = {}) {
   const calls: Array<{ path: string; method: string; auth: string; body?: unknown; ifUnwritten?: string | null }> = [];
   let importId = "";
@@ -659,6 +663,16 @@ describe("/ops/vault-import/finish and /abort", () => {
     const patched = v.calls.find((c) => c.path === "/api/vault" && c.method === "PATCH")!;
     expect(patched.body).toEqual({ description: "my own words" });
     expect((await getVault(env.DB, "desc-op-vault"))?.importPendingAt).toBeNull();
+
+    // A box vault that still holds an older starter text: the vault serves it in the current wording (T-573), and that
+    // read-back counts as the description having taken (else the import could never finish).
+    await pending("desc-old@example.com", "desc-old-vault");
+    const old = await finish(
+      { ...person("desc-old@example.com", "desc-old-vault"), description: OLD_STARTER },
+      fakeVault({ patch: () => j({ description: "The current starter wording." }), description: () => "The current starter wording." }),
+    );
+    expect(old.res.status).toBe(200);
+    expect(old.body).toMatchObject({ finished: true, description_set: true });
   });
 
   test("finish never overwrites a description the person may have edited; it still finishes", async () => {

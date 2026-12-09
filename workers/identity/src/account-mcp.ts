@@ -295,7 +295,7 @@ export interface AccountMcpTool {
   description: string;
   inputSchema: Record<string, unknown>;
   annotations: AccountToolAnnotations;
-  /** Hints that depend on whether the connection can write somewhere (vault-info, attachment-url): they win over
+  /** Hints that depend on whether the connection can write somewhere (attachment-url): they win over
    *  `annotations` in {@link toolsFor}. */
   annotationsFor?: (canWrite: boolean) => AccountToolAnnotations;
   /** The executor returns the vault's own MCP `result` (content blocks), passed through untouched. */
@@ -324,16 +324,17 @@ export async function briefRows(ctx: AccountToolContext, coverage?: Coverage, he
   for (const v of cov.vaults) {
     const level = keyLevelOnVault(ctx.grant, v.name);
     if (level === null) continue;
-    rows.push({ name: v.name, level, ...((v.vaultId ? states.get(v.vaultId) : undefined) ?? { shared: false, othersWrite: false }), for: words.get(v.name)?.for ?? null });
+    // T-641: vaults in cov.vaults are owned by this account (members on Cloud never hold admin/skill standing).
+    rows.push({ name: v.name, level, ...((v.vaultId ? states.get(v.vaultId) : undefined) ?? { shared: false, othersWrite: false }), owned: true, for: words.get(v.name)?.for ?? null });
   }
   if (ctx.grant.wildcard !== null) {
     for (const m of here ?? (await sharedHereFor(ctx.db, ctx.accountId))) {
-      rows.push({ name: m.vault, level: lowerLevel(ctx.grant.wildcard, aiLevelHere(m)), shared: true, othersWrite: true, for: words.get(m.vault)?.for ?? null });
+      rows.push({ name: m.vault, level: lowerLevel(ctx.grant.wildcard, aiLevelHere(m)), shared: true, owned: false, othersWrite: true, for: words.get(m.vault)?.for ?? null });
     }
     if (ctx.deps.crossDoor) {
       for (const m of await doorMembershipsFor(ctx.db, ctx.deps, ctx.accountId)) {
         const ref = doorVaultRef(m);
-        rows.push({ name: ref, level: lowerLevel(ctx.grant.wildcard, aiLevel(m)), shared: true, othersWrite: true, for: words.get(ref)?.for ?? null });
+        rows.push({ name: ref, level: lowerLevel(ctx.grant.wildcard, aiLevel(m)), shared: true, owned: false, othersWrite: true, for: words.get(ref)?.for ?? null });
       }
     }
   }
@@ -461,6 +462,9 @@ function hopRefusal(e: unknown, ref: string): never {
 
 // --- create-vault ------------------------------------------------------------
 
+/** The longest description `create-vault` takes (T-573, matching Core #243). */
+const MAX_VAULT_DESCRIPTION = 10_000;
+
 const createVaultTool: AccountMcpTool = {
   name: "create-vault",
   // Adds a vault; never overwrites one (a taken name is refused).
@@ -475,6 +479,11 @@ const createVaultTool: AccountMcpTool = {
         type: "string",
         description:
           "The vault name (2–63 characters: lowercase letters, numbers, and hyphens, starting with a letter or number).",
+      },
+      description: {
+        type: "string",
+        description: "Optional description for the new vault (included in AI connections' initialize instructions).",
+        maxLength: MAX_VAULT_DESCRIPTION,
       },
     },
     required: ["name"],
@@ -492,6 +501,22 @@ const createVaultTool: AccountMcpTool = {
         "create_not_granted",
         "This connection was not granted permission to create vaults.",
       );
+    }
+    let description: string | undefined;
+    if (args.description !== undefined) {
+      if (typeof args.description !== "string") {
+        throw new AccountToolError("invalid_description", "description must be a string.");
+      }
+      const trimmed = args.description.trim();
+      if (trimmed.length > MAX_VAULT_DESCRIPTION) {
+        throw new AccountToolError(
+          "invalid_description",
+          `description is ${trimmed.length} characters; at most ${MAX_VAULT_DESCRIPTION}.`,
+        );
+      }
+      if (trimmed.length > 0) {
+        description = trimmed;
+      }
     }
     // Plan vault-count gate — IDENTICAL to handleAccountVaultCreate / the
     // console's handleCreateVaultPost: `>=` grandfathers users already over a
@@ -525,9 +550,39 @@ const createVaultTool: AccountMcpTool = {
     // (callVaultApi's default) — the internal config seam, NOT the tenant path.
     await pushVaultCap(db, deps, user.id, created.name, planEntitlement(entitlementPlanFor(user.plan, user.pendingPlan, billingModeOf(deps))));
 
+    // T-573: when the caller supplied a description, persist it on the fresh vault DO via first-party admin
+    // PATCH /api/vault so the vault carries it immediately. The vault already exists by now: a failed description
+    // write is reported on the success result (never as a refusal, or an AI retries and makes a second vault).
+    let descriptionSet = true;
+    if (description !== undefined) {
+      const descRes = await callVaultApi(db, deps, {
+        userId: user.id,
+        vaultName: created.name,
+        method: "PATCH",
+        apiPath: "/api/vault",
+        verb: "admin",
+        jsonBody: { description },
+      }).catch((e: unknown) => {
+        console.error(`event=create_vault_description_failed vault=${created.name} error=${e instanceof Error ? e.name : "unknown"}`);
+        return null;
+      });
+      if (!descRes?.ok) {
+        if (descRes) console.error(`event=create_vault_description_failed vault=${created.name} status=${descRes.status}`);
+        descriptionSet = false;
+      }
+    }
+
     // NO vault_token in the result — a token in model context is a credential
     // leak. The app mints one out-of-band via POST /account/vaults/<name>/token.
-    return { name: created.name, vault_id: created.vaultId, url: vaultAdvertisedUrl(created.name, deps) };
+    return {
+      name: created.name,
+      vault_id: created.vaultId,
+      url: vaultAdvertisedUrl(created.name, deps),
+      ...(description !== undefined && descriptionSet ? { description } : {}),
+      ...(description !== undefined && !descriptionSet
+        ? { description_set: false, warning: "The vault was created, but its description did not take; set it in the Parachute app." }
+        : {}),
+    };
   },
 };
 
@@ -846,7 +901,7 @@ function settle(vault: string, row: Promise<VaultQueryEntry>): Promise<VaultQuer
 
 /** What the account door's query-records adds to the vault's own words (T-641): `people` and `writers` on its rows. */
 const WHO_WROTE =
-  "In a vault other people write, `people` says who each `createdBy` and `lastUpdatedBy` is, and marks the person you work for; `writers` names the app or key behind each `createdVia`. Who made a record is always recorded: don't add tags, fields or text to mark it.";
+  "In a vault other people write, `people` identifies each `createdBy` and `lastUpdatedBy` (marking the caller with `you`), and `writers` names the app or key behind each `createdVia`. Authorship is recorded automatically on every record.";
 
 /** A query tool: the vault's own (words, schema), with the optional `vault` selector. */
 function queryTool(listed: ListedVaultTool, door: "notes" | "records"): AccountMcpTool {
@@ -941,7 +996,7 @@ async function vaultFor(tool: string, args: Record<string, unknown>, ctx: Accoun
 /** What a vault tool's call is called in a refusal: the tool, and its action where the action needs write. */
 function callLabel(name: string, args: Record<string, unknown>): string {
   if (name === "attachment-url" && args.action !== "download") return 'attachment-url (anything but {action: "download"})';
-  return name === "vault-info" && args.description !== undefined ? "vault-info {description}" : name;
+  return name;
 }
 
 /** The `vault` selector every vault tool takes here (the box's account door's words, parachute-core hub account-mcp-backend.ts). */
@@ -1075,7 +1130,7 @@ const OLD_WRITE_TOOLS: readonly AccountMcpTool[] = OLD_VAULT_WRITE_TOOLS.map(wri
 /**
  * The rest of a vault's tools (T-573), so a connection at this one address loses nothing it would have at a single
  * vault's: list-types, vault-info, doctor, read-attachment and attachment-url for every connection (each at the level
- * its call needs: vault-info's `description` and attachment-url's upload need write), and manage-types for one that can
+ * its call needs: attachment-url's upload needs write), and manage-types for one that can
  * write somewhere. Words, schemas and hints are the vault's own (account-vault-tools.ts). `docs` is answered here
  * ({@link docsTool}); it sits where a vault lists it.
  */

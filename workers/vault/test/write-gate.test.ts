@@ -19,7 +19,7 @@ const CALLS: Array<{ tool: string; action?: string; want: Want; args: (id: strin
   { tool: "delete-record", want: "open", args: (id) => ({ id }) },
   { tool: "list-types", want: "open", args: () => ({}) },
   { tool: "vault-info", want: "open", args: () => ({}) },
-  { tool: "vault-info", action: "description", want: "gated", args: () => ({ description: "frozen" }) },
+  { tool: "update-vault", want: "gated", args: () => ({ description: "frozen" }) },
   { tool: "doctor", want: "open", args: () => ({}) },
   { tool: "docs", want: "open", args: () => ({ topic: "fix/refusals" }) },
   { tool: "read-attachment", want: "open", args: () => ({ path: "nothing/here.txt" }) },
@@ -68,7 +68,7 @@ describe("MCP — the frozen-tenant gate by (tool, action)", () => {
     const named = new Set(CALLS.map((c) => c.tool));
     for (const name of listed) {
       expect(named.has(name), `${name}: say here what it is on a frozen vault`).toBe(true);
-      if (name !== "vault-info") expect(WRITE_GATES[name], `${name}: the door's gate table must name it`).toBeDefined();
+      expect(WRITE_GATES[name], `${name}: the door's gate table must name it`).toBeDefined();
     }
     for (const [name, spec] of Object.entries(NEW_TOOLS)) {
       if (!listed.includes(name)) continue;
