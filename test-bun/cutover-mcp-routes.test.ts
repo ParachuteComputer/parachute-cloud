@@ -799,8 +799,8 @@ describe("T-573 full cutover rehearsal through prod-job.sh", () => {
   });
 });
 
-// The normal release (no route cutover): prod-job.sh runs the real deploy-prod.sh, which deploys the vault worker
-// FIRST, then D1 migrations and the identity worker (T-641: the new identity mints skills_pin tokens an old vault
+// The normal release (no route cutover): prod-job.sh runs the real deploy-prod.sh, which runs D1 migrations, then
+// deploys the vault worker before the identity worker (T-641: the new identity mints skills_pin tokens an old vault
 // refuses 401). A rollback goes the other way: identity, then vault.
 describe("prod-job.sh normal release through the real deploy-prod.sh", () => {
   const runJob = (fx: ReturnType<typeof makeRehearsal>) =>
@@ -811,7 +811,7 @@ describe("prod-job.sh normal release through the real deploy-prod.sh", () => {
     });
   const out = (r: ReturnType<typeof runJob>) => `stdout:\n${r.stdout.toString()}\nstderr:\n${r.stderr.toString()}`;
 
-  it("ships: vault upload+deploy, then D1 migrations, then identity upload+deploy, then smoke-prod", () => {
+  it("ships: D1 migrations, then vault upload+deploy, then identity upload+deploy, then smoke-prod", () => {
     const fx = makeRehearsal("normal-happy", { normal: true });
     const r = runJob(fx);
     expect(r.exitCode, out(r)).toBe(0);
@@ -823,10 +823,10 @@ describe("prod-job.sh normal release through the real deploy-prod.sh", () => {
     const iDep = ev.indexOf(`WRANGLER:versions-deploy:parachute-identity:${NEW_ID}`);
     const smoke = ev.indexOf("BUN:smoke-prod:EXPECT_MY_MCP=");
     expect(ev.indexOf("BUN:health-report")).toBeGreaterThan(-1);
-    expect(vUp).toBeGreaterThan(ev.indexOf("BUN:health-report"));
+    expect(mig).toBeGreaterThan(ev.indexOf("BUN:health-report"));
+    expect(vUp).toBeGreaterThan(mig);
     expect(vDep).toBeGreaterThan(vUp);
-    expect(mig).toBeGreaterThan(vDep);
-    expect(iUp).toBeGreaterThan(mig);
+    expect(iUp).toBeGreaterThan(vDep);
     expect(iDep).toBeGreaterThan(iUp);
     expect(smoke).toBeGreaterThan(iDep);
     expect(ev.some((e) => e.startsWith("WRANGLER:rollback"))).toBe(false);
@@ -848,13 +848,12 @@ describe("prod-job.sh normal release through the real deploy-prod.sh", () => {
     expect(readFileSync(join(fx.evid, "log.txt"), "utf8")).toContain("rolled back: production is on");
   }, 60_000);
 
-  it("the vault upload fails: nothing reaches D1 or identity, and nothing needs rolling back (exit 1)", () => {
+  it("the vault upload fails: nothing reaches identity, and nothing needs rolling back (exit 1)", () => {
     const fx = makeRehearsal("normal-vault-fail", { normal: true, failVaultDeploy: true });
     const r = runJob(fx);
     expect(r.exitCode, out(r)).toBe(1);
     const ev = fx.events();
     expect(ev).toContain("WRANGLER:versions-upload:parachute-vault-do");
-    expect(ev).not.toContain("WRANGLER:d1-migrations");
     expect(ev.some((e) => e.includes("parachute-identity") && e.startsWith("WRANGLER:versions"))).toBe(false);
     expect(ev.some((e) => e.startsWith("WRANGLER:rollback"))).toBe(false);
     expect(readFileSync(join(fx.evid, "log.txt"), "utf8")).toContain("failed before any worker changed");

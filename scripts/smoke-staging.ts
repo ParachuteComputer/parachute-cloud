@@ -3179,8 +3179,12 @@ async function workingRulesFlow(o: {
   const m2 = await skills(memberVault);
   assert(m2.status === 200 && m2.body.rev === rev2 && JSON.stringify(m2.body.skills ?? []).includes(RULE_V2), "working rules: the member reads the changed rules", `status ${m2.status}`);
   const f2 = await follow({ follow: rev2, from: rev1 });
-  await f2.text();
-  assert(f2.status === 200, "working rules: the member follows the change (PUT brief {follow, from})", `status ${f2.status}`);
+  const f2j = (await f2.json().catch(() => ({}))) as { skills?: { state?: string; rev?: string } };
+  assert(
+    f2.status === 200 && f2j.skills?.state === "followed" && f2j.skills?.rev === rev2,
+    "working rules: the member follows the change (PUT brief {follow, from})",
+    `status ${f2.status} ${JSON.stringify(f2j).slice(0, 160)}`,
+  );
   assert((await workingRules()) === "using", "working rules: owner's people list says the member uses them again");
   const q3 = await askRules();
   assert(q3.status === 200 && !q3.withheld && q3.text.includes(RULE_V2) && !q3.text.includes(RULE_V1), "working rules: the member's AI is given the changed rule", q3.text.slice(0, 200));
@@ -3396,11 +3400,14 @@ async function accountVaultsAuthorize(
   // goes straight to consent. Else the password login first.
   const signedIn = "session" in who ? `parachute_id_session=${who.session}` : undefined;
   const loginPage = await fetch(`${IDENTITY}/oauth/authorize?${form(shared)}`, { redirect: "manual", headers: signedIn ? { cookie: signedIn } : {} });
-  await loginPage.text();
+  const page = await loginPage.text();
   const csrf = cookieVal(loginPage.headers.getSetCookie(), "parachute_id_csrf");
   let session: string | null;
   if ("session" in who) {
-    if (loginPage.status !== 200 || !csrf) return { error: `consent page status ${loginPage.status}` };
+    // A session that isn't signed in gets the login page (also a 200 with a csrf cookie): say so here.
+    if (loginPage.status !== 200 || !csrf || !page.includes('name="__action" value="consent"')) {
+      return { error: `the session is not signed in: no consent page (status ${loginPage.status})` };
+    }
     session = who.session;
   } else {
     const loginRes = await fetch(`${IDENTITY}/oauth/authorize`, {

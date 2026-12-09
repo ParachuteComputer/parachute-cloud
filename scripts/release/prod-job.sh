@@ -3,7 +3,7 @@
 # Cloud's trunk from the 0.9 move on (Aaron, 11-14), this way: a short-lived key per job on Aaron's card. deploy-prod.yml
 # has no working key (its standing token was refused on 11-17, and production keeps no standing key in GitHub).
 # It ships the commit staging proved to both production workers through scripts/deploy-prod.sh unchanged (its health
-# gate, the vault worker first, then D1 migrations and identity (T-641: the new
+# gate, D1 migrations, then the vault worker before identity (T-641: the new
 # identity mints skills_pin tokens an old vault refuses), the edge-propagation wait), then read-only checks and smoke-prod.ts. Any
 # failure after a worker changed rolls BOTH back to the versions production ran before (EXPECT_LIVE_*; it refuses to
 # start if production is on anything else). Run inside a sealed job card (payload: d1-write + workers-scripts-write,
@@ -260,7 +260,7 @@ else
   echo "after deploy-prod.sh (exit $DEP): vault ${NV:-?}, identity ${NI:-?}" | tee -a "$EVID/log.txt"
   if [ $DEP != 0 ]; then
     if [ "$NV" = "$OLD_VAULT" ] && [ "$NI" = "$OLD_ID" ] && ! grep -q '^Uploaded ' "$EVID/deploy-prod.txt"; then
-      step "deploy-prod.sh failed before any worker changed (the vault deploys first, D1 migrations after it). Nothing to roll back"; exit 1
+      step "deploy-prod.sh failed before any worker changed (D1 migrations may have applied: additive). Nothing to roll back"; exit 1
     fi
     # Only "the edge has not moved yet" earns more time: both workers new, and the edge still serving the OLD version.
     if [ -n "$NV" ] && [ -n "$NI" ] && [ "$NV" != "$OLD_VAULT" ] && [ "$NI" != "$OLD_ID" ] && { E1="$(edge)"; [ "$E1" = "$OLD_ID" ] || [ "$E1" = "$NI" ]; } \

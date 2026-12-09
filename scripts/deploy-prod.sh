@@ -90,8 +90,15 @@ elif [ "$HEALTH_RC" != 0 ] && [ "$HEALTH_RC" != 3 ]; then
   echo "WARNING: the health report could not be read (exit $HEALTH_RC); deploying without the gate." >&2
 fi
 
-# --- vault DO worker FIRST (DO SQLite + R2 + scope-guard against identity) ---
-# The same order as deploy-staging.sh. The new identity worker mints tokens the
+# --- D1 migrations (production D1), before either worker changes -------------
+# Additive: the identity worker on the edge runs on the migrated tables until
+# its own deploy below, as it always has. Run first so a failed migration stops
+# the deploy with no worker changed (the vault worker doesn't read D1).
+(cd "$ROOT/workers/identity" && bunx wrangler d1 migrations apply parachute-identity --remote --env="")
+# NO seed step (see the header: the operator login already exists in prod).
+
+# --- vault DO worker before identity (DO SQLite + R2 + scope-guard) ----------
+# Vault before identity, as deploy-staging.sh does. The new identity worker mints tokens the
 # old vault worker doesn't know (T-641: `permissions.skills_pin` on a hop to a
 # vault shared with you, which an old vault refuses 401), while the new vault
 # worker takes both the old identity's tokens and the new one's. So the vault
@@ -106,8 +113,6 @@ bunx wrangler deploy --env=""
 
 # --- identity worker (OAuth issuer on the production D1) ---------------------
 cd "$ROOT/workers/identity"
-bunx wrangler d1 migrations apply parachute-identity --remote --env=""
-# NO seed step (see the header: the operator login already exists in prod).
 
 # Capture the PRE-deploy edge version so the propagation gate at the bottom of
 # this script has a baseline to poll away from (cloud#183). Must be read BEFORE
