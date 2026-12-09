@@ -255,7 +255,7 @@ export function welcomeCopy(opts: {
   connectUrl: string;
   unsubscribeUrl: string;
   /**
-   * T-629: a person who owns no vault but joined one by invite. They didn't sign up and they have a notebook already,
+   * T-629: a person who owns no vault but joined one by invite. They didn't sign up and they have a vault already,
    * so they get its name and the app's front door (`openUrl`), never "name your vault".
    */
   shared?: { vault: string; openUrl: string } | null;
@@ -427,11 +427,11 @@ export function feedbackCopy(opts: { unsubscribeUrl: string }): DripCopy {
 export function vaultInviteEmail(opts: { from: string; vault: string; can: "read" | "write"; link: string; until: string }): EmailBodies {
   const subject = `${opts.from} invites you to ${opts.vault} on Parachute`;
   const what = opts.can === "write" ? "You can read it and change it." : "You can read it.";
-  const intro = `${opts.from} invites you to ${opts.vault}, a notebook in Parachute. ${what}`;
-  const about = "Parachute is a private notebook that you, the people you invite, and your AI can read and write.";
+  const intro = `${opts.from} invites you to ${opts.vault}, a vault in Parachute. ${what}`;
+  const about = "Parachute is a private vault that you, the people you invite, and your AI can read and write.";
   const how = "Open the invite, then type a 6-digit code we email you next. No password, no app, and it's free.";
   const footerNote = `The invite works until ${opts.until}. If you weren't expecting it, ignore this email: nothing opens without the code.`;
-  // T-629: the link works once; this line is how they find the notebook again tomorrow.
+  // T-629: the link works once; this line is how they find the vault again tomorrow.
   const home = joinedHomeLine(new URL(opts.link).origin);
   const text = [intro, about, "", how, "", opts.link, "", footerNote, home].join("\n");
   const html = shell({
@@ -451,8 +451,8 @@ export function vaultInviteEmail(opts: { from: string; vault: string; can: "read
   return { subject, text, html };
 }
 
-/** Where the notebook is after joining (T-629): an invite's link works once, so both invite mails say it. */
-const joinedHomeLine = (origin: string): string => `Once you've joined, your notebook is at ${origin}: sign in with this address.`;
+/** Where the vault is after joining (T-629): an invite's link works once, so both invite mails say it. */
+const joinedHomeLine = (origin: string): string => `Once you've joined, your vault is at ${origin}: sign in with this address.`;
 
 /** The code that opens an invite (T-476): the magic-link row's own 6-digit code, mailed only to the invited address. */
 export function joinCodeEmail(opts: { from: string; vault: string; code: string; home: string }): EmailBodies {

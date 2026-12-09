@@ -935,19 +935,19 @@ describe("C3 — DELETE /account/vaults/<name>", () => {
 describe("C3 — POST /account/vaults/<name>/token", () => {
   test("200 default scopes read+write for an owned vault (aud pinned, parachute-account)", async () => {
     const { userId, token } = await seedOwnerWithPlan("mint@example.com");
-    await seedVault("notebook", userId);
+    await seedVault("diary", userId);
     const res = await handleAccountVaultTokenMint(
       db(),
-      accountReq("POST", "/account/vaults/notebook/token", { token }),
+      accountReq("POST", "/account/vaults/diary/token", { token }),
       accountDeps(),
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as { vault_token: string; expires_at: string; services: Record<string, unknown> };
     expect(body.expires_at).toBeTruthy();
-    expect(body.services["vault:notebook"]).toBeTruthy();
+    expect(body.services["vault:diary"]).toBeTruthy();
     const payload = decodeJwtPayload(body.vault_token);
-    expect(payload.aud).toBe("vault.notebook");
-    expect(payload.scope).toBe("vault:notebook:read vault:notebook:write");
+    expect(payload.aud).toBe("vault.diary");
+    expect(payload.scope).toBe("vault:diary:read vault:diary:write");
     expect(payload.client_id).toBe("parachute-account");
     expect((payload.exp as number) - (payload.iat as number)).toBe(ACCOUNT_VAULT_TOKEN_TTL_SECONDS);
   });

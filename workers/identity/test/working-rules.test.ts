@@ -14,7 +14,7 @@ import worker from "../src/index.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { signAccessToken } from "../src/tokens.ts";
-import { MAX_PAGE_RULES_CHARS } from "../src/vault-words.ts";
+import { MAX_PAGE_RULES_CHARS, SHOW_WORKING_RULES_UI } from "../src/vault-words.ts";
 import { deleteVaultD1Rows } from "../src/vaults.ts";
 import { ISSUER, decodeJwtPayload, seedOwnWebClient, seedSession, seedUser, seedVault } from "./helpers.ts";
 
@@ -516,7 +516,8 @@ describe("C4: shared-vault working rules end-to-end", () => {
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM vault_words WHERE vault_ref = ?").bind(shared).first<number>("n"))).toBe(0);
   }, 30_000);
 
-  test("review page /account/shared-vault: full escaped text, editor names, New/Changed/Removed badges, CSRF + stale rev, oversize guard, and owner view", async () => {
+  // Runs once the page shows working rules again (T-657 hid them): what it must show then.
+  test.skipIf(!SHOW_WORKING_RULES_UI)("review page /account/shared-vault: full escaped text, editor names, New/Changed/Removed badges, CSRF + stale rev, oversize guard, and owner view", async () => {
     const a = app();
     const owner = await person("tess");
     const member = await person("cousin");
@@ -643,6 +644,78 @@ describe("C4: shared-vault working rules end-to-end", () => {
       form: { __csrf: csrf, vault: novel, do: "rules-use", rev: snapHuge.rev },
     });
     expect(hugePost.status).toBe(400);
+  }, 30_000);
+
+  test.runIf(!SHOW_WORKING_RULES_UI)("T-657: /account/shared-vault hides working rules and says vault; the consent acts, the pin and Leave still work", async () => {
+    const a = app();
+    const owner = await person("tess");
+    const member = await person("cousin");
+    const novel = uniq("novel");
+    await seedVault(novel, owner.id);
+    await inviteAndAccept(a, owner.auth, novel, member.email, "Cousin", "Tester A");
+    a.skillsByVault.set(novel, [
+      { id: "sk1", path: "Skills/Guide", name: "guide", body: "Rulebodymarker: write in short sentences.", description: "Novel guidelines", last_updated_by: owner.id },
+    ]);
+    const snap1 = await computeSnapshot(a.skillsByVault.get(novel)!);
+    const csrf = "csrf-hidden-rules";
+    const memberJar = `parachute_id_session=${await seedSession(member.id)}; parachute_id_csrf=${csrf}`;
+    const ownerJar = `parachute_id_session=${await seedSession(owner.id)}; parachute_id_csrf=${csrf}`;
+    const hiddenRules = (text: string) => {
+      for (const gone of ["Working rules", "working rules", "Rulebodymarker", 'value="rules-use"', 'value="rules-stop"', "Cousin's AI", "People on this"]) expect(text, gone).not.toContain(gone);
+      expect(text.toLowerCase()).not.toContain("notebook");
+    };
+
+    // The member's page: the vault, what they and their AI can do, Leave; no working rules.
+    const p1 = await a.call(`/account/shared-vault?vault=${novel}`, { cookie: memberJar });
+    expect(p1.status).toBe(200);
+    for (const words of [`<h1>${novel}</h1>`, "A shared vault", "<strong>Your AI</strong>", "A shared vault starts at read", "Let my AI write there too", "Leave this vault"]) expect(p1.text, words).toContain(words);
+    hiddenRules(p1.text);
+    // The owner's page: no working-rules line, no member status lines.
+    const o1 = await a.call(`/account/shared-vault?vault=${novel}`, { cookie: ownerJar });
+    expect(o1.status).toBe(200);
+    expect(o1.text).toContain("Shared by you.");
+    expect(o1.text).not.toContain("Leave this vault");
+    hiddenRules(o1.text);
+
+    // Unread, the member's AI is pinned to none on every hop: the vault withholds the rules.
+    const memberAi = await aiBearer(member.id);
+    const pinOnRead = async () => {
+      a.hops.length = 0;
+      const read = await a.tool(memberAi, "query-records", { vault: novel, type: "skill" });
+      return { pin: a.hops.find((h) => h.vault === novel && h.path.endsWith("/mcp"))!.claims.permissions?.skills_pin, read: JSON.stringify(read) };
+    };
+    const unread = await pinOnRead();
+    expect(unread.pin).toBe("none");
+    expect(unread.read).toContain('"withheld":true');
+    expect(unread.read).not.toContain("Rulebodymarker");
+
+    // The consent acts still take the person's word (CSRF, a stale rev, an oversize set refused), with the page still quiet.
+    expect((await a.call("/account/shared-vault", { method: "POST", cookie: memberJar, origin: ISSUER, form: { vault: novel, do: "rules-use", rev: snap1.rev } })).status).toBe(403);
+    expect((await a.call("/account/shared-vault", { method: "POST", cookie: memberJar, origin: ISSUER, form: { __csrf: csrf, vault: novel, do: "rules-use", rev: "0".repeat(64) } })).status).toBe(409);
+    const use = await a.call("/account/shared-vault", { method: "POST", cookie: memberJar, origin: ISSUER, form: { __csrf: csrf, vault: novel, do: "rules-use", rev: snap1.rev } });
+    expect(use.status).toBe(200);
+    expect(use.text).toContain("Your AI uses these working rules now.");
+    expect((await pinOnRead()).pin).toBe(snap1.rev);
+    expect((await a.call(`/account/vaults/${novel}/people`, { auth: owner.auth })).json.people[0].working_rules).toMatchObject({ state: "using" });
+    const stop = await a.call("/account/shared-vault", { method: "POST", cookie: memberJar, origin: ISSUER, form: { __csrf: csrf, vault: novel, do: "rules-stop" } });
+    expect(stop.status).toBe(200);
+    expect((await pinOnRead()).pin).toBe("none");
+    a.skillsByVault.set(novel, [{ id: "sk-huge", path: "Skills/Huge", name: "huge", body: "x".repeat(MAX_PAGE_RULES_CHARS + 10), last_updated_by: owner.id }]);
+    const snapHuge = await computeSnapshot(a.skillsByVault.get(novel)!);
+    expect((await a.call("/account/shared-vault", { method: "POST", cookie: memberJar, origin: ISSUER, form: { __csrf: csrf, vault: novel, do: "rules-use", rev: snapHuge.rev } })).status).toBe(400);
+
+    // Leave: the owner has none; the member is asked once more, then is out, and the page is no longer theirs.
+    expect((await a.call("/account/shared-vault", { method: "POST", cookie: ownerJar, origin: ISSUER, form: { __csrf: csrf, vault: novel, do: "leave-yes" } })).text).toContain("Shared by you.");
+    const ask = await a.call("/account/shared-vault", { method: "POST", cookie: memberJar, origin: ISSUER, form: { __csrf: csrf, vault: novel, do: "leave" } });
+    expect(ask.status).toBe(200);
+    expect(ask.text).toContain(`Leave ${novel}?`);
+    expect((await a.call(`/account/shared-vault?vault=${novel}`, { cookie: memberJar })).status).toBe(200); // asking changed nothing
+    expect((await a.call("/account/shared-vault", { method: "POST", cookie: memberJar, origin: ISSUER, form: { vault: novel, do: "leave-yes" } })).status).toBe(403);
+    const left = await a.call("/account/shared-vault", { method: "POST", cookie: memberJar, origin: ISSUER, form: { __csrf: csrf, vault: novel, do: "leave-yes" } });
+    expect(left.status).toBe(200);
+    expect(left.text).toContain(`You left ${novel}`);
+    expect((await a.call(`/account/shared-vault?vault=${novel}`, { cookie: memberJar })).status).toBe(404);
+    expect((await a.call(`/account/vaults/${novel}/people`, { auth: owner.auth })).json.people ?? []).toHaveLength(0);
   }, 30_000);
 
   test("unavailable vault on connect fails closed to skills='changed' when follows is set", async () => {

@@ -75,7 +75,7 @@ export async function handleDoorJoinGet(db: D1Database, req: Request, deps: OAut
     return shell(
       "Sign in to join",
       `<h1>Sign in to join</h1>
-       <p>You were invited to a notebook on someone's own Parachute. Sign in to Parachute Cloud with the address the invite was sent to, and you'll come back here to see it.</p>
+       <p>You were invited to a vault on someone's own Parachute. Sign in to Parachute Cloud with the address the invite was sent to, and you'll come back here to see it.</p>
        <form method="post" action="/auth/magic">
          <input type="hidden" name="${CSRF_FIELD}" value="${esc(csrf.token)}">
          <input type="hidden" name="next" value="${esc(back)}">
@@ -90,9 +90,9 @@ export async function handleDoorJoinGet(db: D1Database, req: Request, deps: OAut
   if (!row) return nothing(user.email, !user.emailVerified);
   const host = new URL(row.door).host;
   return shell(
-    "Join a shared notebook",
-    `<h1>Join a notebook on ${esc(host)}?</h1>
-     <p>It is someone's own Parachute, not Parachute Cloud. It says: <strong>${esc(row.from ?? "someone")}</strong> invites you to the notebook <strong>${esc(row.vault)}</strong>, as <strong>${esc(row.name)}</strong>, to ${row.can === "write" ? "read and change it" : "read it"}.</p>
+    "Join a shared vault",
+    `<h1>Join a vault on ${esc(host)}?</h1>
+     <p>It is someone's own Parachute, not Parachute Cloud. It says: <strong>${esc(row.from ?? "someone")}</strong> invites you to the vault <strong>${esc(row.vault)}</strong>, as <strong>${esc(row.name)}</strong>, to ${row.can === "write" ? "read and change it" : "read it"}.</p>
      <ul>
        <li>Joining tells it your address, <strong>${esc(user.email)}</strong>, and an id for your Parachute Cloud account. Nothing else.</li>
        <li>An AI connected to <em>all</em> your vaults can then use it, as <code>${esc(doorVaultRef({ vault: row.vault, door: row.door }))}</code>. Other people wrote what is in it.</li>
@@ -124,7 +124,7 @@ export async function handleDoorJoinPost(db: D1Database, req: Request, deps: OAu
       "Joined",
       `<h1>You're in ${esc(m.vault)}</h1>
        <p>It stays on ${esc(new URL(m.door).host)}. An AI connected to all your vaults at <code>${esc(frontDoorOrigin(deps))}/mcp</code> now lists it as <code>${esc(doorVaultRef(m))}</code> and can read it as you.</p>
-       ${m.can === "write" ? `<p>A shared notebook starts at read for your AI. <a href="${esc(doorSharePage(deps, m))}">Let it write there too</a>, when you want.</p>` : ""}
+       ${m.can === "write" ? `<p>A shared vault starts at read for your AI. <a href="${esc(doorSharePage(deps, m))}">Let it write there too</a>, when you want.</p>` : ""}
        <p><a href="/">Open Parachute</a></p>`,
     );
   if (!row) {
@@ -147,18 +147,18 @@ export async function handleDoorJoinPost(db: D1Database, req: Request, deps: OAu
 
 const REF_RE = /^[a-z0-9][a-z0-9-]{0,62}@[a-z0-9.-]{1,255}(:\d{1,5})?$/;
 const notShared = (email: string, setCookie?: string) =>
-  shell("Not shared with you", `<h1>Not shared with ${esc(email)}</h1><p>This notebook isn't shared with this account, or it was ended.</p><p><a href="/">Open Parachute</a></p>`, 404, setCookie);
+  shell("Not shared with you", `<h1>Not shared with ${esc(email)}</h1><p>This vault isn't shared with this account, or it was ended.</p><p><a href="/">Open Parachute</a></p>`, 404, setCookie);
 
 export async function handleDoorShareGet(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   const ref = new URL(req.url).searchParams.get("vault") ?? "";
-  if (!REF_RE.test(ref)) return shell("Not found", `<h1>No such notebook</h1><p><a href="/">Open Parachute</a></p>`, 404);
+  if (!REF_RE.test(ref)) return shell("Not found", `<h1>No such vault</h1><p><a href="/">Open Parachute</a></p>`, 404);
   const csrf = ensureCsrfToken(req);
   const user = await sessionUser(db, req, deps);
   if (!user) {
     return shell(
       "Sign in",
       `<h1>Sign in</h1>
-       <p>Sign in to Parachute Cloud to see this shared notebook.</p>
+       <p>Sign in to Parachute Cloud to see this shared vault.</p>
        <form method="post" action="/auth/magic">
          <input type="hidden" name="${CSRF_FIELD}" value="${esc(csrf.token)}">
          <input type="hidden" name="next" value="${esc(`/account/door-share?vault=${encodeURIComponent(ref)}`)}">
@@ -184,14 +184,14 @@ function sharePage(m: DoorMembership, csrf: string, setCookie?: string, said?: s
        <button ${primary ? 'class="primary"' : 'class="linkbtn"'} type="submit" name="do" value="${act}">${label}</button>
      </form>`;
   return shell(
-    "A shared notebook",
+    "A shared vault",
     `<h1>${esc(m.vault)}</h1>
      <p class="muted">Shared with you, on ${esc(host)}. You are ${esc(m.name)} there.</p>
      ${said ? `<p><strong>${esc(said)}</strong></p>` : ""}
      <p><strong>You</strong> can ${m.can === "write" ? "read and change it" : "read it"}.</p>
-     <p><strong>Your AI</strong> (one you connected to all your vaults) can ${ai === "write" ? "read and write it" : "read it"}.${m.can === "write" && ai !== "write" ? " A shared notebook starts at read: what your AI writes there, other people read." : ""}</p>
+     <p><strong>Your AI</strong> (one you connected to all your vaults) can ${ai === "write" ? "read and write it" : "read it"}.${m.can === "write" && ai !== "write" ? " A shared vault starts at read: what your AI writes there, other people read." : ""}</p>
      ${m.can !== "write" ? "" : ai === "write" ? button("ai-read", "Back to read only for my AI") : button("ai-write", "Let my AI write there too", true)}
-     ${button("leave", "Leave this notebook")}
+     ${button("leave", "Leave this vault")}
      <p style="margin-top:1rem"><a href="/">Open Parachute</a></p>`,
     200,
     setCookie,
@@ -236,5 +236,5 @@ export async function handleDoorSharePost(db: D1Database, req: Request, deps: OA
   if (act !== "ai-write" && act !== "ai-read") return sharePage(m, csrf);
   const want = act === "ai-write" ? "write" : "read";
   const ok = await setDoorShareAi(db, deps, user.id, m, want);
-  return sharePage({ ...m, ai_can: ok ? want : m.ai_can }, csrf, undefined, ok ? (want === "write" ? "Your AI can write there now." : "Your AI can only read it now.") : "You can only read this notebook, so your AI can only read it too.");
+  return sharePage({ ...m, ai_can: ok ? want : m.ai_can }, csrf, undefined, ok ? (want === "write" ? "Your AI can write there now." : "Your AI can only read it now.") : "You can only read this vault, so your AI can only read it too.");
 }

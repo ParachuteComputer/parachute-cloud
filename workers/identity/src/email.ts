@@ -106,7 +106,7 @@ export interface JoinCodeEmail {
   from: string;
   vault: string;
   code: string;
-  /** The app's origin, where the notebook is once they've joined (T-629: the invite link works only once). */
+  /** The app's origin, where the vault is once they've joined (T-629: the invite link works only once). */
   home: string;
 }
 

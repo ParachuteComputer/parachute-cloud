@@ -563,7 +563,7 @@ describe("the mailed invite's edges (T-629)", { timeout: 60_000 }, () => {
     }
   });
 
-  test("the code mailed by join says where the notebook is after: the app's origin, as the invite's link", async () => {
+  test("the code mailed by join says where the vault is after: the app's origin, as the invite's link", async () => {
     const { aaron, v } = await scene();
     const raws: string[] = [];
     const capturing = {
@@ -581,7 +581,7 @@ describe("the mailed invite's edges (T-629)", { timeout: 60_000 }, () => {
     expect((await go("/account/invites/join", { body: { code: made.headers.get("x-parachute-dev-invite-link")!.split("#")[1]! } })).status).toBe(200);
     expect(raws).toHaveLength(2);
     const [invite, joinCode] = await Promise.all(raws.map((r) => PostalMime.parse(r)));
-    const home = `Once you've joined, your notebook is at ${env.APP_ORIGIN}: sign in with this address.`;
+    const home = `Once you've joined, your vault is at ${env.APP_ORIGIN}: sign in with this address.`;
     expect(invite!.text).toContain(home);
     expect(joinCode!.subject).toMatch(/^Your code for /);
     expect(joinCode!.text).toContain(home);

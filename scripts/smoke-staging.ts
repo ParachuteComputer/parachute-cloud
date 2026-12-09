@@ -3136,7 +3136,20 @@ async function workingRulesFlow(o: {
     return (payload.shared ?? []).find((x: any) => x.name === v) as { skills?: string } | undefined;
   };
 
+  // The member's page for the vault (T-657): their AI's reach and Leave, said with "vault"; working rules hidden.
+  const memberPage = async (when: string) => {
+    const r = await fetch(`${IDENTITY}/account/shared-vault?vault=${encodeURIComponent(v)}`, { headers: { cookie: `parachute_id_session=${o.memberSession}` } });
+    const html = await r.text();
+    const hidden = ["Working rules", "working rules", 'value="rules-use"', RULE_V1, RULE_V2].every((w) => !html.includes(w));
+    assert(
+      r.status === 200 && html.includes("<strong>Your AI</strong>") && html.includes("Leave this vault") && !/notebook/i.test(html) && hidden,
+      `shared-vault page (${when}): AI reach and Leave, "vault" only, no working rules`,
+      `status ${r.status}`,
+    );
+  };
+
   // Not followed yet: the rules are withheld, and the owner sees "not using them".
+  await memberPage("not followed");
   const q0 = await askRules();
   assert(q0.status === 200 && q0.withheld && !q0.text.includes(RULE_V1), "working rules: before following, the member's AI is not given them (withheld)", q0.text.slice(0, 200));
   assert((await workingRules()) === "not_using", "working rules: owner's people list says the member is not using them");
@@ -3154,6 +3167,7 @@ async function workingRulesFlow(o: {
   const q1 = await askRules();
   assert(q1.status === 200 && !q1.withheld && q1.text.includes(RULE_V1), "working rules: once followed, the member's AI is given them", q1.text.slice(0, 200));
   assert((await listed())?.skills === "followed", "working rules: list-vaults says followed");
+  await memberPage("followed");
 
   // The owner has nothing to follow in their own vault.
   const own = await follow({ follow: rev1 }, owner);

@@ -1081,7 +1081,7 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     const go = browser(w, bo.id);
     const page = await go(link);
     expect(page.status).toBe(200);
-    for (const words of [`Join a notebook on ${new URL(DOOR).host}?`, "<strong>Ada</strong> invites you", ada.v, "<strong>Bo</strong>", bo.email, "read and change it", `${ada.v}@${new URL(DOOR).host}`]) expect(page.text, words).toContain(words);
+    for (const words of [`Join a vault on ${new URL(DOOR).host}?`, "<strong>Ada</strong> invites you", ada.v, "<strong>Bo</strong>", bo.email, "read and change it", `${ada.v}@${new URL(DOOR).host}`]) expect(page.text, words).toContain(words);
     expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
     // the page's own forms must still say where they come from: under no-referrer a browser posts Origin: null
     expect(page.headers.get("referrer-policy")).toBe("same-origin");
@@ -1135,7 +1135,7 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     const session = /parachute_id_session=([^;]+)/.exec(opened.headers.get("set-cookie") ?? "")![1]!;
     const page = await worker.fetch(new Request(`${CLOUD}${link}`, { headers: { cookie: `parachute_id_session=${session}` } }), w.envs[CLOUD] as never);
     expect(page.status).toBe(200);
-    expect(await page.text()).toContain(`<strong>Ada</strong> invites you to the notebook <strong>${ada.v}</strong>`);
+    expect(await page.text()).toContain(`<strong>Ada</strong> invites you to the vault <strong>${ada.v}</strong>`);
     // a link that would leave Cloud is never the way back
     const away = await worker.fetch(
       new Request(`${CLOUD}/auth/magic`, {
@@ -1225,7 +1225,7 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     expect(joined.text).toContain(pagePath.replace(/&/g, "&amp;"));
     const page = await go(pagePath);
     expect(page.status).toBe(200);
-    for (const words of [ada.v, new URL(DOOR).host, "<strong>You</strong> can read and change it", "can read it.", "Let my AI write there too", "Leave this notebook"]) expect(page.text, words).toContain(words);
+    for (const words of [ada.v, new URL(DOOR).host, "<strong>You</strong> can read and change it", "can read it.", "Let my AI write there too", "Leave this vault"]) expect(page.text, words).toContain(words);
     expect(page.headers.get("referrer-policy")).toBe("same-origin");
     expect((await w.tool(bo.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
     // the three gates, and none of them changes anything
@@ -1252,7 +1252,7 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     // signed out: a sign-in form that comes back, nothing else
     const out = await browser(w, null)(pagePath);
     expect(out.text).toContain('action="/auth/magic"');
-    expect(out.text).not.toContain("Leave this notebook");
+    expect(out.text).not.toContain("Leave this vault");
     // leave: asked once more first, and the ask itself leaves nobody
     const ask = await go("/account/door-share", { form: { vault: ref, do: "leave", __csrf: CSRF } });
     expect(ask.text).toContain(`Leave ${ada.v}?`);
@@ -1274,7 +1274,7 @@ describe("join with Parachute Cloud: the page another door's invite link hands a
     expect(page.text).toContain("<strong>You</strong> can read it");
     expect(page.text).not.toContain("Let my AI write there too");
     const forced = await go("/account/door-share", { form: { vault: ref, do: "ai-write", __csrf: CSRF } });
-    expect(forced.text).toContain("You can only read this notebook");
+    expect(forced.text).toContain("You can only read this vault");
     expect((await w.tool(cy.ai, "create-record", { vault: ref, content: "x" })).ok).toBe(false);
     const off = world({ crossDoor: false });
     expect((await browser(off, null)(`/account/door-share?vault=${encodeURIComponent(ref)}`)).status).toBe(404);

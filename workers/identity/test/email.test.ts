@@ -232,7 +232,7 @@ describe("bindingSender — envelope + raw through the EmailMessage contract", (
     expect(parsed.text?.trim()).toBe("users=3 vaults=4");
   });
 
-  test("T-629: the invite mail says what Parachute is, names the 6-digit code, and where the notebook is after; replies reach a person", async () => {
+  test("T-629: the invite mail says what Parachute is, names the 6-digit code, and where the vault is after; replies reach a person", async () => {
     const { binding, sent } = captureBinding();
     const link = "https://my.parachute.computer/invite#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const res = await bindingSender(binding, FROM).sendInvite!("dee@example.com", {
@@ -246,15 +246,16 @@ describe("bindingSender — envelope + raw through the EmailMessage contract", (
     const parsed = await parseAndValidate(rawOf(sent[0]!), FROM);
     expect(parsed.replyTo?.[0]?.address).toBe("hello@parachute.computer");
     for (const part of [parsed.text!, unescapeApostrophes(parsed.html!)]) {
-      expect(part).toContain("Parachute is a private notebook that you, the people you invite, and your AI can read and write.");
+      expect(part).toContain("Parachute is a private vault that you, the people you invite, and your AI can read and write.");
+      expect(`${parsed.subject} ${part}`.toLowerCase()).not.toContain("notebook"); // one word for it: vault (T-657)
       expect(part).toContain("a 6-digit code we email you next");
       expect(part).not.toContain("the code we mail you");
-      // The origin again, outside the single-use link: where the notebook is once they've joined.
-      expect(part.split(link).join("")).toContain("Once you've joined, your notebook is at https://my.parachute.computer: sign in with this address.");
+      // The origin again, outside the single-use link: where the vault is once they've joined.
+      expect(part.split(link).join("")).toContain("Once you've joined, your vault is at https://my.parachute.computer: sign in with this address.");
     }
   });
 
-  test("T-629: the join-code mail says where the notebook is after joining; replies reach a person", async () => {
+  test("T-629: the join-code mail says where the vault is after joining; replies reach a person", async () => {
     const { binding, sent } = captureBinding();
     const res = await bindingSender(binding, FROM).sendJoinCode!("dee@example.com", {
       from: "Aaron",
@@ -267,7 +268,8 @@ describe("bindingSender — envelope + raw through the EmailMessage contract", (
     expect(parsed.subject).toBe("Your code for family: 481 227");
     expect(parsed.replyTo?.[0]?.address).toBe("hello@parachute.computer");
     for (const part of [parsed.text!, unescapeApostrophes(parsed.html!)]) {
-      expect(part).toContain("Once you've joined, your notebook is at https://my.parachute.computer: sign in with this address.");
+      expect(part).toContain("Once you've joined, your vault is at https://my.parachute.computer: sign in with this address.");
+      expect(part.toLowerCase()).not.toContain("notebook");
     }
   });
 
