@@ -68,6 +68,9 @@ interface TicketRow extends Record<string, SqlStorageValue> {
   skill_authority: string | null;
 }
 
+/** How long past expiry a staged row stays while a finalize holds it (pruneExpiredStagedRows). */
+const FINALIZE_HOLD_MS = 30 * 60 * 1000;
+
 export type StoredTicketKind = AttachmentTicket["kind"] | "staged_upload";
 
 export interface StagedUploadRow extends Record<string, SqlStorageValue> {
@@ -351,10 +354,14 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
 
   /** Drop expired staged rows; returns the R2 keys of bytes that landed but were never finalized (the caller deletes them). */
   private pruneExpiredStagedRows(now: number): string[] {
+    // A row a finalize holds is left alone for a while past expiry (it may be hashing a large file); one whose
+    // finalize died with its isolate goes after that.
+    const where = `expires_at < ? AND (state != 'finalizing' OR expires_at < ?)`;
+    const held = now - FINALIZE_HOLD_MS;
     const expired = this.storage.sql
-      .exec<{ r2_key: string | null; state: string }>(`SELECT r2_key, state FROM staged_uploads WHERE expires_at < ?`, now)
+      .exec<{ r2_key: string | null; state: string }>(`SELECT r2_key, state FROM staged_uploads WHERE ${where}`, now, held)
       .toArray();
-    if (expired.length > 0) this.storage.sql.exec(`DELETE FROM staged_uploads WHERE expires_at < ?`, now);
+    if (expired.length > 0) this.storage.sql.exec(`DELETE FROM staged_uploads WHERE ${where}`, now, held);
     return expired.filter((e) => e.state !== "finalized" && e.r2_key).map((e) => e.r2_key!);
   }
 
@@ -379,8 +386,9 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     if (!this.hasStagedTable()) return 0;
     const row = this.storage.sql
       .exec<{ n: number | null }>(
-        `SELECT SUM(actual_size) AS n FROM staged_uploads WHERE state IN ('uploaded', 'finalizing') AND ticket_id != ?`,
+        `SELECT SUM(actual_size) AS n FROM staged_uploads WHERE state IN ('uploaded', 'finalizing') AND ticket_id != ? AND (expires_at >= ? OR state = 'finalizing')`,
         excludeTicketId ?? "",
+        Date.now(),
       )
       .toArray()[0];
     return Number(row?.n ?? 0);
@@ -392,6 +400,12 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     const cur = this.storage.sql.exec(`UPDATE staged_uploads SET state = 'finalizing' WHERE ticket_id = ? AND state = 'uploaded'`, ticketId);
     cur.toArray();
     return cur.rowsWritten === 1;
+  }
+
+  /** Give a claim back after a failure that a retry may get past (an R2 error before anything was stored). */
+  releaseStagedClaim(ticketId: string): void {
+    this.ensureTable();
+    this.storage.sql.exec(`UPDATE staged_uploads SET state = 'uploaded' WHERE ticket_id = ? AND state = 'finalizing'`, ticketId);
   }
 
   getStaged(ticketId: string): StagedUploadRecord | null {

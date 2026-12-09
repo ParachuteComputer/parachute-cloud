@@ -115,6 +115,7 @@ function createMockVaultBackend(opts: {
     bytes: Uint8Array;
   }> = [];
   let seq = 0;
+  const mcpCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
 
   const vaultFetch: NonNullable<OAuthDeps["vaultFetch"]> = async (input, init) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
@@ -134,6 +135,25 @@ function createMockVaultBackend(opts: {
       const buf = new Uint8Array(await req.arrayBuffer());
       entry.bytes = buf;
       return Response.json({ uploaded: true, size: buf.byteLength }, { status: 200 });
+    }
+
+    // POST /mcp: the vault's own add-attachment, for inline bytes (answers as a vault does: a result, or a refusal).
+    const rpc = sub === "/mcp" ? (JSON.parse(String(init?.body ?? "{}")) as { params?: { name: string; arguments: Record<string, unknown> } }) : null;
+    if (rpc?.params?.name === "add-attachment") {
+      mcpCalls.push(rpc.params);
+      const file = rpc.params.arguments.file as Record<string, unknown>;
+      if (file.digest === undefined) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: "file.digest is required" }],
+            structuredContent: { error_type: "missing_required_field", message: "file.digest is required", field: "file.digest" },
+          },
+        });
+      }
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ id: "att-inline" }) }] } });
     }
 
     // POST /api/attachments/staged
@@ -290,7 +310,7 @@ function createMockVaultBackend(opts: {
     return Response.json({ error: "unhandled mock route", path: url.pathname }, { status: 404 });
   };
 
-  return { vaultFetch, staged, storedAttachments };
+  return { vaultFetch, staged, storedAttachments, mcpCalls };
 }
 
 function makeDeps(opts: {
@@ -522,6 +542,38 @@ describe("Claude io.modelcontextprotocol/files two-round-trip upload on /mcp", (
     const b2 = (await res2.json()) as any;
     expect(b2.error?.code).toBe(-32021);
     expect(b2.error?.data?.requiredCapabilities?.extensions?.[FILES_EXT]?.upload).toEqual({});
+  });
+
+  test("inline bytes go to the vault's own add-attachment, and its refusal comes back in its own words", async () => {
+    const { id } = await seedUser(`inl-${crypto.randomUUID().slice(0, 6)}@example.com`);
+    const vaultName = `garden-${crypto.randomUUID().slice(0, 6)}`;
+    await seedVault(vaultName, id);
+    const token = await mintAccountToken(id, [`account:${id}:vaults:*:write`]);
+    const backend = createMockVaultBackend();
+    const call = (file: Record<string, unknown>) =>
+      handleAccountMcp(
+        db(),
+        modernPost(token, 1, "tools/call", {
+          name: "add-attachment",
+          arguments: { vault: vaultName, record: "r1", file },
+          _meta: modernMeta({ [FILES_EXT]: {} }),
+        }),
+        makeDeps({ vaultFetch: backend.vaultFetch }),
+        undefined,
+        "/mcp",
+      );
+
+    const ok = (await (await call({ id: "f1", mimeType: "text/plain", size: 2, data: "aGk=", digest: { algorithm: "sha-256", value: "x" } })).json()) as any;
+    expect(ok.result.isError).toBeFalsy();
+    expect(JSON.parse(ok.result.content[0].text)).toEqual({ id: "att-inline" });
+    expect(backend.mcpCalls).toHaveLength(1);
+    expect(backend.mcpCalls[0]!.name).toBe("add-attachment");
+    expect(backend.mcpCalls[0]!.arguments.vault).toBeUndefined();
+
+    const refused = (await (await call({ id: "f2", mimeType: "text/plain", size: 2, data: "aGk=" })).json()) as any;
+    expect(refused.result.isError).toBe(true);
+    expect(refused.result.structuredContent.error_type).toBe("missing_required_field");
+    expect(refused.result.structuredContent.field).toBe("file.digest");
   });
 
   test("rejects forged, expired, wrong-user, wrong-vault, and modified-argument requestState with -32602", async () => {

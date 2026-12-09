@@ -14,7 +14,7 @@ describe("the account door's MCP annotations", () => {
   test("a vault tool carries the vault's own hints at the hop's level: write for a connection that can write, read for one that can't", async () => {
     const forwarded = ACCOUNT_MCP_TOOLS.filter((t) => t.passThrough);
     expect(forwarded.map((t) => t.name).sort()).toEqual([
-      "attachment-url", "create-note", "create-record", "delete-note", "delete-record", "docs", "doctor", "list-types",
+      "add-attachment", "attachment-url", "create-note", "create-record", "delete-note", "delete-record", "docs", "doctor", "list-types",
       "manage-types", "read-attachment", "update-note", "update-record", "vault-info",
     ]);
     for (const [verb, level] of [["read", "read"], ["write", "write"], ["admin", "write"]] as const) {

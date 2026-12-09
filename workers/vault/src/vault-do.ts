@@ -3499,16 +3499,24 @@ export class VaultDO extends DurableObject {
       if (!ticketId) return json({ error: "Invalid upload state", error_type: "invalid_state" }, 400);
 
       const staged = this.attachmentTickets.getStaged(ticketId);
-      if (!staged || staged.vaultName !== vaultName || staged.expiresAt < Date.now()) {
-        if (staged && staged.state !== "finalized" && staged.r2Key) {
-          await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
+      const invalidState = () => json({ error: "Upload state is invalid or expired", error_type: "invalid_state" }, 400);
+      const inProgress = () =>
+        json({ error: "This upload is being stored by another call; retry in a moment.", error_type: "finalize_in_progress" }, 409);
+      const finalizedAnswer = (body: string) => new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+      if (!staged || staged.vaultName !== vaultName) return invalidState();
+      // Another call holds this row (claimStagedForFinalize): never touch its bytes from here.
+      if (staged.state === "finalizing") return inProgress();
+      if (staged.expiresAt < Date.now()) {
+        if (staged.state !== "finalized") {
+          if (staged.r2Key) await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
+          this.attachmentTickets.deleteStaged(ticketId);
         }
-        if (staged && staged.state !== "finalized") this.attachmentTickets.deleteStaged(ticketId);
-        return json({ error: "Upload state is invalid or expired", error_type: "invalid_state" }, 400);
+        return invalidState();
       }
 
+      // Drop an unclaimed row and its bytes along with a refusal (pending/uploaded only: a finalized one stays).
       const failAndCleanup = async (body: Record<string, unknown>, status: number): Promise<Response> => {
-        if (staged.state !== "finalized") {
+        if (staged.state === "pending" || staged.state === "uploaded") {
           if (staged.r2Key) await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
           this.attachmentTickets.deleteStaged(ticketId);
         }
@@ -3534,16 +3542,8 @@ export class VaultDO extends DurableObject {
       }
 
       // Idempotent completion on Call 2 retry: return the already-finalized attachment without double-storing.
-      if (staged.state === "finalized" && staged.attachmentJson) {
-        return new Response(staged.attachmentJson, { status: 200, headers: { "Content-Type": "application/json" } });
-      }
+      if (staged.state === "finalized" && staged.attachmentJson) return finalizedAnswer(staged.attachmentJson);
 
-      if (staged.state === "finalizing") {
-        return json(
-          { error: "This upload is being stored by another call; retry in a moment.", error_type: "finalize_in_progress" },
-          409,
-        );
-      }
       if (staged.state !== "uploaded" || !staged.r2Key || !staged.relativePath) {
         return json(
           {
@@ -3553,77 +3553,70 @@ export class VaultDO extends DurableObject {
           409,
         );
       }
+      const r2KeyStaged = staged.r2Key;
+      const relativePath = staged.relativePath;
       // Claim the row before the first await below: R2 calls let a concurrent retry in, and only the holder stores.
       if (!this.attachmentTickets.claimStagedForFinalize(ticketId)) {
         const now = this.attachmentTickets.getStaged(ticketId);
-        if (now?.state === "finalized" && now.attachmentJson) {
-          return new Response(now.attachmentJson, { status: 200, headers: { "Content-Type": "application/json" } });
-        }
-        return json(
-          { error: "This upload is being stored by another call; retry in a moment.", error_type: "finalize_in_progress" },
-          409,
-        );
+        if (now?.state === "finalized" && now.attachmentJson) return finalizedAnswer(now.attachmentJson);
+        return inProgress();
       }
 
-      const head = await this.env.ATTACHMENTS.head(staged.r2Key);
-      if (!head) {
+      // From here this call holds the row: every exit stores it, drops it with its bytes, or gives it back.
+      const drop = async (res: Response): Promise<Response> => {
+        await this.env.ATTACHMENTS.delete(r2KeyStaged).catch(() => {});
         this.attachmentTickets.deleteStaged(ticketId);
-        return json(
-          {
-            error: "Uploaded file bytes were not found in storage.",
-            error_type: "upload_not_received",
-          },
-          409,
-        );
-      }
-
-      if (head.size !== staged.expectedSize) {
-        return failAndCleanup(
-          {
-            error: `Uploaded file size (${head.size} bytes) does not match declared size (${staged.expectedSize} bytes).`,
-            error_type: "size_mismatch",
-            expected: staged.expectedSize,
-            got: head.size,
-          },
-          400,
-        );
-      }
-
-      if (staged.expectedDigest) {
-        const ok = await verifyR2ObjectDigest(this.env.ATTACHMENTS, staged.r2Key, staged.expectedDigest);
-        if (!ok) {
-          return failAndCleanup(
-            {
-              error: "Uploaded file bytes do not match declared SHA-256 digest.",
-              error_type: "digest_mismatch",
-              field: "file.digest",
-            },
-            400,
+        return res;
+      };
+      const effectiveSkillAuthority: SkillAuthority =
+        staged.skillAuthority === "caller-may" && callerSkillAuthority === "caller-may" ? "caller-may" : "caller-may-not";
+      let size: number;
+      try {
+        const head = await this.env.ATTACHMENTS.head(r2KeyStaged);
+        if (!head) {
+          this.attachmentTickets.deleteStaged(ticketId);
+          return json({ error: "Uploaded file bytes were not found in storage.", error_type: "upload_not_received" }, 409);
+        }
+        size = head.size;
+        if (size !== staged.expectedSize) {
+          return drop(
+            json(
+              {
+                error: `Uploaded file size (${size} bytes) does not match declared size (${staged.expectedSize} bytes).`,
+                error_type: "size_mismatch",
+                expected: staged.expectedSize,
+                got: size,
+              },
+              400,
+            ),
           );
         }
-      }
-
-      const gated = this.attachmentMintGate(head.size, ticketId);
-      if (gated) {
-        await this.env.ATTACHMENTS.delete(staged.r2Key).catch(() => {});
-        this.attachmentTickets.deleteStaged(ticketId);
-        return gated;
-      }
-
-      // Fail-closed K0 skillAuthority: both mint-time and live finalize-time callers must have skill standing.
-      const effectiveSkillAuthority: SkillAuthority =
-        staged.skillAuthority === "caller-may" && callerSkillAuthority === "caller-may"
-          ? "caller-may"
-          : "caller-may-not";
-      if (!allowsSkillWrite(effectiveSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
-        return failAndCleanup(
-          {
-            error: "Forbidden",
-            error_type: "skill_needs_admin",
-            message: "Adding an attachment to a skill requires admin permission on this vault.",
-          },
-          403,
-        );
+        if (staged.expectedDigest && !(await verifyR2ObjectDigest(this.env.ATTACHMENTS, r2KeyStaged, staged.expectedDigest))) {
+          return drop(
+            json({ error: "Uploaded file bytes do not match declared SHA-256 digest.", error_type: "digest_mismatch", field: "file.digest" }, 400),
+          );
+        }
+        const gated = this.attachmentMintGate(size, ticketId);
+        if (gated) return drop(gated);
+        // Fail-closed K0 skillAuthority: both mint-time and live finalize-time callers must have skill standing.
+        if (!allowsSkillWrite(effectiveSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
+          return drop(
+            json(
+              { error: "Forbidden", error_type: "skill_needs_admin", message: "Adding an attachment to a skill requires admin permission on this vault." },
+              403,
+            ),
+          );
+        }
+        // The vault may have closed while the digest ran: nothing lands after the close (refuseLateWrite drops the bytes).
+        const late = await this.refuseLateWrite(vaultName, r2KeyStaged);
+        if (late) {
+          this.attachmentTickets.deleteStaged(ticketId);
+          return late;
+        }
+      } catch (e) {
+        // An R2 hiccup: give the claim back so the next Call 2 can try again.
+        this.attachmentTickets.releaseStagedClaim(ticketId);
+        throw e;
       }
 
       const ticket: AttachmentTicket = {
@@ -3635,18 +3628,30 @@ export class VaultDO extends DurableObject {
         noteId: staged.noteId,
         filename: staged.filename,
         mimeType: staged.mimeType,
-        sizeBytes: head.size,
+        sizeBytes: size,
         transcribe: staged.transcribe,
         ...(staged.scopedTags ? { scopedTags: staged.scopedTags } : {}),
         ...(staged.grantId ? { grant: staged.grantId } : {}),
         skillAuthority: effectiveSkillAuthority,
       };
+      const answer = (a: Attachment) => ({
+        attachment: { id: a.id, path: a.path, mime_type: a.mimeType, size },
+        record: staged.noteId,
+      });
 
       let attachment: Attachment;
       try {
-        attachment = await registerUpload(ticket, staged.relativePath, head.size, staged.r2Key, uploadStoreDeps);
+        attachment = await registerUpload(ticket, relativePath, size, r2KeyStaged, uploadStoreDeps);
       } catch (e: any) {
-        // registerUpload already deleted the bytes if the row wasn't written; a retry must not store it twice either way.
+        // The row may be written already (a later step, like the transcribe stamp, threw): then it is stored, and a
+        // retry must get it rather than upload the file again.
+        const written = (await this.store.getAttachments(staged.noteId).catch(() => [])).find((a) => a.path === relativePath);
+        if (written) {
+          const out = answer(written);
+          this.attachmentTickets.markStagedFinalized(ticketId, JSON.stringify(out));
+          return json(out, 200);
+        }
+        // Not written: registerUpload already deleted the bytes.
         this.attachmentTickets.deleteStaged(ticketId);
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
@@ -3654,10 +3659,7 @@ export class VaultDO extends DurableObject {
         throw e;
       }
 
-      const out = {
-        attachment: { id: attachment.id, path: attachment.path, mime_type: attachment.mimeType, size: head.size },
-        record: staged.noteId,
-      };
+      const out = answer(attachment);
       this.attachmentTickets.markStagedFinalized(ticketId, JSON.stringify(out));
       return json(out, 200);
     }

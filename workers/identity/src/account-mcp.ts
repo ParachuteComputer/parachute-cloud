@@ -1284,9 +1284,19 @@ function unwrapSafeDownloadError(err: unknown): SafeDownloadError | null {
 const INCOMPLETE_FILE_MESSAGE =
   "The file reference was incomplete (no downloadable file payload was provided by the client). Please re-attach the file and try again.";
 
+/** An answer of this door's, as an MCP result (add-attachment passes the vault's inline answer through as it is). */
+const textResult = (out: unknown) => ({ content: [{ type: "text", text: JSON.stringify(out, null, 2) }] });
+
+/** The vault's own add-attachment, for bytes sent inline (`file.data`). */
+const inlineAddAttachment = vaultTool(
+  { name: "add-attachment", description: "", inputSchema: { type: "object", properties: {} } },
+  { need: () => "write", annotations: vaultToolAnnotations("add-attachment", true), writeOnly: true },
+);
+
 const addAttachmentTool: AccountMcpTool = {
   name: "add-attachment",
   writeOnly: true,
+  passThrough: true,
   annotations: vaultToolAnnotations("add-attachment", true),
   description: ADD_ATTACHMENT_CHATGPT_DESCRIPTION,
   inputSchema: ADD_ATTACHMENT_CHATGPT_SCHEMA,
@@ -1356,7 +1366,7 @@ const addAttachmentTool: AccountMcpTool = {
       }
 
       const finalized = (await finRes.json()) as { attachment: unknown; record: string };
-      return { vault, record: finalized.record, attachment: finalized.attachment };
+      return textResult({ vault, record: finalized.record, attachment: finalized.attachment });
     }
 
     // --- Initial Call (enforce write permission on target vault first) ---
@@ -1441,7 +1451,9 @@ const addAttachmentTool: AccountMcpTool = {
       }
 
       const effectiveName = fileName ?? fetched.filename ?? undefined;
-      const effectiveMime = mimeType ?? fetched.contentType ?? undefined;
+      // A header carries printable ASCII only; anything else is left out and the vault types the file by its name.
+      const mimeCandidate = mimeType ?? fetched.contentType ?? undefined;
+      const effectiveMime = mimeCandidate !== undefined && /^[\x20-\x7e]+$/.test(mimeCandidate) ? mimeCandidate : undefined;
 
       // 3. Stream directly into vault DO -> R2 (never buffering unbounded bytes in Worker memory).
       let streamRes: Response;
@@ -1466,7 +1478,7 @@ const addAttachmentTool: AccountMcpTool = {
         });
       } catch (err) {
         fetched.abort();
-        const sde = unwrapSafeDownloadError(err);
+        const sde = fetched.exceeded() ?? unwrapSafeDownloadError(err);
         if (sde instanceof DownloadTooLargeError) {
           throw new AccountToolError("file_too_large", sde.message, { ...(sde.extra ?? {}), vault });
         }
@@ -1483,68 +1495,18 @@ const addAttachmentTool: AccountMcpTool = {
         await throwVaultRestRefusal(vault, streamRes, "attachment upload refused");
       }
       const stored = (await streamRes.json()) as { attachment: unknown; record: string };
-      return { vault, record: stored.record, attachment: stored.attachment };
+      return textResult({ vault, record: stored.record, attachment: stored.attachment });
     }
 
     // --- Path 2: MCP io.modelcontextprotocol/files FileInput ({ id, name?, mimeType, size, digest?, data? }) ---
     if ("size" in f || "mimeType" in f || "id" in f || "data" in f) {
-      // Inline small file: forward directly to the vault's own add-attachment MCP tool.
+      // Inline small file: the vault's own add-attachment, called as every vault tool is from here (vaultTool: its
+      // refusals in its own words, its answer passed through untouched).
       if (f.data !== undefined) {
-        const rpc = {
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: {
-            name: "add-attachment",
-            arguments: {
-              record,
-              file: f,
-              ...(args.transcribe !== undefined ? { transcribe: args.transcribe } : {}),
-            },
-          },
-        };
-        const res = await callVaultApi(ctx.db, ctx.deps, {
-          userId: ctx.accountId,
-          vaultName: vault,
-          method: "POST",
-          apiPath: "/mcp",
-          verb: "write",
-          clientId: ACCOUNT_TOKEN_CLIENT_ID,
-          extraHeaders: { accept: "application/json, text/event-stream" },
-          jsonBody: rpc,
-          signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
-          ...hopAuthOpts,
-        });
-        const body = (await res.json().catch(() => null)) as {
-          result?: { isError?: unknown; structuredContent?: Record<string, unknown>; content?: { text?: unknown }[] };
-          error?: { message?: unknown; data?: Record<string, unknown> };
-        } | null;
-        if (!res.ok || !body?.result) {
-          // The vault's router refuses REST-shaped (closed, importing, busy): keep its reason, as vaultTool does.
-          const rest = body as Record<string, unknown> | null;
-          if (rest && typeof rest.error_type === "string") {
-            const { error_type, error: e, message: m, ...extra } = rest;
-            const msg = typeof m === "string" ? m : typeof e === "string" ? e : `the vault answered ${res.status}`;
-            throw new AccountToolError(error_type as string, `${vault}: ${msg}`, { ...extra, vault });
-          }
-          throw new AccountToolError("vault_unavailable", `${vault}: the vault answered ${res.status}.`, { vault });
-        }
-        if (body.result.isError === true) {
-          const sc = body.result.structuredContent ?? {};
-          const errorType = typeof sc.error_type === "string" ? sc.error_type : "vault_error";
-          const text = body.result.content?.find((c) => typeof c?.text === "string")?.text as string | undefined;
-          const message = typeof sc.message === "string" ? sc.message : (text ?? "inline upload refused");
-          const { error_type: _et, message: _m, ...rest } = sc;
-          throw new AccountToolError(errorType, message, { ...rest, vault });
-        }
-        const text = body.result.content?.find((c) => typeof c?.text === "string")?.text;
-        let parsed: Record<string, unknown> = {};
-        try {
-          if (typeof text === "string") parsed = JSON.parse(text) as Record<string, unknown>;
-        } catch {
-          parsed = { result: text };
-        }
-        return { vault, ...parsed };
+        return inlineAddAttachment.execute(
+          { vault, record, file: f, ...(args.transcribe !== undefined ? { transcribe: args.transcribe } : {}) },
+          ctx,
+        );
       }
 
       // Metadata-only out-of-band upload (Call 1).
