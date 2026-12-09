@@ -776,7 +776,7 @@ export async function handleSharedVaultPost(db: D1Database, req: Request, deps: 
       return sharedPage(data, csrfToken, 400, undefined, "These working rules are too long to review here.");
     }
     if (live.rev !== rev) {
-      return sharedPage(data, csrfToken, 409, undefined, "The working rules changed while you were reading them. Read the updated text below before deciding.");
+      return sharedPage(data, csrfToken, 409, undefined, SHOW_WORKING_RULES_UI ? "The working rules changed while you were reading them. Read the updated text below before deciding." : "The working rules changed while you were reading them.");
     }
     await setWords(db, user.id, data.vaultName, { follows: followsFromSnapshot(live, now) }, now);
     const after = (await loadSharedPageData(db, deps, user.id, vault, withRules)) ?? data;
