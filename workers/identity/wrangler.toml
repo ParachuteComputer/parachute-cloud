@@ -278,20 +278,19 @@ BOUND_ORIGINS = "https://app.parachute.computer,https://my.parachute.computer"
 # (a stale config degrades to a live serving origin, not a 404). The token issuer
 # is UNCHANGED (still cloud.): this is an advertised-origin change only.
 APP_ORIGIN = "https://my.parachute.computer"
-# Cloud addressing base. With VAULT_ORIGIN set (below) the service-catalog +
-# console cards use the path form; unset it to fall back to `https://<name>.<base>`.
+# Cloud addressing base. With VAULT_PUBLIC_ORIGIN / VAULT_ORIGIN set (below) every
+# vault URL uses the path form; with neither it falls back to `https://<name>.<base>`.
 VAULT_BASE_DOMAIN = "u.parachute.computer"
-# The vault worker's MACHINE-reachability origin — vaults route by PATH
-# (`<origin>/vault/<name>/…`) on the single branded host (no wildcard subdomain
-# cert yet). Drives the OAuth services catalog, internal vault-worker dispatch
-# (vault-call.ts), and the scheduled health check (`<VAULT_ORIGIN>/health`,
-# which only exists at u.'s root — my. doesn't route it). u. stays a
-# permanently recognized alias; see VAULT_PUBLIC_ORIGIN below for what we
-# actually ADVERTISE now.
+# The vault worker's own origin (u., the legacy host) — vaults route by PATH
+# (`<origin>/vault/<name>/…`). Used only for a vault call with no VAULT_SERVICE
+# binding and the scheduled health check (`<VAULT_ORIGIN>/health`, which only
+# exists at u.'s root — my. doesn't route it). u. still answers for clients that
+# use it; nothing gives it out (T-672).
 VAULT_ORIGIN = "https://u.parachute.computer"
-# The vault's PUBLIC, human-facing origin (A3 URL coherence) — what the console
-# connect cards, the Connect-your-AI walkthrough, the account descriptor/API,
-# and the day-0 welcome email PRINT/COPY/LINK. `oauth-shared.ts
+# The vault's PUBLIC origin — every vault URL a client, an AI or a person gets:
+# console cards, the account descriptor/API, the OAuth `services` catalog, the
+# welcome email, and the address of this worker's vault calls over VAULT_SERVICE,
+# so the vault worker's own tickets, vault-info and discovery name it (T-672). `oauth-shared.ts
 # vaultAdvertisedUrl` falls back to VAULT_ORIGIN when this is unset, which is
 # exactly staging's posture below (no my. there) — so only prod sets it.
 VAULT_PUBLIC_ORIGIN = "https://my.parachute.computer"
@@ -412,7 +411,8 @@ name = "EMAIL"
 # here, and a single vault's token that arrives there (aud=vault.<name>, every
 # connection made before T-573) goes on to the vault worker through this binding,
 # unchanged but for the Cookie header (index.ts rootMcp). Bound, the server-side
-# vault calls (vault-call.ts) and the canary use it too, as staging always has; the
+# vault calls (vault-call.ts) and the canary use it too, as staging always has,
+# addressed at VAULT_PUBLIC_ORIGIN when it is set (T-672: oauth-shared.ts vaultHopUrl); the
 # scheduled /health probe stays a plain fetch to VAULT_ORIGIN, so the public path
 # is still watched. Deploy order: the vault worker must exist before an identity
 # deploy that references it (it does in production). vitest.config.ts drops this
