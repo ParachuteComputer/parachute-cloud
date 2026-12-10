@@ -614,10 +614,7 @@ export async function handleAccountVaultCreate(db: D1Database, req: Request, dep
       vault_id: vaultId,
       url: vaultAdvertisedUrl(name, deps),
       vault_token: minted.token,
-      // NOTE: `url` above is the advertised PUBLIC origin (A3 URL coherence);
-      // `services` below stays wire-level (buildServicesCatalog → vaultInstanceUrl
-      // / VAULT_ORIGIN) — the app's actual REST/MCP calls resolve through it,
-      // and that seam is deliberately untouched by this display-only change.
+      // `url` and `services` name the same public address (T-672: my. in production).
       services: buildServicesCatalog(scopes, deps),
     },
     201,

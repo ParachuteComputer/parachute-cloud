@@ -52,6 +52,7 @@ import type { Attachment } from "@openparachute/core/src/types.js";
 import { UploadRefused } from "./attachment-tickets.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
 import { hasScopeForVault, refineMcpVia, type AuthResult, type VaultVerb } from "./auth.js";
+import { publicOrigin } from "./discovery.js";
 import { applyOnBehalf } from "./rest/write-stamp.js";
 import { tagScopeFor, tagVisibleInScope, scopedCountFilterWithSkillsPin, type TagScopeCtx } from "./rest/tag-scope.js";
 import { skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
@@ -411,15 +412,6 @@ export interface VaultInfoContext {
   /** This vault's own `search.auto_hybrid` (rest/vault.ts), read at each search; cloud's default when unset is off
    *  ({@link CLOUD_HYBRID_AUTO_DEFAULT}). */
   hybridAuto?: () => boolean | null | undefined;
-}
-
-/** Public-facing origin, honoring a proxy's X-Forwarded-* (Cloudflare sets Host).
- *  Mirrors discovery.ts so vault-info coordinates match the discovery-chain URLs. */
-function publicOrigin(req: Request): string {
-  const fwdHost = req.headers.get("x-forwarded-host");
-  const fwdProto = req.headers.get("x-forwarded-proto");
-  if (fwdHost) return `${fwdProto || "https"}://${fwdHost}`;
-  return new URL(req.url).origin;
 }
 
 /**
@@ -1248,11 +1240,9 @@ export async function handleMcp(
     return new Response(null, { status: 202 });
   }
 
-  // Request-derived origin (X-Forwarded-Host/proto, same as `publicOrigin`
-  // elsewhere on this door) — the ticket URL base a mint tool returns, so a
-  // curled URL always names the origin the agent actually connected
-  // through (the self-healing-under-expose-changes property the design
-  // calls for; bun derives it the same way, `mcp-tools.ts`'s `ticketUrlBase`).
+  // The origin the request arrived on (discovery.ts `publicOrigin`, the same one discovery uses): the ticket URL
+  // base a mint tool returns, so a curled URL names the origin the agent connected through (my. in production, also
+  // for the account door's hops, T-672).
   const origin = publicOrigin(req);
   const ticketUrlBase = `${origin.replace(/\/$/, "")}/vault/${vaultName}`;
   const ticketSeam = { provider: tickets.provider, urlBase: ticketUrlBase, storeUpload: tickets.storeUpload };

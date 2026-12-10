@@ -32,7 +32,7 @@
  */
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { signAccessToken } from "./tokens.ts";
-import { type OAuthDeps, billingModeOf, vaultInstanceUrl } from "./oauth-shared.ts";
+import { type OAuthDeps, billingModeOf, vaultHopUrl } from "./oauth-shared.ts";
 import { type PlanCaps, type VaultEntitlement, entitlementPlanFor, planEntitlement } from "./plans.ts";
 import { getUserById } from "./users.ts";
 import { listVaultsForOwner } from "./vaults.ts";
@@ -166,7 +166,7 @@ export async function callVaultApi(
     if (rawContentType) headers["content-type"] = rawContentType;
     body = rawBody;
   }
-  return fetchFn(`${vaultInstanceUrl(vaultName, deps)}${apiPath}`, {
+  return fetchFn(`${vaultHopUrl(vaultName, deps)}${apiPath}`, {
     method,
     headers,
     ...(body !== undefined ? { body } : {}),

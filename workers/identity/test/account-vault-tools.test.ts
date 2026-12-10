@@ -21,10 +21,11 @@ type Hop = { url: string; vault: string; claims: Record<string, any>; body: any 
 const VAULT_ANSWER = { content: [{ type: "text", text: "the vault's own answer" }], structuredContent: { made_up: true } };
 
 /** The worker with a stub vault behind it; `docsUrl` is where its docs tool reads (a closed port: the copy built in). */
-function app(docsUrl = "http://127.0.0.1:9") {
+function app(docsUrl = "http://127.0.0.1:9", over: Record<string, unknown> = {}) {
   const hops: Hop[] = [];
   const e = {
     ...env,
+    ...over,
     PARACHUTE_DOCS_URL: docsUrl,
     VAULT_SERVICE: {
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -308,5 +309,68 @@ describe("a vault's tools: one named vault, at the level the call needs there", 
     const r = ((await res.json()) as any).result;
     expect(r.isError).toBe(true);
     expect(r.structuredContent).toMatchObject({ error_type: "insufficient_scope", message: "Pruning unused columns needs admin." });
+  });
+});
+
+/**
+ * T-672: the vault worker builds every URL it gives out (attachment-url tickets, vault-info, discovery) from the URL its
+ * request arrived on, so the account door's hop is addressed at the public origin (VAULT_PUBLIC_ORIGIN, my. in
+ * production): a hop addressed at u. (VAULT_ORIGIN) handed Claude upload tickets on a host its network refuses.
+ * The vault worker's half (a request on my. answers in my. URLs, a caller's X-Forwarded-Host names nothing):
+ * workers/vault/test/public-origin.test.ts.
+ */
+describe("the account door reaches a vault at the public origin (T-672)", () => {
+  const calls: [string, Record<string, unknown>][] = [
+    ["attachment-url", { action: "upload", record: "r1", filename: "a.txt", size_bytes: 3 }],
+    ["attachment-url", { action: "download", attachment_id: "att-1" }],
+    ["vault-info", {}],
+    ["query-records", {}],
+  ];
+  async function hopOrigins(a: ReturnType<typeof app>, bearer: string, v: string) {
+    const seen: string[] = [];
+    for (const [name, args] of calls) {
+      a.hops.length = 0;
+      await a.call(bearer, name, { vault: v, ...args });
+      expect(a.hops, name).toHaveLength(1);
+      expect(new URL(a.hops[0]!.url).pathname, name).toBe(`/vault/${v}/mcp`);
+      seen.push(new URL(a.hops[0]!.url).origin);
+    }
+    return seen;
+  }
+
+  test("production: every hop is on my., never u.; list-vaults names my.", async () => {
+    expect(env.VAULT_PUBLIC_ORIGIN).toBe("https://my.parachute.computer");
+    expect(env.VAULT_ORIGIN).toBe("https://u.parachute.computer");
+    const a = app();
+    const p = await person(1);
+    const bearer = await p.sign([`account:${p.id}:vaults:*:write`]);
+    expect(await hopOrigins(a, bearer, p.names[0]!)).toEqual(calls.map(() => "https://my.parachute.computer"));
+    const listed = JSON.stringify(await a.call(bearer, "list-vaults", {}));
+    expect(listed).toContain(`https://my.parachute.computer/vault/${p.names[0]}`);
+    expect(listed).not.toContain("u.parachute.computer");
+  });
+
+  test("production: a vault token's services catalog names my., never u.", async () => {
+    const p = await person(1);
+    const res = await worker.fetch(new Request(`${ISSUER}/account/vaults/${p.names[0]}/token`, { method: "POST", headers: { authorization: p.owner } }), env as never);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { services: Record<string, { url: string }> };
+    expect(body.services[`vault:${p.names[0]}`]!.url).toBe(`https://my.parachute.computer/vault/${p.names[0]}`);
+    expect(JSON.stringify(body.services)).not.toContain("u.parachute.computer");
+  });
+
+  test("a personal door's own public origin", async () => {
+    const a = app(undefined, { VAULT_PUBLIC_ORIGIN: "https://door.example.org" });
+    const p = await person(1);
+    const bearer = await p.sign([`account:${p.id}:vaults:*:write`]);
+    expect(await hopOrigins(a, bearer, p.names[0]!)).toEqual(calls.map(() => "https://door.example.org"));
+  });
+
+  test("staging (no public origin): the vault worker's own origin, as before", async () => {
+    const staging = "https://parachute-vault-do-staging.parachute-staging.workers.dev";
+    const a = app(undefined, { VAULT_PUBLIC_ORIGIN: undefined, VAULT_ORIGIN: staging });
+    const p = await person(1);
+    const bearer = await p.sign([`account:${p.id}:vaults:*:write`]);
+    expect(await hopOrigins(a, bearer, p.names[0]!)).toEqual(calls.map(() => staging));
   });
 });

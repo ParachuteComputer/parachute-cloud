@@ -29,10 +29,8 @@ export interface OAuthDeps {
    * When set, the vault worker is reached by PATH on this origin
    * (`<vaultOrigin>/vault/<name>`) instead of the subdomain form — the dev
    * (workers.dev) mode where there's no wildcard cert. Unset → subdomain form.
-   * MACHINE-reachability only (services catalog, internal vault-call.ts
-   * dispatch, ops.ts health check) — see `vaultPublicOrigin` for the
-   * human-facing counterpart; use `vaultAdvertisedUrl`, not this field
-   * directly, for anything printed/copied/linked to a person.
+   * The vault worker's own origin: this worker's calls when no binding carries them, and the ops.ts health check.
+   * Anything a client or a person sees goes through `vaultAdvertisedUrl` (T-672).
    */
   vaultOrigin?: string;
   /**
@@ -79,6 +77,15 @@ export interface OAuthDeps {
    * (vitest, where fetchMock intercepts). Same Request either way.
    */
   vaultFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  /**
+   * The origin this worker's own calls to the vault worker are addressed at when they go over the VAULT_SERVICE
+   * binding (T-672): `VAULT_PUBLIC_ORIGIN` (`https://my.parachute.computer` in production), set only when both are
+   * configured. A service binding reaches the bound worker whatever the URL's host, and the vault worker builds every
+   * URL it gives out (attachment-url tickets, vault-info, discovery) from the URL its request arrived on, so a hop
+   * addressed at `u.` handed `u.` URLs to every AI on the account door. Unset (no binding, or no public origin:
+   * staging): hops keep `vaultInstanceUrl`.
+   */
+  vaultHopOrigin?: string;
   /**
    * Optional fetch override for outbound remote file downloads (`openai/fileParams` `download_url`, T-646).
    * Omitted in production (uses global `fetch`); tests can inject a stub independent of `vaultFetch`.
@@ -145,14 +152,10 @@ export function billingModeOf(deps: { billingMode?: BillingMode }): BillingMode 
 }
 
 /**
- * The base URL a MACHINE caller uses to reach a vault instance — the OAuth
- * token services catalog (`buildServicesCatalog`) and vault-call.ts's actual
- * fetch target. Path form when `vaultOrigin` is configured (dev/workers.dev,
- * and today also prod — path routing until wildcard subdomains land),
- * subdomain form otherwise. NOT for anything a human sees: printed/copied/
- * linked URLs go through `vaultAdvertisedUrl` instead, so the two can diverge
- * (prod advertises `my.`, the services catalog + internal dispatch keep
- * reaching the vault on `u.`) without touching wire-level shapes.
+ * The vault worker's own address for a vault (`VAULT_ORIGIN`, u. in production): where this worker's calls go when no
+ * service binding carries them ({@link vaultHopUrl}), and the canary's report. Path form when `vaultOrigin` is
+ * configured, subdomain form otherwise. Nothing a client or a person sees: they get {@link vaultAdvertisedUrl}
+ * (T-672: u. is the legacy host; it still answers, but nothing gives it out).
  */
 export function vaultInstanceUrl(name: string, deps: OAuthDeps): string {
   if (deps.vaultOrigin) return `${deps.vaultOrigin.replace(/\/$/, "")}/vault/${name}`;
@@ -161,23 +164,29 @@ export function vaultInstanceUrl(name: string, deps: OAuthDeps): string {
 }
 
 /**
- * The PUBLIC base URL for a vault instance — what we PRINT, COPY, or LINK
- * (console connect cards, the Connect-your-AI walkthrough, the account
- * descriptor/API, the day-0 welcome email). Prefers `vaultPublicOrigin`
+ * The PUBLIC base URL for a vault instance — every vault URL a client, an AI or a person gets (console connect
+ * cards, the Connect-your-AI walkthrough, the account descriptor/API, the OAuth `services` catalog, the day-0
+ * welcome email). Prefers `vaultPublicOrigin`
  * (prod: `https://my.parachute.computer`), falling back to `vaultOrigin`
  * (staging, and any bare config that never set the public origin) so the
  * advertised and reachable origins never diverge where `my.` doesn't exist —
- * then the same subdomain-form fallback as `vaultInstanceUrl`. Deliberately a
- * SEPARATE function from `vaultInstanceUrl`: the OAuth services catalog and
- * internal vault-worker dispatch must keep resolving through `vaultOrigin`
- * regardless of what this advertises (A3 URL coherence — display/copy only,
- * u. stays a permanently recognized alias for anything that already targets it).
+ * then the same subdomain-form fallback as `vaultInstanceUrl`. u. stays a recognized alias for anything that
+ * already targets it; nothing gives it out (T-672).
  */
 export function vaultAdvertisedUrl(name: string, deps: OAuthDeps): string {
   const origin = deps.vaultPublicOrigin ?? deps.vaultOrigin;
   if (origin) return `${origin.replace(/\/$/, "")}/vault/${name}`;
   const base = deps.vaultBaseDomain.replace(/^\.+/, "");
   return `https://${name}.${base}`;
+}
+
+/**
+ * Where this worker addresses its own call to a vault (vault-call.ts): `<vaultHopOrigin>/vault/<name>` over the
+ * service binding, so the vault answers in the public origin's URLs; else {@link vaultInstanceUrl}.
+ */
+export function vaultHopUrl(name: string, deps: OAuthDeps): string {
+  if (deps.vaultHopOrigin) return `${deps.vaultHopOrigin.replace(/\/$/, "")}/vault/${name}`;
+  return vaultInstanceUrl(name, deps);
 }
 
 export function resolveBoundOrigins(deps: OAuthDeps): readonly string[] {
@@ -282,6 +291,8 @@ export function depsForEnv(env: Env): OAuthDeps {
     // Service binding when bound (staging — workers.dev origins aren't valid
     // subrequest targets); else the handlers fall back to global fetch.
     ...(env.VAULT_SERVICE ? { vaultFetch: env.VAULT_SERVICE.fetch.bind(env.VAULT_SERVICE) } : {}),
+    // Only over the binding: a plain fetch to the public origin would go out through the zone, not to the vault worker.
+    ...(env.VAULT_SERVICE && env.VAULT_PUBLIC_ORIGIN ? { vaultHopOrigin: env.VAULT_PUBLIC_ORIGIN } : {}),
     ...(parseOwnerPubkey(env.OWNER_PUBKEY) ? { ownerPubkey: parseOwnerPubkey(env.OWNER_PUBKEY)! } : {}),
     ...(parseOwnerPubkey(env.OWNER_PUBKEY) && parseAdminPubkeys(env.ADMIN_PUBKEYS).length ? { adminPubkeys: parseAdminPubkeys(env.ADMIN_PUBKEYS) } : {}),
     ...(parseOwnerPubkey(env.OWNER_PUBKEY) && PAID_PLAN_IDS.includes(env.OWNER_PLAN ?? "") ? { ownerPlan: env.OWNER_PLAN as PaidPlanId } : {}),
@@ -692,8 +703,10 @@ export type ServicesCatalog = Record<string, ServicesCatalogEntry>;
  * collapsed `services.vault.url` — to learn where the vault lives without
  * re-probing discovery.
  *
- * Cloud addressing: a `vault:<name>:<verb>` scope resolves to
- * `https://<name>.<VAULT_BASE_DOMAIN>`. A token is always narrowed to one vault
+ * Cloud addressing: a `vault:<name>:<verb>` scope resolves to the vault's public address ({@link vaultAdvertisedUrl}:
+ * `https://my.parachute.computer/vault/<name>` in production, T-672; the vault worker's own origin on staging; the
+ * subdomain form on a bare config). A client calls the vault there, and Claude's network reaches my., not u.
+ * A token is always narrowed to one vault
  * (aud=vault.<name>), so the catalog carries `vault:<name>` plus the collapsed
  * `vault` key pointing at the same URL. Only vaults the token has scope for are
  * emitted (same filtering as the hub). Data-only v1 → vault entries only.
@@ -708,7 +721,7 @@ export function buildServicesCatalog(scopes: readonly string[], deps: OAuthDeps)
   }
   const catalog: ServicesCatalog = {};
   for (const name of namedVaults) {
-    const url = vaultInstanceUrl(name, deps);
+    const url = vaultAdvertisedUrl(name, deps);
     catalog[`vault:${name}`] = { url, version: "cloud" };
     if (!catalog.vault) catalog.vault = { url, version: "cloud" };
   }

@@ -597,6 +597,16 @@ async function main() {
       "PRODUCTION: GET /vault/<name>/tickets/<bogus-id> → uniform 404 (no oracle, read-only)",
       `status ${bogusTicket.status} type=${bogusTicketBody.error_type}`,
     );
+
+    // T-672: the vault worker names only the origin a request arrived on. A caller's X-Forwarded-Host (Cloudflare
+    // passes it through) changes nothing it gives out. Read-only: discovery is answered before any vault.
+    const spoofed = await fetch(`${MY}/vault/${VAULT_NAME}/.well-known/oauth-protected-resource`, { headers: { "x-forwarded-host": "evil.example" } });
+    const spoofedPrm = (await spoofed.json().catch(() => ({}))) as { resource?: string };
+    assert(
+      spoofed.status === 200 && spoofedPrm.resource === `${MY}/vault/${VAULT_NAME}/mcp`,
+      "PRODUCTION: a vault's PRM on my. names my., whatever X-Forwarded-Host says",
+      `status ${spoofed.status} resource=${spoofedPrm.resource}`,
+    );
   }
 
   // --- summary ---
