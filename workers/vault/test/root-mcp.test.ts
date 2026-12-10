@@ -204,14 +204,14 @@ describe("root /mcp — PRM + 401 challenge (U1)", () => {
     expect(((await prmRes.json()) as { resource: string }).resource).toBe(`${APEX}/mcp`);
   });
 
-  it("x-forwarded-* shape the root challenge URL", async () => {
+  it("a caller's x-forwarded-* never shape the root challenge URL (T-672: anyone can send them)", async () => {
     const res = await SELF.fetch(`${APEX}/mcp`, {
       method: "POST",
       headers: { "x-forwarded-host": "vault.example.com", "x-forwarded-proto": "https", Accept: BOTH_ACCEPT },
     });
     expect(res.status).toBe(401);
     expect(res.headers.get("WWW-Authenticate")).toBe(
-      'Bearer resource_metadata="https://vault.example.com/.well-known/oauth-protected-resource/mcp"',
+      `Bearer resource_metadata="${APEX}/.well-known/oauth-protected-resource/mcp"`,
     );
   });
 });

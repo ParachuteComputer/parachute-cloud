@@ -40,11 +40,14 @@ const CORS: Record<string, string> = {
 /** Reserved subdomains that are NOT tenant vaults (kept in sync with index.ts). */
 const RESERVED_SUBDOMAINS = new Set(["id", "www", "api", "app", "admin", "notes", "cloud"]);
 
-/** Public-facing origin, honoring a proxy's X-Forwarded-* (Cloudflare sets Host). */
-function publicOrigin(req: Request): string {
-  const fwdHost = req.headers.get("x-forwarded-host");
-  const fwdProto = req.headers.get("x-forwarded-proto");
-  if (fwdHost) return `${fwdProto || "https"}://${fwdHost}`;
+/**
+ * The origin the request arrived on: the one source for every URL this worker gives out (discovery, challenges,
+ * vault-info, attachment-url tickets). Only the request URL counts. On Cloudflare that is a host routed to this
+ * worker (my., u., a workers.dev name), or the URL the identity worker addressed over its service binding (its
+ * public origin, T-672). `X-Forwarded-Host`/`-Proto` are never read: Cloudflare passes a caller's own through, so
+ * honoring them let anyone name the host in the URLs a vault answered with (T-672).
+ */
+export function publicOrigin(req: Request): string {
   return new URL(req.url).origin;
 }
 

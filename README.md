@@ -6,7 +6,8 @@ connection works the same against either.
 
 - **Console and sign-in:** [`cloud.parachute.computer`](https://cloud.parachute.computer); the app at
   `my.parachute.computer`, and one address for your AI at `my.parachute.computer/mcp`.
-- **Vaults:** `u.parachute.computer/vault/<name>` (REST, MCP at `/mcp`, live queries, attachments, export).
+- **Vaults:** `my.parachute.computer/vault/<name>` (REST, MCP at `/mcp`, live queries, attachments, export). The old
+  host `u.parachute.computer` still answers for clients that use it; nothing gives it out.
 
 ## How it is built
 

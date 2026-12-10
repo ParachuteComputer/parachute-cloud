@@ -108,20 +108,19 @@ export interface Env {
    * The vault worker's origin for PATH routing (`<VAULT_ORIGIN>/vault/<name>`).
    * Set in BOTH environments' vars (production uses path routing on the branded
    * host until wildcard subdomains land). This is the MACHINE-reachability
-   * origin: the OAuth token `services` catalog (oauth-shared.ts
-   * `buildServicesCatalog`), internal vault-worker dispatch (vault-call.ts —
-   * mints, admin config, snapshot/restore triggers), and the scheduled health
-   * check (ops.ts probes `<VAULT_ORIGIN>/health`, which only exists at the
-   * root on u., not my.) all read this DIRECTLY and must keep doing so — `my.`
-   * only routes `/vault/*` + the two RFC 9728 discovery paths, not `/health`.
+   * origin: this worker's own calls to a vault when no VAULT_SERVICE binding carries them (vault-call.ts; over the
+   * binding they are addressed at VAULT_PUBLIC_ORIGIN, T-672) and the scheduled health check (ops.ts probes
+   * `<VAULT_ORIGIN>/health`, which only exists at the root on u., not my.). Nothing a client or a person sees: the
+   * OAuth `services` catalog and every printed URL use VAULT_PUBLIC_ORIGIN.
    * Optional only for type-safety of bare configs. See `VAULT_PUBLIC_ORIGIN`
    * for the human-facing counterpart.
    */
   VAULT_ORIGIN?: string;
   /**
-   * The vault's PUBLIC, human-facing origin — what the console cards, the
-   * Connect-your-AI walkthrough, the account descriptor/API, and the day-0
-   * welcome email PRINT/COPY/LINK (A3 URL coherence). Falls back to
+   * The vault's PUBLIC origin — every vault URL a client, an AI or a person gets: the console cards, the
+   * Connect-your-AI walkthrough, the account descriptor/API, the OAuth `services` catalog, the day-0 welcome email,
+   * and (as the address of this worker's hops over VAULT_SERVICE) what the vault worker itself gives out: tickets,
+   * vault-info, discovery (T-672). Falls back to
    * `VAULT_ORIGIN` when unset (`vaultAdvertisedUrl` in oauth-shared.ts), so
    * staging — which has no `my.` origin — advertises its own workers.dev
    * VAULT_ORIGIN unchanged without needing an explicit entry. Production sets

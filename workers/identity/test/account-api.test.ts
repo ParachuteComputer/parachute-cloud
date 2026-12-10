@@ -462,6 +462,8 @@ describe("C3 — POST /account/vaults (create lands you IN the vault)", () => {
     expect(body.name).toBe("field-notes");
     expect(body.url).toContain("field-notes");
     expect(body.services["vault:field-notes"]!.version).toBe("cloud");
+    // T-672: the catalog names the same public address as `url`, never the vault worker's own origin.
+    expect(body.services["vault:field-notes"]!.url).toBe(body.url);
     // vault_id — the immutable identity groundwork (migration 0020): additive,
     // present, non-null, and matches the row's own persisted value.
     expect(typeof body.vault_id).toBe("string");
