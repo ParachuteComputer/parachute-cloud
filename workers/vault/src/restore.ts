@@ -38,8 +38,10 @@
  * the source export exactly (nothing more).
  */
 import {
+  READABLE_FORMATS,
   SIDECAR_DIR,
   importVault,
+  parseFrontmatter,
   type ImportEngineOptions,
   isExcludedPath,
   type ImportSource,
@@ -282,12 +284,57 @@ export class TarImportSource implements ImportSource {
   }
 }
 
-/** True when the tar carries the portable-md marker (`.parachute/vault.yaml`),
- *  the minimum for the import engine to have something valid to replay. */
-function hasVaultMeta(names: Iterable<string>): boolean {
+/**
+ * A tar the import engine can't read, said in words a person can act on (T-700 F7). `reason` is a fixed word,
+ * `message` says what is wrong and `hint` what to do; none of them carries a stack, a path inside this worker or a
+ * secret, so the identity worker may pass them on to whoever uploaded the file. Anything else the engine throws stays
+ * a plain Error, and the doors keep answering it with their generic words.
+ */
+export class ImportRefusal extends Error {
+  constructor(
+    readonly reason: "not_an_export" | "unsupported_format",
+    message: string,
+    readonly hint: string,
+  ) {
+    super(message);
+    this.name = "ImportRefusal";
+  }
+}
+
+/**
+ * The export format a tar says it is (`export_format_version` in `.parachute/vault.yaml`, read as the engine reads it;
+ * 1 when it names none, as the oldest exports didn't). Refuses, with an {@link ImportRefusal}, a tar with no
+ * `vault.yaml` and a format this engine doesn't read: the engine would refuse the second too, but in words for a box's
+ * command line ("Update Parachute"), which is not what a person importing into Parachute Cloud can do.
+ */
+export function exportFormatOfTar(files: Array<{ name: string; bytes?: Uint8Array; text?: string }>, what: "export" | "snapshot"): number {
   const want = `${SIDECAR_DIR}/vault.yaml`;
-  for (const n of names) if (normalizeKey(n) === want) return true;
-  return false;
+  const meta = files.find((f) => normalizeKey(f.name) === want);
+  if (!meta) {
+    throw new ImportRefusal(
+      "not_an_export",
+      `This isn't a Parachute ${what}: it has no ${want}.`,
+      "Upload the .tar a Parachute export gives you, as it came, without unpacking it.",
+    );
+  }
+  const text = meta.text ?? new TextDecoder().decode(meta.bytes);
+  const version = parseFrontmatter(`---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.export_format_version;
+  if (version === undefined) return 1;
+  if (typeof version === "number" && READABLE_FORMATS.includes(version)) return version;
+  const readable = `${READABLE_FORMATS.slice(0, -1).join(", ")} and ${READABLE_FORMATS[READABLE_FORMATS.length - 1]}`;
+  throw new ImportRefusal(
+    "unsupported_format",
+    `This ${what} is export format ${String(version).slice(0, 20)}, newer than this vault reads (formats ${readable}).`,
+    "Export it again in format 2 (`parachute-vault export <folder> --format 2` on your Parachute), or wait until Parachute Cloud reads the newer format.",
+  );
+}
+
+/** A snapshot restore's outcome: the engine stats and the export format the snapshot was written in. */
+export interface RestoreResult {
+  stats: ImportStats;
+  /** 1 for a snapshot taken before Cloud wrote format 2 (T-700): such a snapshot holds a list inside a list
+   *  (a signed applet approval's tags, a field like `[["a","b"]]`) flattened to comma-joined text. */
+  format: number;
 }
 
 /**
@@ -296,12 +343,11 @@ function hasVaultMeta(names: Iterable<string>): boolean {
  * binaries — see the module note. The caller (the internal restore endpoint)
  * only ever runs this against a freshly created restore-target vault.
  */
-export async function restoreFromTar(store: Store, tarBytes: Uint8Array, opts: ReplayOptions = {}): Promise<ImportStats> {
+export async function restoreFromTar(store: Store, tarBytes: Uint8Array, opts: ReplayOptions = {}): Promise<RestoreResult> {
   const files = parseTar(tarBytes);
-  if (!hasVaultMeta(files.map((f) => f.name))) {
-    throw new Error(`not a portable-md snapshot: missing ${SIDECAR_DIR}/vault.yaml in the tarball`);
-  }
-  return importVault(store, new TarImportSource(files), { blowAway: true, ...opts });
+  const format = exportFormatOfTar(files, "snapshot");
+  const stats = await importVault(store, new TarImportSource(files), { blowAway: true, ...opts });
+  return { stats, format };
 }
 
 /**
@@ -332,9 +378,7 @@ export interface ImportResult {
  */
 export async function importFromTar(store: Store, tarBytes: Uint8Array, opts: ReplayOptions = {}): Promise<ImportResult> {
   const files = parseTarBinary(tarBytes);
-  if (!hasVaultMeta(files.map((f) => f.name))) {
-    throw new Error(`not a portable-md export: missing ${SIDECAR_DIR}/vault.yaml in the tarball`);
-  }
+  exportFormatOfTar(files, "export");
   const source = new TarImportSource(files, { collectAttachments: true });
   const stats = await importVault(store, source, { blowAway: true, ...opts });
   return { stats, pending: source.pendingAttachments };

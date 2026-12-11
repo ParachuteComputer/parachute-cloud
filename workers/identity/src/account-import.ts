@@ -108,6 +108,10 @@ export async function handleAccountVaultImport(db: D1Database, req: Request, dep
         return refuse(409, "name_just_deleted", "A vault with this name was deleted a moment ago. The name is yours: send the same request again in a minute.", { name: r.vaultName, retry_after_seconds: 30 });
       }
       // The vault read the tar and said no: the name stays this account's, and the same call may be made again.
+      // When the vault said why in a person's words (a newer export format, no vault.yaml: T-700 F7), pass them on.
+      if (r.said) {
+        return refuse(400, r.errorType ?? "import_unreadable", r.said.message, { name: r.vaultName, reason: r.said.reason, hint: r.said.hint });
+      }
       return refuse(400, r.errorType ?? "import_unreadable", "That file isn't a Parachute export this door can read.", { name: r.vaultName });
     case "failed":
       return refuse(502, "import_failed", "The import didn't finish. The name is still yours: send the same request again.", { name: r.vaultName });

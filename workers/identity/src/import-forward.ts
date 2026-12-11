@@ -14,9 +14,34 @@ import { callVaultImport, callVaultImportStatus } from "./vault-call.ts";
 export type ImportOutcome =
   | { kind: "landed"; notes: number; skipped: number }
   | { kind: "too_large" }
-  /** The vault refused the tar itself (a definite 4xx); `errorType` is its own word for why. */
-  | { kind: "refused"; status: number; errorType: string | null; detail: string }
+  /** The vault refused the tar itself (a definite 4xx); `errorType` is its own word for why, `said` its words for a
+   *  person when it gave them (T-700 F7). */
+  | { kind: "refused"; status: number; errorType: string | null; detail: string; said: RefusalWords | null }
   | { kind: "failed"; detail: string };
+
+/**
+ * Why the vault couldn't read an upload, in words a person can act on (T-700 F7): a fixed `reason`
+ * (`unsupported_format`, `not_an_export`), what is wrong and what to do. The vault words these itself (restore.ts
+ * ImportRefusal) and never puts a stack, a path inside the worker or a secret in them, so a door may show them as
+ * they are. The vault's `detail` (the engine's raw words) is never passed on.
+ */
+export interface RefusalWords {
+  reason: string;
+  message: string;
+  hint: string;
+}
+
+/** Long enough for any refusal the vault words; a cap so a broken answer can't flood a page. */
+const MAX_WORDS = 400;
+
+/** The vault's words for a person, from its refusal body: all three, short strings, or none. */
+export function refusalWords(body: unknown): RefusalWords | null {
+  if (!body || typeof body !== "object") return null;
+  const { reason, message, hint } = body as Record<string, unknown>;
+  const ok = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= MAX_WORDS;
+  if (!ok(reason) || !/^[a-z_]+$/.test(reason) || !ok(message) || !ok(hint)) return null;
+  return { reason, message, hint };
+}
 
 /** The vault's import-status answer, as far as the doors read it. */
 type ImportStatusBody = { state?: unknown; import_id?: unknown; notes?: unknown; skipped_attachments?: unknown };
@@ -78,7 +103,13 @@ export async function forwardImport(
   const definite = res !== null && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
   if (definite) {
     const body = (await res!.clone().json().catch(() => ({}))) as { error_type?: unknown };
-    return { kind: "refused", status: res!.status, errorType: typeof body.error_type === "string" ? body.error_type : null, detail };
+    return {
+      kind: "refused",
+      status: res!.status,
+      errorType: typeof body.error_type === "string" ? body.error_type : null,
+      detail,
+      said: refusalWords(body),
+    };
   }
   // Refused because ANOTHER attempt is replaying into this vault (a double
   // submit, a second tab): that attempt's outcome is the vault's outcome.

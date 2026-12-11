@@ -206,7 +206,8 @@ export async function handleOpsVaultImportPost(env: Env, req: Request, deps: OAu
     if (outcome.kind === "refused" && outcome.errorType === "vault_in_use") return inUseResponse();
     if (outcome.kind === "too_large") return refuse(413, "import_too_large", "The vault refused the export's size. The name stays reserved.");
     if (outcome.kind === "refused") {
-      return refuse(outcome.status, outcome.errorType ?? "import_refused", "The vault refused this export. The name stays reserved; a retry replaces anything that landed.");
+      const said = outcome.said ? ` ${outcome.said.message} ${outcome.said.hint}` : "";
+      return refuse(outcome.status, outcome.errorType ?? "import_refused", `The vault refused this export.${said} The name stays reserved; a retry replaces anything that landed.`);
     }
     return refuse(502, "import_failed", "The import did not land. The name stays reserved; a retry replaces anything that landed.");
   }

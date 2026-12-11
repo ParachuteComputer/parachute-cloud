@@ -94,7 +94,7 @@ import {
 import { deletedVaultsOf, handleVaultDeleteRequest, handleVaultUndoDelete } from "./vault-delete.ts";
 import type { EmailSender } from "./email.ts";
 import { latestUsageForVaults } from "./usage.ts";
-import { isKnownSnapshot, listSnapshotsForVaults } from "./snapshots.ts";
+import { FORMAT_1_RESTORE_NOTE, isKnownSnapshot, listSnapshotsForVaults } from "./snapshots.ts";
 import { restoreSnapshotCore } from "./console.ts";
 
 /** TTL for the tenant-facing vault tokens this surface mints — the standard
@@ -810,7 +810,14 @@ export async function handleAccountVaultRestore(db: D1Database, req: Request, de
   const r = await restoreSnapshotCore(db, deps, auth.user, name, key, vaultLimit);
   if (!r.ok) return restError(r.status, r.error, r.message);
   return Response.json(
-    { vault: r.target, restored_from: { vault: name, key }, ...(r.files ? { files: r.files } : {}) },
+    {
+      vault: r.target,
+      restored_from: { vault: name, key },
+      ...(r.files ? { files: r.files } : {}),
+      // The snapshot's export format (T-700); a format 1 one brought lists inside lists back as text, and says so.
+      ...(r.format !== null ? { export_format_version: r.format } : {}),
+      ...(r.format === 1 ? { notice: FORMAT_1_RESTORE_NOTE } : {}),
+    },
     { status: 201, headers: { "cache-control": "no-store" } },
   );
 }

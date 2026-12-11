@@ -128,6 +128,7 @@ import {
   BodyTooLargeError,
   MAX_IMPORT_BYTES,
   MAX_IMPORT_MIB,
+  ImportRefusal,
   importFromTar,
   parseTarBinary,
   readCappedBody,
@@ -2701,9 +2702,10 @@ export class VaultDO extends DurableObject {
     // storage-transaction reset. The wipe keeps files: a retry's rows come back
     // to the same paths, and the copy below rewrites them.
     let stats;
+    let format;
     this.store.keepAttachmentFiles = true;
     try {
-      stats = await restoreFromTar(this.store, tarBytes, { checkpoint: this.replayCheckpoint });
+      ({ stats, format } = await restoreFromTar(this.store, tarBytes, { checkpoint: this.replayCheckpoint }));
     } finally {
       this.store.keepAttachmentFiles = false;
     }
@@ -2725,6 +2727,9 @@ export class VaultDO extends DurableObject {
       restored: true,
       source_vault: source,
       snapshot_key: key,
+      /** The snapshot's export format. 1: taken before snapshots were format 2 (T-700), so a list inside a list
+       *  (a signed applet approval's tags, a nested list field) came back as comma-joined text. */
+      export_format_version: format,
       /** The attachment files (T-700 F2): copied from the source vault, let go on purpose, or not found. */
       files,
       stats: {
@@ -3271,7 +3276,10 @@ export class VaultDO extends DurableObject {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[import ${vaultName}] rejected: ${msg}`);
-      return json({ error: "Not a readable Parachute export", error_type: "import_unreadable", detail: msg }, 400);
+      // A refusal this door words for a person (T-700 F7) carries `reason`, `message` and `hint`, which the identity
+      // worker passes on; `detail` (the engine's own words) stays for logs and operators.
+      const said = err instanceof ImportRefusal ? { reason: err.reason, message: err.message, hint: err.hint } : {};
+      return json({ error: "Not a readable Parachute export", error_type: "import_unreadable", ...said, detail: msg }, 400);
     } finally {
       this.store.keepAttachmentFiles = false;
     }
@@ -6059,11 +6067,22 @@ export class VaultDO extends DurableObject {
   // Portable-markdown export (design §3.3)
   // -------------------------------------------------------------------------
 
-  /** Engine opts shared by the HTTP handler + the test RPC, so both drive the
-   *  SAME core export code path (the byte-identity guarantee). */
+  /** Engine opts shared by the HTTP handler, the nightly snapshot + the test RPC, so all drive the
+   *  SAME core export code path (the byte-identity guarantee).
+   *
+   *  A whole-vault export (download or snapshot) is format 2 (T-700 B1). The engine's default, format 1, writes a
+   *  list inside a list as comma-joined text (`[["d","parachute-approval:…"],["t","parachute-approval"]]` came back
+   *  as `["d,parachute-approval:…","t,parachute-approval"]`), which broke every signed applet approval and every
+   *  nested list field on restore. Format 2 keeps them exact, and the import engine reads both.
+   *
+   *  A `?since=` pull stays format 1: the engine refuses format 2 with `since` (a moved record's old file would stay
+   *  behind in the folder it updates), and the box answers `GET /api/export?since=` with 200 (parachute-core's door
+   *  contract, exit.test.ts, holds it), so this door does too rather than turning it into a refusal. A `?since=` pull
+   *  is a piece of the vault, not a backup: it still flattens a list inside a list. */
   private exportOpts(vaultName: string, opts: { since?: string; exportedAt?: string }): ExportEngineOptions {
     return {
       vaultName,
+      format: opts.since ? 1 : 2,
       ...(this.config?.description ? { vaultDescription: this.config.description } : {}),
       ...(opts.since ? { since: opts.since } : {}),
       ...(opts.exportedAt ? { exportedAt: opts.exportedAt } : {}),

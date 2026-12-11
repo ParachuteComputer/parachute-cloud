@@ -437,7 +437,8 @@ export interface RestoreFiles {
  * failures throw to the caller — the console reports them honestly (the
  * target vault row is kept: partial content is the owner's own snapshot
  * data, and a retry reuses + re-wipes the target while it is still flagged
- * import-pending). Returns the file counts the vault reported, if any.
+ * import-pending). Returns the snapshot's export format (when reported) and
+ * the file counts the vault reported, if any.
  */
 export async function callVaultRestore(
   db: D1Database,
@@ -446,7 +447,7 @@ export async function callVaultRestore(
   targetVault: string,
   sourceVault: string,
   snapshotKey: string,
-): Promise<RestoreFiles | undefined> {
+): Promise<{ format: number | null; files?: RestoreFiles }> {
   const res = await callVaultApi(db, deps, {
     userId: ownerUserId,
     vaultName: targetVault,
@@ -456,8 +457,19 @@ export async function callVaultRestore(
     jsonBody: { source_vault: sourceVault, snapshot_key: snapshotKey },
   });
   if (!res.ok) throw new Error(`internal restore POST → HTTP ${res.status}`);
-  const body = (await res.json().catch(() => null)) as { files?: Partial<RestoreFiles> } | null;
+  // The snapshot's export format (T-700): 1 for one taken before snapshots were format 2, whose lists inside lists
+  // came back as comma-joined text. null from a vault worker that doesn't say yet.
+  const body = (await res.json().catch(() => null)) as {
+    export_format_version?: unknown;
+    files?: Partial<RestoreFiles>;
+  } | null;
+  const format = typeof body?.export_format_version === "number" ? body.export_format_version : null;
   const f = body?.files;
   const n = (x: unknown) => (typeof x === "number" && Number.isSafeInteger(x) && x >= 0 ? x : 0);
-  return f && typeof f === "object" ? { copied: n(f.copied), released: n(f.released), missing: n(f.missing) } : undefined;
+  const files = f && typeof f === "object" ? { copied: n(f.copied), released: n(f.released), missing: n(f.missing) } : undefined;
+  return { format, ...(files ? { files } : {}) };
 }
+
+/** What a restore of a format 1 snapshot says (T-700): it brings a list inside a list back as text. */
+export const FORMAT_1_RESTORE_NOTE =
+  "This snapshot was taken before snapshots kept lists inside lists, so a field like that (an applet approval's tags, a table of values) came back as comma-joined text, and an applet you approved may ask to be approved again. Snapshots taken from now on keep them exactly.";
