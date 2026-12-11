@@ -60,6 +60,15 @@ export interface Vault {
    * in practice once the migration has applied — see the migration file).
    */
   vaultId: string | null;
+  /**
+   * Non-null while the vault is soft-deleted (T-700 F3, migration 0040): the owner asked to delete it at this time and
+   * has 24 hours to undo (vault-delete.ts). The row stays so the name stays reserved and the account purge still finds
+   * it. Every reader that shows, counts or operates on ACTIVE vaults filters on this; the low-level helpers here
+   * ({@link getVault}, {@link listVaultsForOwner}) return every row on purpose.
+   */
+  deletedAt: string | null;
+  /** Set once the hourly purge has claimed this soft-deleted vault; undo is refused from then on. */
+  deletePurgeClaimedAt: string | null;
 }
 
 interface Row {
@@ -68,6 +77,8 @@ interface Row {
   created_at: string;
   import_pending_at: string | null;
   vault_id: string | null;
+  deleted_at?: string | null;
+  delete_purge_claimed_at?: string | null;
 }
 
 function rowToVault(r: Row): Vault {
@@ -77,7 +88,14 @@ function rowToVault(r: Row): Vault {
     createdAt: r.created_at,
     importPendingAt: r.import_pending_at ?? null,
     vaultId: r.vault_id ?? null,
+    deletedAt: r.deleted_at ?? null,
+    deletePurgeClaimedAt: r.delete_purge_claimed_at ?? null,
   };
+}
+
+/** Whether a vault is live (not soft-deleted). The filter every active list, count and operate-gate applies. */
+export function isActiveVault(v: Pick<Vault, "deletedAt">): boolean {
+  return v.deletedAt === null;
 }
 
 export type VaultNameError = "invalid_slug" | "reserved";
@@ -112,6 +130,11 @@ export async function getVault(db: D1Database, name: string): Promise<Vault | nu
   return row ? rowToVault(row) : null;
 }
 
+/**
+ * EVERY vault row the owner has, soft-deleted ones included (T-700 F3). Deliberately unfiltered: the account purge
+ * (account-delete.ts) walks this list to destroy every vault, and a filtered list would leave a soft-deleted vault's
+ * storage behind forever. A caller that shows or operates on live vaults filters with {@link isActiveVault}.
+ */
 export async function listVaultsForOwner(db: D1Database, ownerUserId: string): Promise<Vault[]> {
   const res = await db
     .prepare("SELECT * FROM vaults WHERE owner_user_id = ? ORDER BY created_at ASC")
@@ -120,18 +143,37 @@ export async function listVaultsForOwner(db: D1Database, ownerUserId: string): P
   return (res.results ?? []).map(rowToVault);
 }
 
-/** How many vaults `ownerUserId` owns — the vault-limit gate (plans.ts vaultLimitFor) reads this. */
-export async function countVaultsForOwner(db: D1Database, ownerUserId: string): Promise<number> {
+/** The owner's LIVE vaults (not soft-deleted, T-700 F3), oldest first: what every list a person sees or picks from shows. */
+export async function listActiveVaultsForOwner(db: D1Database, ownerUserId: string): Promise<Vault[]> {
+  return (await listVaultsForOwner(db, ownerUserId)).filter(isActiveVault);
+}
+
+/**
+ * How many LIVE vaults `ownerUserId` owns — the vault-limit gate (plans.ts vaultLimitFor) reads this. A soft-deleted
+ * vault doesn't count (T-700 F3): deleting a vault frees its slot at once, and undo is allowed even over the limit.
+ * `includeDeleted` counts every row (the operator's view of an account).
+ */
+export async function countVaultsForOwner(
+  db: D1Database,
+  ownerUserId: string,
+  opts: { includeDeleted?: boolean } = {},
+): Promise<number> {
   const row = await db
-    .prepare("SELECT COUNT(*) AS n FROM vaults WHERE owner_user_id = ?")
+    .prepare(`SELECT COUNT(*) AS n FROM vaults WHERE owner_user_id = ?${opts.includeDeleted ? "" : " AND deleted_at IS NULL"}`)
     .bind(ownerUserId)
     .first<{ n: number }>();
   return row?.n ?? 0;
 }
 
+/**
+ * Whether `userId` owns a LIVE vault named `name` — the gate every operate-on-a-vault route runs (token mint, app
+ * keys, grants, connections, import, snapshots, restore, OAuth). A soft-deleted vault answers false (T-700 F3), so
+ * nothing new is minted for, granted on, or written into it during its undo window; the same neutral refusal an
+ * unknown vault gets. Only the delete and undo routes ask about a deleted vault, and they read the row themselves.
+ */
 export async function userOwnsVault(db: D1Database, userId: string, name: string): Promise<boolean> {
   const v = await getVault(db, name);
-  return v !== null && v.ownerUserId === userId;
+  return v !== null && v.ownerUserId === userId && isActiveVault(v);
 }
 
 export interface VaultDeleteD1Summary {
@@ -415,7 +457,7 @@ export async function createVault(
     if (/UNIQUE|constraint|PRIMARY/i.test(msg)) throw new VaultNameTakenError(name);
     throw err;
   }
-  return { name, ownerUserId, createdAt, importPendingAt, vaultId };
+  return { name, ownerUserId, createdAt, importPendingAt, vaultId, deletedAt: null, deletePurgeClaimedAt: null };
 }
 
 /** Marks an `import_pending_at` value as the restore door's (see {@link createVault}). */
@@ -508,7 +550,7 @@ export async function memberLevel(db: D1Database, userId: string, name: string):
          JOIN vaults v ON v.vault_id = m.vault_id AND v.owner_user_id = m.owner_user_id
          JOIN users o ON o.id = m.owner_user_id AND o.deleted_at IS NULL AND o.suspended_at IS NULL
          JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL AND u.suspended_at IS NULL AND u.email_verified = 1
-        WHERE v.name = ? AND m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL AND m.user_id <> v.owner_user_id`,
+        WHERE v.name = ? AND m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL AND v.deleted_at IS NULL AND m.user_id <> v.owner_user_id`,
     )
     .bind(name.toLowerCase(), userId)
     .first<{ can: string }>();
@@ -527,11 +569,15 @@ export async function unreachableNamedVaults(
   db: D1Database,
   userId: string,
   scopes: readonly string[],
-  opts: { members: boolean },
+  opts: { members: boolean; softDeletedOwned?: boolean },
 ): Promise<string[]> {
   const out: string[] = [];
   for (const name of namedVaultsInScopes(scopes)) {
     if (await userOwnsVault(db, userId, name)) continue;
+    if (opts.softDeletedOwned) {
+      const v = await getVault(db, name);
+      if (v && v.ownerUserId === userId) continue;
+    }
     if (opts.members) {
       const level = await memberLevel(db, userId, name);
       const asked = scopes.filter((s) => vaultScopeName(s) === name).map((s) => s.split(":")[2]!);

@@ -216,9 +216,13 @@ function json(data: unknown, status = 200): Response {
  * `handleFetch`. Discards an unread body (MCP/REST POSTs) so the runtime
  * doesn't log a "read after response" error for a refusal that never needed it.
  */
-async function accountClosed(request: Request): Promise<Response> {
+async function accountClosed(
+  request: Request,
+  config?: { deleted?: boolean; deleted_until?: string } | null,
+  auth?: { member?: boolean },
+): Promise<Response> {
   await request.body?.cancel().catch(() => {});
-  return accountClosedResponse();
+  return lockedResponse(config, auth?.member);
 }
 
 // `detail` is heterogeneous measurement payload — see the note in the Phase-0
@@ -294,6 +298,17 @@ type VaultConfigState = {
    * erase.
    */
   closed?: boolean;
+  /**
+   * THE VAULT IS DELETED (T-700 F3): its owner deleted it and has 24 hours to undo. Its own flag, never `closed`:
+   * account delete, its undo, every plan push and the nightly reconciler set and clear `closed`, and any of them would
+   * reopen a deleted vault. Set ONLY by the vault-delete request and cleared ONLY by its undo (identity
+   * vault-delete.ts), through PUT /api/internal/config `{deleted, deleted_until}`. While set, every tenant door
+   * refuses with 410 `vault_deleted` (after authentication, as `closed` does), live sockets and streams end, and
+   * nothing is touched: storage, R2 files, snapshots and tokens stay for the undo. `deleted_until` is when the undo
+   * window closes, given to the owner in the refusal.
+   */
+  deleted?: boolean;
+  deleted_until?: string;
 };
 
 /** DO-storage keys for the monthly voice-minutes meter (the r2_bytes pattern):
@@ -529,6 +544,26 @@ export async function purgePrefix(bucket: R2Bucket, prefix: string): Promise<num
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return deleted;
+}
+
+/**
+ * The refusal every tenant door gives a locked vault: 410 `vault_deleted` when the vault is deleted (T-700 F3, wins
+ * over a closed account, so a vault deleted on its own reads as deleted whatever the account does), else 401
+ * `account_closed`. `undo_until` goes to the owner only, never to a member (a member's token carries `member`).
+ */
+function lockedResponse(config: { deleted?: boolean; deleted_until?: string } | null | undefined, member?: boolean): Response {
+  if (config?.deleted === true) {
+    return json(
+      {
+        error: "Gone",
+        error_type: "vault_deleted",
+        message: "This vault has been deleted.",
+        ...(member !== true && config.deleted_until ? { undo_until: config.deleted_until } : {}),
+      },
+      410,
+    );
+  }
+  return accountClosedResponse();
 }
 
 /** The refusal every tenant door gives once the owner closed the account (T-318). */
@@ -1300,7 +1335,8 @@ export class VaultDO extends DurableObject {
     // tells anyone who knows the vault name that its owner asked to delete
     // their account. Only a caller that proves it holds this vault's
     // credential learns the account is closed.
-    const closed = this.config?.closed === true;
+    // A deleted vault (T-700 F3) is locked the same way, with its own refusal (lockedResponse).
+    const closed = this.config?.closed === true || this.config?.deleted === true;
 
     // Attachment ticket spend (attachment-tickets design, Wave 1 DO mirror) —
     // NO auth beyond the ticket itself; the ticket IS the credential
@@ -1378,7 +1414,7 @@ export class VaultDO extends DurableObject {
         if (mauth.error.status === 401) headers.set("WWW-Authenticate", mcpWwwAuthenticate(request, vaultName));
         return new Response(mauth.error.body, { status: mauth.error.status, headers });
       }
-      if (closed) return accountClosed(request);
+      if (closed) return accountClosed(request, this.config, mauth);
       // The write stamp on MCP rides each write tool's `on_behalf_of` (rest/write-stamp.ts applyOnBehalf); the REST
       // header is never read here, so it is refused rather than dropped.
       const headerRefused = mcpHeaderRefusal(request);
@@ -1446,7 +1482,7 @@ export class VaultDO extends DurableObject {
       if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
       const auth = await this.authenticate(request, vaultName);
       if ("error" in auth) return auth.error;
-      if (closed) return accountClosed(request);
+      if (closed) return accountClosed(request, this.config, auth);
       const caps = this.capsCapability();
       return json({
         name: this.config!.name,
@@ -1493,7 +1529,7 @@ export class VaultDO extends DurableObject {
     // Health is read-only + cheap; still requires read scope like the bun vault.
     const auth = await this.authenticate(request, vaultName);
     if ("error" in auth) return auth.error;
-    if (closed && !apiPath.startsWith("/internal/")) return accountClosed(request);
+    if (closed && !apiPath.startsWith("/internal/")) return accountClosed(request, this.config, auth);
     // The write stamp, decided once for every route below (core write-stamp.ts, rest/write-stamp.ts): `by` is the
     // token's subject unless the request names who the write is for (Parachute-On-Behalf-Of) and the token holds the
     // owner's on-behalf-of permission. Refused, never ignored, when it doesn't or when the route records no writer;
@@ -2276,6 +2312,9 @@ export class VaultDO extends DurableObject {
         frozen: this.storedFrozen(),
         /** The owner's account is closed (delete requested) — tenants get 401. */
         closed: this.config!.closed === true,
+        /** The vault is deleted, undoable until `deleted_until` (T-700 F3) — tenants get 410. */
+        deleted: this.config!.deleted === true,
+        deleted_until: this.config!.deleted === true ? (this.config!.deleted_until ?? null) : null,
         /** The effective SUMMED cap (two-meter sum → legacy → env → 1 GiB). */
         resolved_cap_bytes: this.capBytes(),
         used_bytes: usedBytes(dbBytes, this.r2Bytes),
@@ -2319,15 +2358,17 @@ export class VaultDO extends DurableObject {
     }
     if (request.method !== "PUT") return json({ error: "Method not allowed" }, 405);
 
-    let body: { cap_bytes?: unknown; caps?: unknown; frozen?: unknown; transcription?: unknown; closed?: unknown };
+    let body: {
+      cap_bytes?: unknown;
+      caps?: unknown;
+      frozen?: unknown;
+      transcription?: unknown;
+      closed?: unknown;
+      deleted?: unknown;
+      deleted_until?: unknown;
+    };
     try {
-      body = (await request.json()) as {
-        cap_bytes?: unknown;
-        caps?: unknown;
-        frozen?: unknown;
-        transcription?: unknown;
-        closed?: unknown;
-      };
+      body = (await request.json()) as typeof body;
     } catch {
       return json({ error: "Invalid JSON body" }, 400);
     }
@@ -2340,11 +2381,18 @@ export class VaultDO extends DurableObject {
     const hasFrozen = body.frozen !== undefined;
     const hasTranscription = body.transcription !== undefined;
     const hasClosed = body.closed !== undefined;
-    if (!hasCap && !hasCaps && !hasFrozen && !hasTranscription && !hasClosed) {
-      return json({ error: "provide caps, cap_bytes, frozen, transcription, and/or closed" }, 400);
+    const hasDeleted = body.deleted !== undefined;
+    if (!hasCap && !hasCaps && !hasFrozen && !hasTranscription && !hasClosed && !hasDeleted) {
+      return json({ error: "provide caps, cap_bytes, frozen, transcription, closed, and/or deleted" }, 400);
     }
     if (hasClosed && typeof body.closed !== "boolean") {
       return json({ error: "closed must be a boolean" }, 400);
+    }
+    if (hasDeleted && typeof body.deleted !== "boolean") {
+      return json({ error: "deleted must be a boolean" }, 400);
+    }
+    if (body.deleted_until !== undefined && (body.deleted !== true || typeof body.deleted_until !== "string" || !Number.isFinite(Date.parse(body.deleted_until)))) {
+      return json({ error: "deleted_until must be an ISO time, sent with deleted: true" }, 400);
     }
 
     if (hasCaps) {
@@ -2372,11 +2420,22 @@ export class VaultDO extends DurableObject {
       this.config!.transcription = ent.value;
     }
 
-    const closing = hasClosed && body.closed === true && this.config!.closed !== true;
+    const wasLocked = this.config!.closed === true || this.config!.deleted === true;
     if (hasClosed) {
       if (body.closed === true) this.config!.closed = true;
       else delete this.config!.closed;
     }
+    // `deleted` is independent of `closed`: a push of one never touches the other (T-700 F3).
+    if (hasDeleted) {
+      if (body.deleted === true) {
+        this.config!.deleted = true;
+        if (typeof body.deleted_until === "string") this.config!.deleted_until = body.deleted_until;
+      } else {
+        delete this.config!.deleted;
+        delete this.config!.deleted_until;
+      }
+    }
+    const closing = !wasLocked && (this.config!.closed === true || this.config!.deleted === true);
 
     await this.ctx.storage.put("config", this.config);
     if (closing) {
@@ -2384,7 +2443,8 @@ export class VaultDO extends DurableObject {
       // next wake: close every WS (4401, the binding's unauthorized code) and
       // end every SSE stream. The manager re-attaches its hooks lazily on the
       // next register, so a later re-open needs nothing special.
-      for (const ws of this.ctx.getWebSockets()) this.closeWs(ws, 4401, "account closed");
+      const why = this.config!.deleted === true ? "vault deleted" : "account closed";
+      for (const ws of this.ctx.getWebSockets()) this.closeWs(ws, 4401, why);
       this.subManager.shutdown();
     }
     return json(shape());
@@ -3976,9 +4036,9 @@ export class VaultDO extends DurableObject {
       console.log(`[destroy ${vaultName}] late_r2_objects_deleted=${n}`);
       return json({ error: "Gone", error_type: "vault_destroyed" }, 410);
     }
-    if (closedKey !== undefined && this.config?.closed === true) {
+    if (closedKey !== undefined && (this.config?.closed === true || this.config?.deleted === true)) {
       await this.env.ATTACHMENTS.delete(closedKey);
-      return accountClosedResponse();
+      return lockedResponse(this.config);
     }
     return null;
   }
@@ -4252,8 +4312,8 @@ export class VaultDO extends DurableObject {
     // refused upgrade would tell a stranger the account is closed), so the
     // refusal lands here, once the token checks out. Read AFTER the await, so
     // a close that lands mid-validation is still caught.
-    if (this.config?.closed === true) {
-      this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, "account closed");
+    if (this.config?.closed === true || this.config?.deleted === true) {
+      this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, this.config.deleted === true ? "vault deleted" : "account closed");
       return;
     }
     // A typed key (T-476): its grant must be in force here, and the socket sees only its types.
@@ -4343,8 +4403,8 @@ export class VaultDO extends DurableObject {
       return;
     }
     // Closed account (T-318): same refusal as authenticatePendingSocket.
-    if (this.config?.closed === true) {
-      this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, "account closed");
+    if (this.config?.closed === true || this.config?.deleted === true) {
+      this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, this.config.deleted === true ? "vault deleted" : "account closed");
       return;
     }
     const narrowed = narrowToGrant(result.auth, this.store, vaultName);

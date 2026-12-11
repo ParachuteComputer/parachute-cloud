@@ -48,7 +48,8 @@ export async function importAsOwner(
   const now = deps.now?.() ?? new Date();
   const canonicalName = rawName.trim().toLowerCase();
   const existing = canonicalName ? await getVault(db, canonicalName) : null;
-  if (existing && (existing.ownerUserId !== user.id || !isImportPending(existing))) return { kind: "name_taken" };
+  // A soft-deleted vault (T-700 F3) keeps its name for its undo window: taken, even to its owner's own retry.
+  if (existing && (existing.ownerUserId !== user.id || !isImportPending(existing) || existing.deletedAt !== null)) return { kind: "name_taken" };
 
   let vaultName: string;
   if (existing) {

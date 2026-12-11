@@ -31,7 +31,8 @@ import {
 } from "./oauth-shared.ts";
 import { clearSessionCookie } from "./sessions.ts";
 import { sessionUser } from "./session-user.ts";
-import { userOwnsVault } from "./vaults.ts";
+import { getVault, userOwnsVault } from "./vaults.ts";
+import { restoreVault } from "./vault-delete.ts";
 
 const SESSION_EXPIRED = "Your session expired. Please try again.";
 
@@ -55,6 +56,25 @@ export async function handleConsoleDisconnectPost(db: D1Database, req: Request, 
   return redirectResponse(
     `/console?disconnected=${encodeURIComponent(vault)}${result.covers === "account" ? "&everywhere=1" : ""}`,
   );
+}
+
+/**
+ * POST /console/vaults/undo-delete (T-700 F3): the Undo button beside a deleted vault. Session + CSRF + same origin,
+ * then the same undo the API runs (vault-delete.ts restoreVault). Re-renders the console with what happened.
+ */
+export async function handleConsoleVaultUndoPost(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
+  const user = await sessionUser(db, req, deps);
+  if (!user) return redirectResponse("/login");
+  const form = await req.formData();
+  if (!verifyCsrfToken(req, form) || !isSameOriginRequest(req, resolveBoundOrigins(deps))) {
+    return renderConsoleFor(db, req, deps, user, { error: SESSION_EXPIRED });
+  }
+  const name = String(form.get("vault") ?? "").trim().toLowerCase();
+  const vault = name ? await getVault(db, name) : null;
+  if (!vault || vault.ownerUserId !== user.id) return renderConsoleFor(db, req, deps, user, { error: "That vault isn't one of yours." });
+  const out = await restoreVault(db, deps, vault);
+  if (!out.ok) return renderConsoleFor(db, req, deps, user, { error: out.message });
+  return renderConsoleFor(db, req, deps, user, { notice: `"${vault.name}" is back, just as you left it.` });
 }
 
 /**

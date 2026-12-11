@@ -20,7 +20,7 @@
  *
  * THE OWNERSHIP SEAM (hard requirement from the PR2 review). Every tool call
  * computes the coverage set LIVE as `buildAccountConnectionGrant(scopes, sub)` ∩
- * `listVaultsForOwner(sub)` — {@link resolveCoverage}. A narrowed grant naming a
+ * `listActiveVaultsForOwner(sub)` — {@link resolveCoverage}. A narrowed grant naming a
  * since-deleted (or re-registered-to-someone-else) vault silently DROPS it
  * (fail-closed); a blanket grant means every vault the account CURRENTLY owns,
  * resolved fresh each call (future vaults auto-included). The 4-part scope names
@@ -102,7 +102,7 @@ import {
   countVaultsForOwner,
   createVault,
   getVault,
-  listVaultsForOwner,
+  listActiveVaultsForOwner,
 } from "./vaults.ts";
 import { latestUsageForVaults } from "./usage.ts";
 
@@ -273,7 +273,8 @@ export async function resolveCoverage(
   accountId: string,
   grant: AccountConnectionGrant,
 ): Promise<Coverage> {
-  const owned = await listVaultsForOwner(db, accountId);
+  // Live vaults only (T-700 F3): a soft-deleted vault is out of every connection's reach until it is undone.
+  const owned = await listActiveVaultsForOwner(db, accountId);
   if (grant.wildcard !== null) {
     return { covered: "all", vaults: owned, names: owned.map((v) => v.name), create: grant.create };
   }

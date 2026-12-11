@@ -45,6 +45,7 @@
 import type { Env } from "./env.ts";
 import type { EmailSender } from "./email.ts";
 import { runAccountDeleteSweep } from "./account-delete.ts";
+import { runVaultDeleteSweep } from "./vault-delete.ts";
 import { markAlerted, notifyOperators, operatorRecipients, opsWebhookUrl, raiseOpsAlert, shouldAlert } from "./ops-alerts.ts";
 import { OPS_BUCKET_MS, bumpOpsCounter, opsBucket, sumOpsCounter } from "./ops-counters.ts";
 import { runDailyLine } from "./ops-daily.ts";
@@ -144,6 +145,15 @@ export async function handleScheduled(cron: string, env: Env, sender: EmailSende
       await runAccountDeleteSweep(env, purgeDeps, deps.now?.() ?? new Date(), { sender });
     } catch (err) {
       console.error(`event=account_delete_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
+    }
+    // The vault-delete purge (T-700 F3, vault-delete.ts): soft-deleted vaults past their 24-hour window. After the
+    // account sweep, in its own try; it leaves a tombstoned owner's vaults to the account sweep.
+    try {
+      const purgeDeps = depsForEnv(env);
+      if (deps.now) purgeDeps.now = deps.now;
+      await runVaultDeleteSweep(env, purgeDeps, deps.now?.() ?? new Date(), { sender });
+    } catch (err) {
+      console.error(`event=vault_delete_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
     }
     // Retention purge of spent sign-in artifacts (T-318, magic-links.ts):
     // links + pending 2FA logins + auth codes past their life by a week.

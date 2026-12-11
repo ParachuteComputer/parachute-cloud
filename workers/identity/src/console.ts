@@ -83,9 +83,11 @@ import {
   getVault,
   isImportPending,
   isRestorePending,
+  listActiveVaultsForOwner,
   listVaultsForOwner,
   userOwnsVault,
 } from "./vaults.ts";
+import { deletedVaultsOf } from "./vault-delete.ts";
 import {
   PLAN_SPECS,
   canStartCheckout,
@@ -364,7 +366,10 @@ export async function renderConsoleFor(
   user: User,
   opts: { error?: string; notice?: string; firstRun?: FirstRunValues; deleteError?: string } = {},
 ): Promise<Response> {
-  const vaults = await listVaultsForOwner(db, user.id);
+  // Live vaults get cards; soft-deleted ones (T-700 F3) render apart, each with its undo time and button.
+  const allVaults = await listVaultsForOwner(db, user.id);
+  const vaults = allVaults.filter((v) => v.deletedAt === null);
+  const deletedVaults = deletedVaultsOf(allVaults);
   const cards = vaults.map((v) => cardFor(v.name, deps));
   // Latest recorded usage per vault (the daily rollup's `vault_usage` rows,
   // usage.ts). A vault without a row yet — created since the last rollup, or
@@ -450,6 +455,7 @@ export async function renderConsoleFor(
     renderConsole({
       email: user.email,
       vaults: cards,
+      deletedVaults,
       csrfToken: csrf.token,
       error: opts.error,
       notice: opts.notice,
@@ -547,7 +553,7 @@ const PLAN_ERRORS: Record<string, string> = {
 export async function handleConsoleGet(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   const user = await sessionUser(db, req, deps);
   if (!user) return redirectResponse("/login");
-  const vaults = await listVaultsForOwner(db, user.id);
+  const vaults = await listActiveVaultsForOwner(db, user.id);
   const params = new URL(req.url).searchParams;
   const created = params.get("created");
   // Render the pack notice only for a vault this user actually owns — the
@@ -1188,7 +1194,7 @@ export async function handleChecklistPost(db: D1Database, req: Request, deps: OA
   }
   const item = String(form.get("item") ?? "");
   if (!isChecklistItem(item)) return redirectResponse("/console");
-  const vaults = await listVaultsForOwner(db, user.id);
+  const vaults = await listActiveVaultsForOwner(db, user.id);
   // No vault yet → nothing for a door to open; don't record phantom progress.
   if (vaults.length === 0) return redirectResponse("/console");
   await markChecklistItem(db, user.id, item, deps.now?.() ?? new Date());

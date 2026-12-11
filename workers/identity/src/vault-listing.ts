@@ -22,7 +22,7 @@ import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
 import { validateAccessToken } from "./tokens.ts";
 import { ownParachuteSubject, sharedVaultsFor } from "./vault-members.ts";
 import { aiLevelHere, sharedHereFor, sharedVaultPage } from "./vault-words.ts";
-import { getVault, listVaultsForOwner, memberLevel } from "./vaults.ts";
+import { getVault, isActiveVault, listActiveVaultsForOwner, memberLevel } from "./vaults.ts";
 
 const json = (status: number, body: unknown) => withAnyOrigin(jsonResponse(body, status, { "cache-control": "no-store" }));
 const err = (status: number, error: string, message: string) => json(status, { error, message });
@@ -43,7 +43,7 @@ async function isOtherLiveToken(db: D1Database, req: Request, deps: OAuthDeps): 
 
 /** What `list-vaults` answers a connection given every vault at write, names and levels only. */
 export async function listingFor(db: D1Database, deps: OAuthDeps, userId: string) {
-  const vaults = (await listVaultsForOwner(db, userId)).map((v) => ({ name: v.name }));
+  const vaults = (await listActiveVaultsForOwner(db, userId)).map((v) => ({ name: v.name }));
   const here = new Map((await sharedHereFor(db, userId)).map((m) => [m.vault, m]));
   const shared: Record<string, unknown>[] = (await sharedVaultsFor(db, deps, userId)).map((v) => {
     const m = here.get(v.name);
@@ -78,7 +78,8 @@ export async function handleVaultListing(db: D1Database, req: Request, deps: OAu
     if (auth.clientId !== ACCOUNT_TOKEN_CLIENT_ID) return notTheirs();
     sub = auth.accountId;
   }
-  const vault = await getVault(db, vaultName);
+  const found = await getVault(db, vaultName);
+  const vault = found && isActiveVault(found) ? found : null; // a soft-deleted vault (T-700 F3) is not found here
   const mine = !!vault && vault.ownerUserId === sub;
   if (!vault || (!mine && (await memberLevel(db, sub, vaultName)) === null)) return err(404, "vault_not_found", `you have no vault named "${vaultName}"`);
   return json(200, await listingFor(db, deps, sub));

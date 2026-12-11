@@ -116,9 +116,12 @@ async function denyUnownedVaultMint(
   /** The minting client: Parachute's own web app may reach a vault shared with the subject (T-476), at its level. */
   client: OAuthClient,
   deps: OAuthDeps,
+  /** Refresh rotation only: a vault the subject owns but soft-deleted (T-700 F3) still passes, so a connected app keeps
+   *  its refresh token through the undo window (the vault answers 410 `vault_deleted` meanwhile) and resumes on undo. */
+  opts: { softDeletedOwned?: boolean } = {},
 ): Promise<Response | null> {
   const members = isOwnWebClient(client);
-  const unowned = await unreachableNamedVaults(db, userId, scopes, { members });
+  const unowned = await unreachableNamedVaults(db, userId, scopes, { members, softDeletedOwned: opts.softDeletedOwned });
   if (unowned.length === 0) return null;
   return jsonResponse(
     { error: "invalid_scope", error_description: `subject does not own vault(s): ${unowned.join(", ")}` },
@@ -503,7 +506,7 @@ async function rotateAndRespond(
   const refreshUserId = row.userId ?? "";
   const closedDenied = await denyClosedAccountMint(db, refreshUserId);
   if (closedDenied) return closedDenied;
-  const ownershipDenied = await denyUnownedVaultMint(db, refreshUserId, row.scopes, client, deps);
+  const ownershipDenied = await denyUnownedVaultMint(db, refreshUserId, row.scopes, client, deps, { softDeletedOwned: true });
   if (ownershipDenied) return ownershipDenied;
   const foreignAccountDenied = denyForeignAccountMint(refreshUserId, row.scopes);
   if (foreignAccountDenied) return foreignAccountDenied;

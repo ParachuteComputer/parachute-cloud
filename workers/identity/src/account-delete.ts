@@ -59,7 +59,7 @@ import { raiseOpsAlert } from "./ops-alerts.ts";
 import { makeStripe } from "./stripe-client.ts";
 import { type User, getUserById } from "./users.ts";
 import { applyPlanToVaults, callVaultDestroy, pushVaultsClosed, readDestroyOutcome } from "./vault-call.ts";
-import { deleteVaultD1Rows, listVaultsForOwner } from "./vaults.ts";
+import { deleteVaultD1Rows, listActiveVaultsForOwner, listVaultsForOwner } from "./vaults.ts";
 import { endMembershipsOfAccount } from "./vault-members.ts";
 import { leaveAllDoors, purgeDoorRows } from "./door-shares.ts";
 import { purgeWords } from "./vault-words.ts";
@@ -711,7 +711,8 @@ export async function handleAccountDeleteUndo(
       return jsonResponse({ restorable: true, undo_expires_at: resolved.expiresAt }, 200, NO_STORE);
     }
     if (!resolved.ok) return undoProblemPage(resolved, signInUrl);
-    const vaults = await listVaultsForOwner(env.DB, resolved.user.id);
+    // What comes back: a vault deleted on its own (T-700 F3) stays deleted through an account undo.
+    const vaults = await listActiveVaultsForOwner(env.DB, resolved.user.id);
     const csrf = ensureCsrfToken(req);
     return htmlResponse(
       renderUndoConfirm({

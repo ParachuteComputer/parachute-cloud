@@ -168,7 +168,8 @@ async function ownerGate(db: D1Database, req: Request, deps: OAuthDeps, vaultNam
   }
   const vault = await getVault(db, vaultName);
   const owner = await getUserById(db, ownerId);
-  if (!vault || vault.ownerUserId !== ownerId || !owner || owner.deletedAt !== null || owner.suspendedAt !== null) return err(404, "vault_not_found", `you have no vault named "${vaultName}"`);
+  // A soft-deleted vault (T-700 F3) is not found here: nobody is invited to, or managed on, a vault being deleted.
+  if (!vault || vault.ownerUserId !== ownerId || vault.deletedAt !== null || !owner || owner.deletedAt !== null || owner.suspendedAt !== null) return err(404, "vault_not_found", `you have no vault named "${vaultName}"`);
   if (!owner.emailVerified) return err(403, "unverified_account", "prove your account's address before you invite anyone");
   return { owner, vault };
 }
@@ -244,7 +245,7 @@ export async function usableInvite(db: D1Database, code: unknown, nowIso: string
 export async function stillUsable(db: D1Database, invite: InviteRow, nowIso: string): Promise<{ invite: InviteRow; vault: Vault } | null> {
   if (invite.state !== "open" || invite.expires_at <= nowIso) return null;
   const vault = await getVault(db, invite.vault_name);
-  if (!vault || vault.vaultId !== invite.vault_id || vault.ownerUserId !== invite.from_user_id || vault.importPendingAt !== null) return null;
+  if (!vault || vault.vaultId !== invite.vault_id || vault.ownerUserId !== invite.from_user_id || vault.importPendingAt !== null || vault.deletedAt !== null) return null;
   const owner = await getUserById(db, invite.from_user_id);
   if (!owner || owner.deletedAt !== null || owner.suspendedAt !== null) return null;
   return { invite, vault };
@@ -711,7 +712,7 @@ export async function admitMember(
       .prepare(
         `UPDATE vault_invites SET state = 'accepted', closed_at = ?, accepted_by = ?
           WHERE id = ? AND state = 'open' AND expires_at > ?
-            AND EXISTS (SELECT 1 FROM vaults WHERE name = ? AND vault_id = ? AND owner_user_id = ?)`,
+            AND EXISTS (SELECT 1 FROM vaults WHERE name = ? AND vault_id = ? AND owner_user_id = ? AND deleted_at IS NULL)`,
       )
       .bind(nowIso, user.id, i.id, nowIso, vault.name, vault.vaultId, i.from_user_id),
     db
@@ -778,7 +779,7 @@ export async function sharedVaultsFor(db: D1Database, deps: OAuthDeps, userId: s
          JOIN vaults v ON v.vault_id = m.vault_id AND v.owner_user_id = m.owner_user_id
          JOIN users o ON o.id = m.owner_user_id AND o.deleted_at IS NULL AND o.suspended_at IS NULL
          LEFT JOIN vault_invites i ON i.id = m.invite_id
-        WHERE m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL
+        WHERE m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL AND v.deleted_at IS NULL
         ORDER BY m.created_at`,
     )
     .bind(userId)

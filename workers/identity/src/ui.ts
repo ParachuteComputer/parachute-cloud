@@ -33,6 +33,7 @@ import { isNativeAppRedirect } from "./clients.ts";
 import { type BillingInterval } from "./billing-config.ts";
 import { NONCE_ATTR } from "./oauth-shared.ts";
 import { FONTS_CSS } from "./fonts.ts";
+import { humanUtc } from "./account-delete-ui.ts";
 
 export interface AuthorizeParams {
   clientId: string;
@@ -1303,6 +1304,8 @@ export interface FirstRunValues {
 export interface ConsoleProps {
   email: string;
   vaults: ConsoleVaultCard[];
+  /** Soft-deleted vaults (T-700 F3), shown apart from the live ones, each with its undo time and button. */
+  deletedVaults?: { name: string; undoUntil: string }[];
   csrfToken: string;
   error?: string;
   notice?: string;
@@ -1554,6 +1557,28 @@ function connectedSection(v: ConsoleVaultCard, csrfToken: string, anchor: boolea
  * words: closed at once, 24 hours to undo from the mail, then erased. Closed by default; opened on a refusal, or on
  * arrival at #delete (the app's Settings link; consoleScript reveal).
  */
+/** The owner's deleted vaults inside their 24-hour window (T-700 F3): one line each, with Undo. Empty → nothing. */
+function deletedVaultsSection(deleted: { name: string; undoUntil: string }[], csrfToken: string): string {
+  if (deleted.length === 0) return "";
+  const rows = deleted
+    .map(
+      (d) => `<li style="display:flex;justify-content:space-between;align-items:center;gap:.75rem;margin:.35rem 0">
+        <span><strong>${esc(d.name)}</strong> <span class="muted" style="font-size:var(--fs-small)">Deleted. You can undo until ${esc(humanUtc(d.undoUntil))}.</span></span>
+        <form class="inline" method="post" action="/console/vaults/undo-delete">
+          <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+          <input type="hidden" name="vault" value="${esc(d.name)}">
+          <button class="secondary" type="submit" data-testid="undo-vault-delete">Undo</button>
+        </form>
+      </li>`,
+    )
+    .join("");
+  return `<div class="card" data-testid="deleted-vaults">
+    <h2>Deleted</h2>
+    <ul style="list-style:none;padding:0;margin:.35rem 0 0">${rows}</ul>
+    <p class="muted" style="margin:.35rem 0 0;font-size:var(--fs-small)">Nothing is erased until then. After that, each vault and everything in it is gone for good.</p>
+  </div>`;
+}
+
 function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: boolean, error?: string): string {
   return `<details id="delete" data-testid="delete-account"${error ? " open" : ""} style="margin-top:1.6rem">
     <summary style="color:var(--muted)">Delete my account</summary>
@@ -2084,6 +2109,7 @@ export function renderConsole(props: ConsoleProps): string {
       `${header("Name your vault")}
        ${notice ? `<div class="notice">${esc(notice)}</div>` : ""}
        ${firstRunHero(csrfToken, firstRun ?? {}, error)}
+       ${deletedVaultsSection(props.deletedVaults ?? [], csrfToken)}
        ${plansSectionHtml}
        ${deleteSection(csrfToken, false, props.hasSubscription === true, deleteError)}
        ${consoleScript(csrfToken)}`,
@@ -2136,6 +2162,7 @@ export function renderConsole(props: ConsoleProps): string {
      <section id="vaults" data-testid="section-vaults">
        ${list}
        ${createCard}
+       ${deletedVaultsSection(props.deletedVaults ?? [], csrfToken)}
      </section>
      ${plansSectionHtml}
      ${restoreFoot}
