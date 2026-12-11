@@ -172,6 +172,8 @@ export async function keysNamedBySnapshots(bucket: R2Bucket, vaultName: string):
 /** The DO table of released files that snapshots may still need. */
 export class PendingFileRelease {
   private ready = false;
+  /** Looked, and the table wasn't there: only {@link ensure} (this instance) makes it, so the answer holds. */
+  private absent = false;
 
   constructor(private readonly sql: SqlStorage) {}
 
@@ -181,13 +183,16 @@ export class PendingFileRelease {
       "CREATE TABLE IF NOT EXISTS pending_file_release (key TEXT PRIMARY KEY, released_at INTEGER NOT NULL, bytes INTEGER NOT NULL)",
     );
     this.ready = true;
+    this.absent = false;
   }
 
   /** Does the table exist yet? (Read paths never create it.) */
   private exists(): boolean {
     if (this.ready) return true;
+    if (this.absent) return false;
     const row = this.sql.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'pending_file_release'").toArray();
     if (row.length > 0) this.ready = true;
+    else this.absent = true;
     return this.ready;
   }
 
@@ -239,10 +244,13 @@ export class PendingFileRelease {
     return rows.length > 0 ? rows[0]!.bytes : null;
   }
 
-  /** Every pending key (a snapshot reads them before it exports, to name what's released while it runs). */
-  allKeys(): Set<string> {
-    if (!this.exists()) return new Set();
-    return new Set(this.sql.exec<{ key: string }>("SELECT key FROM pending_file_release").toArray().map((r) => r.key));
+  /** Keys released at or after `ms` (a snapshot names what was released while it exported). */
+  keysReleasedSince(ms: number): string[] {
+    if (!this.exists()) return [];
+    return this.sql
+      .exec<{ key: string }>("SELECT key FROM pending_file_release WHERE released_at >= ?", ms)
+      .toArray()
+      .map((r) => r.key);
   }
 
   has(key: string): boolean {

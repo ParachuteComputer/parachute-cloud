@@ -386,12 +386,15 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     return this.storage.transactionSync(() => this.pruneExpiredStagedRows(now));
   }
 
-  /** The R2 keys staged uploads hold (landed or not), so a blow-away replay doesn't release them (T-700 F2). */
+  /**
+   * The R2 keys unfinalized staged uploads hold, so a blow-away replay leaves them to their own prune (T-700 F2). A
+   * finalized one's file belongs to its attachment row like any other, so it isn't here.
+   */
   stagedKeys(): Set<string> {
     if (!this.hasStagedTable()) return new Set();
     return new Set(
       this.storage.sql
-        .exec<{ r2_key: string }>("SELECT r2_key FROM staged_uploads WHERE r2_key IS NOT NULL")
+        .exec<{ r2_key: string }>("SELECT r2_key FROM staged_uploads WHERE r2_key IS NOT NULL AND state != 'finalized'")
         .toArray()
         .map((r) => r.r2_key),
     );

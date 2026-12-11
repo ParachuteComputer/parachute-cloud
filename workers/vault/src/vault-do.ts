@@ -842,7 +842,7 @@ export class VaultDO extends DurableObject {
     });
     // T-700 F2: a file no attachment row holds any more is released through one path (file-release.ts).
     this._store.releaseAttachmentFile = (path, mode) => this.enqueueFileRelease(path, mode);
-    this._store.attachmentFileLinked = (path) => this.enqueueFileWork((vaultName) => this.fileLinkedAgain(vaultName, path));
+    this._store.attachmentFileLinked = (path) => this.fileLinkedAgain(path);
     this._subManager = new SubscriptionManager(this._store.hooks, {
       resolveVault: () => this.config?.name ?? "",
     });
@@ -950,14 +950,15 @@ export class VaultDO extends DurableObject {
    * request that never loaded the vault (ensureState did not run).
    */
   private async countedFetch(request: Request): Promise<Response> {
+    const queueTail = this.fileReleases;
     let res: Response;
     try {
       res = await this.handleFetch(request);
       // A delete's files are released before its answer goes out, so the storage meter the caller reads next is
-      // low. Only a write can queue a release, so a read never waits.
-      if (request.method !== "GET" && request.method !== "HEAD") await this.fileReleases;
+      // low. A request that queued no file work doesn't wait.
+      if (this.fileReleases !== queueTail) await this.fileReleases;
     } catch (err) {
-      if (request.method !== "GET" && request.method !== "HEAD") await this.fileReleases;
+      if (this.fileReleases !== queueTail) await this.fileReleases;
       const route = this.healthRoute(request);
       if (route && this.stateLoaded && !this.destroyed) await this.health.record(`http:${route}`, `exception:${errorClass(err)}`);
       throw err;
@@ -2572,16 +2573,17 @@ export class VaultDO extends DurableObject {
     }
 
     // T-700 F2: the tar names the vault's attachment files without carrying them (file-release.ts). Requests run
-    // during the export's awaits, so a row the tar holds can be deleted before the listing reads the rows: the files
-    // released while this runs (pending now, not before) go into the sidecar too, or the sweep below would take a
-    // file this tar needs.
-    const pendingBefore = this.pendingFiles.allKeys();
+    // during the export's awaits, so a row the tar holds can be deleted before the listing reads the rows: every file
+    // released since the export started goes into the sidecar too, or the sweep below would take a file this tar
+    // needs.
+    const exportStartedAt = Date.now();
     const { entries, stats } = await collectExportEntries(this.store, this.exportOpts(vaultName, {}));
     const sizes = await listAttachmentObjects(this.env.ATTACHMENTS, vaultName);
     const listing = buildAttachmentListing(this.store.db as never, vaultName, sizes);
     await this.fileReleases;
-    for (const k of this.pendingFiles.allKeys()) if (!pendingBefore.has(k) && !listing.keys.includes(k)) listing.keys.push(k);
-    listing.keys.sort();
+    const named = new Set(listing.keys);
+    for (const k of this.pendingFiles.keysReleasedSince(exportStartedAt)) named.add(k);
+    listing.keys = [...named].sort();
     entries.push({ name: ATTACHMENTS_NDJSON, bytes: new TextEncoder().encode(listing.ndjson) });
     const tar = toTar(entries);
     // Server-derived key (never caller input) — lexicographic order is
@@ -4214,27 +4216,32 @@ export class VaultDO extends DurableObject {
    * the answer goes out.
    */
   private enqueueFileRelease(path: string, mode: FileReleaseMode): void {
-    this.enqueueFileWork((vaultName) => this.releaseFile(vaultName, path, mode));
-  }
-
-  /** Run `work` on the file-release queue, after everything queued before it. */
-  private enqueueFileWork(work: (vaultName: string) => Promise<void>): void {
     const vaultName = this.config?.name;
     if (!vaultName) return;
-    const run = this.fileReleases.then(() => work(vaultName)).catch((e) => {
-      console.warn(`[file-release ${vaultName}] failed:`, errText(e));
+    const run = this.fileReleases.then(() => this.releaseFile(vaultName, path, mode)).catch((e) => {
+      console.warn(`[file-release ${vaultName}] ${mode} failed:`, errText(e));
     });
     this.fileReleases = run;
     this.ctx.waitUntil(run);
   }
 
-  /** A row linked a path that was pending release: the file is live again, so it leaves the table and the meter counts it. */
-  private async fileLinkedAgain(vaultName: string, path: string): Promise<void> {
+  /**
+   * The store's link seam: a row linked a path that was pending release, so the file is live again. Synchronous with
+   * the link's commit: the pending row leaves and the meter takes the bytes back in the same turn, so no sweep,
+   * ceiling or release can see the key in between. (The meter's storage write is ordered by the DO's output gate.)
+   *
+   * This can put a vault over its cap, by at most what it released (the ceiling bounds that at 1× the cap): the
+   * file is the owner's own, and an over-cap vault is write-limited by the usual gates, as after a restore.
+   */
+  private fileLinkedAgain(path: string): void {
+    const vaultName = this.config?.name;
+    if (!vaultName) return;
     const key = r2Key(vaultName, path);
     const bytes = this.pendingFiles.bytesOf(key);
-    if (bytes === null || !this.fileHeld(path)) return;
+    if (bytes === null) return;
     this.pendingFiles.remove([key]);
-    await this.meterAdd(bytes);
+    this.r2Bytes += bytes;
+    void this.ctx.storage.put(R2_METER_KEY, this.r2Bytes);
   }
 
   /** Does a live attachment row still hold the file at `path`? */
@@ -4263,9 +4270,11 @@ export class VaultDO extends DurableObject {
       this.pendingFiles.remove([key]);
       return;
     }
-    // A key already pending was metered off when it went there: never twice.
-    if (!this.pendingFiles.has(key)) await this.meterSub(head.size);
+    // A key already pending was metered off when it went there: never twice. Pending first, in the same turn as the
+    // held check above, so a link can't land between them.
+    const wasPending = this.pendingFiles.has(key);
     this.pendingFiles.add(key, head.size, Date.now());
+    if (!wasPending) await this.meterSub(head.size);
     await this.holdRetentionCeiling(vaultName);
   }
 
@@ -4315,7 +4324,9 @@ export class VaultDO extends DurableObject {
   /**
    * The sweep after a snapshot prune (and after a blow-away import): delete every pending file that no live row
    * holds and no surviving snapshot names, in batches of at most 1,000, and forget it. A pending file a live row holds
-   * again is only forgotten. A sidecar that can't be read stops the sweep with nothing deleted.
+   * is only forgotten, with no meter change: outside a replay a link takes its key out at once
+   * ({@link fileLinkedAgain}), so such a key is one a replay restored, and the replay's recount already metered it.
+   * A sidecar that can't be read stops the sweep with nothing deleted.
    */
   private async sweepReleasedFiles(vaultName: string): Promise<{ deleted: number }> {
     if (this.pendingFiles.count() === 0) return { deleted: 0 };
