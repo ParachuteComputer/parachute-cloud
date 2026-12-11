@@ -572,7 +572,7 @@ export async function handleConsoleGet(db: D1Database, req: Request, deps: OAuth
   const restoredMissing = Math.max(0, Math.trunc(Number(params.get("files_missing") ?? "")) || 0);
   const restoreNotice = restoredVault
     ? `Snapshot restored into "${restoredVault}" — a new vault; the original is untouched.` +
-      (restoredFiles === null
+      (restoredFiles === null || (restoredFiles === 0 && restoredMissing === 0)
         ? ""
         : ` ${restoredFiles} attachment ${restoredFiles === 1 ? "file" : "files"} came back.` +
           (restoredMissing > 0

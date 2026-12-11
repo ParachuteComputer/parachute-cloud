@@ -386,6 +386,17 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     return this.storage.transactionSync(() => this.pruneExpiredStagedRows(now));
   }
 
+  /** The R2 keys staged uploads hold (landed or not), so a blow-away replay doesn't release them (T-700 F2). */
+  stagedKeys(): Set<string> {
+    if (!this.hasStagedTable()) return new Set();
+    return new Set(
+      this.storage.sql
+        .exec<{ r2_key: string }>("SELECT r2_key FROM staged_uploads WHERE r2_key IS NOT NULL")
+        .toArray()
+        .map((r) => r.r2_key),
+    );
+  }
+
   /**
    * Bytes already in R2 for staged uploads not yet finalized (so not yet metered). The storage gates count them (after
    * a prune, VaultDO.stagedBytesInR2), so uploads a client never finalizes can't take a vault past its cap.

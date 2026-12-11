@@ -782,6 +782,18 @@ describe("restore POST", () => {
     ).text();
     expect(html).toContain("2 attachment files came back.");
     expect(html).toContain("1 file wasn&#39;t there any more; its note keeps its reference.");
+
+    // A vault with no files says nothing about them.
+    const quiet = await (
+      await worker.fetch(
+        new Request(`${ISSUER}/console?restored=${encodeURIComponent(target)}&files=0&files_missing=0`, {
+          headers: { cookie: sessionCookie(await seedSession(userId)) },
+        }),
+        env,
+      )
+    ).text();
+    expect(quiet).toContain("the original is untouched");
+    expect(quiet).not.toContain("came back");
   });
 
   test("a second same-day restore after one that SUCCEEDED makes <target>-2 and never replays into the first", async () => {

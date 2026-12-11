@@ -192,6 +192,29 @@ describe("a deleted file waits for the snapshots that name it", () => {
   });
 });
 
+describe("a released file linked again", () => {
+  it("is live again: it reads, leaves the pending table, and is back on the meter", async () => {
+    const v = freshVault("sl");
+    const { noteId, attId, path } = await noteWithFile(v, FOUR);
+    await snapshot(v);
+    await op(v, `/api/notes/${noteId}/attachments/${attId}`, { method: "DELETE" });
+    expect(await fileBytes(v, path)).toBeNull();
+    expect(await meter(v)).toBe(0);
+
+    // Linked to another note (a move, or an undo).
+    const other = await createNote(v, { content: "the file moves here" });
+    const link = await op(v, `/api/notes/${other.id}/attachments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, mimeType: "image/png" }),
+    });
+    expect(link.status).toBe(201);
+    expect(await fileBytes(v, path)).toEqual([1, 2, 3, 4]);
+    expect(await pending(v)).toEqual([]);
+    expect(await meter(v)).toBe(4);
+  });
+});
+
 describe("the three exits", () => {
   it("discard after transcription: the file goes now, the row says released, and a restore counts it released", async () => {
     const v = freshVault("sx");

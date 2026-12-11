@@ -842,6 +842,7 @@ export class VaultDO extends DurableObject {
     });
     // T-700 F2: a file no attachment row holds any more is released through one path (file-release.ts).
     this._store.releaseAttachmentFile = (path, mode) => this.enqueueFileRelease(path, mode);
+    this._store.attachmentFileLinked = (path) => this.enqueueFileWork((vaultName) => this.fileLinkedAgain(vaultName, path));
     this._subManager = new SubscriptionManager(this._store.hooks, {
       resolveVault: () => this.config?.name ?? "",
     });
@@ -952,10 +953,11 @@ export class VaultDO extends DurableObject {
     let res: Response;
     try {
       res = await this.handleFetch(request);
-      // A delete's files are released before its answer goes out, so the storage meter the caller reads next is low.
-      await this.fileReleases;
+      // A delete's files are released before its answer goes out, so the storage meter the caller reads next is
+      // low. Only a write can queue a release, so a read never waits.
+      if (request.method !== "GET" && request.method !== "HEAD") await this.fileReleases;
     } catch (err) {
-      await this.fileReleases;
+      if (request.method !== "GET" && request.method !== "HEAD") await this.fileReleases;
       const route = this.healthRoute(request);
       if (route && this.stateLoaded && !this.destroyed) await this.health.record(`http:${route}`, `exception:${errorClass(err)}`);
       throw err;
@@ -2569,11 +2571,17 @@ export class VaultDO extends DurableObject {
       return json({ skipped: true, reason: "no_retained_rank", ranks, manifest: manifest.snapshots });
     }
 
+    // T-700 F2: the tar names the vault's attachment files without carrying them (file-release.ts). Requests run
+    // during the export's awaits, so a row the tar holds can be deleted before the listing reads the rows: the files
+    // released while this runs (pending now, not before) go into the sidecar too, or the sweep below would take a
+    // file this tar needs.
+    const pendingBefore = this.pendingFiles.allKeys();
     const { entries, stats } = await collectExportEntries(this.store, this.exportOpts(vaultName, {}));
-    // T-700 F2: the tar names the vault's attachment files without carrying them (file-release.ts). Listed after the
-    // export so every row the tar holds is in it; a file that lands between the two is caught by the next snapshot.
     const sizes = await listAttachmentObjects(this.env.ATTACHMENTS, vaultName);
     const listing = buildAttachmentListing(this.store.db as never, vaultName, sizes);
+    await this.fileReleases;
+    for (const k of this.pendingFiles.allKeys()) if (!pendingBefore.has(k) && !listing.keys.includes(k)) listing.keys.push(k);
+    listing.keys.sort();
     entries.push({ name: ATTACHMENTS_NDJSON, bytes: new TextEncoder().encode(listing.ndjson) });
     const tar = toTar(entries);
     // Server-derived key (never caller input) — lexicographic order is
@@ -2749,6 +2757,8 @@ export class VaultDO extends DurableObject {
     const rows = this.store.db
       .prepare(`SELECT path, MAX(${HOLDS_FILE}) AS holds, MAX(mime_type) AS mime_type FROM attachments GROUP BY path ORDER BY path`)
       .all() as Array<{ path: string; holds: number; mime_type: string }>;
+    // A retry finds some files already here (metered when they landed): one list, not a HEAD per file.
+    const already = await listAttachmentObjects(this.env.ATTACHMENTS, vaultName);
     let copied = 0;
     let released = 0;
     const missing: string[] = [];
@@ -2762,8 +2772,7 @@ export class VaultDO extends DurableObject {
         continue;
       }
       const target = r2Key(vaultName, row.path);
-      // A retry: the file is already here (metered when it landed).
-      if (await this.env.ATTACHMENTS.head(target)) {
+      if (already.has(target)) {
         copied++;
         continue;
       }
@@ -3337,10 +3346,12 @@ export class VaultDO extends DurableObject {
   private async settleFilesAfterReplay(vaultName: string): Promise<void> {
     const objects = await listAttachmentObjects(this.env.ATTACHMENTS, vaultName);
     const prefix = r2Key(vaultName, "");
+    const staged = this.attachmentTickets.stagedKeys();
     const now = Date.now();
     let held = 0;
     for (const [key, size] of objects) {
       if (this.fileHeld(key.slice(prefix.length))) held += size;
+      else if (staged.has(key)) continue; // a staged upload waits for its finalize (T-646); its own prune owns it
       else if (!this.pendingFiles.has(key)) this.pendingFiles.add(key, size, now);
     }
     this.r2Bytes = held;
@@ -4203,13 +4214,27 @@ export class VaultDO extends DurableObject {
    * the answer goes out.
    */
   private enqueueFileRelease(path: string, mode: FileReleaseMode): void {
+    this.enqueueFileWork((vaultName) => this.releaseFile(vaultName, path, mode));
+  }
+
+  /** Run `work` on the file-release queue, after everything queued before it. */
+  private enqueueFileWork(work: (vaultName: string) => Promise<void>): void {
     const vaultName = this.config?.name;
     if (!vaultName) return;
-    const run = this.fileReleases.then(() => this.releaseFile(vaultName, path, mode)).catch((e) => {
-      console.warn(`[file-release ${vaultName}] ${mode} failed:`, errText(e));
+    const run = this.fileReleases.then(() => work(vaultName)).catch((e) => {
+      console.warn(`[file-release ${vaultName}] failed:`, errText(e));
     });
     this.fileReleases = run;
     this.ctx.waitUntil(run);
+  }
+
+  /** A row linked a path that was pending release: the file is live again, so it leaves the table and the meter counts it. */
+  private async fileLinkedAgain(vaultName: string, path: string): Promise<void> {
+    const key = r2Key(vaultName, path);
+    const bytes = this.pendingFiles.bytesOf(key);
+    if (bytes === null || !this.fileHeld(path)) return;
+    this.pendingFiles.remove([key]);
+    await this.meterAdd(bytes);
   }
 
   /** Does a live attachment row still hold the file at `path`? */
@@ -5880,7 +5905,7 @@ export class VaultDO extends DurableObject {
       const key = r2Key(vaultName, reqPath);
       // A released file (T-700 F2) stays in R2 only for the snapshots that name it: deleted, as far as anyone reading
       // the vault can tell.
-      if (this.pendingFiles.has(key)) return json({ error: "Not found", error_type: "not_found" }, 404);
+      if (this.pendingFiles.has(key) && !this.fileHeld(reqPath)) return json({ error: "Not found", error_type: "not_found" }, 404);
       // A single `Range: bytes=a-b` gets that part (206), as on a box: a client reads the head of a large file, or
       // seeks in audio, without pulling all of it. Anything else (no header, malformed, several ranges, a start
       // past the end) gets the whole file, the box's rule (parachute-core routes.ts parseByteRangeHeader).

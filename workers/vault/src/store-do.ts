@@ -68,6 +68,9 @@ export class DoSqliteStore extends BunSqliteStore {
    */
   releaseAttachmentFile?: (path: string, mode: FileReleaseMode) => void;
 
+  /** Called after a row links `path` (T-700 F2): a released file linked again is live again, and back on the meter. */
+  attachmentFileLinked?: (path: string) => void;
+
   /** Set by the DO while a blow-away import or restore replays: the wipe keeps files (the DO settles them after). */
   keepAttachmentFiles = false;
 
@@ -118,6 +121,19 @@ export class DoSqliteStore extends BunSqliteStore {
     const paths = this.attachmentPathsOf(id);
     const out = await super.forgetNote(id, opts);
     this.releaseUnreferencedAttachmentFiles(paths, "erase");
+    return out;
+  }
+
+  override async addAttachment(
+    noteId: string,
+    filePath: string,
+    mimeType: string,
+    metadata: Record<string, unknown> | undefined,
+    opts: { skillAuthority: SkillAuthority },
+  ): ReturnType<BunSqliteStore["addAttachment"]> {
+    const out = await super.addAttachment(noteId, filePath, mimeType, metadata, opts);
+    const linked = this.attachmentFileLinked;
+    if (linked) afterCommit(this.db as never, () => linked(filePath));
     return out;
   }
 

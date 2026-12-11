@@ -1477,8 +1477,8 @@ function topRank(ranks: string[]): string {
 /**
  * The History disclosure (Wave 4e). Paid: restore points, newest first, each
  * with a "Restore to a new vault" door — plus the standing caveats (restore
- * never touches this vault; files come back unless erased or cleared to stay
- * within the plan's storage, T-700 F2). Free:
+ * never touches this vault; files come back unless erased, discarded after
+ * transcription, or cleared to stay within the plan's storage, T-700 F2). Free:
  * the plan teaser — the internal DR snapshot is deliberately not mentioned.
  */
 function historySection(v: ConsoleVaultCard, csrfToken: string): string {
@@ -1493,7 +1493,7 @@ function historySection(v: ConsoleVaultCard, csrfToken: string): string {
   const body =
     entries.length === 0
       ? `<p class="muted" style="margin:.2rem 0 0">Nightly snapshots begin within a day — restore points will appear here.</p>`
-      : `<p class="muted" style="margin:.2rem 0 .5rem">Restoring never touches this vault — it creates a new one from the snapshot, attachment files included. A file you erased, or one cleared out to stay within your plan's storage, can't come back.</p>
+      : `<p class="muted" style="margin:.2rem 0 .5rem">Restoring never touches this vault — it creates a new one from the snapshot, attachment files included. Files you erased, audio discarded after transcription, and files cleared out to stay within your plan's storage can't come back.</p>
     <ul class="history">
       ${entries
         .map(

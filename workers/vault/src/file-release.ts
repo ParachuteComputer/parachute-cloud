@@ -232,6 +232,19 @@ export class PendingFileRelease {
       .map((r) => r.key);
   }
 
+  /** The bytes a pending key was released with, or null when it isn't pending. */
+  bytesOf(key: string): number | null {
+    if (!this.exists()) return null;
+    const rows = this.sql.exec<{ bytes: number }>("SELECT bytes FROM pending_file_release WHERE key = ?", key).toArray();
+    return rows.length > 0 ? rows[0]!.bytes : null;
+  }
+
+  /** Every pending key (a snapshot reads them before it exports, to name what's released while it runs). */
+  allKeys(): Set<string> {
+    if (!this.exists()) return new Set();
+    return new Set(this.sql.exec<{ key: string }>("SELECT key FROM pending_file_release").toArray().map((r) => r.key));
+  }
+
   has(key: string): boolean {
     if (!this.exists()) return false;
     return this.sql.exec("SELECT 1 AS x FROM pending_file_release WHERE key = ?", key).toArray().length > 0;
