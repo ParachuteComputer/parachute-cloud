@@ -142,10 +142,18 @@ export async function requestVaultDeletion(
     .bind(deletedAt, undoHash, name, owner.id)
     .run();
   if ((res.meta.changes ?? 0) === 0) {
+    // Already deleted, or no longer this owner's (a hand-over accepted a moment ago): say which.
+    const now2 = await getVault(db, name);
+    if (!now2 || now2.ownerUserId !== owner.id) {
+      return { ok: false, status: 403, error: "not_owner", message: `You do not own a vault named "${name}".` };
+    }
     return { ok: false, status: 409, error: "already_deleted", message: `"${name}" is already deleted. Undo it, or let it go.` };
   }
 
   if (!(await pushVaultDeleted(db, deps, owner.id, name, true, until))) {
+    // The push may have landed with its reply lost: tell the DO the opposite too (best effort), so it can't stay
+    // locked behind a D1 row that says the vault is live.
+    await pushVaultDeleted(db, deps, owner.id, name, false);
     await db
       .prepare(
         `UPDATE vaults SET deleted_at = NULL, delete_undo_hash = NULL, delete_purge_claimed_at = NULL, delete_purge_attempts = NULL
@@ -296,6 +304,8 @@ export async function restoreVault(
       )
       .bind(vault.deletedAt, prev?.h ?? null, prev?.a ?? 0, vault.name, vault.ownerUserId)
       .run();
+    // As on the request: the reopen may have landed with its reply lost, so lock it again (best effort) to match D1.
+    await pushVaultDeleted(db, deps, vault.ownerUserId, vault.name, true, undoUntil(vault.deletedAt));
     console.error(`event=vault_undo_push_failed vault=${vault.name} rolled_back=${(back.meta.changes ?? 0) > 0}`);
     return {
       ok: false,

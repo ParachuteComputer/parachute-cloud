@@ -549,7 +549,8 @@ export async function purgePrefix(bucket: R2Bucket, prefix: string): Promise<num
 /**
  * The refusal every tenant door gives a locked vault: 410 `vault_deleted` when the vault is deleted (T-700 F3, wins
  * over a closed account, so a vault deleted on its own reads as deleted whatever the account does), else 401
- * `account_closed`. `undo_until` goes to the owner only, never to a member (a member's token carries `member`).
+ * `account_closed`. `undo_until` goes to the owner's own credentials and apps, never to a member (a member's token
+ * carries `member`); `member: true` is also passed where the caller isn't known.
  */
 function lockedResponse(config: { deleted?: boolean; deleted_until?: string } | null | undefined, member?: boolean): Response {
   if (config?.deleted === true) {
@@ -4038,7 +4039,8 @@ export class VaultDO extends DurableObject {
     }
     if (closedKey !== undefined && (this.config?.closed === true || this.config?.deleted === true)) {
       await this.env.ATTACHMENTS.delete(closedKey);
-      return lockedResponse(this.config);
+      // No caller here to tell owner from member, so no undo_until.
+      return lockedResponse(this.config, true);
     }
     return null;
   }

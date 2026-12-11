@@ -364,7 +364,6 @@ app.post("/console/vaults/export", (c) => handleExportPost(c.env.DB, c.req.raw, 
 app.post("/console/vaults/disconnect", (c) => handleConsoleDisconnectPost(c.env.DB, c.req.raw, depsFor(c.env)));
 // Undo beside a deleted vault (T-700 F3, console-leave.ts).
 app.post("/console/vaults/undo-delete", (c) => handleConsoleVaultUndoPost(c.env.DB, c.req.raw, depsFor(c.env)));
-app.post("/console/vaults/undo-delete", (c) => handleConsoleVaultUndoPost(c.env.DB, c.req.raw, depsFor(c.env)));
 app.post("/console/delete", (c) => handleConsoleDeletePost(c.env, c.req.raw, depsFor(c.env), senderFor(c.env)));
 // The import door (the other half of the export door): session + CSRF + vault-
 // name validation + the account's vault limit (an import CREATES a vault), then the

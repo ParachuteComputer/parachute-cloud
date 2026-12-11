@@ -1552,11 +1552,6 @@ function connectedSection(v: ConsoleVaultCard, csrfToken: string, anchor: boolea
     </div>`;
 }
 
-/**
- * Delete my account (T-476) — the same request the API makes (account-delete.ts requestAccountDeletion), in its own
- * words: closed at once, 24 hours to undo from the mail, then erased. Closed by default; opened on a refusal, or on
- * arrival at #delete (the app's Settings link; consoleScript reveal).
- */
 /** The owner's deleted vaults inside their 24-hour window (T-700 F3): one line each, with Undo. Empty → nothing. */
 function deletedVaultsSection(deleted: { name: string; undoUntil: string }[], csrfToken: string): string {
   if (deleted.length === 0) return "";
@@ -1579,6 +1574,11 @@ function deletedVaultsSection(deleted: { name: string; undoUntil: string }[], cs
   </div>`;
 }
 
+/**
+ * Delete my account (T-476) — the same request the API makes (account-delete.ts requestAccountDeletion), in its own
+ * words: closed at once, 24 hours to undo from the mail, then erased. Closed by default; opened on a refusal, or on
+ * arrival at #delete (the app's Settings link; consoleScript reveal).
+ */
 function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: boolean, error?: string): string {
   return `<details id="delete" data-testid="delete-account"${error ? " open" : ""} style="margin-top:1.6rem">
     <summary style="color:var(--muted)">Delete my account</summary>

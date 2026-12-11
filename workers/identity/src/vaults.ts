@@ -543,14 +543,19 @@ export function namedVaultsInScopes(scopes: readonly string[]): string[] {
  * them in (a handover ends every member; this is the second lock), not mid-import, and both accounts live with the
  * member's address proven. Never admin: a member is never more than `write`.
  */
-export async function memberLevel(db: D1Database, userId: string, name: string): Promise<"read" | "write" | null> {
+export async function memberLevel(
+  db: D1Database,
+  userId: string,
+  name: string,
+  opts: { includeDeleted?: boolean } = {},
+): Promise<"read" | "write" | null> {
   const row = await db
     .prepare(
       `SELECT m.can AS can FROM vault_members m
          JOIN vaults v ON v.vault_id = m.vault_id AND v.owner_user_id = m.owner_user_id
          JOIN users o ON o.id = m.owner_user_id AND o.deleted_at IS NULL AND o.suspended_at IS NULL
          JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL AND u.suspended_at IS NULL AND u.email_verified = 1
-        WHERE v.name = ? AND m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL AND v.deleted_at IS NULL AND m.user_id <> v.owner_user_id`,
+        WHERE v.name = ? AND m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL${opts.includeDeleted ? "" : " AND v.deleted_at IS NULL"} AND m.user_id <> v.owner_user_id`,
     )
     .bind(name.toLowerCase(), userId)
     .first<{ can: string }>();
@@ -579,7 +584,8 @@ export async function unreachableNamedVaults(
       if (v && v.ownerUserId === userId) continue;
     }
     if (opts.members) {
-      const level = await memberLevel(db, userId, name);
+      // Refresh rotation (softDeletedOwned) keeps a member's sign-in through a soft-deleted vault's window too.
+      const level = await memberLevel(db, userId, name, { includeDeleted: opts.softDeletedOwned === true });
       const asked = scopes.filter((s) => vaultScopeName(s) === name).map((s) => s.split(":")[2]!);
       if (level !== null && asked.every((v) => (VERB_RANK[v] ?? 9) <= VERB_RANK[level]!)) continue;
     }

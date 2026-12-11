@@ -33,7 +33,7 @@ import { signAccessToken } from "../src/tokens.ts";
 import { getUserById } from "../src/users.ts";
 import { DRIP_CRON, handleScheduled } from "../src/ops.ts";
 import { VAULT_DELETE_UNDO_WINDOW_MS, handleVaultUndoLink, runVaultDeleteSweep } from "../src/vault-delete.ts";
-import { countVaultsForOwner, getVault, memberLevel } from "../src/vaults.ts";
+import { countVaultsForOwner, getVault, memberLevel, unreachableNamedVaults } from "../src/vaults.ts";
 import { CANONICAL_ORIGIN, CSRF, ISSUER, db, decodeJwtPayload, deps, seedSession, seedUser, seedVault } from "./helpers.ts";
 import { handleConsoleVaultUndoPost } from "../src/console-leave.ts";
 import app from "../src/index.ts";
@@ -49,7 +49,7 @@ interface FakeVault {
 }
 
 /** A stand-in for the vault worker's platform seam: config pushes, destroy, snapshot. */
-function fakeVaults(opts: { failDestroy?: Set<string>; failConfig?: Set<string> } = {}) {
+function fakeVaults(opts: { failDestroy?: Set<string>; failConfig?: Set<string>; loseReplyFor?: (body: Record<string, unknown> | null) => boolean } = {}) {
   const state = new Map<string, FakeVault>();
   const calls: { vault: string; method: string; path: string; body: Record<string, unknown> | null }[] = [];
   const of = (v: string) => {
@@ -71,6 +71,8 @@ function fakeVaults(opts: { failDestroy?: Set<string>; failConfig?: Set<string> 
         s.deleted = body.deleted;
         s.deletedUntil = body.deleted ? ((body.deleted_until as string | undefined) ?? null) : null;
       }
+      // The change landed, but its reply is lost (a 503 on the way back).
+      if (opts.loseReplyFor?.(body)) return Response.json({ error: "busy" }, { status: 503 });
       return Response.json({ name: vault, closed: s.closed, deleted: s.deleted, deleted_until: s.deletedUntil, caps: null, frozen: false, resolved_cap_bytes: 1 });
     }
     if (path === "/api/internal/destroy") {
@@ -240,6 +242,15 @@ describe("1. request: 202 + undo window, nothing destroyed", () => {
     expect((await getVault(db(), "sd1b-v"))?.deletedAt).toBeNull();
   });
 
+  test("a lock push whose reply is lost: the request fails with nothing changed, and the DO is told to reopen", async () => {
+    const { token } = await setup("sd1e@example.com", ["sd1e-v"]);
+    const fake = fakeVaults({ loseReplyFor: (b) => b?.deleted === true });
+    const res = await handleAccountVaultDelete(db(), del(token, "sd1e-v"), d(T0, fake.vaultFetch));
+    expect(res.status).toBe(502);
+    expect((await getVault(db(), "sd1e-v"))?.deletedAt).toBeNull();
+    expect(fake.of("sd1e-v").deleted).toBe(false);
+  });
+
   test("the nightly snapshot sweep leaves a deleted vault alone (a new snapshot would prune its restore points)", async () => {
     const { token } = await setup("sd1c@example.com", ["sd1c-live", "sd1c-gone"]);
     const fake = fakeVaults();
@@ -262,6 +273,13 @@ describe("1. request: 202 + undo window, nothing destroyed", () => {
     const fake = fakeVaults();
     expect((await handleAccountVaultDelete(db(), del(token, "sd1d-shared"), d(T0, fake.vaultFetch))).status).toBe(202);
     expect(await memberLevel(db(), member.id, "sd1d-shared")).toBeNull();
+    // A new mint (authorize, code) is refused; a refresh rotation keeps the member's sign-in for the undo.
+    const scopes = ["vault:sd1d-shared:read", "vault:sd1d-shared:write"];
+    expect(await unreachableNamedVaults(db(), member.id, scopes, { members: true })).toEqual(["sd1d-shared"]);
+    expect(await unreachableNamedVaults(db(), member.id, scopes, { members: true, softDeletedOwned: true })).toEqual([]);
+    // ...and that is still the member's level, never more, and never for someone who isn't one.
+    const stranger = await seedUser("sd1d-stranger@example.com");
+    expect(await unreachableNamedVaults(db(), stranger.id, scopes, { members: true, softDeletedOwned: true })).toEqual(["sd1d-shared"]);
   });
 });
 
@@ -320,6 +338,22 @@ describe("2. undo before expiry: everything back", () => {
     const second = await post();
     expect(second.status).toBe(400);
     expect((await json(second)).error).toBe("invalid_undo_token");
+  });
+});
+
+describe("2b. an undo whose reopen reply is lost stays deleted on both sides", () => {
+  test("D1 is marked deleted again and the DO is locked again, so the purge never erases a vault that is serving", async () => {
+    const { token } = await setup("sd2c@example.com", ["sd2c-v"]);
+    const ok = fakeVaults();
+    expect((await handleAccountVaultDelete(db(), del(token, "sd2c-v"), d(T0, ok.vaultFetch))).status).toBe(202);
+    const lossy = fakeVaults({ loseReplyFor: (b) => b?.deleted === false });
+    lossy.of("sd2c-v").deleted = true;
+    const res = await handleAccountVaultUndoDelete(db(), undo(token, "sd2c-v"), d(at(HOUR), lossy.vaultFetch));
+    expect(res.status).toBe(502);
+    expect((await getVault(db(), "sd2c-v"))?.deletedAt).toBe(T0.toISOString());
+    expect(lossy.of("sd2c-v")).toMatchObject({ deleted: true, deletedUntil: at(24 * HOUR).toISOString() });
+    // And the same undo works once the vault answers.
+    expect((await handleAccountVaultUndoDelete(db(), undo(token, "sd2c-v"), d(at(2 * HOUR), ok.vaultFetch))).status).toBe(200);
   });
 });
 

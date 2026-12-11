@@ -116,8 +116,9 @@ async function denyUnownedVaultMint(
   /** The minting client: Parachute's own web app may reach a vault shared with the subject (T-476), at its level. */
   client: OAuthClient,
   deps: OAuthDeps,
-  /** Refresh rotation only: a vault the subject owns but soft-deleted (T-700 F3) still passes, so a connected app keeps
-   *  its refresh token through the undo window (the vault answers 410 `vault_deleted` meanwhile) and resumes on undo. */
+  /** Refresh rotation only: a soft-deleted vault (T-700 F3) the subject owns, or is a member of, still passes, so a
+   *  connected app keeps its refresh token through the undo window (the vault answers 410 `vault_deleted` meanwhile)
+   *  and resumes on undo. A fresh authorization or code redemption is still refused. */
   opts: { softDeletedOwned?: boolean } = {},
 ): Promise<Response | null> {
   const members = isOwnWebClient(client);
