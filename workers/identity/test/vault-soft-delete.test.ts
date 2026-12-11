@@ -36,6 +36,9 @@ import { VAULT_DELETE_UNDO_WINDOW_MS, handleVaultUndoLink, runVaultDeleteSweep }
 import { countVaultsForOwner, getVault, memberLevel, unreachableNamedVaults } from "../src/vaults.ts";
 import { CANONICAL_ORIGIN, CSRF, ISSUER, db, decodeJwtPayload, deps, seedSession, seedUser, seedVault } from "./helpers.ts";
 import { handleConsoleVaultUndoPost } from "../src/console-leave.ts";
+import { renderConsoleFor } from "../src/console.ts";
+import { revokeAppKey } from "../src/account-keys.ts";
+import { runUsageRollup } from "../src/usage.ts";
 import app from "../src/index.ts";
 
 type VaultFetch = NonNullable<OAuthDeps["vaultFetch"]>;
@@ -75,6 +78,10 @@ function fakeVaults(opts: { failDestroy?: Set<string>; failConfig?: Set<string>;
       if (opts.loseReplyFor?.(body)) return Response.json({ error: "busy" }, { status: 503 });
       return Response.json({ name: vault, closed: s.closed, deleted: s.deleted, deleted_until: s.deletedUntil, caps: null, frozen: false, resolved_cap_bytes: 1 });
     }
+    if (path === "/api/internal/config" && req.method === "GET") {
+      return Response.json({ name: vault, db_bytes: 1, r2_bytes: 0, caps: null, frozen: false, transcription_enabled: false, transcribe_minutes_limit: 0, transcribe_minutes: 0, closed: s.closed, deleted: s.deleted, deleted_until: s.deletedUntil });
+    }
+    if (path === "/api/internal/keys/revoke") return Response.json({ revoked: true });
     if (path === "/api/internal/destroy") {
       if (opts.failDestroy?.has(vault)) return Response.json({ error: "busy" }, { status: 503 });
       s.destroyed++;
@@ -564,6 +571,62 @@ test("the staging purge hook 404s in production, and purges only the vault it na
   expect(await json(hook)).toMatchObject({ due: 1 });
   expect((await getVault(db(), "sd8-a"))?.deletePurgeClaimedAt).not.toBeNull();
   expect((await getVault(db(), "sd8-b"))?.deletePurgeClaimedAt).toBeNull();
+});
+
+describe("repairs and edges (review round 2)", () => {
+  test("the nightly rollup repairs a DO whose deleted flag disagrees with D1, both ways", async () => {
+    const { token } = await setup("sd9@example.com", ["sd9-gone", "sd9-live"]);
+    const fake = fakeVaults();
+    expect((await handleAccountVaultDelete(db(), del(token, "sd9-gone"), d(T0, fake.vaultFetch))).status).toBe(202);
+    // Both pushes and their compensations lost: the DO is live while D1 says deleted, and the other way round.
+    fake.of("sd9-gone").deleted = false;
+    fake.of("sd9-live").deleted = true;
+    await runUsageRollup(env, d(at(HOUR), fake.vaultFetch), { onlyVault: "sd9-gone" });
+    await runUsageRollup(env, d(at(HOUR), fake.vaultFetch), { onlyVault: "sd9-live" });
+    expect(fake.of("sd9-gone")).toMatchObject({ deleted: true, deletedUntil: at(24 * HOUR).toISOString() });
+    expect(fake.of("sd9-live").deleted).toBe(false);
+    // Agreeing flags are left alone.
+    const before = fake.calls.length;
+    await runUsageRollup(env, d(at(2 * HOUR), fake.vaultFetch), { onlyVault: "sd9-gone" });
+    expect(fake.calls.slice(before).filter((c) => c.method === "PUT" && c.body && "deleted" in c.body)).toEqual([]);
+  });
+
+  test("an app key revoked while its vault is deleted still reaches the vault", async () => {
+    const { userId, token } = await setup("sd10@example.com", ["sd10-v"]);
+    const fake = fakeVaults();
+    expect((await handleAccountVaultDelete(db(), del(token, "sd10-v"), d(T0, fake.vaultFetch))).status).toBe(202);
+    const jti = await seedVaultToken(userId, "sd10-v");
+    const out = await revokeAppKey(db(), d(at(HOUR), fake.vaultFetch), userId, {
+      name: "leaked", jti, vault_name: "sd10-v", can: "write", created_at: T0.toISOString(), expires_at: "2027-12-31T00:00:00.000Z", last_used_at: null, revoked_at: null, permissions: null,
+    } as never);
+    expect(out.refused_now).toBe(true);
+    expect(fake.calls.some((c) => c.vault === "sd10-v" && c.path === "/api/internal/keys/revoke")).toBe(true);
+  });
+
+  test("past its window (or claimed) a deleted vault reads 'being erased', with no Undo", async () => {
+    const { userId, token, read } = await setup("sd11@example.com", ["sd11-v"]);
+    const fake = fakeVaults();
+    expect((await handleAccountVaultDelete(db(), del(token, "sd11-v"), d(T0, fake.vaultFetch))).status).toBe(202);
+    const list = await json(await handleAccountVaultsList(db(), new Request(`${ISSUER}/account/vaults`, { headers: { authorization: `Bearer ${read}` } }), deps(() => at(25 * HOUR))));
+    expect(list.deleted_vaults).toEqual([{ name: "sd11-v", deleted_at: T0.toISOString(), undo_until: at(24 * HOUR).toISOString(), erasing: true }]);
+    const sid = await seedSession(userId);
+    const page = await (await renderConsoleFor(db(), new Request(`${CANONICAL_ORIGIN}/console`, { headers: { cookie: `parachute_id_session=${sid}` } }), deps(() => at(25 * HOUR)), (await getUserById(db(), userId))!)).text();
+    const at0 = page.indexOf('data-testid="deleted-vaults"');
+    const section = page.slice(at0, page.indexOf("</div>", at0));
+    expect(section).toContain("Being erased.");
+    expect(section).not.toContain("undo-vault-delete");
+  });
+
+  test("the staging purge hook refuses a vault whose owner isn't a test (@example.com) account", async () => {
+    const { id: userId } = await seedUser("tester@parachute.computer");
+    await seedVault("sd12-real", userId);
+    const token = await accountToken(userId);
+    const fake = fakeVaults();
+    expect((await handleAccountVaultDelete(db(), del(token, "sd12-real"), d(new Date(), fake.vaultFetch))).status).toBe(202);
+    const hook = await app.fetch(new Request(`${ISSUER}/__test/vault-delete/sweep?vault=sd12-real`, { method: "POST" }), env);
+    expect(hook.status).toBe(403);
+    expect((await getVault(db(), "sd12-real"))?.deletePurgeClaimedAt).toBeNull();
+  });
 });
 
 test("the undo window is 24 hours", () => {

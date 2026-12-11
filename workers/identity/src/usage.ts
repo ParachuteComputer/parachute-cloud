@@ -27,6 +27,7 @@
  * {@link RECONCILE_RUN_CAP} (pushes); same injectable-clock shape as
  * ops.ts/drip.ts so the tests drive the exact code the cron does.
  */
+import { reconcileVaultDeleted } from "./vault-delete.ts";
 import { bumpHealth, parseVaultHealth, storeVaultHealth } from "./health-counters.ts";
 import type { Env } from "./env.ts";
 import type { EmailSender } from "./email.ts";
@@ -328,6 +329,15 @@ export async function runUsageRollup(
           const outcome = await reconcileVaultEntitlement(env.DB, deps, v, usage.entitlement);
           if (outcome.pushed) pushes++;
           if (outcome.repaired) reconciled++;
+          // The vault-deleted flag (T-700 F3), against `vaults.deleted_at`: a request or undo whose push and its
+          // compensation both failed is repaired here, as a stuck `closed` is above.
+          if (usage.entitlement?.deleted !== undefined) {
+            const fixed = await reconcileVaultDeleted(env.DB, deps, v.name, v.owner_user_id, usage.entitlement.deleted);
+            if (fixed !== null) {
+              pushes++;
+              if (fixed) reconciled++;
+            }
+          }
         }
       } catch (err) {
         console.error(

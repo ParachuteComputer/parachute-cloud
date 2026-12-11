@@ -34,7 +34,8 @@ window (`REFRESH_GRACE_MS`), family revocation on replay.
 
 A vault delete erases nothing for 24 hours, on every plan. The vault is refused at once (410 `vault_deleted`, with
 `undo_until` for the owner), its name stays taken and its slot is freed; notes, files, restore points and connected
-apps all come back on undo. The hourly tick then destroys it. Code: `src/vault-delete.ts`; columns: migration
+apps all come back on undo. The hourly tick then destroys it; the nightly usage rollup repairs a DO whose `deleted`
+flag disagrees with D1. Code: `src/vault-delete.ts`; columns: migration
 `0040_vault_soft_delete.sql`.
 
 | Route | What |
@@ -43,7 +44,7 @@ apps all come back on undo. The hourly tick then destroys it. Code: `src/vault-d
 | `POST /account/vaults/<name>/undo-delete` | the owner's undo (account token, admin). 410 `undo_window_expired` once the window closed or the purge claimed it; 409 `account_closed` while the owner's account is being deleted |
 | `GET`/`POST /account/undo-vault-delete?token=` | the mailed link: GET never changes anything (a page, or `{restorable, name, undo_until}` for JSON); POST undoes |
 | `POST /console/vaults/undo-delete` | the console's Undo button beside a deleted vault |
-| `GET /account/vaults` | live vaults in `vaults`; deleted ones in `deleted_vaults` `[{name, deleted_at, undo_until}]` (present only when there is one) |
+| `GET /account/vaults` | live vaults in `vaults`; deleted ones in `deleted_vaults` `[{name, deleted_at, undo_until, erasing?}]` (present only when there is one; `erasing: true` once the window has passed or the purge has claimed it) |
 
 ## Handing a vault to another account (T-446)
 

@@ -50,7 +50,7 @@ import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
 import { signAccessToken, validateAccessToken } from "./tokens.ts";
 import { getUserById } from "./users.ts";
 import { callVaultApi } from "./vault-call.ts";
-import { userOwnsVault } from "./vaults.ts";
+import { getVault, userOwnsVault } from "./vaults.ts";
 
 export const APP_KEY_CLIENT_ID = "parachute-app-key";
 export const APP_KEY_MAX_TTL_SECONDS = 365 * 24 * 60 * 60;
@@ -520,7 +520,9 @@ export async function revokeAppKey(db: D1Database, deps: OAuthDeps, userId: stri
   // key; the revocation list covers the rest).
   // The push is idempotent, so a retried revoke (whose first push failed) pushes again.
   const unexpired = row.expires_at > stamp && row.vault_name !== MULTI_VAULT_KEY_VAULT;
-  const stillOwned = unexpired && (await userOwnsVault(db, userId, row.vault_name));
+  // A soft-deleted vault (T-700 F3) is still the owner's and may come back on undo: it must hear the revoke too.
+  const keyVault = unexpired ? await getVault(db, row.vault_name) : null;
+  const stillOwned = keyVault !== null && keyVault.ownerUserId === userId;
   await db.batch([
     db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL").bind(stamp, row.jti),
     db.prepare("UPDATE app_keys SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL").bind(stamp, row.jti),

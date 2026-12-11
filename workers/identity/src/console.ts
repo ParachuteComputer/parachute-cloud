@@ -369,7 +369,7 @@ export async function renderConsoleFor(
   // Live vaults get cards; soft-deleted ones (T-700 F3) render apart, each with its undo time and button.
   const allVaults = await listVaultsForOwner(db, user.id);
   const vaults = allVaults.filter((v) => v.deletedAt === null);
-  const deletedVaults = deletedVaultsOf(allVaults);
+  const deletedVaults = deletedVaultsOf(allVaults, deps.now?.() ?? new Date());
   const cards = vaults.map((v) => cardFor(v.name, deps));
   // Latest recorded usage per vault (the daily rollup's `vault_usage` rows,
   // usage.ts). A vault without a row yet — created since the last rollup, or
@@ -1098,7 +1098,8 @@ export async function restoreSnapshotCore(
       targetName = name;
       break;
     }
-    if (existing.ownerUserId === user.id && isRestorePending(existing)) {
+    // Never a soft-deleted one (T-700 F3): a restore must not land in a vault being deleted.
+    if (existing.ownerUserId === user.id && isRestorePending(existing) && existing.deletedAt === null) {
       const outcome = await restoreOutcome(db, deps, user.id, name);
       if (outcome === "unfinished") {
         targetName = name;

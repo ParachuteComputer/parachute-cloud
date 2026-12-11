@@ -819,12 +819,17 @@ app.post("/__test/account-delete/sweep", (c) => {
   return handleTestAccountDeleteSweep(c.env, c.req.raw, deps, senderFor(c.env));
 });
 // Staging/dev-only: purge one named soft-deleted vault now, waiving its window (T-700 F3) — the smoke's cleanup, so
-// its test vaults don't sit deleted for a day. Same gate as the hooks around it; 404 in production (smoke-prod).
+// its test vaults don't sit deleted for a day. Same gate as the hooks around it; 404 in production (smoke-prod). Like
+// /__test/account-delete/sweep, only for an owner at the test domain (@example.com): never a tester's own vault.
 app.post("/__test/vault-delete/sweep", async (c) => {
   const deps = depsFor(c.env);
   if (!deps.exposeDevLinks) return c.notFound();
-  const vault = c.req.query("vault") ?? "";
+  const vault = (c.req.query("vault") ?? "").toLowerCase();
   if (!vault) return c.json({ error: "vault required" }, 400);
+  const owner = await c.env.DB.prepare("SELECT u.email AS email FROM vaults v JOIN users u ON u.id = v.owner_user_id WHERE v.name = ?")
+    .bind(vault)
+    .first<string>("email");
+  if (!owner || !owner.toLowerCase().endsWith("@example.com")) return c.json({ error: "only a vault owned by an @example.com account" }, 403);
   return c.json(await runVaultDeleteSweep(c.env, deps, deps.now?.() ?? new Date(), { sender: senderFor(c.env), onlyVault: vault, waiveWindow: true }));
 });
 app.post("/__test/account-delete/report", (c) => {

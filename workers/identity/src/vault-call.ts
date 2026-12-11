@@ -336,6 +336,8 @@ export interface ResolvedVaultEntitlement {
   /** The account-closed lock (T-318 delete request). Optional: an older vault
    *  worker doesn't report it. */
   closed?: boolean;
+  /** The vault-deleted lock (T-700 F3). Absent from an older vault worker, which never sets it. */
+  deleted?: boolean;
 }
 
 /** The usage split GET /api/internal/config reports (the rollup's read). */
@@ -431,6 +433,7 @@ export async function readVaultUsage(
     transcribe_minutes?: unknown;
     notes_changed_24h?: unknown;
     closed?: unknown;
+    deleted?: unknown;
     health?: unknown;
   };
   if (typeof body.db_bytes !== "number" || typeof body.r2_bytes !== "number") {
@@ -468,6 +471,7 @@ export async function readVaultUsage(
         transcriptionEnabled: body.transcription_enabled as boolean,
         transcribeMinutesLimit: body.transcribe_minutes_limit as number,
         closed: body.closed === true,
+        ...(typeof body.deleted === "boolean" ? { deleted: body.deleted } : {}),
       };
     } catch (err) {
       // Distinct from the rollback log the rollup emits: this vault DID answer

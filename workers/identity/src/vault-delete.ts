@@ -568,11 +568,41 @@ export async function runVaultDeleteSweep(
   return summary;
 }
 
+/**
+ * The nightly repair of the DO's `deleted` flag against D1 (the usage rollup reads the flag with the usage). D1 is the
+ * truth: `deleted_at` set means the DO must refuse. Re-reads the row fresh before pushing. Returns null when they
+ * already agree (or the row is gone or changed hands), else whether the repair push landed.
+ */
+export async function reconcileVaultDeleted(
+  db: D1Database,
+  deps: OAuthDeps,
+  name: string,
+  ownerUserId: string,
+  doDeleted: boolean,
+): Promise<boolean | null> {
+  const row = await getVault(db, name);
+  if (!row || row.ownerUserId !== ownerUserId) return null;
+  const want = row.deletedAt !== null;
+  if (want === doDeleted) return null;
+  const ok = await pushVaultDeleted(db, deps, ownerUserId, name, want, want ? undoUntil(row.deletedAt!) : undefined);
+  console.log(`event=vault_deleted_reconciled vault=${name} deleted=${want} ok=${ok}`);
+  return ok;
+}
+
 // --- CONSOLE -----------------------------------------------------------------------------------------------------
 
-/** The owner's soft-deleted vaults, for the console's "Deleted" section and `GET /account/vaults`. */
-export function deletedVaultsOf(vaults: readonly Vault[]): { name: string; deletedAt: string; undoUntil: string }[] {
+/**
+ * The owner's soft-deleted vaults, for the console's "Deleted" section and `GET /account/vaults`. `erasing`: the
+ * window has passed or the purge has claimed it (a purge can defer for a while), so there is no undo to offer.
+ */
+export function deletedVaultsOf(
+  vaults: readonly Vault[],
+  now: Date = new Date(),
+): { name: string; deletedAt: string; undoUntil: string; erasing: boolean }[] {
   return vaults
     .filter((v) => v.deletedAt !== null)
-    .map((v) => ({ name: v.name, deletedAt: v.deletedAt!, undoUntil: undoUntil(v.deletedAt!) }));
+    .map((v) => {
+      const until = undoUntil(v.deletedAt!);
+      return { name: v.name, deletedAt: v.deletedAt!, undoUntil: until, erasing: v.deletePurgeClaimedAt !== null || !(now.toISOString() < until) };
+    });
 }

@@ -294,7 +294,12 @@ export async function handleAccountVaultsList(db: D1Database, req: Request, deps
       usage: row ? { notes_bytes: row.dbBytes, attachment_bytes: row.r2Bytes } : null,
     };
   });
-  const deleted = deletedVaultsOf(all).map((d) => ({ name: d.name, deleted_at: d.deletedAt, undo_until: d.undoUntil }));
+  const deleted = deletedVaultsOf(all, deps.now?.() ?? new Date()).map((d) => ({
+    name: d.name,
+    deleted_at: d.deletedAt,
+    undo_until: d.undoUntil,
+    ...(d.erasing ? { erasing: true } : {}),
+  }));
   // Only when there is one: every other account's list keeps its exact shape.
   return jsonResponse({ vaults: list, ...(deleted.length > 0 ? { deleted_vaults: deleted } : {}) }, 200, { "cache-control": "no-store" });
 }
