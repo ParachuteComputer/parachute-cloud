@@ -154,13 +154,25 @@ export async function requestVaultDeletion(
     // The push may have landed with its reply lost: tell the DO the opposite too (best effort), so it can't stay
     // locked behind a D1 row that says the vault is live.
     await pushVaultDeleted(db, deps, owner.id, name, false);
-    await db
-      .prepare(
-        `UPDATE vaults SET deleted_at = NULL, delete_undo_hash = NULL, delete_purge_claimed_at = NULL, delete_purge_attempts = NULL
-          WHERE name = ? AND owner_user_id = ? AND deleted_at = ? AND delete_undo_hash = ?`,
-      )
-      .bind(name, owner.id, deletedAt, undoHash)
-      .run();
+    try {
+      await db
+        .prepare(
+          `UPDATE vaults SET deleted_at = NULL, delete_undo_hash = NULL, delete_purge_claimed_at = NULL, delete_purge_attempts = NULL
+            WHERE name = ? AND owner_user_id = ? AND deleted_at = ? AND delete_undo_hash = ?`,
+        )
+        .bind(name, owner.id, deletedAt, undoHash)
+        .run();
+    } catch (err) {
+      // The row stays marked deleted: the account page lists it under Deleted with its Undo, and the nightly
+      // repair pushes the flag to the DO. Say so rather than claim nothing was deleted.
+      console.error(`event=vault_delete_rollback_failed vault=${name} error=${err instanceof Error ? err.message : String(err)}`);
+      return {
+        ok: false,
+        status: 502,
+        error: "vault_unavailable",
+        message: `The vault couldn't be reached to close it. It may be listed as deleted: undo it from your account page within 24 hours to keep it.`,
+      };
+    }
     return {
       ok: false,
       status: 502,

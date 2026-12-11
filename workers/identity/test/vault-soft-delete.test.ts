@@ -31,7 +31,7 @@ import { vaultLimitFor } from "../src/plans.ts";
 import { runSnapshotSweep } from "../src/snapshots.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { getUserById } from "../src/users.ts";
-import { DRIP_CRON, handleScheduled } from "../src/ops.ts";
+import { DRIP_CRON, SNAPSHOT_CRON, handleScheduled } from "../src/ops.ts";
 import { VAULT_DELETE_UNDO_WINDOW_MS, handleVaultUndoLink, runVaultDeleteSweep } from "../src/vault-delete.ts";
 import { countVaultsForOwner, getVault, memberLevel, unreachableNamedVaults } from "../src/vaults.ts";
 import { CANONICAL_ORIGIN, CSRF, ISSUER, db, decodeJwtPayload, deps, seedSession, seedUser, seedVault } from "./helpers.ts";
@@ -439,6 +439,14 @@ describe("4. the hourly purge after 24 hours", () => {
     expect((await handleAccountVaultDelete(db(), del(token, "sd4b-v"), d(T0, fake.vaultFetch))).status).toBe(202);
     await handleScheduled(DRIP_CRON, env, recordingSender().sender, { now: () => at(25 * HOUR) });
     expect((await getVault(db(), "sd4b-v"))?.deletePurgeClaimedAt).toBe(at(25 * HOUR).toISOString());
+  });
+
+  test("the nightly snapshot tick runs it too (a personal door has no hourly tick)", async () => {
+    const { token } = await setup("sd4c@example.com", ["sd4c-v"]);
+    const fake = fakeVaults();
+    expect((await handleAccountVaultDelete(db(), del(token, "sd4c-v"), d(T0, fake.vaultFetch))).status).toBe(202);
+    await handleScheduled(SNAPSHOT_CRON, env, recordingSender().sender, { now: () => at(25 * HOUR) }).catch(() => {});
+    expect((await getVault(db(), "sd4c-v"))?.deletePurgeClaimedAt).toBe(at(25 * HOUR).toISOString());
   });
 });
 

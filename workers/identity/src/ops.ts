@@ -193,7 +193,24 @@ export async function handleScheduled(cron: string, env: Env, sender: EmailSende
     const sweepDeps = depsForEnv(env);
     if (deps.now) sweepDeps.now = deps.now;
     // The sender goes in so a failed vault backup pages the operator.
-    await runSnapshotSweep(env, sweepDeps, { sender, fetchFn: deps.webhookFetchFn });
+    let snapshotError: unknown = null;
+    try {
+      await runSnapshotSweep(env, sweepDeps, { sender, fetchFn: deps.webhookFetchFn });
+    } catch (err) {
+      snapshotError = err;
+      console.error(`event=snapshot_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
+    }
+    // The vault-delete purge again, nightly (T-700 F3): a personal door's only cron is this one, so without it a
+    // deleted vault there would never be erased. On Cloud the hourly tick has usually done it already; the claim
+    // makes a second run a no-op. After the snapshots, which skip deleted vaults.
+    try {
+      const purgeDeps = depsForEnv(env);
+      if (deps.now) purgeDeps.now = deps.now;
+      await runVaultDeleteSweep(env, purgeDeps, deps.now?.() ?? new Date(), { sender });
+    } catch (err) {
+      console.error(`event=vault_delete_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (snapshotError) throw snapshotError;
   } else {
     await runHealthCheck(env, sender, deps);
   }
