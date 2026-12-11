@@ -85,7 +85,13 @@ function interceptSnapshotPost(
 /** Intercept the restore flow's two vault calls for a TARGET vault. */
 function interceptRestoreFlow(
   target: string,
-  opts: { restoreStatus?: number; captureRestoreBody?: (b: string) => void; captureAuth?: (a: string | undefined) => void } = {},
+  opts: {
+    restoreStatus?: number;
+    captureRestoreBody?: (b: string) => void;
+    captureAuth?: (a: string | undefined) => void;
+    /** The vault's `files` counts (T-700 F2); absent = a vault worker from before file restore. */
+    files?: { copied: number; released: number; missing: number };
+  } = {},
 ): void {
   // pushVaultCap (best-effort PUT — the restore path pushes the plan cap).
   fetchMock
@@ -108,7 +114,7 @@ function interceptRestoreFlow(
     })
     .reply(
       opts.restoreStatus ?? 200,
-      { restored: true, stats: { notes_created: 3 } },
+      { restored: true, stats: { notes_created: 3 }, ...(opts.files ? { files: opts.files } : {}) },
       { headers: { "content-type": "application/json" } },
     );
 }
@@ -660,9 +666,10 @@ describe("console History", () => {
     expect(html).toContain(`value="${entry.key}"`); // the restore form's key
     expect(html).toContain('action="/console/vaults/restore"');
     expect(html).toContain("Restore to a new vault");
-    // The standing caveats: never touches this vault + no attachment binaries.
+    // The standing caveats: never touches this vault; files come back unless erased or cleared out (T-700 F2).
     expect(html).toContain("Restoring never touches this vault");
-    expect(html).toContain("don't include attachment files");
+    expect(html).toContain("attachment files included");
+    expect(html).not.toContain("don't include attachment files");
   });
 
   test('paid with no rows yet → "snapshots begin within a day"', async () => {
@@ -740,7 +747,8 @@ describe("restore POST", () => {
     expect(payload.scope).toBe(`vault:${target}:admin`);
     expect(payload.client_id).toBe("parachute-console");
 
-    // The success notice (with the attachments caveat) renders for the owner.
+    // The success notice renders for the owner. A vault worker from before file restore reports no counts, so the
+    // notice says nothing about files.
     const conRes = await worker.fetch(
       new Request(`${ISSUER}/console?restored=${encodeURIComponent(target)}`, {
         headers: { cookie: sessionCookie(await seedSession(userId)) },
@@ -750,7 +758,42 @@ describe("restore POST", () => {
     const html = await conRes.text();
     expect(html).toContain(`Snapshot restored into &quot;${target}&quot;`);
     expect(html).toContain("the original is untouched");
-    expect(html).toContain("don&#39;t include attachment files");
+    expect(html).not.toContain("came back");
+  });
+
+  test("restore with files: the vault's file counts ride the redirect into the notice (T-700 F2)", async () => {
+    const { id: userId } = await seedUser("rp-files@example.com");
+    await env.DB.prepare("UPDATE users SET plan = 'standard' WHERE id = ?").bind(userId).run();
+    await seedVault("rp-f", userId);
+    const entry = wireEntry("rp-f", "2026-07-02T04:00:00.000Z");
+    await seedMirrorRow("rp-f", entry);
+    const target = restoredVaultName("rp-f", new Date());
+    interceptRestoreFlow(target, { files: { copied: 2, released: 1, missing: 1 } });
+
+    const res = await quietly(async () =>
+      app.fetch(restoreReq({ vault: "rp-f", key: entry.key }, sessionCookie(await seedSession(userId))), env),
+    );
+    expect(res.status).toBe(302);
+    const location = res.headers.get("location")!;
+    expect(location).toBe(`/console?restored=${encodeURIComponent(target)}&files=2&files_missing=1`);
+
+    const html = await (
+      await worker.fetch(new Request(`${ISSUER}${location}`, { headers: { cookie: sessionCookie(await seedSession(userId)) } }), env)
+    ).text();
+    expect(html).toContain("2 attachment files came back.");
+    expect(html).toContain("1 file wasn&#39;t there any more; its note keeps its reference.");
+
+    // A vault with no files says nothing about them.
+    const quiet = await (
+      await worker.fetch(
+        new Request(`${ISSUER}/console?restored=${encodeURIComponent(target)}&files=0&files_missing=0`, {
+          headers: { cookie: sessionCookie(await seedSession(userId)) },
+        }),
+        env,
+      )
+    ).text();
+    expect(quiet).toContain("the original is untouched");
+    expect(quiet).not.toContain("came back");
   });
 
   test("a second same-day restore after one that SUCCEEDED makes <target>-2 and never replays into the first", async () => {

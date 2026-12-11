@@ -6,8 +6,9 @@
  * equality check). Also pinned:
  *   - blow-away semantics: the target's welcome seed is wiped — the restored
  *     vault equals the snapshot exactly, nothing more;
- *   - the v1 attachments contract, honestly: attachment ROWS restore (notes
- *     reference their files), binaries are ABSENT (404 from storage);
+ *   - attachments: the ROWS restore from the tar, and their FILES are copied
+ *     from the source vault's R2 prefix (T-700 F2; the tar carries no bytes);
+ *     the file-retention cases are in snapshot-restore-files.test.ts;
  *   - guards: restore-into-self refused, key confinement to the source's
  *     snapshots/ prefix, missing tarball → 404, tenant tokens → 403;
  *   - a restore larger than the target cap lands anyway (over-cap →
@@ -100,7 +101,7 @@ async function normalizedExport(vault: string): Promise<Array<[string, string]>>
 }
 
 describe("restore — end to end (snapshot → new vault → equality)", () => {
-  it("restores notes/tags/links byte-equal; attachments referenced but absent; what the target held is wiped", async () => {
+  it("restores notes/tags/links byte-equal; attachment files come back; what the target held is wiped", async () => {
     const src = freshVault("rs");
     const { noteId, attachmentPath } = await seedSource(src);
     const snap = await takeSnapshot(src);
@@ -115,6 +116,7 @@ describe("restore — end to end (snapshot → new vault → equality)", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       restored: boolean;
+      files: { copied: number; released: number; missing: number };
       stats: { notes_created: number; notes_wiped: number; schemas_restored: number; attachments_referenced: number; skipped_links: number };
     };
     expect(body.restored).toBe(true);
@@ -123,6 +125,7 @@ describe("restore — end to end (snapshot → new vault → equality)", () => {
     expect(body.stats.schemas_restored).toBeGreaterThanOrEqual(1);
     expect(body.stats.attachments_referenced).toBe(1);
     expect(body.stats.skipped_links).toBe(0);
+    expect(body.files).toEqual({ copied: 1, released: 0, missing: 0 });
 
     // THE equality check: portable-md export of source and target match
     // byte-for-byte (modulo vault name + re-minted attachment row ids) —
@@ -141,12 +144,14 @@ describe("restore — end to end (snapshot → new vault → equality)", () => {
     const note = (await restored.json()) as { attachments: Array<{ path: string }>; tags: string[] };
     expect(note.tags).toContain("project");
 
-    // v1 attachments honesty: the ROW is back (same path)…
+    // The ROW is back (same path)…
     expect(note.attachments.length).toBe(1);
     expect(note.attachments[0]!.path).toBe(attachmentPath);
-    // …the binary is not (absent from the target's storage), while the
-    // source still serves it.
-    expect((await op(dst, `/api/storage/${attachmentPath}`)).status).toBe(404);
+    // …and so is its file, copied into the target's own prefix, while the
+    // source still serves its copy.
+    const copied = await op(dst, `/api/storage/${attachmentPath}`);
+    expect(copied.status).toBe(200);
+    expect([...new Uint8Array(await copied.arrayBuffer())]).toEqual([7, 7, 7, 7]);
     expect((await op(src, `/api/storage/${attachmentPath}`)).status).toBe(200);
 
     // The ORIGINAL vault is untouched: still exports the same set.

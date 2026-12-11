@@ -159,9 +159,9 @@ function linkOptFor(db: unknown, tagScope: TagScopeCtx): { linkVisible?: (noteId
 }
 
 /**
- * Runtime deps a handler needs beyond the store. `deleteObject` is provided by
- * the DO so the R2 delete AND the storage-meter decrement stay together in the
- * one place that owns the meter (see VaultDO.deleteObject).
+ * Runtime deps a handler needs beyond the store. An attachment's file is not
+ * this handler's to delete: the store hands every file no row holds any more to
+ * the DO's one release path (T-700 F2, file-release.ts).
  *
  * `scheduleTranscription` arms the DO's transcription alarm when a
  * `transcribe:true` attachment link lands (cloud#56) — the alarm drains the
@@ -169,7 +169,6 @@ function linkOptFor(db: unknown, tagScope: TagScopeCtx): { linkVisible?: (noteId
  */
 export type RestDeps = {
   vaultName: string;
-  deleteObject: (relativePath: string) => Promise<void>;
   scheduleTranscription: () => Promise<void>;
 };
 
@@ -1588,12 +1587,7 @@ async function handleNotesInner(
         store.deleteAttachment(note.id, attId, { skillAuthority: callerSkillAuthority }),
       );
       if (!result.deleted) return json({ error: "Not found", error_type: "not_found" }, 404);
-      // Orphan-delete the R2 object only when no other attachment references it
-      // (bun unlinks the fs file here; cloud deletes the R2 key AND decrements
-      // the storage meter — deleteObject owns both, see VaultDO.deleteObject).
-      if (result.path && result.orphaned) {
-        try { await deps.deleteObject(result.path); } catch {}
-      }
+      // The file is the store's to release (DoSqliteStore.deleteAttachment → the DO's release path, T-700 F2).
       const headers = !delAttHideSkills && delAttRevAfter !== undefined ? { "X-Parachute-Skills-Rev-After": delAttRevAfter } : undefined;
       return new Response(null, { status: 204, headers });
     }

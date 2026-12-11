@@ -423,13 +423,21 @@ export function restoredVaultName(source: string, now: Date, n = 1): string {
   return `${base}${suffix}`;
 }
 
+/** What a restore did with the attachment files (T-700 F2): copied from the source vault, let go on purpose (discarded
+ *  after transcription), or not found. Absent when the vault worker predates file restore. */
+export interface RestoreFiles {
+  copied: number;
+  released: number;
+  missing: number;
+}
+
 /**
  * Ask the TARGET vault's DO to replay the source snapshot into itself
  * (`POST /api/internal/restore` through the mint seam). NOT best-effort:
  * failures throw to the caller — the console reports them honestly (the
  * target vault row is kept: partial content is the owner's own snapshot
  * data, and a retry reuses + re-wipes the target while it is still flagged
- * import-pending).
+ * import-pending). Returns the file counts the vault reported, if any.
  */
 export async function callVaultRestore(
   db: D1Database,
@@ -438,7 +446,7 @@ export async function callVaultRestore(
   targetVault: string,
   sourceVault: string,
   snapshotKey: string,
-): Promise<void> {
+): Promise<RestoreFiles | undefined> {
   const res = await callVaultApi(db, deps, {
     userId: ownerUserId,
     vaultName: targetVault,
@@ -448,4 +456,8 @@ export async function callVaultRestore(
     jsonBody: { source_vault: sourceVault, snapshot_key: snapshotKey },
   });
   if (!res.ok) throw new Error(`internal restore POST → HTTP ${res.status}`);
+  const body = (await res.json().catch(() => null)) as { files?: Partial<RestoreFiles> } | null;
+  const f = body?.files;
+  const n = (x: unknown) => (typeof x === "number" && Number.isSafeInteger(x) && x >= 0 ? x : 0);
+  return f && typeof f === "object" ? { copied: n(f.copied), released: n(f.released), missing: n(f.missing) } : undefined;
 }
