@@ -517,6 +517,21 @@ describe("the console shows a deleted vault apart, with Undo", () => {
   });
 });
 
+test("the staging purge hook 404s in production, and purges only the vault it names elsewhere", async () => {
+  const prod = { ...env, ENVIRONMENT: "production" };
+  const res = await app.fetch(new Request(`${ISSUER}/__test/vault-delete/sweep?vault=x`, { method: "POST" }), prod);
+  expect(res.status).toBe(404);
+  const { token } = await setup("sd8@example.com", ["sd8-a", "sd8-b"]);
+  const fake = fakeVaults();
+  for (const v of ["sd8-a", "sd8-b"]) expect((await handleAccountVaultDelete(db(), del(token, v), d(new Date(), fake.vaultFetch))).status).toBe(202);
+  // In-test the hook's vault calls go to the unreachable vault origin, so its destroy defers; it still claims only sd8-a.
+  const hook = await app.fetch(new Request(`${ISSUER}/__test/vault-delete/sweep?vault=sd8-a`, { method: "POST" }), env);
+  expect(hook.status).toBe(200);
+  expect(await json(hook)).toMatchObject({ due: 1 });
+  expect((await getVault(db(), "sd8-a"))?.deletePurgeClaimedAt).not.toBeNull();
+  expect((await getVault(db(), "sd8-b"))?.deletePurgeClaimedAt).toBeNull();
+});
+
 test("the undo window is 24 hours", () => {
   expect(VAULT_DELETE_UNDO_WINDOW_MS).toBe(24 * HOUR);
 });

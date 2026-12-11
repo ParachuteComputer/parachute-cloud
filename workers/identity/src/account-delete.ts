@@ -1040,7 +1040,7 @@ async function purgeAccountRows(
  *      converged marker, so a retry after a partial pass costs nothing.
  *   2. Every owned vault: `callVaultDestroy` (the DO's SQLite and the whole
  *      `vault-<name>/` R2 prefix), then `deleteVaultD1Rows` — the SAME pair
- *      the single-vault delete door drives, in the same destroy-then-D1 order,
+ *      the vault-delete purge drives (vault-delete.ts), in the same destroy-then-D1 order,
  *      so a failed destroy always leaves the ownership row behind to retry
  *      from. A vault that fails defers the WHOLE account: the user row must
  *      not be purged while a vault it owns still exists, because the row is
@@ -1148,12 +1148,14 @@ export async function runAccountDeleteSweep(
       // 2. Vault storage — the only step that erases tenant content.
       //
       // The destroy REPLY is validated, not just its status, through the same
-      // `readDestroyOutcome` the single-vault door uses (vault-call.ts). This
+      // `readDestroyOutcome` the vault-delete purge uses (vault-call.ts). This
       // is not defensive padding: the very next statement deletes the D1 rows
       // that are the only remaining record of whose bytes those were, so a 200
       // that isn't the DO's real answer would orphan the storage permanently —
       // still billed, no longer attributable, and beyond the reach of any
       // retry, because nothing left in the system would know to try.
+      // Every vault row, soft-deleted ones included (T-700 F3): the vault-delete purge leaves a tombstoned owner's
+      // vaults to this sweep, so skipping them here would leave their storage behind forever.
       let storageConverged = true;
       let vaultsDestroyed = 0;
       let r2ObjectsDeleted = 0;

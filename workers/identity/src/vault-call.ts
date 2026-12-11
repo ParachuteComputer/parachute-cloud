@@ -276,8 +276,8 @@ export type DestroyOutcome =
 
 /**
  * THE ONLY PLACE A DESTROY RESPONSE IS BELIEVED. Both callers of
- * {@link callVaultDestroy} — the single-vault door (account-api.ts) and the
- * account sweep (account-delete.ts) — go through here, because the thing they
+ * {@link callVaultDestroy} that then drop D1 rows — the vault-delete purge
+ * (vault-delete.ts) and the account sweep (account-delete.ts) — go through here, because the thing they
  * do next is delete the D1 rows that are the ONLY remaining record of which
  * tenant those bytes belonged to. If that record goes while the bytes stay,
  * the storage is orphaned: still billed, no longer attributable, and not

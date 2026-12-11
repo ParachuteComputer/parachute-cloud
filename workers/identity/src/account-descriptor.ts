@@ -139,9 +139,10 @@ export function accountDescriptor(deps: OAuthDeps): Response {
     // any cross-origin native flow still use it; only the advertisement goes.
     // Cloud v1: create yes; rename NO (the vault name is the immutable global
     // slug / DO address / URL); delete YES since cloud#226 — `DELETE
-    // /account/vaults/<name>` is a real teardown (vault-worker destroy, then the
-    // identity-side D1 sweep), so the door now advertises the capability it
-    // actually has. A client that reads this flag is what turns the endpoint
+    // /account/vaults/<name>` is a real teardown (since T-700 F3 after a 24-hour
+    // undo window: 202 `{undo_until}`, then the hourly purge's vault-worker
+    // destroy and identity-side D1 sweep), so the door advertises the capability
+    // it actually has. A client that reads this flag is what turns the endpoint
     // into a user-facing affordance; leaving it false would ship the route dark.
     // `account_delete` (T-318): the WHOLE-ACCOUNT door (cloud#226 A-3,
     // `POST /account/delete` + `/account/undo-delete`) is advertised as an
