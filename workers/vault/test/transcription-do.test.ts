@@ -20,7 +20,7 @@ import { base, freshVault, mintToken, op, OP } from "./helpers.ts";
 import { r2Key } from "../src/rest/notes.ts";
 import type { TranscriptionProvider, TranscribeInput, TranscribeResult } from "@openparachute/core/src/transcription/provider.ts";
 import { TranscriptionError } from "@openparachute/core/src/transcription/provider.ts";
-import { MAX_TRANSCRIBE_BYTES } from "../src/transcription/workers-ai.ts";
+import { MAX_TRANSCRIBE_BYTES, WorkersAiProvider } from "../src/transcription/workers-ai.ts";
 import type { TextGeneratorLike } from "../src/transcription/cleanup.ts";
 import { WorkersAiEmbeddingProvider } from "../src/embedding/workers-ai.ts";
 
@@ -894,5 +894,140 @@ describe("a line edit sees the transcript write (core #200)", () => {
     });
     expect(okRes.status).toBe(200);
     expect(await noteBody(v, noteId)).toContain("updated first line");
+  });
+});
+
+describe("T-701 W1: voice capability checks engine availability alongside plan entitlement", () => {
+  async function apiVault(vault: string): Promise<any> {
+    return (await op(vault, "/api/vault")).json();
+  }
+
+  async function setUnboundEngine(vault: string): Promise<void> {
+    await runInDurableObject<DurableObject, void>(doStub(vault), async (inst: any) => {
+      inst.__setTestProvider(new WorkersAiProvider(undefined));
+    });
+  }
+
+  it("with env.AI bound and plan allowing voice: both landing and /api/vault report transcription enabled", async () => {
+    const v = freshVault("cap-on");
+    await pushEntitlement(v, true, 600);
+
+    const land = await landing(v);
+    const av = await apiVault(v);
+    expect(land.transcription).toEqual({ enabled: true, minutes_remaining: 600 });
+    expect(av.transcription).toEqual({ enabled: true, minutes_remaining: 600 });
+  });
+
+  it("without a bound engine (even when plan allows voice, as on personal VOICE=off): capability reports disabled", async () => {
+    const v = freshVault("cap-off");
+    await pushEntitlement(v, true, 1200);
+    await setUnboundEngine(v);
+
+    const land = await landing(v);
+    const av = await apiVault(v);
+    expect(land.transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+    expect(av.transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+  });
+
+  it("without a bound engine: REST transcribe:true upload marks unavailable at once (never sticks pending or burns retries)", async () => {
+    const v = freshVault("cap-rest");
+    await pushEntitlement(v, true, 1200);
+    await setUnboundEngine(v);
+
+    const path = await uploadAudio(v, new Uint8Array([1, 2, 3, 4]));
+    const noteRes = await op(v, "/api/notes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "# 🎙️ Voice memo\n\n_Transcript pending._\n\n![[memo.webm]]\n" }),
+    });
+    const note = (await noteRes.json()) as { id: string };
+    const linkRes = await op(v, `/api/notes/${note.id}/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path, mimeType: "audio/webm", transcribe: true }),
+    });
+    expect(linkRes.status).toBe(201);
+    const linked = (await linkRes.json()) as { metadata?: Record<string, unknown> };
+    // Immediately failed with missing_provider — never pending, zero retry attempts burned.
+    expect(linked.metadata?.transcribe_status).toBe("failed");
+    expect(linked.metadata?.transcribe_error_code).toBe("missing_provider");
+    expect(linked.metadata?.transcribe_attempts).toBeUndefined();
+
+    // Note body already replaced the pending spinner with the unavailable marker (no alarm needed).
+    const body = await noteBody(v, note.id);
+    expect(body).toContain("_Transcription unavailable._");
+    expect(body).not.toContain("_Transcript pending._");
+    const nMeta = await noteMetaViaStore(v, note.id);
+    expect(nMeta.transcribe_stub).toBeUndefined();
+  });
+
+  it("without a bound engine: upload-ticket spend with transcribe:true marks unavailable at once", async () => {
+    const v = freshVault("cap-tkt");
+    await pushEntitlement(v, true, 1200);
+    await setUnboundEngine(v);
+
+    const noteRes = await op(v, "/api/notes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "# 🎙️ Voice memo\n\n_Transcript pending._\n" }),
+    });
+    const note = (await noteRes.json()) as { id: string };
+
+    const mintRes = await SELF.fetch(`${base(v)}/mcp`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${OP}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "request-attachment-upload",
+          arguments: { note: note.id, filename: "memo.webm", size_bytes: 4, mime_type: "audio/webm", transcribe: true },
+        },
+      }),
+    });
+    const mintMsg = (await mintRes.json()) as any;
+    const mint = JSON.parse(mintMsg.result.content[0].text);
+    const ticketPath = new URL(mint.url).pathname;
+
+    const spend = await SELF.fetch(`https://vault.test${ticketPath}`, {
+      method: "PUT",
+      headers: { "content-length": "4" },
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(spend.status).toBe(201);
+    const att = (await spend.json()) as { metadata?: Record<string, unknown> };
+    expect(att.metadata?.transcribe_status).toBe("failed");
+    expect(att.metadata?.transcribe_error_code).toBe("missing_provider");
+    expect(att.metadata?.transcribe_attempts).toBeUndefined();
+
+    const body = await noteBody(v, note.id);
+    expect(body).toContain("_Transcription unavailable._");
+    expect(body).not.toContain("_Transcript pending._");
+  });
+
+  it("without a bound engine: an already-pending attachment terminates on the first alarm wake without retrying", async () => {
+    const v = freshVault("cap-alarm");
+    await pushEntitlement(v, true, 1200);
+    // Linked while an engine was present (simulating a pre-redeploy pending row).
+    const { noteId } = await setupVoiceNote(v);
+    const before = (await attachments(v, noteId))[0];
+    expect(before.metadata.transcribe_status).toBe("pending");
+
+    // Engine becomes unbound before the alarm drains it.
+    await runAlarmWith(v, new WorkersAiProvider(undefined));
+
+    const after = (await attachments(v, noteId))[0];
+    expect(after.metadata.transcribe_status).toBe("failed");
+    expect(after.metadata.transcribe_error_code).toBe("missing_provider");
+    expect(after.metadata.transcribe_attempts).toBeUndefined();
+    expect(after.metadata.transcribe_backoff_until).toBeUndefined();
+    const body = await noteBody(v, noteId);
+    expect(body).toContain("_Transcription unavailable._");
+    expect(body).not.toContain("_Transcript pending._");
   });
 });

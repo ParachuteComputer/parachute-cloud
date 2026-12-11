@@ -201,12 +201,25 @@ export class WorkersAiProvider implements TranscriptionProvider {
       throw new Error("workers-ai response missing text field");
     }
 
-    // NOTE (cleanup seam): a follow-on PR rewrites `out.text` through a cleanup
-    // model HERE, leaving the duration (the meter) untouched.
     const duration = out.transcription_info?.duration;
     return {
       text: out.text,
       ...(typeof duration === "number" && Number.isFinite(duration) ? { audioSeconds: duration } : {}),
     };
   }
+}
+
+/**
+ * Resolve the Worker's configured transcription engine from `env` (T-701 W1).
+ *
+ * Today the sole cloud execution engine is Workers AI (`env.AI`); slice P2 will
+ * add the external HTTP provider (`env.TRANSCRIPTION_URL`) here so capability
+ * reporting (`transcriptionCapability`) and execution (`transcribeOne`) stay in
+ * structural lockstep.
+ */
+export function resolveTranscriptionProvider(env: {
+  AI?: WorkersAiLike;
+  TRANSCRIPTION_URL?: string;
+}): TranscriptionProvider {
+  return new WorkersAiProvider(env.AI, { maxBytes: MAX_TRANSCRIBE_BYTES });
 }

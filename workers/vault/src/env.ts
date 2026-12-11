@@ -16,12 +16,26 @@ export interface Env {
   /**
    * Workers AI binding — the cloud voice-transcription provider (cloud#56).
    * The DO alarm resolves a `WorkersAiProvider` over this and calls
-   * `@cf/openai/whisper-large-v3-turbo`. Optional in the type so the DO still
-   * constructs in test/dev where the binding is unbound (the provider reports
-   * itself unavailable, and the vitest suites inject a stub provider directly);
-   * the deployed configs (top-level + [env.staging]) bind it via `[ai]`.
+   * `@cf/openai/whisper-large-v3-turbo`. Optional in the type because test/dev
+   * and personal deploys with `VOICE=off` leave it unbound (in which case the
+   * provider reports itself unavailable and the vault reports voice off); the
+   * hosted configs (top-level + [env.staging]) and personal `VOICE=workers-ai`
+   * bind it via `[ai]`.
    */
   AI?: Ai;
+
+  /**
+   * External HTTP transcription endpoint URL (personal deploy `VOICE=http`,
+   * T-701 P1). Rendered into `[vars]` by `deploy/personal/render.sh`; HTTP
+   * engine execution wires into `resolveTranscriptionProvider` in slice P2.
+   */
+  TRANSCRIPTION_URL?: string;
+
+  /**
+   * Optional bearer token secret for `TRANSCRIPTION_URL` (`VOICE=http`,
+   * set via `wrangler secret put TRANSCRIPTION_TOKEN`; consumed in slice P2).
+   */
+  TRANSCRIPTION_TOKEN?: string;
 
   /**
    * Where the `docs` MCP tool reads Parachute's docs (T-476, src/docs.ts): an http(s) base URL, or `off`. Unset:

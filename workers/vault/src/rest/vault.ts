@@ -1,8 +1,9 @@
 /**
  * Vault info — GET/PATCH /api/vault. Ported from routes.ts:handleVault. Cloud
  * has no global config.yaml, so `auto_transcribe.enabled` resolves from the
- * per-DO stored config (default false — cloud v1 has no scribe), rather than
- * the bun per-vault→global→true chain.
+ * per-DO stored config (default false — cloud transcription is explicit opt-in
+ * via `transcribe: true` on attachment link/upload), rather than the bun
+ * per-vault→global→true chain.
  */
 import type { Store } from "@openparachute/core/src/types.js";
 import { getVaultMap, getVaultStats } from "@openparachute/core/src/notes.js";
