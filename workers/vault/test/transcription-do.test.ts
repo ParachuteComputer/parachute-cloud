@@ -351,6 +351,8 @@ describe("voice transcription pipeline (cloud#56)", () => {
     expect(await noteBody(v, noteId)).toContain("kept the text");
     // R2 audio is gone (retention), but the transcript survives on the note.
     expect(await env.ATTACHMENTS.head(r2Key(v, audioPath))).toBeNull();
+    // The row stays, marked as having let its file go (T-700 F2: a restore counts it released, not missing).
+    expect((await attachments(v, noteId))[0].metadata.file_released).toBe(true);
   });
 
   it("cleanup (default ON): tidied text lands in the body; RAW preserved in metadata", async () => {

@@ -809,5 +809,8 @@ export async function handleAccountVaultRestore(db: D1Database, req: Request, de
   const vaultLimit = vaultLimitFor(auth.user, mode, doorOf(deps));
   const r = await restoreSnapshotCore(db, deps, auth.user, name, key, vaultLimit);
   if (!r.ok) return restError(r.status, r.error, r.message);
-  return Response.json({ vault: r.target, restored_from: { vault: name, key } }, { status: 201, headers: { "cache-control": "no-store" } });
+  return Response.json(
+    { vault: r.target, restored_from: { vault: name, key }, ...(r.files ? { files: r.files } : {}) },
+    { status: 201, headers: { "cache-control": "no-store" } },
+  );
 }

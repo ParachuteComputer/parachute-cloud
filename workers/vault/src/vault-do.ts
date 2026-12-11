@@ -129,10 +129,24 @@ import {
   MAX_IMPORT_BYTES,
   MAX_IMPORT_MIB,
   importFromTar,
+  parseTarBinary,
   readCappedBody,
   restoreFromTar,
 } from "./restore.js";
 import type { ExportEngineOptions } from "@openparachute/core/src/portable-md.js";
+import {
+  ATTACHMENTS_NDJSON,
+  PendingFileRelease,
+  RELEASE_BATCH,
+  buildAttachmentListing,
+  filesSidecarKey,
+  isSafeAttachmentPath,
+  keysNamedBySnapshots,
+  listAttachmentObjects,
+  parseAttachmentListing,
+  type FilesSidecar,
+} from "./file-release.js";
+import { HOLDS_FILE, type FileReleaseMode } from "./store-do.js";
 import { APP_KEY_CLIENT_ID, AppKeyLedger, SEED_PENDING_KEY } from "./app-keys.js";
 import { digestNotes, finishRun, graftBatch, graftStatus } from "./history-graft.js";
 import { GRAFT_MAX_BODY_BYTES, GRAFT_OUTCOMES, HISTORY_IMPORT_CAP_SHARE, parseDigestQuery, parseGraftBatch } from "./history-graft-shared.js";
@@ -521,10 +535,10 @@ const revocationTracker = new RevocationTracker();
 
 /**
  * Delete every object under `prefix` (paginated, R2 bulk-delete caps at
- * 1000/call). Returns the count deleted. Used by {@link VaultDO.purgeAttachments}
- * (the import blow-away's attachments-only purge) and `handleDestroy` (the
+ * 1000/call). Returns the count deleted. Used by `handleDestroy` (the
  * WHOLE `vault-<name>/` prefix in one pass — attachments/, snapshots/, and
- * exports/ together). A free function taking `bucket` explicitly, not a
+ * exports/ together). A blow-away import no longer purges attachments: it
+ * releases them (T-700 F2, `settleFilesAfterReplay`). A free function taking `bucket` explicitly, not a
  * method — same reason as `pruneExportTarballs` in `export.ts`: it lets the
  * cursor/chunking loop be pinned against a fake bucket in a test, without
  * thousands of real R2 objects and without mutating the DO's shared `env`
@@ -749,12 +763,17 @@ export class VaultDO extends DurableObject {
    * (core's `generateMcpTools` omits them only when NO provider is passed).
    */
   private readonly attachmentTickets: DoAttachmentTicketProvider;
+  /** Released files snapshots may still need (T-700 F2, file-release.ts). */
+  private readonly pendingFiles: PendingFileRelease;
+  /** The tail of the file-release queue: each release runs in order, and a request's answer waits for its own. */
+  private fileReleases: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.env = env;
     this.attachmentTickets = new DoAttachmentTicketProvider(ctx.storage);
     this.appKeys = new AppKeyLedger(ctx.storage);
+    this.pendingFiles = new PendingFileRelease(ctx.storage.sql);
     const version = versionLabel(env.CF_VERSION_METADATA);
     this.health = new HealthSink(ctx.storage, version);
     this.names = new NameCounts(ctx.storage, version);
@@ -821,6 +840,8 @@ export class VaultDO extends DurableObject {
         ? {}
         : { embeddingProvider: new LazyEmbeddingProvider(() => this.resolveEmbeddingProvider()) }),
     });
+    // T-700 F2: a file no attachment row holds any more is released through one path (file-release.ts).
+    this._store.releaseAttachmentFile = (path, mode) => this.enqueueFileRelease(path, mode);
     this._subManager = new SubscriptionManager(this._store.hooks, {
       resolveVault: () => this.config?.name ?? "",
     });
@@ -931,7 +952,10 @@ export class VaultDO extends DurableObject {
     let res: Response;
     try {
       res = await this.handleFetch(request);
+      // A delete's files are released before its answer goes out, so the storage meter the caller reads next is low.
+      await this.fileReleases;
     } catch (err) {
+      await this.fileReleases;
       const route = this.healthRoute(request);
       if (route && this.stateLoaded && !this.destroyed) await this.health.record(`http:${route}`, `exception:${errorClass(err)}`);
       throw err;
@@ -1630,7 +1654,6 @@ export class VaultDO extends DurableObject {
     };
     const deps: RestDeps = {
       vaultName,
-      deleteObject: (rel) => this.deleteObject(vaultName, rel),
       // A transcribe:true attachment link arms the DO alarm (fires ~now); the
       // alarm drains pending transcriptions off the request path (cloud#56).
       scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
@@ -2547,6 +2570,11 @@ export class VaultDO extends DurableObject {
     }
 
     const { entries, stats } = await collectExportEntries(this.store, this.exportOpts(vaultName, {}));
+    // T-700 F2: the tar names the vault's attachment files without carrying them (file-release.ts). Listed after the
+    // export so every row the tar holds is in it; a file that lands between the two is caught by the next snapshot.
+    const sizes = await listAttachmentObjects(this.env.ATTACHMENTS, vaultName);
+    const listing = buildAttachmentListing(this.store.db as never, vaultName, sizes);
+    entries.push({ name: ATTACHMENTS_NDJSON, bytes: new TextEncoder().encode(listing.ndjson) });
     const tar = toTar(entries);
     // Server-derived key (never caller input) — lexicographic order is
     // chronological, and a caller can't mint a key that outsorts the prune.
@@ -2554,6 +2582,9 @@ export class VaultDO extends DurableObject {
     const key = `${snapshotPrefix(vaultName)}${ts}.tar`;
     // Deliberately NO meterAdd — snapshots are outside the tenant quota.
     await this.env.ATTACHMENTS.put(key, tar);
+    // The tar first, then its file list: a sidecar never names files for a tar that isn't there.
+    const sidecar: FilesSidecar = { version: 1, snapshot: key, keys: listing.keys };
+    await this.env.ATTACHMENTS.put(filesSidecarKey(key), JSON.stringify(sidecar));
 
     const entry: SnapshotEntry = { key, taken_at: now.toISOString(), bytes: tar.byteLength, notes: stats.notes, ranks };
     // How many entries needed a PAX path record (count only, never names):
@@ -2577,7 +2608,15 @@ export class VaultDO extends DurableObject {
     if (late) return late;
 
     if (pruned.length > 0) console.log(`[snapshot-prune ${vaultName}] deleted ${pruned.length} stale snapshot(s)`);
-    return json({ skipped: false, entry, pruned, long_paths: longPaths, manifest: manifest.snapshots });
+    // The released files no snapshot names any more go now. A failed sweep never fails the snapshot: the next one
+    // sweeps again.
+    let filesSwept = 0;
+    try {
+      filesSwept = (await this.sweepReleasedFiles(vaultName)).deleted;
+    } catch (e) {
+      console.warn(`[file-release ${vaultName}] sweep failed:`, errText(e));
+    }
+    return json({ skipped: false, entry, pruned, files_swept: filesSwept, long_paths: longPaths, manifest: manifest.snapshots });
   }
 
   /** GET /api/internal/snapshots — the manifest (restore points), for the
@@ -2641,8 +2680,17 @@ export class VaultDO extends DurableObject {
   /** The restore replay proper, under the import lock (see {@link underImportLock}). */
   private async replayRestore(vaultName: string, source: string, key: string, tarBytes: Uint8Array): Promise<Response> {
     // Chunked like the import door (T-318): a big snapshot hit the same ~30 s
-    // storage-transaction reset.
-    const stats = await restoreFromTar(this.store, tarBytes, { checkpoint: this.replayCheckpoint });
+    // storage-transaction reset. The wipe keeps files: a retry's rows come back
+    // to the same paths, and the copy below rewrites them.
+    let stats;
+    this.store.keepAttachmentFiles = true;
+    try {
+      stats = await restoreFromTar(this.store, tarBytes, { checkpoint: this.replayCheckpoint });
+    } finally {
+      this.store.keepAttachmentFiles = false;
+    }
+    const files = await this.restoreFiles(vaultName, source, tarBytes);
+    await this.settleFilesAfterReplay(vaultName);
     // Like import: the blow-away wiped whatever the target held +
     // its DEFAULT_VAULT_DESCRIPTION, and this vault now carries a snapshot's worth of
     // real content — so the connected AI should LEARN it, not re-seed. Flip the
@@ -2651,25 +2699,99 @@ export class VaultDO extends DurableObject {
     await this.ctx.storage.put("config", this.config);
     console.log(
       `[restore ${vaultName}] from=${key} notes_created=${stats.notes_created} notes_wiped=${stats.notes_wiped} ` +
-        `schemas=${stats.schemas_restored} links=${stats.links_restored} attachments_referenced=${stats.attachments_restored}`,
+        `schemas=${stats.schemas_restored} links=${stats.links_restored} attachments_referenced=${stats.attachments_restored} ` +
+        `files_copied=${files.copied} files_released=${files.released} files_missing=${files.missing}`,
     );
     await this.putImportState({ kind: "restore", state: "done", notes: stats.notes_created });
     return json({
       restored: true,
       source_vault: source,
       snapshot_key: key,
+      /** The attachment files (T-700 F2): copied from the source vault, let go on purpose, or not found. */
+      files,
       stats: {
         notes_created: stats.notes_created,
         notes_updated: stats.notes_updated,
         notes_wiped: stats.notes_wiped,
         schemas_restored: stats.schemas_restored,
         links_restored: stats.links_restored,
-        /** Attachment ROWS restored — the binaries are NOT in v1 snapshots. */
+        /** Attachment ROWS restored; their files are counted in `files`. */
         attachments_referenced: stats.attachments_restored,
         skipped_links: stats.skipped_links.length,
         skipped_sidecars: stats.skipped_sidecars.length,
       },
     });
+  }
+
+  /**
+   * Copy a restored snapshot's attachment files into this vault (T-700 F2). The tar carries no file bytes; each
+   * restored row's file is read from the SOURCE vault's own attachments prefix and written to this vault's, through a
+   * FixedLengthStream (an R2 stream put needs its length), and metered here. A file goes on until a sweep deletes it,
+   * so a file deleted after the snapshot still comes back.
+   *
+   * Scope: every source key is `r2Key(source, path)` for a path that {@link isSafeAttachmentPath} accepts. Nothing in
+   * the tar names a key: `source` is the vault whose snapshot this is (handleRestore checked the key's prefix, and
+   * identity checked the owner), so a restore reads that vault's files and no other's.
+   *
+   * Counts: `copied`; `released`, a file let go on purpose (discarded after transcription); `missing`, a row whose file
+   * the source no longer has (`missing_paths`, at most 100). An older snapshot (no `.parachute/attachments.ndjson`)
+   * restores the same way, from its rows.
+   */
+  private async restoreFiles(
+    vaultName: string,
+    source: string,
+    tarBytes: Uint8Array,
+  ): Promise<{ copied: number; released: number; missing: number; missing_paths?: string[] }> {
+    const listingEntry = parseTarBinary(tarBytes).find((e) => e.name === ATTACHMENTS_NDJSON);
+    const releasedInListing = new Set(
+      listingEntry ? parseAttachmentListing(new TextDecoder().decode(listingEntry.bytes)).filter((r) => r.released).map((r) => r.path) : [],
+    );
+    const rows = this.store.db
+      .prepare(`SELECT path, MAX(${HOLDS_FILE}) AS holds, MAX(mime_type) AS mime_type FROM attachments GROUP BY path ORDER BY path`)
+      .all() as Array<{ path: string; holds: number; mime_type: string }>;
+    let copied = 0;
+    let released = 0;
+    const missing: string[] = [];
+    for (const row of rows) {
+      if (row.holds !== 1 || releasedInListing.has(row.path)) {
+        released++;
+        continue;
+      }
+      if (!isSafeAttachmentPath(row.path)) {
+        missing.push(row.path);
+        continue;
+      }
+      const target = r2Key(vaultName, row.path);
+      // A retry: the file is already here (metered when it landed).
+      if (await this.env.ATTACHMENTS.head(target)) {
+        copied++;
+        continue;
+      }
+      const obj = await this.env.ATTACHMENTS.get(r2Key(source, row.path));
+      if (!obj) {
+        missing.push(row.path);
+        continue;
+      }
+      const fixed = new FixedLengthStream(obj.size);
+      const pump = obj.body.pipeTo(fixed.writable);
+      await Promise.all([
+        this.env.ATTACHMENTS.put(target, fixed.readable, {
+          httpMetadata: { contentType: obj.httpMetadata?.contentType ?? row.mime_type ?? "application/octet-stream" },
+        }),
+        pump,
+      ]);
+      await this.meterAdd(obj.size);
+      copied++;
+    }
+    if (missing.length > 0) {
+      console.warn(`[restore ${vaultName}] files_missing=${missing.length}`);
+    }
+    return {
+      copied,
+      released,
+      missing: missing.length,
+      ...(missing.length > 0 ? { missing_paths: missing.slice(0, 100) } : {}),
+    };
   }
 
   /**
@@ -3121,24 +3243,19 @@ export class VaultDO extends DurableObject {
   /** The import replay proper, under the import lock (see {@link underImportLock}). */
   private async replayImport(vaultName: string, tarBytes: Uint8Array): Promise<Response> {
     let result;
+    // The wipe keeps files (DoSqliteStore.keepAttachmentFiles): the import restores rows to the same paths, and the
+    // files it doesn't restore are released below, through the one release path (T-700 F2).
+    this.store.keepAttachmentFiles = true;
     try {
       result = await importFromTar(this.store, tarBytes, { checkpoint: this.replayCheckpoint });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[import ${vaultName}] rejected: ${msg}`);
       return json({ error: "Not a readable Parachute export", error_type: "import_unreadable", detail: msg }, 400);
+    } finally {
+      this.store.keepAttachmentFiles = false;
     }
     const { stats, pending } = result;
-
-    // Blow-away replaced the SQLite content; complete it on the R2 side so the
-    // vault ends with EXACTLY the imported binaries. Purge the attachments
-    // prefix (orphans from any prior content — a re-import / same-name retry
-    // would otherwise leak objects AND double-count the meter) and reset the
-    // R2 meter, THEN write the imported binaries fresh. `exports/` + `snapshots/`
-    // are separate prefixes, untouched. A fresh target's purge is a no-op.
-    await this.purgeAttachments(vaultName);
-    this.r2Bytes = 0;
-    await this.ctx.storage.put(R2_METER_KEY, 0);
 
     // The blow-away import replaced ALL content (whatever the target held,
     // and its DEFAULT_VAULT_DESCRIPTION), so re-point the vault-info
@@ -3172,6 +3289,11 @@ export class VaultDO extends DurableObject {
         );
       }
     }
+    // Blow-away replaced the SQLite content; settle the R2 side: whatever the
+    // prior content left that no row holds now is released (kept for any
+    // snapshot that names it, else swept now), and the meter is recounted from
+    // the files rows hold. `exports/` + `snapshots/` are separate prefixes.
+    await this.settleFilesAfterReplay(vaultName);
     // skipped_attachments = engine skips (binary absent from the tar — a rows-
     // only / evicted export) + R2-write failures. 0 on a clean export→import.
     const skippedAttachments = stats.skipped_attachments.length + failedBinaries.length;
@@ -3207,12 +3329,28 @@ export class VaultDO extends DurableObject {
     });
   }
 
-  /** Delete every object under the vault's attachments prefix. The R2 half of
-   *  a blow-away import — distinct from the `exports/` + `snapshots/`
-   *  prefixes, which it never touches (unlike {@link handleDestroy}'s
-   *  whole-vault purge). */
-  private async purgeAttachments(vaultName: string): Promise<void> {
-    await purgePrefix(this.env.ATTACHMENTS, r2Key(vaultName, ""));
+  /**
+   * After a blow-away replay (import or restore, T-700 F2): every object under the attachments prefix that no row
+   * holds is released (it may be a file an earlier snapshot names; the sweep right after deletes it if none does),
+   * and the storage meter is set to the bytes rows hold, so a retry into the same vault never counts a file twice.
+   */
+  private async settleFilesAfterReplay(vaultName: string): Promise<void> {
+    const objects = await listAttachmentObjects(this.env.ATTACHMENTS, vaultName);
+    const prefix = r2Key(vaultName, "");
+    const now = Date.now();
+    let held = 0;
+    for (const [key, size] of objects) {
+      if (this.fileHeld(key.slice(prefix.length))) held += size;
+      else if (!this.pendingFiles.has(key)) this.pendingFiles.add(key, size, now);
+    }
+    this.r2Bytes = held;
+    await this.ctx.storage.put(R2_METER_KEY, held);
+    await this.holdRetentionCeiling(vaultName);
+    try {
+      await this.sweepReleasedFiles(vaultName);
+    } catch (e) {
+      console.warn(`[file-release ${vaultName}] sweep after replay failed:`, errText(e));
+    }
   }
 
   /**
@@ -3231,8 +3369,8 @@ export class VaultDO extends DurableObject {
    *   1. Close every hibernatable WebSocket with 1001 (Going Away) — live-
    *      query sockets die now rather than lingering to their TTL.
    *   2. Purge every R2 object under `vault-<name>/` — ONE prefix covers all
-   *      three families (attachments/, snapshots/, exports/), generalizing
-   *      {@link purgeAttachments} via {@link purgePrefix}. The trailing slash
+   *      three families (attachments/, snapshots/, exports/) via
+   *      {@link purgePrefix}. The trailing slash
    *      is load-bearing: `vault-foo/` must never also match `vault-foobar/`.
    *   3. `deleteAlarm()` THEN `deleteAll()` — `deleteAll()` does NOT clear a
    *      pending alarm, and this DO arms transcription/embedding alarms that
@@ -4055,17 +4193,127 @@ export class VaultDO extends DurableObject {
     await this.ctx.storage.put(R2_METER_KEY, this.r2Bytes);
   }
 
+  // -------------------------------------------------------------------------
+  // Releasing attachment files (T-700 F2; the design is in file-release.ts)
+  // -------------------------------------------------------------------------
+
   /**
-   * Delete an attachment's R2 object and decrement the storage meter by its
-   * actual size. Called from the notes handler's orphan-delete path. `head`
-   * first so the meter tracks freed bytes; both operations live here so the
-   * meter is never mutated from outside the DO.
+   * The store's file seam: queue the release of a path no row holds any more. Synchronous, as core next's
+   * `releaseAttachmentFile` is; the R2 and meter work runs on the queue, and {@link countedFetch} waits for it before
+   * the answer goes out.
    */
-  private async deleteObject(vaultName: string, relativePath: string): Promise<void> {
-    const key = r2Key(vaultName, relativePath);
+  private enqueueFileRelease(path: string, mode: FileReleaseMode): void {
+    const vaultName = this.config?.name;
+    if (!vaultName) return;
+    const run = this.fileReleases.then(() => this.releaseFile(vaultName, path, mode)).catch((e) => {
+      console.warn(`[file-release ${vaultName}] ${mode} failed:`, errText(e));
+    });
+    this.fileReleases = run;
+    this.ctx.waitUntil(run);
+  }
+
+  /** Does a live attachment row still hold the file at `path`? */
+  private fileHeld(path: string): boolean {
+    return this.store.db.prepare(`SELECT 1 FROM attachments WHERE path = ? AND ${HOLDS_FILE} LIMIT 1`).get(path) != null;
+  }
+
+  /**
+   * Release one file. The meter drops by its size now. `release` keeps it in R2 under `pending_file_release` for
+   * the snapshots that may name it (the sweep deletes it once none does); `erase` deletes it now (exit 2). Either way
+   * the retention ceiling (exit 3) then holds.
+   */
+  private async releaseFile(vaultName: string, path: string, mode: FileReleaseMode): Promise<void> {
+    if (this.destroyed) return;
+    if (this.fileHeld(path)) return; // re-attached while queued
+    const key = r2Key(vaultName, path);
+    const head = await this.env.ATTACHMENTS.head(key);
+    if (this.fileHeld(path)) return;
+    if (mode === "erase") {
+      await this.env.ATTACHMENTS.delete(key);
+      this.pendingFiles.remove([key]);
+      if (head) await this.meterSub(head.size);
+      return;
+    }
+    if (!head) {
+      this.pendingFiles.remove([key]);
+      return;
+    }
+    // A key already pending was metered off when it went there: never twice.
+    if (!this.pendingFiles.has(key)) await this.meterSub(head.size);
+    this.pendingFiles.add(key, head.size, Date.now());
+    await this.holdRetentionCeiling(vaultName);
+  }
+
+  /**
+   * Exit 1, discard after transcription (`audio_retention`): the audio goes from R2 now, the meter drops, and the row
+   * is marked `file_released` (core next's mark) so it keeps its transcript, no longer holds a file, and a restore
+   * counts it as released rather than missing.
+   */
+  private async discardFile(vaultName: string, attachment: Attachment): Promise<void> {
+    const key = r2Key(vaultName, attachment.path);
     const head = await this.env.ATTACHMENTS.head(key);
     await this.env.ATTACHMENTS.delete(key);
+    this.pendingFiles.remove([key]);
     if (head) await this.meterSub(head.size);
+    const current = await this.store.getAttachment(attachment.id);
+    if (current && current.metadata?.file_released !== true) {
+      await this.store.setAttachmentMetadata(
+        attachment.id,
+        { ...(current.metadata ?? {}), file_released: true },
+        { skillAuthority: "owner-below-door" },
+      );
+    }
+  }
+
+  /**
+   * Exit 3, the retention ceiling: released files kept for snapshots stay at or under 1× the vault's attachment cap
+   * (its plan's attachment budget; a legacy vault's single cap). Past it, the oldest go first.
+   */
+  private async holdRetentionCeiling(vaultName: string): Promise<void> {
+    const ceiling = this.planCaps()?.attachment_bytes ?? this.capBytes();
+    let total = this.pendingFiles.totalBytes();
+    while (total > ceiling) {
+      const doomed: string[] = [];
+      const dropped: string[] = [];
+      for (const p of this.pendingFiles.oldest(RELEASE_BATCH)) {
+        if (total <= ceiling) break;
+        total -= p.bytes;
+        (this.fileHeld(p.key.slice(r2Key(vaultName, "").length)) ? dropped : doomed).push(p.key);
+      }
+      if (doomed.length === 0 && dropped.length === 0) break;
+      if (doomed.length > 0) await this.env.ATTACHMENTS.delete(doomed);
+      this.pendingFiles.remove([...doomed, ...dropped]);
+      if (doomed.length > 0) console.log(`[file-release ${vaultName}] ceiling evicted=${doomed.length}`);
+    }
+  }
+
+  /**
+   * The sweep after a snapshot prune (and after a blow-away import): delete every pending file that no live row
+   * holds and no surviving snapshot names, in batches of at most 1,000, and forget it. A pending file a live row holds
+   * again is only forgotten. A sidecar that can't be read stops the sweep with nothing deleted.
+   */
+  private async sweepReleasedFiles(vaultName: string): Promise<{ deleted: number }> {
+    if (this.pendingFiles.count() === 0) return { deleted: 0 };
+    const named = await keysNamedBySnapshots(this.env.ATTACHMENTS, vaultName);
+    const prefix = r2Key(vaultName, "");
+    let deleted = 0;
+    let after = "";
+    for (;;) {
+      const page = this.pendingFiles.page(after, RELEASE_BATCH);
+      if (page.length === 0) break;
+      after = page[page.length - 1]!;
+      const doomed: string[] = [];
+      const dropped: string[] = [];
+      for (const key of page) {
+        if (this.fileHeld(key.slice(prefix.length))) dropped.push(key);
+        else if (!named.has(key)) doomed.push(key);
+      }
+      if (doomed.length > 0) await this.env.ATTACHMENTS.delete(doomed);
+      this.pendingFiles.remove([...doomed, ...dropped]);
+      deleted += doomed.length;
+    }
+    if (deleted > 0) console.log(`[file-release ${vaultName}] swept=${deleted}`);
+    return { deleted };
   }
 
   // -------------------------------------------------------------------------
@@ -5346,7 +5594,7 @@ export class VaultDO extends DurableObject {
     // stays addressable.
     const retention = this.config?.audio_retention ?? "keep";
     if (retention === "until_transcribed" || retention === "never") {
-      try { await this.deleteObject(vaultName, attachment.path); } catch (e) {
+      try { await this.discardFile(vaultName, attachment); } catch (e) {
         console.warn(`[transcribe ${vaultName}] retention delete failed:`, errText(e));
       }
     }
@@ -5416,7 +5664,7 @@ export class VaultDO extends DurableObject {
       keepStub,
     );
     if ((this.config?.audio_retention ?? "keep") === "never") {
-      try { await this.deleteObject(vaultName, attachment.path); } catch { /* best-effort */ }
+      try { await this.discardFile(vaultName, attachment); } catch { /* best-effort */ }
     }
   }
 
@@ -5630,6 +5878,9 @@ export class VaultDO extends DurableObject {
         }
       }
       const key = r2Key(vaultName, reqPath);
+      // A released file (T-700 F2) stays in R2 only for the snapshots that name it: deleted, as far as anyone reading
+      // the vault can tell.
+      if (this.pendingFiles.has(key)) return json({ error: "Not found", error_type: "not_found" }, 404);
       // A single `Range: bytes=a-b` gets that part (206), as on a box: a client reads the head of a large file, or
       // seeks in audio, without pulling all of it. Anything else (no header, malformed, several ranges, a start
       // past the end) gets the whole file, the box's rule (parachute-core routes.ts parseByteRangeHeader).

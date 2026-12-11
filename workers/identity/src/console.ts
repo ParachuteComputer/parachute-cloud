@@ -117,6 +117,7 @@ import {
   isKnownSnapshot,
   listSnapshotsForVaults,
   restoredVaultName,
+  type RestoreFiles,
 } from "./snapshots.ts";
 import {
   getChecklistState,
@@ -566,6 +567,18 @@ export async function handleConsoleGet(db: D1Database, req: Request, deps: OAuth
   // rides the success message: honesty at the exact moment it matters.
   const restoredParam = params.get("restored");
   const restoredVault = restoredParam && vaults.some((v) => v.name === restoredParam) ? restoredParam : null;
+  // The file counts ride the redirect as numbers (clamped, like the import's); absent from an older vault worker.
+  const restoredFiles = params.has("files") ? Math.max(0, Math.trunc(Number(params.get("files"))) || 0) : null;
+  const restoredMissing = Math.max(0, Math.trunc(Number(params.get("files_missing") ?? "")) || 0);
+  const restoreNotice = restoredVault
+    ? `Snapshot restored into "${restoredVault}" — a new vault; the original is untouched.` +
+      (restoredFiles === null
+        ? ""
+        : ` ${restoredFiles} attachment ${restoredFiles === 1 ? "file" : "files"} came back.` +
+          (restoredMissing > 0
+            ? ` ${restoredMissing} ${restoredMissing === 1 ? "file wasn't" : "files weren't"} there any more; ${restoredMissing === 1 ? "its note keeps its reference" : "their notes keep their references"}.`
+            : ""))
+    : null;
   // Import success notice — only for a vault this user actually owns (the param
   // is user-editable; same rule as restored/pack_added). The note count + any
   // attachment caveat ride the redirect as numbers (clamped defensively).
@@ -613,8 +626,8 @@ export async function handleConsoleGet(db: D1Database, req: Request, deps: OAuth
     ? `Your vault "${created}" is ready — open your notes, or connect your AI below.`
     : importNotice
     ? importNotice
-    : restoredVault
-      ? `Snapshot restored into "${restoredVault}" — a new vault; the original is untouched. Heads up: v1 snapshots don't include attachment files, so notes and their attachment references are back but the files themselves aren't.`
+    : restoreNotice
+      ? restoreNotice
       : packVault
       ? `Surface Starter added to ${packVault} — ask your connected AI to read it.`
       : promoRedeemed
@@ -1072,7 +1085,8 @@ export async function handleRestorePost(db: D1Database, req: Request, deps: OAut
 
   const r = await restoreSnapshotCore(db, deps, user, vaultName, key, vaultLimit);
   if (!r.ok) return consoleError(db, req, deps, user, r.message);
-  return redirectResponse(`/console?restored=${encodeURIComponent(r.target)}`);
+  const files = r.files ? `&files=${r.files.copied}&files_missing=${r.files.missing}` : "";
+  return redirectResponse(`/console?restored=${encodeURIComponent(r.target)}${files}`);
 }
 
 /**
@@ -1087,7 +1101,7 @@ export async function restoreSnapshotCore(
   vaultName: string,
   key: string,
   vaultLimit: number,
-): Promise<{ ok: true; target: string } | { ok: false; status: number; error: string; message: string }> {
+): Promise<{ ok: true; target: string; files?: RestoreFiles } | { ok: false; status: number; error: string; message: string }> {
   const now = deps.now?.() ?? new Date();
   let targetName = "";
   let reuse = false;
@@ -1139,8 +1153,9 @@ export async function restoreSnapshotCore(
     await pushVaultCap(db, deps, user.id, targetName, planEntitlement(entitlementPlanFor(user.plan, user.pendingPlan, billingModeOf(deps))));
   }
 
+  let files: RestoreFiles | undefined;
   try {
-    await callVaultRestore(db, deps, user.id, targetName, vaultName, key);
+    files = await callVaultRestore(db, deps, user.id, targetName, vaultName, key);
   } catch (err) {
     console.warn(
       `event=restore_failed vault=${vaultName} target=${targetName} error=${err instanceof Error ? err.message : String(err)}`,
@@ -1157,8 +1172,11 @@ export async function restoreSnapshotCore(
       `event=restore_flag_clear_failed vault=${vaultName} target=${targetName} error=${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  console.log(`event=restore_completed vault=${vaultName} target=${targetName}`);
-  return { ok: true, target: targetName };
+  console.log(
+    `event=restore_completed vault=${vaultName} target=${targetName}` +
+      (files ? ` files_copied=${files.copied} files_released=${files.released} files_missing=${files.missing}` : ""),
+  );
+  return { ok: true, target: targetName, ...(files ? { files } : {}) };
 }
 
 // --- the getting-started checklist ------------------------------------------

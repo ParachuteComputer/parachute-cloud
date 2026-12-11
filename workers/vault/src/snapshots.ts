@@ -52,9 +52,11 @@
  *   the DO. Single-writer stays intact: only the vault's OWN DO ever writes
  *   its manifest (the snapshot verb), so there is no cross-writer race.
  *
- *   Write order per run: tarball → prune (list-based: any `.tar` under the
- *   prefix not in the retained set dies — this self-heals tarballs orphaned
- *   by a crash between tarball-write and manifest-write) → manifest. A
+ *   Write order per run: tarball → its `.files.json` sidecar (T-700 F2,
+ *   file-release.ts) → prune (list-based: any `.tar` under the prefix not in
+ *   the retained set dies with its sidecar — this self-heals tarballs orphaned
+ *   by a crash between tarball-write and manifest-write) → manifest → the
+ *   sweep of released files no surviving sidecar names. A
  *   corrupt (unparseable) manifest FAILS the run rather than being treated as
  *   empty — an empty read would mass-prune every existing tarball.
  *
@@ -222,10 +224,12 @@ export async function saveManifest(bucket: R2Bucket, manifest: SnapshotManifest)
 
 /**
  * List-based prune: delete every `.tar` under the snapshot prefix that isn't
- * in `retained`. List-based (not manifest-based) so tarballs orphaned by a
- * crash between tarball-write and manifest-write are reaped on the next run.
- * Never touches `manifest.json` (non-`.tar`) and never calls `meterSub`
- * (snapshots are outside the tenant cap meter — module note).
+ * in `retained`, and every `.files.json` sidecar (T-700 F2, file-release.ts)
+ * whose tar isn't retained — a tar and its file list go together. List-based
+ * (not manifest-based) so tarballs orphaned by a crash between tarball-write
+ * and manifest-write are reaped on the next run. Never touches
+ * `manifest.json` and never calls `meterSub` (snapshots are outside the
+ * tenant cap meter — module note). Returns the pruned TARS only.
  */
 export async function pruneSnapshotTarballs(
   bucket: R2Bucket,
@@ -234,16 +238,21 @@ export async function pruneSnapshotTarballs(
 ): Promise<string[]> {
   const prefix = snapshotPrefix(vaultName);
   const stale: string[] = [];
+  const staleSidecars: string[] = [];
   let cursor: string | undefined;
   do {
     const page = await bucket.list({ prefix, ...(cursor ? { cursor } : {}) });
     for (const obj of page.objects) {
       if (obj.key.endsWith(".tar") && !retained.has(obj.key)) stale.push(obj.key);
+      else if (obj.key.endsWith(".files.json") && !retained.has(obj.key.replace(/\.files\.json$/, ".tar"))) {
+        staleSidecars.push(obj.key);
+      }
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
-  for (let i = 0; i < stale.length; i += 1000) {
-    await bucket.delete(stale.slice(i, i + 1000));
+  const doomed = [...stale, ...staleSidecars];
+  for (let i = 0; i < doomed.length; i += 1000) {
+    await bucket.delete(doomed.slice(i, i + 1000));
   }
   return stale;
 }

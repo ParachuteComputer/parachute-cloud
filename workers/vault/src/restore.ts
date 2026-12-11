@@ -9,7 +9,8 @@
  *     fetched from R2. Snapshots carry NO attachment binaries (the snapshot
  *     path runs the export engine without the attachment index), so the import
  *     source is text-only (`attachmentsEnabled === false`): attachment ROWS
- *     restore, the FILES are absent.
+ *     restore here, and the DO then copies their FILES from the source
+ *     vault's R2 prefix (T-700 F2, vault-do.ts restoreFiles).
  *
  *   - IMPORT DOOR (`importFromTar`) — the tarball is a user upload (a Parachute
  *     export from self-host / another account / another provider we can read).

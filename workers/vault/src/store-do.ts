@@ -27,6 +27,19 @@ import { BunSqliteStore } from "@openparachute/core/src/store.js";
 import type { HookRegistry } from "@openparachute/core/src/hooks.js";
 import type { EmbeddingProvider } from "@openparachute/core/src/embedding/provider.js";
 import { resolveHistoryPolicy, type HistoryPolicy } from "@openparachute/core/src/history.js";
+import { afterCommit } from "@openparachute/core/src/txn.js";
+import type { SkillAuthority } from "@openparachute/core/src/skills.js";
+
+/**
+ * SQL for "this attachment row still holds its file": a row whose file audio retention already let go
+ * (`metadata.file_released`) stays only so its transcript is addressable. The same expression as core next's
+ * `HOLDS_FILE` (T-684), so the rule doesn't change when the engine pin moves.
+ */
+export const HOLDS_FILE =
+  "(CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata, '$.file_released'), 0) ELSE 0 END) != 1";
+
+/** How a file leaves (T-700 F2): `release` keeps it for the snapshots that name it; `erase` deletes it now. */
+export type FileReleaseMode = "release" | "erase";
 
 export class DoSqliteStore extends BunSqliteStore {
   private readonly storage: DurableObjectStorage;
@@ -45,6 +58,77 @@ export class DoSqliteStore extends BunSqliteStore {
     // concrete provider on an already-booted DO instance.
     super(db as never, opts);
     this.storage = storage;
+  }
+
+  /**
+   * The door's file seam (T-700 F2): called once per attachment path no row holds any more, after the delete
+   * commits. Core next has the same seam (`releaseAttachmentFile`, T-684 0.2, a constructor option); until the engine
+   * pin moves (C-2) the three overrides below supply what core next does itself. When it moves: pass the callback to
+   * the constructor, keep the `forgetNote` override's erase flag and `keepAttachmentFiles`, and drop the rest.
+   */
+  releaseAttachmentFile?: (path: string, mode: FileReleaseMode) => void;
+
+  /** Set by the DO while a blow-away import or restore replays: the wipe keeps files (the DO settles them after). */
+  keepAttachmentFiles = false;
+
+  /** The attachment paths of one note, read before a delete cascades its rows away. */
+  private attachmentPathsOf(noteId: string): string[] {
+    if (this.keepAttachmentFiles || !this.releaseAttachmentFile) return [];
+    const rows = this.db.prepare("SELECT DISTINCT path FROM attachments WHERE note_id = ?").all(noteId) as { path: string }[];
+    return rows.map((r) => r.path);
+  }
+
+  /**
+   * Hand each of `paths` no attachment row holds any more to {@link releaseAttachmentFile} (core next's
+   * `releaseUnreferencedAttachmentFiles`, plus the mode). Runs after the surrounding transaction commits, so a delete
+   * that rolls back releases nothing.
+   */
+  releaseUnreferencedAttachmentFiles(paths: Iterable<string>, mode: FileReleaseMode = "release"): void {
+    const release = this.releaseAttachmentFile;
+    if (!release) return;
+    const list = [...new Set(paths)];
+    if (list.length === 0) return;
+    afterCommit(this.db as never, () => {
+      const stillHeld = this.db.prepare(`SELECT 1 FROM attachments WHERE path = ? AND ${HOLDS_FILE} LIMIT 1`);
+      for (const path of list) {
+        if (stillHeld.get(path)) continue;
+        try {
+          release(path, mode);
+        } catch (err) {
+          console.warn(`[vault] could not release attachment file ${path}:`, err);
+        }
+      }
+    });
+  }
+
+  override async deleteNote(
+    id: string,
+    opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority },
+  ): Promise<void> {
+    const paths = this.attachmentPathsOf(id);
+    await super.deleteNote(id, opts);
+    this.releaseUnreferencedAttachmentFiles(paths);
+  }
+
+  /** An erase (T-412) takes the note's files now, snapshots or not: erasing means gone. */
+  override async forgetNote(
+    id: string,
+    opts: { actor?: string | null; via?: string | null; skillAuthority: SkillAuthority },
+  ): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
+    const paths = this.attachmentPathsOf(id);
+    const out = await super.forgetNote(id, opts);
+    this.releaseUnreferencedAttachmentFiles(paths, "erase");
+    return out;
+  }
+
+  override async deleteAttachment(
+    noteId: string,
+    attachmentId: string,
+    opts: { skillAuthority: SkillAuthority },
+  ): Promise<{ deleted: boolean; path: string | null; orphaned: boolean }> {
+    const out = await super.deleteAttachment(noteId, attachmentId, opts);
+    if (out.deleted && out.path) this.releaseUnreferencedAttachmentFiles([out.path]);
+    return out;
   }
 
   /** DO backend of the transaction seam: a real `transactionSync` (commit on
