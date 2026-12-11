@@ -309,12 +309,15 @@ export class ImportRefusal extends Error {
  */
 export function exportFormatOfTar(files: Array<{ name: string; bytes?: Uint8Array; text?: string }>, what: "export" | "snapshot"): number {
   const want = `${SIDECAR_DIR}/vault.yaml`;
-  const meta = files.find((f) => normalizeKey(f.name) === want);
+  // The last entry of that name, as TarImportSource's map keeps it, so this reads the file the engine reads.
+  const meta = [...files].reverse().find((f) => normalizeKey(f.name) === want);
   if (!meta) {
     throw new ImportRefusal(
       "not_an_export",
       `This isn't a Parachute ${what}: it has no ${want}.`,
-      "Upload the .tar a Parachute export gives you, as it came, without unpacking it.",
+      what === "export"
+        ? "Upload the .tar a Parachute export gives you, as it came, without unpacking it."
+        : "This snapshot can't be restored; choose another restore point.",
     );
   }
   const text = meta.text ?? new TextDecoder().decode(meta.bytes);
@@ -322,10 +325,15 @@ export function exportFormatOfTar(files: Array<{ name: string; bytes?: Uint8Arra
   if (version === undefined) return 1;
   if (typeof version === "number" && READABLE_FORMATS.includes(version)) return version;
   const readable = `${READABLE_FORMATS.slice(0, -1).join(", ")} and ${READABLE_FORMATS[READABLE_FORMATS.length - 1]}`;
+  const newer = typeof version === "number" && Number.isInteger(version) && version > Math.max(...READABLE_FORMATS);
   throw new ImportRefusal(
     "unsupported_format",
-    `This ${what} is export format ${String(version).slice(0, 20)}, newer than this vault reads (formats ${readable}).`,
-    "Export it again in format 2 (`parachute-vault export <folder> --format 2` on your Parachute), or wait until Parachute Cloud reads the newer format.",
+    newer
+      ? `This ${what} is export format ${version}, newer than this vault reads (formats ${readable}).`
+      : `This ${what} names an export format this vault doesn't know (it reads formats ${readable}).`,
+    what === "export"
+      ? "On your Parachute, export again in format 2 (`parachute-vault export <folder> --format 2`), pack the folder as a .tar (`tar -cf export.tar -C <folder> .`) and upload that; or wait until Parachute Cloud reads the newer format."
+      : "This snapshot can't be restored; choose another restore point.",
   );
 }
 

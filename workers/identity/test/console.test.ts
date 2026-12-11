@@ -1165,7 +1165,7 @@ describe("console — the import door (POST /console/vaults/import)", () => {
             error_type: "import_unreadable",
             reason: "unsupported_format",
             message: "This export is export format 3, newer than this vault reads (formats 1 and 2).",
-            hint: "Export it again in format 2 (`parachute-vault export <folder> --format 2` on your Parachute), or wait until Parachute Cloud reads the newer format.",
+            hint: "On your Parachute, export again in format 2 (`parachute-vault export <folder> --format 2`), pack the folder as a .tar (`tar -cf export.tar -C <folder> .`) and upload that; or wait until Parachute Cloud reads the newer format.",
             detail: "engine words, never shown",
           }),
           { status: 400, headers: { "content-type": "application/json" } },

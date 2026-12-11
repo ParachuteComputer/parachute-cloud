@@ -156,6 +156,17 @@ describe("an export this vault can't read is refused in words a person can act o
     expect(((await list.json()) as unknown[]).length).toBe(0);
   });
 
+  it("a format it can't read that isn't newer (a quoted \"2\") is not called newer", async () => {
+    const dst = freshVault("f3q");
+    const enc = new TextEncoder();
+    const res = await importInto(dst, toTar([{ name: ".parachute/vault.yaml", bytes: enc.encode("export_format_version: '2'\nname: box\n") }]));
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as Record<string, string>;
+    expect(body.reason).toBe("unsupported_format");
+    expect(body.message).not.toContain("newer");
+    expect(body.message).toContain("doesn't know");
+  });
+
   it("a tar with no vault.yaml: reason not_an_export", async () => {
     const dst = freshVault("f3n");
     const res = await importInto(dst, toTar([{ name: "a.md", bytes: new TextEncoder().encode("hi\n") }]));

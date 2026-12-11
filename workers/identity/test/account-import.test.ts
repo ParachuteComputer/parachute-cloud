@@ -204,7 +204,7 @@ describe("POST /account/vaults/import", () => {
     error_type: "import_unreadable",
     reason: "unsupported_format",
     message: "This export is export format 3, newer than this vault reads (formats 1 and 2).",
-    hint: "Export it again in format 2 (`parachute-vault export <folder> --format 2` on your Parachute), or wait until Parachute Cloud reads the newer format.",
+    hint: "On your Parachute, export again in format 2 (`parachute-vault export <folder> --format 2`), pack the folder as a .tar (`tar -cf export.tar -C <folder> .`) and upload that; or wait until Parachute Cloud reads the newer format.",
     detail: "this export is format 3; this program reads 1 and 2. Update Parachute, or export it again with an older program.",
   };
 
