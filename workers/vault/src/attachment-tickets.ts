@@ -36,7 +36,9 @@ import {
   sanitizeAttachmentExtension,
 } from "@openparachute/core/src/attachment/policy.js";
 import { isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
+import type { ProviderAvailability } from "@openparachute/core/src/transcription/provider.js";
 import type { Attachment, Store } from "@openparachute/core/src/types.js";
+import { bodyWithFailureMarker, TRANSCRIPT_UNAVAILABLE } from "./transcription/pipeline.js";
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
@@ -554,6 +556,10 @@ export interface TicketSpendDeps {
    *  (the object is already deleted), null when the write may stand. */
   refuseLateWrite: (key: string) => Promise<Response | null>;
   scheduleTranscription: () => Promise<void>;
+  /** Cheap check of whether a transcription engine is bound on this Worker (T-701 W1). */
+  transcriptionAvailable?: () => Promise<ProviderAvailability>;
+  /** Retention hook when `transcribe: true` is immediately marked unavailable (e.g. `audio_retention: "never"`). */
+  onTranscriptionUnavailable?: (attachment: Attachment) => Promise<void>;
   /** The DO's written-since-import flag (T-379). Only a good ticket sets it: a
    *  stranger's guess at this bearerless route must not be able to stop a move. */
   markWritten: () => Promise<void>;
@@ -716,13 +722,26 @@ export async function registerUpload(ticket: AttachmentTicket, relativePath: str
   // is the only opt-in path on cloud (no bun-style auto-infer-from-mime;
   // cloud's `auto_transcribe` vault config isn't consulted by REST's own
   // attach route either, so the ticket spend stays in lockstep with it).
+  // When no transcription engine is bound on this Worker (T-701 W1), mark
+  // cleanly failed immediately rather than leaving it pending or retrying.
   const explicitOptIn = ticket.transcribe === true;
+  const providerAvail: ProviderAvailability =
+    explicitOptIn && deps.transcriptionAvailable ? await deps.transcriptionAvailable() : { ok: true };
+  const missingEngineReason =
+    explicitOptIn && !providerAvail.ok ? (providerAvail.reason ?? "transcription provider unavailable") : null;
+  const missingEngine = missingEngineReason !== null;
   const attMeta: Record<string, unknown> = { original_name: ticket.filename, size };
   if (explicitOptIn) {
-    attMeta.transcribe_status = "pending";
     attMeta.transcribe_requested_at = new Date().toISOString();
     attMeta.transcribe_origin = "legacy";
-    if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
+    if (missingEngineReason !== null) {
+      attMeta.transcribe_status = "failed";
+      attMeta.transcribe_error = missingEngineReason;
+      attMeta.transcribe_error_code = "missing_provider";
+    } else {
+      attMeta.transcribe_status = "pending";
+      if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
+    }
   }
 
   // Ticket mint + register in one shot (vs REST's two-step upload-then-
@@ -739,18 +758,30 @@ export async function registerUpload(ticket: AttachmentTicket, relativePath: str
   if (explicitOptIn) {
     const note = await deps.store.getNote(noteId);
     // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
-    // so never stamp `transcribe_stub` on a skill record.
+    // so never stamp `transcribe_stub` or write a failure marker on a skill record.
     if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db))) {
-      const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
-      if (noteMeta.transcribe_stub !== true) {
-        await deps.store.updateNote(noteId, {
-          metadata: { ...noteMeta, transcribe_stub: true },
-          skipUpdatedAt: true,
-          skillAuthority,
-        });
+      if (missingEngine) {
+        const nextContent = bodyWithFailureMarker(note.content, TRANSCRIPT_UNAVAILABLE);
+        if (nextContent !== note.content) {
+          await deps.store.updateNote(noteId, {
+            content: nextContent,
+            skipUpdatedAt: true,
+            skillAuthority,
+          });
+        }
+      } else {
+        const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
+        if (noteMeta.transcribe_stub !== true) {
+          await deps.store.updateNote(noteId, {
+            metadata: { ...noteMeta, transcribe_stub: true },
+            skipUpdatedAt: true,
+            skillAuthority,
+          });
+        }
       }
     }
-    await deps.scheduleTranscription();
+    if (!missingEngine) await deps.scheduleTranscription();
+    else if (deps.onTranscriptionUnavailable) await deps.onTranscriptionUnavailable(attachment);
   }
 
   return attachment;

@@ -12,6 +12,7 @@ import {
   WorkersAiProvider,
   WHISPER_MODEL,
   MAX_TRANSCRIBE_BYTES,
+  resolveTranscriptionProvider,
   type WorkersAiLike,
 } from "../src/transcription/workers-ai.ts";
 import {
@@ -156,6 +157,14 @@ describe("WorkersAiProvider", () => {
       code: "missing_provider",
       retriable: false,
     });
+  });
+
+  it("resolveTranscriptionProvider reports available iff env.AI is bound (T-701 W1)", async () => {
+    const ai = stubAi(() => ({ text: "ok" }));
+    expect(await resolveTranscriptionProvider({ AI: ai }).available()).toEqual({ ok: true });
+    expect((await resolveTranscriptionProvider({}).available()).ok).toBe(false);
+    // VOICE=http config var without P2 HTTP engine execution still reports unavailable honestly.
+    expect((await resolveTranscriptionProvider({ TRANSCRIPTION_URL: "https://whisper.example.com/transcribe" }).available()).ok).toBe(false);
   });
 });
 

@@ -43,6 +43,8 @@ WORKERS_SUBDOMAIN=           # <sub>.workers.dev; blank: asked of the account du
 OWNER_PUBKEY=npub1...        # or 64 hex; "rehearsal": a made-up key made by the deploy (staging only)
 ADMIN_PUBKEYS=npub1...       # comma- or space-separated; "rehearsal" as above
 OWNER_PLAN=power             # entry | standard | plus | power
+# VOICE=off                  # off (default, Free plan) | http | workers-ai (Workers Paid plan)
+# TRANSCRIPTION_URL=https://whisper.example.com/v1/audio/transcriptions   (required when VOICE=http)
 # PUBLIC_DOMAIN=parachute.example.com   (optional: one public name, on the identity worker)
 # TRUSTED_ISSUERS=https://cloud.parachute.computer   (optional: let people sign in with Parachute Cloud; below)
 ```
@@ -148,6 +150,16 @@ wrangler sign-in (or in a sealed job with `d1-write`), from the checkout you dep
 ```bash
 bash deploy/personal/vault-limit.sh <profile.env> 25      # or `plan` to go back to OWNER_PLAN's count
 ```
+
+## Voice
+
+Set `VOICE` in your profile to choose whether the vault worker transcribes voice memos (`render.sh` rejects any other value):
+
+| `VOICE` | Cloudflare plan | What `render.sh` binds | Behavior |
+|---|---|---|---|
+| `off` *(default)* | Free | Neither `[ai]` nor `[limits]` | Vault reports transcription off; `transcribe: true` uploads are marked unavailable at once. |
+| `http` | Free | `TRANSCRIPTION_URL` var (required when `VOICE=http`) | Configures an external HTTP transcription endpoint (set bearer auth via `wrangler secret put TRANSCRIPTION_TOKEN -c workers/vault/wrangler.personal.gen.toml`). *Engine execution lands in slice P2; until then, the vault truthfully reports transcription off.* |
+| `workers-ai` | Workers Paid *(until H5 is measured)* | `[ai]` (`binding = "AI"`) and `[limits] cpu_ms = 300000` | Runs Whisper (`@cf/openai/whisper-large-v3-turbo`) on Cloudflare Workers AI; vault reports transcription enabled when the plan permits it. |
 
 ## Keys for an AI, sharing and Changes (T-476)
 

@@ -7,8 +7,9 @@
  * (the conformance suite pins them against the bun vault). Two bounded
  * divergences from the bun handler, both isolated here:
  *   - attachment bytes: fs unlink → R2 delete (design ledger: fs ↔ R2).
- *   - transcription: cloud v1 is data-only (design §3.1) — the attachment POST
- *     records the row but does not enqueue a scribe job (no scribe in cloud).
+ *   - transcription: cloud uses explicit `transcribe: true` opt-in (cloud#56),
+ *     stamping pending + arming the DO alarm when an engine is configured, or
+ *     marking unavailable immediately when no engine is bound (T-701 W1).
  */
 import type { Store, Note, Attachment } from "@openparachute/core/src/types.js";
 import { isSkillTags, skillAuthorityFromMay, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
@@ -104,7 +105,8 @@ import {
   tagVisibleInScope,
 } from "./tag-scope.js";
 import { logStrictBypass } from "./shims.js";
-import { bodyWithPendingRestored, segmentPart } from "../transcription/pipeline.js";
+import type { ProviderAvailability } from "@openparachute/core/src/transcription/provider.js";
+import { bodyWithFailureMarker, bodyWithPendingRestored, segmentPart, unavailableMarker } from "../transcription/pipeline.js";
 
 /**
  * By note id, is a record visible under this scope (T-476: a typed key)? For the engine's link counts and ambiguous
@@ -170,6 +172,10 @@ function linkOptFor(db: unknown, tagScope: TagScopeCtx): { linkVisible?: (noteId
 export type RestDeps = {
   vaultName: string;
   scheduleTranscription: () => Promise<void>;
+  /** Cheap check of whether a transcription engine is bound on this Worker (T-701 W1). */
+  transcriptionAvailable?: () => Promise<ProviderAvailability>;
+  /** Retention hook when `transcribe: true` is immediately marked unavailable (e.g. `audio_retention: "never"`). */
+  onTranscriptionUnavailable?: (attachment: Attachment) => Promise<void>;
 };
 
 /**
@@ -1496,13 +1502,16 @@ async function handleNotesInner(
           400,
         );
       }
-      // Voice transcription (cloud#56): on `transcribe:true`, stamp the
-      // attachment `pending` (the DB IS the queue — the same shape the self-host
-      // worker uses) and mark the owning note as a transcribe stub, then arm the
-      // DO alarm to drain it off the request path. The alarm enforces the plan
-      // entitlement + monthly minutes cap; a vault without voice resolves the
-      // note to an honest marker rather than an eternal spinner. Without the
-      // flag it's a plain data attachment (Daily / non-voice callers).
+      // Voice transcription (cloud#56, T-701 W1): on `transcribe:true`:
+      //   - When a transcription engine is configured (`transcriptionAvailable`
+      //     reports ok), stamp the attachment `pending`, mark the owning note as
+      //     a transcribe stub, and arm the DO alarm to drain off the request path
+      //     (enforcing plan entitlement + monthly minutes cap).
+      //   - When NO transcription engine is bound on this Worker (e.g. personal
+      //     deploy with `VOICE=off`), mark the attachment cleanly `failed`
+      //     (`missing_provider`) and replace the note's pending marker at once
+      //     so it never sticks pending or burns alarm retries.
+      // Without the flag it's a plain data attachment (Daily / non-voice callers).
       //
       // Per-segment slots (voice W2): an optional `segment_index` (integer ≥ 0)
       // lets one recording split across several attachments on ONE note, each
@@ -1512,15 +1521,29 @@ async function handleNotesInner(
       // markers). Only meaningful alongside `transcribe:true`.
       const optIn = body.transcribe === true;
       const segIdx = body.segment_index;
-      const validSegment = typeof segIdx === "number" && Number.isInteger(segIdx) && segIdx >= 0;
+      const validSegIdx = typeof segIdx === "number" && Number.isInteger(segIdx) && segIdx >= 0 ? segIdx : undefined;
+      const providerAvail: ProviderAvailability =
+        optIn && deps.transcriptionAvailable ? await deps.transcriptionAvailable() : { ok: true };
+      const missingEngineReason =
+        optIn && !providerAvail.ok ? (providerAvail.reason ?? "transcription provider unavailable") : null;
+      const missingEngine = missingEngineReason !== null;
       const attMeta = optIn
-        ? {
-            transcribe_status: "pending" as const,
-            transcribe_requested_at: new Date().toISOString(),
-            transcribe_origin: "legacy" as const,
-            ...(callerSkillAuthority === "caller-may" ? { transcribe_skill_authority: "caller-may" as const } : {}),
-            ...(validSegment ? { segment_index: segIdx } : {}),
-          }
+        ? missingEngineReason !== null
+          ? {
+              transcribe_status: "failed" as const,
+              transcribe_requested_at: new Date().toISOString(),
+              transcribe_origin: "legacy" as const,
+              transcribe_error: missingEngineReason,
+              transcribe_error_code: "missing_provider" as const,
+              ...(validSegIdx !== undefined ? { segment_index: validSegIdx } : {}),
+            }
+          : {
+              transcribe_status: "pending" as const,
+              transcribe_requested_at: new Date().toISOString(),
+              transcribe_origin: "legacy" as const,
+              ...(callerSkillAuthority === "caller-may" ? { transcribe_skill_authority: "caller-may" as const } : {}),
+              ...(validSegIdx !== undefined ? { segment_index: validSegIdx } : {}),
+            }
         : undefined;
       const rawAttIfSkillsRev = body.if_skills_rev ?? url.searchParams.get("if_skills_rev") ?? undefined;
       if (rawAttIfSkillsRev !== undefined && !isValidIfSkillsRev(rawAttIfSkillsRev)) return invalidIfSkillsRevResponse();
@@ -1531,20 +1554,33 @@ async function handleNotesInner(
       const { result: attachment, skills_rev_after: attRevAfter } = await withSkillsPrecondition(db, attIfSkillsRev, noteIsSkill, async () => {
         const att = await store.addAttachment(note.id, body.path, body.mimeType, attMeta, { skillAuthority: callerSkillAuthority });
         // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
-        // so never stamp `transcribe_stub` on a skill record.
-        if (optIn && !isSkillTags(note.tags, skillTypeNames(db))) {
-          const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
-          if (noteMeta.transcribe_stub !== true) {
-            await store.updateNote(note.id, {
-              metadata: { ...noteMeta, transcribe_stub: true },
-              skipUpdatedAt: true,
-              skillAuthority: callerSkillAuthority,
-            });
+        // so never stamp `transcribe_stub` or write a failure marker on a skill record.
+        if (optIn && !noteIsSkill) {
+          if (missingEngine) {
+            const part = validSegIdx !== undefined ? validSegIdx + 1 : undefined;
+            const nextContent = bodyWithFailureMarker(note.content, unavailableMarker(part), part);
+            if (nextContent !== note.content) {
+              await store.updateNote(note.id, {
+                content: nextContent,
+                skipUpdatedAt: true,
+                skillAuthority: callerSkillAuthority,
+              });
+            }
+          } else {
+            const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
+            if (noteMeta.transcribe_stub !== true) {
+              await store.updateNote(note.id, {
+                metadata: { ...noteMeta, transcribe_stub: true },
+                skipUpdatedAt: true,
+                skillAuthority: callerSkillAuthority,
+              });
+            }
           }
         }
         return att;
       });
-      if (optIn) await deps.scheduleTranscription();
+      if (optIn && !missingEngine) await deps.scheduleTranscription();
+      else if (missingEngine && deps.onTranscriptionUnavailable) await deps.onTranscriptionUnavailable(attachment);
       const includeAttRev = !attHideSkills && attRevAfter !== undefined;
       return Response.json(
         includeAttRev ? { ...attachment, skills_rev_after: attRevAfter } : attachment,

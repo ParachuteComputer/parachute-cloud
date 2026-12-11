@@ -38,6 +38,28 @@ if [ -n "${TRUSTED_ISSUERS:-}" ]; then
   TRUSTED="TRUSTED_ISSUERS = \"${TRUSTED_ISSUERS//,/ }\""
 fi
 PLAN="${OWNER_PLAN:-power}"; case "$PLAN" in entry|standard|plus|power) ;; *) echo "refused: OWNER_PLAN" >&2; exit 2 ;; esac
+# Voice transcription (T-701 P1): off (default, Free plan safe) | workers-ai ([ai] + [limits], Workers Paid plan) | http (external TRANSCRIPTION_URL).
+VOICE="${VOICE:-off}"
+case "$VOICE" in
+  off)
+    VOICE_VARS='# VOICE=off: no transcription engine bound (Free plan safe)'
+    VOICE_BLOCKS='# VOICE=off: no [ai] binding and no [limits]'
+    ;;
+  workers-ai)
+    VOICE_VARS='# VOICE=workers-ai: Workers AI binding below (requires Cloudflare Workers Paid plan until H5 is measured)'
+    VOICE_BLOCKS=$'[ai]\nbinding = "AI"\n\n[limits]\ncpu_ms = 300000'
+    ;;
+  http)
+    TURL="${TRANSCRIPTION_URL:-}"
+    [ -n "$TURL" ] || { echo "refused: VOICE=http requires TRANSCRIPTION_URL (an http:// or https:// URL)" >&2; exit 2; }
+    [[ "$TURL" =~ ^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/%+-]*)?(\?[A-Za-z0-9._~/%+=\&-]*)?$ ]] || { echo "refused: TRANSCRIPTION_URL must be a plain http:// or https:// URL" >&2; exit 2; }
+    VOICE_VARS=$'# VOICE=http: external HTTP transcription endpoint (secret: wrangler secret put TRANSCRIPTION_TOKEN; engine execution lands in slice P2)\n'"TRANSCRIPTION_URL = \"$TURL\""
+    VOICE_BLOCKS='# VOICE=http: no [ai] binding and no [limits] (Free plan safe)'
+    ;;
+  *)
+    echo "refused: VOICE must be off, workers-ai or http (got: $VOICE)" >&2; exit 2
+    ;;
+esac
 VAULT_HOST="$PREFIX-vault.$SUB.workers.dev"
 ID_ORIGIN="https://$PREFIX-identity.$SUB.workers.dev"
 # workers.dev always; with PUBLIC_DOMAIN, the identity's Custom Domain too. The vault worker never takes a route.
@@ -46,11 +68,15 @@ if [ -n "$PD" ]; then
   ID_ROUTES="routes = [{ pattern = \"$PD\", custom_domain = true }]"; PUBLIC_ORIGIN="https://$PD"; BOUND="BOUND_ORIGINS = \"$PUBLIC_ORIGIN\""
 fi
 sub() {
-  sed -e "s|@PREFIX@|$PREFIX|g" -e "s|@D1_ID@|$D1_ID|g" -e "s|@VAULT_HOST@|$VAULT_HOST|g" \
+  VOICE_VARS="$VOICE_VARS" VOICE_BLOCKS="$VOICE_BLOCKS" awk '
+    $0 == "@VOICE_VARS@" { print ENVIRON["VOICE_VARS"]; next }
+    $0 == "@VOICE_BLOCKS@" { print ENVIRON["VOICE_BLOCKS"]; next }
+    { print }
+  ' "$1" | sed -e "s|@PREFIX@|$PREFIX|g" -e "s|@D1_ID@|$D1_ID|g" -e "s|@VAULT_HOST@|$VAULT_HOST|g" \
       -e "s|@VAULT_ORIGIN@|https://$VAULT_HOST|g" -e "s|@IDENTITY_ORIGIN@|$ID_ORIGIN|g" -e "s|@PUBLIC_ORIGIN@|$PUBLIC_ORIGIN|g" \
       -e "s|@OWNER_PUBKEY@|$OWNER_PUBKEY|g" -e "s|@ADMIN_PUBKEYS@|${ADMIN_PUBKEYS:-}|g" -e "s|@OWNER_PLAN@|$PLAN|g" \
-      -e "s|@IDENTITY_ROUTES@|$ID_ROUTES|" -e "s|@BOUND_ORIGINS@|$BOUND|" -e "s|@TRUSTED_ISSUERS@|$TRUSTED|" "$1"
+      -e "s|@IDENTITY_ROUTES@|$ID_ROUTES|" -e "s|@BOUND_ORIGINS@|$BOUND|" -e "s|@TRUSTED_ISSUERS@|$TRUSTED|"
 }
 sub "$HERE/vault.toml.tmpl" > "$ROOT/workers/vault/wrangler.personal.gen.toml"
 sub "$HERE/identity.toml.tmpl" > "$ROOT/workers/identity/wrangler.personal.gen.toml"
-echo "rendered: vault $PREFIX-vault (https://$VAULT_HOST), identity $PREFIX-identity ($ID_ORIGIN)${PD:+; public name $PUBLIC_ORIGIN on the identity}"
+echo "rendered: vault $PREFIX-vault (https://$VAULT_HOST), identity $PREFIX-identity ($ID_ORIGIN)${PD:+; public name $PUBLIC_ORIGIN on the identity}; voice $VOICE"

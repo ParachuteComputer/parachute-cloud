@@ -164,7 +164,7 @@ import {
   TranscriptionError,
   type TranscriptionProvider,
 } from "@openparachute/core/src/transcription/provider.js";
-import { WorkersAiProvider, MAX_TRANSCRIBE_BYTES } from "./transcription/workers-ai.js";
+import { MAX_TRANSCRIBE_BYTES, resolveTranscriptionProvider } from "./transcription/workers-ai.js";
 import {
   TRANSCRIPT_LIMIT_REACHED,
   bodyWithFailureMarker,
@@ -1423,6 +1423,8 @@ export class VaultDO extends DurableObject {
         meterAdd: (bytes) => this.meterAdd(bytes),
         refuseLateWrite: (key) => this.refuseLateWrite(vaultName, key),
         scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
+        transcriptionAvailable: () => this.transcriptionProvider().available(),
+        onTranscriptionUnavailable: (att) => this.handleTranscriptionUnavailable(vaultName, att),
         markWritten: () => this.markWritten(),
         // The grant id is the key's own name (identity files it so): in force for that key, here, now.
         grantInForce: (grant) => grantInForce(this.store, grant, grant) !== null,
@@ -1493,6 +1495,8 @@ export class VaultDO extends DurableObject {
               meterAdd: (n) => this.meterAdd(n),
               refuseLateWrite: (key) => this.refuseLateWrite(vaultName, key),
               scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
+              transcriptionAvailable: () => this.transcriptionProvider().available(),
+              onTranscriptionUnavailable: (att) => this.handleTranscriptionUnavailable(vaultName, att),
             }),
         },
         (subject, outcome) => this.health.record(subject, outcome),
@@ -1525,13 +1529,14 @@ export class VaultDO extends DurableObject {
         ...(caps ? { caps } : {}),
         // The expired floor: writes are frozen (reads/export stay). Additive.
         ...(this.isFrozen() ? { frozen: true } : {}),
-        // Voice-transcription capability (cloud#56) — Notes gates the mic on
-        // `enabled`. Populated from the owner's plan (pushed into config via
-        // the internal seam): free → { enabled: false }; the $5 Voice tier →
-        // { enabled: true, minutes_remaining } from the monthly meter. This is
-        // the cloud analogue of the self-host landing's `transcription` flag
-        // (parachute-vault vault#529), extended with the metered `minutes_remaining`.
-        transcription: this.transcriptionCapability(),
+        // Voice-transcription capability (cloud#56, T-701 W1) — Notes gates the
+        // mic on `enabled`. True ONLY when BOTH the owner's plan permits voice
+        // AND a transcription engine is bound/available on this Worker (e.g.
+        // `env.AI` for workers-ai). Unbound personal deploys (`VOICE=off`)
+        // report `{ enabled: false, minutes_remaining: 0 }` even when
+        // `OWNER_PLAN` entitles voice. This is the cloud analogue of self-host
+        // landing's `transcription` flag, extended with `minutes_remaining`.
+        transcription: await this.transcriptionCapability(),
         // Semantic-search capability (C2, EXPERIMENTAL) — same placement +
         // shape as self-host's routes.ts `embeddings` field (capability.ts).
         embeddings: await this.embeddingCapability(),
@@ -1661,6 +1666,8 @@ export class VaultDO extends DurableObject {
       // A transcribe:true attachment link arms the DO alarm (fires ~now); the
       // alarm drains pending transcriptions off the request path (cloud#56).
       scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
+      transcriptionAvailable: () => this.transcriptionProvider().available(),
+      onTranscriptionUnavailable: (att) => this.handleTranscriptionUnavailable(vaultName, att),
     };
 
     // Internal (platform-owned) seams — /api/internal/*. ALL dispatched BEFORE
@@ -1806,7 +1813,7 @@ export class VaultDO extends DurableObject {
         // Cross-door capability parity: the SAME transcription object the bare
         // landing carries (self-host declares it on /api/vault too — notes-ui
         // must not need its landing-fallback probe against cloud).
-        this.transcriptionCapability(),
+        await this.transcriptionCapability(),
         // Same parity for the semantic-search capability (C2, EXPERIMENTAL) —
         // self-host's routes.ts declares `embeddings` on /api/vault too.
         await this.embeddingCapability(),
@@ -3636,6 +3643,8 @@ export class VaultDO extends DurableObject {
       meterAdd: (n: number) => this.meterAdd(n),
       refuseLateWrite: (key: string) => this.refuseLateWrite(vaultName, key),
       scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
+      transcriptionAvailable: () => this.transcriptionProvider().available(),
+      onTranscriptionUnavailable: (att: Attachment) => this.handleTranscriptionUnavailable(vaultName, att),
     };
 
     const resolveScopedNote = async (recordRef: string) => {
@@ -4904,15 +4913,32 @@ export class VaultDO extends DurableObject {
     return this.transcribeMonth === utcMonth(new Date()) ? this.transcribeMinutes : 0;
   }
 
-  /** The voice capability for the landing: `enabled` from the plan entitlement;
-   *  `minutes_remaining` = limit − used-this-month (0 when disabled). */
-  private transcriptionCapability(): { enabled: boolean; minutes_remaining: number } {
+  /**
+   * The voice capability for the landing and `/api/vault` (T-701 W1): `enabled`
+   * is true ONLY when BOTH the plan entitlement permits voice AND the
+   * configured transcription engine reports itself available
+   * (`provider.available().ok`). An unbound personal deploy (`VOICE=off`)
+   * therefore reports `{ enabled: false, minutes_remaining: 0 }` even when
+   * `OWNER_PLAN` entitles voice. `minutes_remaining` = limit − used-this-month
+   * (0 when disabled).
+   */
+  private async transcriptionCapability(): Promise<{ enabled: boolean; minutes_remaining: number }> {
     const ent = this.config?.transcription;
     if (!ent?.enabled) return { enabled: false, minutes_remaining: 0 };
+    const avail = await this.transcriptionProvider().available();
+    if (!avail.ok) return { enabled: false, minutes_remaining: 0 };
     return {
       enabled: true,
       minutes_remaining: Math.max(0, ent.minutes_limit - this.usedMinutesThisMonth()),
     };
+  }
+
+  /** Honor `audio_retention: "never"` when an upload's `transcribe: true`
+   *  request is immediately marked unavailable (no engine bound, T-701 W1). */
+  private async handleTranscriptionUnavailable(vaultName: string, attachment: Attachment): Promise<void> {
+    if ((this.config?.audio_retention ?? "keep") === "never") {
+      try { await this.discardFile(vaultName, attachment); } catch { /* best-effort */ }
+    }
   }
 
   /** Add `minutes` to the monthly meter, resetting first on a month rollover. */
@@ -4928,10 +4954,10 @@ export class VaultDO extends DurableObject {
     await this.ctx.storage.put(TRANSCRIBE_MINUTES_KEY, this.transcribeMinutes);
   }
 
-  /** Resolve the transcription provider — the injected test stub, else a
-   *  `WorkersAiProvider` over the `env.AI` binding. */
+  /** Resolve the transcription provider — the injected test stub, else the
+   *  Worker's configured engine ({@link resolveTranscriptionProvider}). */
   private transcriptionProvider(): TranscriptionProvider {
-    return this.testProvider ?? new WorkersAiProvider(this.env.AI, { maxBytes: MAX_TRANSCRIBE_BYTES });
+    return this.testProvider ?? resolveTranscriptionProvider(this.env);
   }
 
   /**
@@ -5146,8 +5172,9 @@ export class VaultDO extends DurableObject {
       // Skipping ENTIRELY — not even querying `dueTranscription` — leaves
       // the attachment byte-for-byte untouched (still genuinely "pending",
       // zero attempts spent) for whichever wake actually carries a stub.
-      // Never taken in production (`env.AI` is always live there) or in any
-      // test that already injected its stub before this wake runs.
+      // Never taken in production (hosted deploys bind `env.AI`; personal
+      // deploys without an engine mark missing-provider rows terminal) or in
+      // any test that already injected its stub before this wake runs.
       if (this.env.ENVIRONMENT !== "test" || this.testProvider) {
         const due = await this.dueTranscription();
         if (due) {
@@ -5493,6 +5520,23 @@ export class VaultDO extends DurableObject {
       return;
     }
 
+    // --- Engine gate (T-701 W1): no bound transcription engine (e.g. personal
+    // deploy with `VOICE=off`, or a pending row left over from before a
+    // redeploy) → honest terminal at once, before reading R2 or retrying.
+    const provider = this.transcriptionProvider();
+    const avail = await provider.available();
+    if (!avail.ok) {
+      await this.markTerminal(
+        vaultName,
+        attachment,
+        { ...meta, transcribe_error_code: "missing_provider" },
+        avail.reason ?? "transcription provider unavailable",
+        unavailable,
+        attSkillAuthority,
+      );
+      return;
+    }
+
     // --- Read the R2 audio. HEAD-gate on MAX_TRANSCRIBE_BYTES BEFORE the read
     // AND the base64 encode: an OOM in the synchronous encode is uncatchable
     // (see workers-ai.ts), so an oversized file must fail terminally here,
@@ -5527,7 +5571,7 @@ export class VaultDO extends DurableObject {
     let text: string;
     let audioSeconds: number | undefined;
     try {
-      const result = await this.transcriptionProvider().transcribe({
+      const result = await provider.transcribe({
         audio,
         filename: attachment.path.split("/").pop() ?? "audio",
         mimeType: attachment.mimeType,
