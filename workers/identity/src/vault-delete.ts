@@ -163,13 +163,14 @@ export async function requestVaultDeletion(
         .bind(name, owner.id, deletedAt, undoHash)
         .run();
     } catch (err) {
-      // The row stays marked deleted: the account page lists it under Deleted with its Undo, and the nightly
-      // repair pushes the flag to the DO. Say so rather than claim nothing was deleted.
+      // The row stays marked deleted: the account page lists it under Deleted with its Undo, and on Cloud the
+      // nightly usage rollup pushes the flag to the DO (a personal door has no rollup, so its DO keeps serving until
+      // the purge). Say so, under its own code, rather than claim nothing was deleted.
       console.error(`event=vault_delete_rollback_failed vault=${name} error=${err instanceof Error ? err.message : String(err)}`);
       return {
         ok: false,
         status: 502,
-        error: "vault_unavailable",
+        error: "vault_delete_unconfirmed",
         message: `The vault couldn't be reached to close it. It may be listed as deleted: undo it from your account page within 24 hours to keep it.`,
       };
     }
