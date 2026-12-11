@@ -841,7 +841,8 @@ export class VaultDO extends DurableObject {
         : { embeddingProvider: new LazyEmbeddingProvider(() => this.resolveEmbeddingProvider()) }),
     });
     // T-700 F2: a file no attachment row holds any more is released through one path (file-release.ts).
-    this._store.releaseAttachmentFile = (path, mode) => this.enqueueFileRelease(path, mode);
+    this._store.releaseAttachmentFile = (path, mode, noteId) => this.enqueueFileRelease(path, mode, noteId);
+    this._store.noteErased = (noteId) => this.enqueueFileWork("erase", (vaultName) => this.eraseNoteFiles(vaultName, noteId));
     this._store.attachmentFileLinked = (path) => this.fileLinkedAgain(path);
     this._subManager = new SubscriptionManager(this._store.hooks, {
       resolveVault: () => this.config?.name ?? "",
@@ -2785,6 +2786,7 @@ export class VaultDO extends DurableObject {
       }
       const fixed = new FixedLengthStream(obj.size);
       const pump = obj.body.pipeTo(fixed.writable);
+      pump.catch(() => {}); // a failed put rejects below; the pump's own rejection must not go unhandled
       await Promise.all([
         this.env.ATTACHMENTS.put(target, fixed.readable, {
           httpMetadata: { contentType: obj.httpMetadata?.contentType ?? row.mime_type ?? "application/octet-stream" },
@@ -3282,6 +3284,10 @@ export class VaultDO extends DurableObject {
     // (the export side's streaming concern — unbounded audio × many — doesn't
     // apply to a size-capped upload). Content-type from the extension mirrors
     // the upload path (the storage GET also falls back to it).
+    // The replay replaced every row: the meter starts again from the files it writes, as before T-700 F2 (settle
+    // recounts it after), so a failure part way never leaves the old content's count stacked under the new.
+    this.r2Bytes = 0;
+    await this.ctx.storage.put(R2_METER_KEY, 0);
     let attachmentsWritten = 0;
     let attachmentBytes = 0;
     const failedBinaries: string[] = [];
@@ -3352,8 +3358,10 @@ export class VaultDO extends DurableObject {
     const now = Date.now();
     let held = 0;
     for (const [key, size] of objects) {
-      if (this.fileHeld(key.slice(prefix.length))) held += size;
-      else if (staged.has(key)) continue; // a staged upload waits for its finalize (T-646); its own prune owns it
+      if (this.fileHeld(key.slice(prefix.length))) {
+        held += size;
+        this.pendingFiles.remove([key]); // live again, and counted just here
+      } else if (staged.has(key)) continue; // a staged upload waits for its finalize (T-646); its own prune owns it
       else if (!this.pendingFiles.has(key)) this.pendingFiles.add(key, size, now);
     }
     this.r2Bytes = held;
@@ -4215,14 +4223,31 @@ export class VaultDO extends DurableObject {
    * `releaseAttachmentFile` is; the R2 and meter work runs on the queue, and {@link countedFetch} waits for it before
    * the answer goes out.
    */
-  private enqueueFileRelease(path: string, mode: FileReleaseMode): void {
+  private enqueueFileRelease(path: string, mode: FileReleaseMode, noteId?: string): void {
+    this.enqueueFileWork(mode, (vaultName) => this.releaseFile(vaultName, path, mode, noteId));
+  }
+
+  /** Run `work` on the file-release queue, after everything queued before it; `label` names it in a failure log. */
+  private enqueueFileWork(label: string, work: (vaultName: string) => Promise<void>): void {
     const vaultName = this.config?.name;
     if (!vaultName) return;
-    const run = this.fileReleases.then(() => this.releaseFile(vaultName, path, mode)).catch((e) => {
-      console.warn(`[file-release ${vaultName}] ${mode} failed:`, errText(e));
+    const run = this.fileReleases.then(() => work(vaultName)).catch((e) => {
+      console.warn(`[file-release ${vaultName}] ${label} failed:`, errText(e));
     });
     this.fileReleases = run;
     this.ctx.waitUntil(run);
+  }
+
+  /**
+   * Exit 2 for a note already deleted (or whose attachments were deleted before it was erased): its files are
+   * pending for snapshots; erasing the note deletes them now. A path a live row holds again stays.
+   */
+  private async eraseNoteFiles(vaultName: string, noteId: string): Promise<void> {
+    const prefix = r2Key(vaultName, "");
+    const doomed = this.pendingFiles.keysOfNote(noteId).filter((k) => !this.fileHeld(k.slice(prefix.length)));
+    if (doomed.length === 0) return;
+    this.pendingFiles.remove(doomed); // before the await: a link meanwhile finds nothing pending to meter back
+    for (let i = 0; i < doomed.length; i += RELEASE_BATCH) await this.env.ATTACHMENTS.delete(doomed.slice(i, i + RELEASE_BATCH));
   }
 
   /**
@@ -4254,16 +4279,18 @@ export class VaultDO extends DurableObject {
    * the snapshots that may name it (the sweep deletes it once none does); `erase` deletes it now (exit 2). Either way
    * the retention ceiling (exit 3) then holds.
    */
-  private async releaseFile(vaultName: string, path: string, mode: FileReleaseMode): Promise<void> {
+  private async releaseFile(vaultName: string, path: string, mode: FileReleaseMode, noteId?: string): Promise<void> {
     if (this.destroyed) return;
     if (this.fileHeld(path)) return; // re-attached while queued
     const key = r2Key(vaultName, path);
     const head = await this.env.ATTACHMENTS.head(key);
     if (this.fileHeld(path)) return;
     if (mode === "erase") {
-      await this.env.ATTACHMENTS.delete(key);
+      // Pending already means metered off already.
+      const wasPending = this.pendingFiles.has(key);
       this.pendingFiles.remove([key]);
-      if (head) await this.meterSub(head.size);
+      await this.env.ATTACHMENTS.delete(key);
+      if (head && !wasPending) await this.meterSub(head.size);
       return;
     }
     if (!head) {
@@ -4273,7 +4300,7 @@ export class VaultDO extends DurableObject {
     // A key already pending was metered off when it went there: never twice. Pending first, in the same turn as the
     // held check above, so a link can't land between them.
     const wasPending = this.pendingFiles.has(key);
-    this.pendingFiles.add(key, head.size, Date.now());
+    this.pendingFiles.add(key, head.size, Date.now(), noteId ?? null);
     if (!wasPending) await this.meterSub(head.size);
     await this.holdRetentionCeiling(vaultName);
   }
@@ -4285,10 +4312,6 @@ export class VaultDO extends DurableObject {
    */
   private async discardFile(vaultName: string, attachment: Attachment): Promise<void> {
     const key = r2Key(vaultName, attachment.path);
-    const head = await this.env.ATTACHMENTS.head(key);
-    await this.env.ATTACHMENTS.delete(key);
-    this.pendingFiles.remove([key]);
-    if (head) await this.meterSub(head.size);
     const current = await this.store.getAttachment(attachment.id);
     if (current && current.metadata?.file_released !== true) {
       await this.store.setAttachmentMetadata(
@@ -4297,6 +4320,14 @@ export class VaultDO extends DurableObject {
         { skillAuthority: "owner-below-door" },
       );
     }
+    // Another row still holding the path keeps the file (and its place on the meter).
+    if (this.fileHeld(attachment.path)) return;
+    // A file already pending (its note was deleted while it transcribed) was metered off when it went there.
+    const wasPending = this.pendingFiles.has(key);
+    this.pendingFiles.remove([key]);
+    const head = await this.env.ATTACHMENTS.head(key);
+    await this.env.ATTACHMENTS.delete(key);
+    if (head && !wasPending) await this.meterSub(head.size);
   }
 
   /**
@@ -4315,8 +4346,9 @@ export class VaultDO extends DurableObject {
         (this.fileHeld(p.key.slice(r2Key(vaultName, "").length)) ? dropped : doomed).push(p.key);
       }
       if (doomed.length === 0 && dropped.length === 0) break;
-      if (doomed.length > 0) await this.env.ATTACHMENTS.delete(doomed);
+      // Out of the table before the await: a link meanwhile finds nothing pending to meter back.
       this.pendingFiles.remove([...doomed, ...dropped]);
+      if (doomed.length > 0) await this.env.ATTACHMENTS.delete(doomed);
       if (doomed.length > 0) console.log(`[file-release ${vaultName}] ceiling evicted=${doomed.length}`);
     }
   }
@@ -4344,8 +4376,10 @@ export class VaultDO extends DurableObject {
         if (this.fileHeld(key.slice(prefix.length))) dropped.push(key);
         else if (!named.has(key)) doomed.push(key);
       }
-      if (doomed.length > 0) await this.env.ATTACHMENTS.delete(doomed);
+      // Out of the table before the await: a link meanwhile finds nothing pending to meter back (its row then names
+      // a file that is gone, as a link to a path never uploaded does).
       this.pendingFiles.remove([...doomed, ...dropped]);
+      if (doomed.length > 0) await this.env.ATTACHMENTS.delete(doomed);
       deleted += doomed.length;
     }
     if (deleted > 0) console.log(`[file-release ${vaultName}] swept=${deleted}`);

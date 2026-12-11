@@ -258,6 +258,53 @@ describe("the three exits", () => {
     expect(res.files).toEqual({ copied: 0, released: 0, missing: 1, missing_paths: [path] });
   });
 
+  it("erase of a note already deleted: its files, pending for snapshots, go now", async () => {
+    const v = freshVault("sa");
+    const { noteId, path } = await noteWithFile(v, FOUR);
+    const other = await noteWithFile(v, new Uint8Array([8]), "other.png");
+    await snapshot(v);
+    await op(v, `/api/notes/${noteId}`, { method: "DELETE" });
+    await op(v, `/api/notes/${other.noteId}/attachments/${other.attId}`, { method: "DELETE" });
+    expect(await pending(v)).toHaveLength(2);
+    // The note is gone already; erasing it (MCP delete-note takes a deleted note's id) takes its history and its
+    // pending file. Another note's stays.
+    const r = await op(v, "/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "delete-note", arguments: { id: noteId, erase_history: true } },
+      }),
+    });
+    expect(r.status).toBe(200);
+    expect(JSON.stringify(await r.json())).toContain("versions_deleted");
+    expect(await inR2(r2Key(v, path))).toBe(false);
+    expect((await pending(v)).map((p) => p.key)).toEqual([r2Key(v, other.path)]);
+    expect(await meter(v)).toBe(0);
+  });
+
+  it("discard of a file already pending (its note deleted while it transcribed) drops the meter once", async () => {
+    const v = freshVault("sp");
+    const keep = await noteWithFile(v, new Uint8Array([6, 6, 6]), "keep.png");
+    const { noteId, attId, path } = await noteWithFile(v, FOUR, "memo.webm");
+    expect(await meter(v)).toBe(7);
+    let att: unknown;
+    await runInDurableObject<DurableObject, void>(stub(v) as never, async (inst: any) => {
+      att = await inst.store.getAttachment(attId);
+    });
+    await op(v, `/api/notes/${noteId}`, { method: "DELETE" });
+    expect(await meter(v)).toBe(3);
+    await runInDurableObject<DurableObject, void>(stub(v) as never, async (inst: any) => {
+      await inst.discardFile(v, att);
+    });
+    expect(await meter(v)).toBe(3);
+    expect(await inR2(r2Key(v, path))).toBe(false);
+    expect(await pending(v)).toEqual([]);
+    expect(await fileBytes(v, keep.path)).toEqual([6, 6, 6]);
+  });
+
   it("retention ceiling: pending bytes stay at or under 1× the attachment cap; the oldest go first", async () => {
     const v = freshVault("sc");
     await createNote(v, { content: "make the vault" });

@@ -180,7 +180,9 @@ export class PendingFileRelease {
   private ensure(): void {
     if (this.ready) return;
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS pending_file_release (key TEXT PRIMARY KEY, released_at INTEGER NOT NULL, bytes INTEGER NOT NULL)",
+      // note_id: the note the file was released from (null when a replay released it), so erasing that note later
+      // erases its pending files too.
+      "CREATE TABLE IF NOT EXISTS pending_file_release (key TEXT PRIMARY KEY, released_at INTEGER NOT NULL, bytes INTEGER NOT NULL, note_id TEXT)",
     );
     this.ready = true;
     this.absent = false;
@@ -196,14 +198,24 @@ export class PendingFileRelease {
     return this.ready;
   }
 
-  add(key: string, bytes: number, releasedAt: number): void {
+  add(key: string, bytes: number, releasedAt: number, noteId: string | null = null): void {
     this.ensure();
     this.sql.exec(
-      "INSERT INTO pending_file_release (key, released_at, bytes) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET released_at = excluded.released_at, bytes = excluded.bytes",
+      "INSERT INTO pending_file_release (key, released_at, bytes, note_id) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET released_at = excluded.released_at, bytes = excluded.bytes, note_id = excluded.note_id",
       key,
       releasedAt,
       bytes,
+      noteId,
     );
+  }
+
+  /** The pending keys released from one note. */
+  keysOfNote(noteId: string): string[] {
+    if (!this.exists()) return [];
+    return this.sql
+      .exec<{ key: string }>("SELECT key FROM pending_file_release WHERE note_id = ?", noteId)
+      .toArray()
+      .map((r) => r.key);
   }
 
   remove(keys: readonly string[]): void {

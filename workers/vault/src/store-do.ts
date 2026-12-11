@@ -66,7 +66,13 @@ export class DoSqliteStore extends BunSqliteStore {
    * pin moves (C-2) the three overrides below supply what core next does itself. When it moves: pass the callback to
    * the constructor, keep the `forgetNote` override's erase flag and `keepAttachmentFiles`, and drop the rest.
    */
-  releaseAttachmentFile?: (path: string, mode: FileReleaseMode) => void;
+  releaseAttachmentFile?: (path: string, mode: FileReleaseMode, noteId?: string) => void;
+
+  /**
+   * Called after an erase commits, with the erased note's id, even when the note was already deleted (T-700 F2): the
+   * files released earlier from that note are still pending for snapshots, and erasing means they go too.
+   */
+  noteErased?: (noteId: string) => void;
 
   /**
    * Called after a row links `path` commits (T-700 F2): a released file linked again is live again, and back on the
@@ -89,7 +95,7 @@ export class DoSqliteStore extends BunSqliteStore {
    * `releaseUnreferencedAttachmentFiles`, plus the mode). Runs after the surrounding transaction commits, so a delete
    * that rolls back releases nothing.
    */
-  releaseUnreferencedAttachmentFiles(paths: Iterable<string>, mode: FileReleaseMode = "release"): void {
+  releaseUnreferencedAttachmentFiles(paths: Iterable<string>, mode: FileReleaseMode = "release", noteId?: string): void {
     const release = this.releaseAttachmentFile;
     if (!release) return;
     const list = [...new Set(paths)];
@@ -99,7 +105,7 @@ export class DoSqliteStore extends BunSqliteStore {
       for (const path of list) {
         if (stillHeld.get(path)) continue;
         try {
-          release(path, mode);
+          release(path, mode, noteId);
         } catch (err) {
           console.warn(`[vault] could not release attachment file ${path}:`, err);
         }
@@ -113,7 +119,7 @@ export class DoSqliteStore extends BunSqliteStore {
   ): Promise<void> {
     const paths = this.attachmentPathsOf(id);
     await super.deleteNote(id, opts);
-    this.releaseUnreferencedAttachmentFiles(paths);
+    this.releaseUnreferencedAttachmentFiles(paths, "release", id);
   }
 
   /** An erase (T-412) takes the note's files now, snapshots or not: erasing means gone. */
@@ -123,7 +129,9 @@ export class DoSqliteStore extends BunSqliteStore {
   ): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
     const paths = this.attachmentPathsOf(id);
     const out = await super.forgetNote(id, opts);
-    this.releaseUnreferencedAttachmentFiles(paths, "erase");
+    this.releaseUnreferencedAttachmentFiles(paths, "erase", id);
+    const erased = this.noteErased;
+    if (erased) afterCommit(this.db as never, () => erased(id));
     return out;
   }
 
@@ -147,7 +155,7 @@ export class DoSqliteStore extends BunSqliteStore {
     opts: { skillAuthority: SkillAuthority },
   ): Promise<{ deleted: boolean; path: string | null; orphaned: boolean }> {
     const out = await super.deleteAttachment(noteId, attachmentId, opts);
-    if (out.deleted && out.path) this.releaseUnreferencedAttachmentFiles([out.path]);
+    if (out.deleted && out.path) this.releaseUnreferencedAttachmentFiles([out.path], "release", noteId);
     return out;
   }
 
