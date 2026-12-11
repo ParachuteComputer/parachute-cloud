@@ -31,6 +31,7 @@ import {
   validateVaultScopes,
 } from "../src/account-api.ts";
 import { PLAN_SPECS } from "../src/plans.ts";
+import { type VaultDeleteSweepSummary, runVaultDeleteSweep } from "../src/vault-delete.ts";
 import { ACCOUNT_TOKEN_AUDIENCE } from "../src/account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import type { OAuthDeps } from "../src/oauth-shared.ts";
@@ -564,42 +565,48 @@ describe("C3 — POST /account/vaults (create lands you IN the vault)", () => {
   });
 });
 
-// --- DELETE /account/vaults/<name> — destroy + identity cascade ----------------
+// --- DELETE /account/vaults/<name> — 24 hours to undo, then destroy + identity cascade ----------------
+
+/**
+ * A vault delete opens a 24-hour undo window (T-700 F3, vault-delete.ts); the hourly purge then destroys the DO and runs
+ * the identity cascade. These tests DELETE (202), then run that purge for the one vault with its window waived, and pin
+ * the cascade the purge runs. The window itself, undo and the races are vault-soft-delete.test.ts's.
+ */
+async function deleteThenPurge(
+  name: string,
+  token: string,
+  d: OAuthDeps,
+): Promise<{ del: Response; sweep: VaultDeleteSweepSummary }> {
+  const del = await handleAccountVaultDelete(db(), accountReq("DELETE", `/account/vaults/${name}`, { token, body: { confirm: name } }), d);
+  const sweep = await runVaultDeleteSweep(env, d, d.now?.() ?? new Date(), { onlyVault: name, waiveWindow: true });
+  return { del, sweep };
+}
+
+/** A vault seam whose config pushes succeed and whose destroy is `destroy`'s answer (counted). */
+function destroyVia(destroy: VaultFetch): { vaultFetch: VaultFetch; destroys: Request[] } {
+  const destroys: Request[] = [];
+  const vaultFetch: VaultFetch = async (input, init) => {
+    const req = new Request(input, init);
+    if (!new URL(req.url).pathname.endsWith("/api/internal/destroy")) return Response.json({ ok: true });
+    destroys.push(req.clone());
+    return destroy(input, init);
+  };
+  return { vaultFetch, destroys };
+}
 
 describe("C3 — DELETE /account/vaults/<name>", () => {
-  test("200 destroys first, then removes identity rows and revokes matching tokens", async () => {
+  test("202 opens the window; the purge destroys first, then removes identity rows and revokes matching tokens", async () => {
     const { userId, token } = await seedOwnerWithPlan("del-success@example.com");
     await seedVault("doomed", userId);
     const now = await seedDeleteArtifacts("doomed", userId);
-    const calls: { input: RequestInfo | URL; init?: RequestInit }[] = [];
-    const vaultFetch: VaultFetch = async (input, init) => {
-      calls.push({ input, init });
-      return Response.json({ destroyed: true, r2_objects_deleted: 7 }, { status: 200 });
-    };
+    const { vaultFetch, destroys } = destroyVia(async () => Response.json({ destroyed: true, r2_objects_deleted: 7 }, { status: 200 }));
 
-    const res = await handleAccountVaultDelete(
-      db(),
-      accountReq("DELETE", "/account/vaults/doomed", { token, body: { confirm: "doomed" } }),
-      accountDeps(() => now, vaultFetch),
-    );
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({
-      destroyed: true,
-      r2_objects_deleted: 7,
-      d1: {
-        vault_rows_deleted: 1,
-        vault_usage_rows_deleted: 2,
-        vault_snapshot_rows_deleted: 2,
-        // The 3-part `vault:doomed:*` token AND (T-318) the owner's composed
-        // `account:<id>:vaults:doomed:read` token.
-        tokens_revoked: 2,
-        grants_rewritten: 1,
-        grants_dropped: 1,
-      },
-    });
+    const { del, sweep } = await deleteThenPurge("doomed", token, accountDeps(() => now, vaultFetch));
+    expect(del.status).toBe(202);
+    expect(sweep).toMatchObject({ due: 1, purged: 1, deferred: 0 });
 
-    expect(calls).toHaveLength(1);
-    const outbound = new Request(calls[0]!.input, calls[0]!.init);
+    expect(destroys).toHaveLength(1);
+    const outbound = destroys[0]!;
     expect(outbound.method).toBe("POST");
     expect(new URL(outbound.url).pathname).toContain("/api/internal/destroy");
     expect(await outbound.json()).toEqual({ confirm: "doomed" });
@@ -664,13 +671,13 @@ describe("C3 — DELETE /account/vaults/<name>", () => {
         .bind("underscore-neighbor", userId, "t", "vault:myxvault:read", expiresAt, expiresAt),
     ]);
 
-    const res = await handleAccountVaultDelete(
-      db(),
-      accountReq("DELETE", "/account/vaults/my_vault", { token, body: { confirm: "my_vault" } }),
-      accountDeps(),
-    );
-    expect(res.status).toBe(200);
-    expect(((await res.json()) as { d1: { tokens_revoked: number } }).d1.tokens_revoked).toBe(1);
+    const { del, sweep } = await deleteThenPurge("my_vault", token, accountDeps());
+    expect(del.status).toBe(202);
+    expect(sweep.purged).toBe(1);
+    const real = await env.DB.prepare("SELECT revoked_at FROM tokens WHERE jti = ?")
+      .bind("underscore-real")
+      .first<{ revoked_at: string | null }>();
+    expect(real?.revoked_at).not.toBeNull();
     const neighbor = await env.DB.prepare("SELECT revoked_at FROM tokens WHERE jti = ?")
       .bind("underscore-neighbor")
       .first<{ revoked_at: string | null }>();
@@ -693,34 +700,29 @@ describe("C3 — DELETE /account/vaults/<name>", () => {
       grant(other.userId, "c-foreign", `account:${other.userId}:vaults:journal:read`),
     ]);
 
-    const res = await handleAccountVaultDelete(
-      db(),
-      accountReq("DELETE", "/account/vaults/journal", { token, body: { confirm: "journal" } }),
-      accountDeps(),
-    );
-    expect(res.status).toBe(200);
+    const { del, sweep } = await deleteThenPurge("journal", token, accountDeps());
+    expect(del.status).toBe(202);
+    expect(sweep.purged).toBe(1);
     expect(await grantScopes(userId, "c-mixed")).toBe(`account:${userId}:vaults:work:read account:${userId}:vaults:*:read`);
     expect(await grantScopes(userId, "c-only")).toBeNull();
     expect(await grantScopes(other.userId, "c-foreign")).toBe(`account:${other.userId}:vaults:journal:read`);
   });
 
-  test("after the delete, the vault is gone from every read path — list, mint, and re-delete", async () => {
+  test("after the purge, the vault is gone from every read path — list, mint, and re-delete", async () => {
     const { userId, token } = await seedOwnerWithPlan("del-after@example.com");
     await seedVault("erased", userId);
     await seedVault("survivor", userId);
 
-    const del = await handleAccountVaultDelete(
-      db(),
-      accountReq("DELETE", "/account/vaults/erased", { token, body: { confirm: "erased" } }),
-      accountDeps(),
-    );
-    expect(del.status).toBe(200);
+    const { del, sweep } = await deleteThenPurge("erased", token, accountDeps());
+    expect(del.status).toBe(202);
+    expect(sweep.purged).toBe(1);
 
     // The list read path: the deleted vault is absent, its sibling untouched.
     const list = await handleAccountVaultsList(db(), accountReq("GET", "/account/vaults", { token }), accountDeps());
     expect(list.status).toBe(200);
-    const listed = ((await list.json()) as { vaults: { name: string }[] }).vaults.map((v) => v.name);
-    expect(listed).toEqual(["survivor"]);
+    const listBody = (await list.json()) as { vaults: { name: string }[]; deleted_vaults?: unknown[] };
+    expect(listBody.vaults.map((v) => v.name)).toEqual(["survivor"]);
+    expect(listBody.deleted_vaults).toBeUndefined();
 
     // The mint path: no new token can be issued for the destroyed vault, and it
     // refuses with the SAME neutral not_owner an unknown vault gets — the
@@ -732,9 +734,15 @@ describe("C3 — DELETE /account/vaults/<name>", () => {
     );
     expect(mint.status).toBe(403);
     expect(((await mint.json()) as { error: string }).error).toBe("not_owner");
+    const again = await handleAccountVaultDelete(
+      db(),
+      accountReq("DELETE", "/account/vaults/erased", { token, body: { confirm: "erased" } }),
+      accountDeps(),
+    );
+    expect(again.status).toBe(403);
   });
 
-  test("delete frees the D1 name claim and the plan's vault slot (NOT the same as the vault working again — see cloud#240)", async () => {
+  test("the name stays reserved through the window; the purge frees the D1 name claim (NOT the same as the vault working again — see cloud#240)", async () => {
     const { userId, token } = await seedOwnerWithPlan("del-reclaim@example.com");
     await seedVault("phoenix", userId);
 
@@ -743,7 +751,15 @@ describe("C3 — DELETE /account/vaults/<name>", () => {
       accountReq("DELETE", "/account/vaults/phoenix", { token, body: { confirm: "phoenix" } }),
       accountDeps(),
     );
-    expect(del.status).toBe(200);
+    expect(del.status).toBe(202);
+    // During the window the name is still taken, even by its owner (undo brings it back instead).
+    const early = await handleAccountVaultCreate(
+      db(),
+      accountReq("POST", "/account/vaults", { token, body: { name: "phoenix" } }),
+      accountDeps(),
+    );
+    expect(early.status).toBe(409);
+    expect((await runVaultDeleteSweep(env, accountDeps(), new Date(), { onlyVault: "phoenix", waiveWindow: true })).purged).toBe(1);
 
     // Re-create: proves the ownership row really went (a lingering row would
     // give `name_taken`) and that the vault-count cap counts the freed slot.
@@ -778,48 +794,35 @@ describe("C3 — DELETE /account/vaults/<name>", () => {
     // here against a stub would only re-certify the same false property.
   });
 
-  test("500 d1_cleanup_failed is honest when the sweep fails AFTER an irreversible destroy", async () => {
+  test("a D1 cascade that fails AFTER an irreversible destroy defers the purge with the row left to retry from", async () => {
     const { userId, token } = await seedOwnerWithPlan("del-d1-fail@example.com");
     await seedVault("half-torn", userId);
-    let destroyCalls = 0;
-    const vaultFetch: VaultFetch = async () => {
-      destroyCalls++;
-      return Response.json({ destroyed: true, r2_objects_deleted: 3 }, { status: 200 });
-    };
+    const { vaultFetch, destroys } = destroyVia(async () => Response.json({ destroyed: true, r2_objects_deleted: 3 }, { status: 200 }));
     // Force the D1 batch to throw the only way the runtime lets us: remove a
     // table the cascade writes. (Isolated per-test storage rolls this back.)
     await env.DB.exec("DROP TABLE vault_snapshots");
 
-    const res = await handleAccountVaultDelete(
-      db(),
-      accountReq("DELETE", "/account/vaults/half-torn", { token, body: { confirm: "half-torn" } }),
-      accountDeps(undefined, vaultFetch),
-    );
-    expect(res.status).toBe(500);
-    expect(((await res.json()) as { error: string }).error).toBe("d1_cleanup_failed");
-    // Destroy DID run — the response must not pretend otherwise — and the whole
-    // request stays retryable: the ownership row is still there to retry from.
-    expect(destroyCalls).toBe(1);
+    const { del, sweep } = await deleteThenPurge("half-torn", token, accountDeps(undefined, vaultFetch));
+    expect(del.status).toBe(202);
+    expect(sweep).toMatchObject({ purged: 0, deferred: 1 });
+    // Destroy DID run, and the purge stays retryable: the ownership row is still there to retry from.
+    expect(destroys).toHaveLength(1);
     const stillThere = await env.DB.prepare("SELECT 1 AS one FROM vaults WHERE name = ?")
       .bind("half-torn")
       .first<{ one: number }>();
     expect(stillThere).not.toBeNull();
   });
 
-  test("a second delete returns the same neutral 403 as an unknown vault and never errors", async () => {
+  test("a second delete in the window is 409 already_deleted; after the purge it is the neutral 403 an unknown vault gets", async () => {
     const { userId, token } = await seedOwnerWithPlan("del-idempotent@example.com");
     await seedVault("gone", userId);
-    let calls = 0;
-    const vaultFetch: VaultFetch = async () => {
-      calls++;
-      return Response.json({ destroyed: true, r2_objects_deleted: 0 }, { status: 200 });
-    };
-    const first = await handleAccountVaultDelete(
-      db(),
-      accountReq("DELETE", "/account/vaults/gone", { token, body: { confirm: "gone" } }),
-      accountDeps(undefined, vaultFetch),
-    );
-    expect(first.status).toBe(200);
+    const { vaultFetch, destroys } = destroyVia(async () => Response.json({ destroyed: true, r2_objects_deleted: 0 }, { status: 200 }));
+    const req = () => accountReq("DELETE", "/account/vaults/gone", { token, body: { confirm: "gone" } });
+    expect((await handleAccountVaultDelete(db(), req(), accountDeps(undefined, vaultFetch))).status).toBe(202);
+    const inWindow = await handleAccountVaultDelete(db(), req(), accountDeps(undefined, vaultFetch));
+    expect(inWindow.status).toBe(409);
+    expect(((await inWindow.json()) as { error: string }).error).toBe("already_deleted");
+    expect((await runVaultDeleteSweep(env, accountDeps(undefined, vaultFetch), new Date(), { onlyVault: "gone", waiveWindow: true })).purged).toBe(1);
 
     const second = await handleAccountVaultDelete(
       db(),
@@ -828,7 +831,7 @@ describe("C3 — DELETE /account/vaults/<name>", () => {
     );
     expect(second.status).toBe(403);
     expect(((await second.json()) as { error: string }).error).toBe("not_owner");
-    expect(calls).toBe(1);
+    expect(destroys).toHaveLength(1);
   });
 
   test("401 for an unauthenticated DELETE (no shape leak)", async () => {
@@ -912,17 +915,14 @@ describe("C3 — DELETE /account/vaults/<name>", () => {
     ["200 with r2_objects_deleted fractional", async () => Response.json({ destroyed: true, r2_objects_deleted: 1.5 })],
     ["200 with r2_objects_deleted as a string", async () => Response.json({ destroyed: true, r2_objects_deleted: "3" })],
     ["200 with an unparseable body", async () => new Response("not json", { status: 200 })],
-  ] as const)("destroy %s leaves every D1 artifact intact", async (_kind, vaultFetch) => {
+  ] as const)("destroy %s leaves every D1 artifact intact", async (_kind, destroy) => {
     const { userId, token } = await seedOwnerWithPlan(`del-failure-${_kind.replace(/[^a-z0-9]+/gi, "-")}@example.com`);
     await seedVault("failure-vault", userId);
     const now = await seedDeleteArtifacts("failure-vault", userId);
-    const res = await handleAccountVaultDelete(
-      db(),
-      accountReq("DELETE", "/account/vaults/failure-vault", { token, body: { confirm: "failure-vault" } }),
-      accountDeps(() => now, vaultFetch),
-    );
-    expect(res.status).toBe(502);
-    expect(((await res.json()) as { error: string }).error).toBe("vault_destroy_failed");
+    const { vaultFetch } = destroyVia(destroy as VaultFetch);
+    const { del, sweep } = await deleteThenPurge("failure-vault", token, accountDeps(() => now, vaultFetch));
+    expect(del.status).toBe(202);
+    expect(sweep).toMatchObject({ purged: 0, deferred: 1 });
     expect(await deleteArtifactState("failure-vault")).toEqual({
       vaultExists: true,
       usageRows: 2,

@@ -19,7 +19,8 @@
  * A REAL teardown verb now exists (cloud#226): `vault-do.ts`'s
  * `POST /api/internal/destroy` purges the DO storage + the whole
  * `vault-<name>/` R2 prefix, and `DELETE /account/vaults/:name`
- * (account-api.ts) drives it plus the identity-side D1 sweep. THIS SCRIPT
+ * (account-api.ts) leads to it plus the identity-side D1 sweep, through the
+ * hourly purge after a 24-hour undo window (vault-delete.ts, T-700 F3). THIS SCRIPT
  * STILL DOES NEITHER — its trust root is the operator's own wrangler
  * credential against D1, not a minted account bearer, so the underlying DO
  * SQLite storage + any R2 objects are left ORPHANED, not reclaimed. Porting

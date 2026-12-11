@@ -17,7 +17,8 @@
  *   - list   → `listVaultsForOwner` + the daily rollup's `vault_usage` rows;
  *   - mint   → the `vault-call.ts` first-party mint seam's `signAccessToken`,
  *     ownership-gated (`userOwnsVault`), scope-validated to this one vault.
- *   - delete → the same first-party seam's destroy call, followed by the
+ *   - delete → a 24-hour undo window (vault-delete.ts, T-700 F3); the hourly
+ *     purge then makes the same first-party destroy call, followed by the
  *     explicit identity-side D1 sweep (the vault worker is always first).
  *
  * THE TENANT-FACING VAULT TOKEN'S client_id — a deliberate divergence from the
@@ -86,9 +87,12 @@ import {
   countVaultsForOwner,
   createVault,
   deleteVaultD1Rows,
+  isActiveVault,
   listVaultsForOwner,
   userOwnsVault,
 } from "./vaults.ts";
+import { deletedVaultsOf, handleVaultDeleteRequest, handleVaultUndoDelete } from "./vault-delete.ts";
+import type { EmailSender } from "./email.ts";
 import { latestUsageForVaults } from "./usage.ts";
 import { isKnownSnapshot, listSnapshotsForVaults } from "./snapshots.ts";
 import { restoreSnapshotCore } from "./console.ts";
@@ -244,7 +248,7 @@ export function requireRecentSignIn(auth: { authTime: number | null }, deps: OAu
 
 /** The vault name segment from `/account/vaults/<name>[/token]`, lowercased, or
  *  null if the path doesn't match (defensive — the router guarantees a match). */
-function vaultNameFromPath(req: Request, suffix: "" | "/token" | "/snapshots" | "/restore"): string | null {
+function vaultNameFromPath(req: Request, suffix: "" | "/token" | "/snapshots" | "/restore" | "/undo-delete"): string | null {
   const path = new URL(req.url).pathname;
   const m = new RegExp(`^/account/vaults/([^/]+)${suffix}/?$`).exec(path);
   return m ? decodeURIComponent(m[1]!).toLowerCase() : null;
@@ -262,7 +266,9 @@ export async function handleAccountVaultsList(db: D1Database, req: Request, deps
   const auth = await requireAccount(db, req, deps, "read");
   if (!auth.ok) return auth.response;
 
-  const vaults = await listVaultsForOwner(db, auth.accountId);
+  // Live vaults in `vaults`; soft-deleted ones (T-700 F3) apart in `deleted_vaults`, each with when its undo closes.
+  const all = await listVaultsForOwner(db, auth.accountId);
+  const vaults = all.filter(isActiveVault);
   const usage = await latestUsageForVaults(
     db,
     vaults.map((v) => v.name),
@@ -288,7 +294,14 @@ export async function handleAccountVaultsList(db: D1Database, req: Request, deps
       usage: row ? { notes_bytes: row.dbBytes, attachment_bytes: row.r2Bytes } : null,
     };
   });
-  return jsonResponse({ vaults: list }, 200, { "cache-control": "no-store" });
+  const deleted = deletedVaultsOf(all, deps.now?.() ?? new Date()).map((d) => ({
+    name: d.name,
+    deleted_at: d.deletedAt,
+    undo_until: d.undoUntil,
+    ...(d.erasing ? { erasing: true } : {}),
+  }));
+  // Only when there is one: every other account's list keeps its exact shape.
+  return jsonResponse({ vaults: list, ...(deleted.length > 0 ? { deleted_vaults: deleted } : {}) }, 200, { "cache-control": "no-store" });
 }
 
 // --- GET /account/summary — the account's plan + usage summary --------------
@@ -317,8 +330,8 @@ export async function handleAccountSummary(db: D1Database, req: Request, deps: O
 
   // vaults_used + account-wide storage_used — one batched usage query (the list
   // handler's pattern). storage collapses the two-meter split (notes + attach)
-  // into the single number the app's summary shows.
-  const vaults = await listVaultsForOwner(db, user.id);
+  // into the single number the app's summary shows. Live vaults only: a soft-deleted one (T-700 F3) holds no slot.
+  const vaults = (await listVaultsForOwner(db, user.id)).filter(isActiveVault);
   const usage = await latestUsageForVaults(
     db,
     vaults.map((v) => v.name),
@@ -622,130 +635,33 @@ export async function handleAccountVaultCreate(db: D1Database, req: Request, dep
   );
 }
 
-// --- DELETE /account/vaults/<name> — destroy + identity cleanup ---------------
+// --- DELETE /account/vaults/<name> — delete, 24 hours to undo (T-700 F3) ----
 
 /**
- * Delete an owned vault through the hosted door. The Bearer account gate and the
- * retype-the-name guard run before the destructive call; ownership is checked
- * against the account id in the bearer, so an unknown vault and another user's
- * vault share the same neutral `not_owner` response.
+ * Delete an owned vault through the hosted door: the Bearer account gate (admin) and the retype-the-name guard, then
+ * a 24-hour undo window (vault-delete.ts). Answers `202 { deleted, name, deleted_at, undo_until, undo_token,
+ * undo_url, notice_sent }`. Nothing is erased until the hourly purge, which destroys the DO and its R2 prefix and
+ * then runs the identity-side cascade (vaults.ts `deleteVaultD1Rows`). An unknown vault and another person's share
+ * one 403 `not_owner`; a vault already deleted answers 409 `already_deleted` with its `undo_until`.
  *
- * Order is load-bearing: the vault worker is the source of truth for whether
- * tenant data actually disappeared, so its idempotent destroy call happens
- * BEFORE the D1 sweep. A non-2xx or transport failure leaves every identity row
- * intact for a retry. Once destroy succeeds, the D1 batch runs the same cascade
- * the self-hosted hub twin runs — revoke the tokens naming this vault, rewrite
- * the grants that name it, then drop the vault, usage, and snapshot rows; a D1
- * failure is reported separately because the storage side is already erased.
- *
- * Idempotency choice: after the first successful delete, the `vaults` row is
- * gone. A second request therefore returns the same 403 `not_owner` shape as a
- * first request for an unknown or unowned vault. This is intentional: it avoids
- * an existence oracle while ensuring a re-delete never throws or returns 500.
- * Scope: `account:<id>:admin`.
- *
- * NO UNDO WINDOW HERE — deliberately, and not to be confused with its sibling.
- * The 24-hour undo window Aaron ratified belongs to ACCOUNT deletion (`DELETE
- * /account`, the A-train: migration 0023's `users.deleted_at` tombstone, the
- * `billing-teardown.ts` module, and the convergence sweep). That design can
- * defer destruction because an account's teardown is a billing/auth state
- * change first. A VAULT delete cannot: the only verb that erases vault content
- * is the vault worker's `POST /api/internal/destroy` (cloud#226 PR-1), which is
- * irreversible and immediate by construction — `deleteAll()` on the DO plus an
- * R2 prefix purge. Staging a vault delete would need its own reversible
- * substrate (the unmerged PR-2a `vaults.deleting_at` / `destroy_completed_at`
- * columns plus a sweep); until that lands, the retype-the-name confirm IS the
- * guard, exactly as the self-hosted hub twin (`handleDeleteVault`) has it.
- *
- * Convergence if the D1 sweep fails after a successful destroy: the response
- * says so (`500 d1_cleanup_failed`) and the whole request is safe to repeat —
- * destroy is idempotent on a warm instance and re-runs harmlessly on a cold
- * one, and the D1 batch is written to be re-runnable. Until the retry lands,
- * the stale `vaults` row presents as an empty vault, not as tenant data.
+ * Before T-700 this destroyed at once and answered 200 `{ destroyed: true, … }`; the retype confirm was the only guard.
  */
-export async function handleAccountVaultDelete(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
-  const auth = await requireAccount(db, req, deps, "admin");
-  if (!auth.ok) return auth.response;
-
+export async function handleAccountVaultDelete(
+  db: D1Database,
+  req: Request,
+  deps: OAuthDeps,
+  sender?: EmailSender,
+): Promise<Response> {
   const name = vaultNameFromPath(req, "");
   if (!name) return restError(404, "not_found", "no such vault route");
+  return handleVaultDeleteRequest(db, req, deps, name, sender);
+}
 
-  const body = await readJsonBody(req);
-  if (body.confirm !== name) {
-    return restError(400, "confirm_mismatch", `deleting a vault requires the body {"confirm": "${name}"}`);
-  }
-
-  // Ownership: false for BOTH "owned by someone else" and "doesn't exist" —
-  // one 403 for both, so deletion cannot become an existence oracle. This gate
-  // is intentionally before the first-party vault-worker call.
-  if (!(await userOwnsVault(db, auth.accountId, name))) {
-    return restError(403, "not_owner", `You do not own a vault named "${name}".`);
-  }
-
-  let destroyResponse: Response;
-  try {
-    destroyResponse = await callVaultDestroy(db, deps, auth.accountId, name);
-  } catch (err) {
-    console.error(
-      `event=vault_destroy_failed vault=${name} error=${JSON.stringify(err instanceof Error ? err.message : String(err))}`,
-    );
-    return restError(
-      502,
-      "vault_destroy_failed",
-      "The vault storage teardown could not be reached. No identity rows were changed; retry the request.",
-    );
-  }
-  // The one shared judgement (vault-call.ts readDestroyOutcome) — a 200 is not
-  // enough; the body must be the DO's real reply. See that function for why a
-  // false positive here is unrecoverable while a false negative costs a retry.
-  const outcome = await readDestroyOutcome(destroyResponse);
-  if (!outcome.ok) {
-    console.error(`event=vault_destroy_failed vault=${name} reason=${outcome.reason} detail=${JSON.stringify(outcome.detail)}`);
-    return restError(
-      502,
-      "vault_destroy_failed",
-      "The vault storage teardown did not confirm success. No identity rows were changed; retry the request.",
-    );
-  }
-
-  let d1: Awaited<ReturnType<typeof deleteVaultD1Rows>>;
-  try {
-    d1 = await deleteVaultD1Rows(db, auth.accountId, name, deps.now?.() ?? new Date());
-  } catch (err) {
-    console.error(
-      `event=vault_identity_cleanup_failed vault=${name} error=${JSON.stringify(err instanceof Error ? err.message : String(err))}`,
-    );
-    return restError(
-      500,
-      "d1_cleanup_failed",
-      "Vault storage was destroyed, but identity cleanup did not finish. Retry the delete request.",
-    );
-  }
-
-  // Ops audit line — the only durable record that a tenant's vault was torn
-  // down (the rows that would have shown it are exactly what just got deleted).
-  console.log(
-    `event=vault_deleted vault=${name} owner=${auth.accountId} r2_objects_deleted=${outcome.r2ObjectsDeleted} ` +
-      `vault_rows=${d1.vaultRowsDeleted} usage_rows=${d1.usageRowsDeleted} snapshot_rows=${d1.snapshotRowsDeleted} ` +
-      `tokens_revoked=${d1.tokensRevoked} grants_rewritten=${d1.grantsRewritten} grants_dropped=${d1.grantsDropped}`,
-  );
-
-  return jsonResponse(
-    {
-      destroyed: true,
-      r2_objects_deleted: outcome.r2ObjectsDeleted,
-      d1: {
-        vault_rows_deleted: d1.vaultRowsDeleted,
-        vault_usage_rows_deleted: d1.usageRowsDeleted,
-        vault_snapshot_rows_deleted: d1.snapshotRowsDeleted,
-        tokens_revoked: d1.tokensRevoked,
-        grants_rewritten: d1.grantsRewritten,
-        grants_dropped: d1.grantsDropped,
-      },
-    },
-    200,
-    { "cache-control": "no-store" },
-  );
+/** `POST /account/vaults/<name>/undo-delete` — bring a deleted vault back inside its window (vault-delete.ts). */
+export async function handleAccountVaultUndoDelete(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
+  const name = vaultNameFromPath(req, "/undo-delete");
+  if (!name) return restError(404, "not_found", "no such vault route");
+  return handleVaultUndoDelete(db, req, deps, name);
 }
 
 // --- POST /account/vaults/<name>/token — per-vault mint ----------------------

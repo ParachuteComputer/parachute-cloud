@@ -27,7 +27,7 @@ import {
   handleSignupGet,
   handleSignupPost,
 } from "./console.ts";
-import { handleConsoleDeletePost, handleConsoleDisconnectPost } from "./console-leave.ts";
+import { handleConsoleDeletePost, handleConsoleDisconnectPost, handleConsoleVaultUndoPost } from "./console-leave.ts";
 import {
   handleCodeVerifyPost,
   handleHandleClaimPost,
@@ -110,12 +110,14 @@ import {
   handleAccountDisplayNamePut,
   handleAccountVaultCreate,
   handleAccountVaultDelete,
+  handleAccountVaultUndoDelete,
   handleAccountVaultRestore,
   handleAccountVaultSnapshots,
   handleAccountVaultTokenMint,
   handleAccountVaultsList,
 } from "./account-api.ts";
 import { handleAccountDelete, handleAccountDeleteUndo } from "./account-delete.ts";
+import { handleVaultUndoLink, runVaultDeleteSweep } from "./vault-delete.ts";
 import {
   handleAccountBillingCheckoutPost,
   handleAccountBillingPortalPost,
@@ -360,6 +362,8 @@ app.post("/console/vaults/export", (c) => handleExportPost(c.env.DB, c.req.raw, 
 // Leaving (T-476, console-leave.ts): disconnect one app from a vault, and delete the account. Session + CSRF +
 // same-origin (+ ownership for the vault), then the same functions the /account API calls.
 app.post("/console/vaults/disconnect", (c) => handleConsoleDisconnectPost(c.env.DB, c.req.raw, depsFor(c.env)));
+// Undo beside a deleted vault (T-700 F3, console-leave.ts).
+app.post("/console/vaults/undo-delete", (c) => handleConsoleVaultUndoPost(c.env.DB, c.req.raw, depsFor(c.env)));
 app.post("/console/delete", (c) => handleConsoleDeletePost(c.env, c.req.raw, depsFor(c.env), senderFor(c.env)));
 // The import door (the other half of the export door): session + CSRF + vault-
 // name validation + the account's vault limit (an import CREATES a vault), then the
@@ -499,7 +503,12 @@ app.post("/account/vaults/import", (c) => handleAccountVaultImport(c.env.DB, c.r
 app.post("/account/vaults/:name/import-file", (c) => handleAccountVaultImportFile(c.env.DB, c.req.raw, depsFor(c.env)));
 app.get("/account/vaults/:name/import-check", (c) => handleAccountVaultImportCheck(c.env.DB, c.req.raw, depsFor(c.env)));
 app.post("/account/vaults/:name/token", (c) => handleAccountVaultTokenMint(c.env.DB, c.req.raw, depsFor(c.env)));
-app.delete("/account/vaults/:name", (c) => handleAccountVaultDelete(c.env.DB, c.req.raw, depsFor(c.env)));
+// Vault delete opens a 24-hour undo window (T-700 F3, vault-delete.ts): the owner's undo, and the mailed link's
+// (authenticated by its token alone, like /account/undo-delete). The hourly tick purges what's past its window.
+app.delete("/account/vaults/:name", (c) => handleAccountVaultDelete(c.env.DB, c.req.raw, depsFor(c.env), senderFor(c.env)));
+app.post("/account/vaults/:name/undo-delete", (c) => handleAccountVaultUndoDelete(c.env.DB, c.req.raw, depsFor(c.env)));
+app.get("/account/undo-vault-delete", (c) => handleVaultUndoLink(c.env.DB, c.req.raw, depsFor(c.env)));
+app.post("/account/undo-vault-delete", (c) => handleVaultUndoLink(c.env.DB, c.req.raw, depsFor(c.env)));
 // Restore points and a one-step restore into a new vault (T-430): the console's, behind the account token.
 app.get("/account/vaults/:name/snapshots", (c) => handleAccountVaultSnapshots(c.env.DB, c.req.raw, depsFor(c.env)));
 app.post("/account/vaults/:name/restore", (c) => handleAccountVaultRestore(c.env.DB, c.req.raw, depsFor(c.env)));
@@ -808,6 +817,20 @@ app.post("/__test/account-delete/sweep", (c) => {
   const deps = depsFor(c.env);
   if (!deps.exposeDevLinks) return c.notFound();
   return handleTestAccountDeleteSweep(c.env, c.req.raw, deps, senderFor(c.env));
+});
+// Staging/dev-only: purge one named soft-deleted vault now, waiving its window (T-700 F3) — the smoke's cleanup, so
+// its test vaults don't sit deleted for a day. Same gate as the hooks around it; 404 in production (smoke-prod). Like
+// /__test/account-delete/sweep, only for an owner at the test domain (@example.com): never a tester's own vault.
+app.post("/__test/vault-delete/sweep", async (c) => {
+  const deps = depsFor(c.env);
+  if (!deps.exposeDevLinks) return c.notFound();
+  const vault = (c.req.query("vault") ?? "").toLowerCase();
+  if (!vault) return c.json({ error: "vault required" }, 400);
+  const owner = await c.env.DB.prepare("SELECT u.email AS email FROM vaults v JOIN users u ON u.id = v.owner_user_id WHERE v.name = ?")
+    .bind(vault)
+    .first<string>("email");
+  if (!owner || !owner.toLowerCase().endsWith("@example.com")) return c.json({ error: "only a vault owned by an @example.com account" }, 403);
+  return c.json(await runVaultDeleteSweep(c.env, deps, deps.now?.() ?? new Date(), { sender: senderFor(c.env), onlyVault: vault, waiveWindow: true }));
 });
 app.post("/__test/account-delete/report", (c) => {
   if (!depsFor(c.env).exposeDevLinks) return c.notFound();

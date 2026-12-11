@@ -460,7 +460,7 @@ async function main() {
     );
     // T-318 deletion-proof hooks: a scoped purge fast-forward and a footprint
     // report — both must not exist in production.
-    for (const hook of ["/__test/account-delete/sweep", "/__test/account-delete/report"]) {
+    for (const hook of ["/__test/account-delete/sweep", "/__test/account-delete/report", "/__test/vault-delete/sweep?vault=smoke-prod-probe"]) {
       const r = await fetch(`${IDENTITY}${hook}`, {
         method: "POST",
         headers: { "content-type": "application/json" },

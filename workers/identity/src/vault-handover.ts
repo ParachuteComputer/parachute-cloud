@@ -41,7 +41,7 @@ import { entitlementPlanFor, isEntitled, planEntitlement, vaultCapMessage, vault
 import { getUserById, type User } from "./users.ts";
 import { EMAIL_RE, normalizeEmail } from "./validation.ts";
 import { CAP_PUSH_MAX_ATTEMPTS, callVaultApi, pushVaultCap } from "./vault-call.ts";
-import { getVault } from "./vaults.ts";
+import { countVaultsForOwner, getVault } from "./vaults.ts";
 import { endedByHandover, endMembersAfterHandover, handoverMemberStatements } from "./vault-members.ts";
 
 /** How long an offer stays open. */
@@ -198,7 +198,8 @@ export async function handleHandoverOffer(db: D1Database, req: Request, deps: OA
   if (!auth.ok) return auth.response;
   const name = vaultFromPath(req);
   const vault = name ? await getVault(db, name) : null;
-  if (!vault || vault.ownerUserId !== auth.accountId || !vault.vaultId) {
+  // A soft-deleted vault (T-700 F3) can't be offered: undo it first.
+  if (!vault || vault.ownerUserId !== auth.accountId || !vault.vaultId || vault.deletedAt !== null) {
     return err(404, "vault_not_found", `you have no vault named "${name ?? ""}"`);
   }
   // Giving a vault away takes a recent sign-in, not only a live session (T-576; account-api.ts requireRecentSignIn).
@@ -332,12 +333,12 @@ export async function handleHandoverAccept(db: D1Database, req: Request, deps: O
     db
       .prepare(
         `UPDATE vaults SET owner_user_id = ?
-          WHERE name = ? AND vault_id = ? AND owner_user_id = ? AND import_pending_at IS NULL
+          WHERE name = ? AND vault_id = ? AND owner_user_id = ? AND import_pending_at IS NULL AND deleted_at IS NULL
             AND EXISTS (SELECT 1 FROM vault_handovers WHERE id = ? AND state = 'open' AND expires_at > ? AND to_email = ?)
             AND EXISTS (SELECT 1 FROM users WHERE id = ? AND deleted_at IS NULL AND suspended_at IS NULL)
             AND EXISTS (SELECT 1 FROM users WHERE id = ? AND deleted_at IS NULL AND suspended_at IS NULL
                           AND email_verified = 1 AND lower(email) = ?)
-            AND (SELECT COUNT(*) FROM vaults WHERE owner_user_id = ?) < ?`,
+            AND (SELECT COUNT(*) FROM vaults WHERE owner_user_id = ? AND deleted_at IS NULL) < ?`,
       )
       .bind(me.id, vault.name, offer.vault_id, offer.from_user_id, offer.id, nowIso, offer.to_email, offer.from_user_id, me.id, offer.to_email, me.id, limit),
     // 2. The offer closes, with this request's nonce, only if 1 happened.
@@ -383,11 +384,11 @@ async function whyNot(db: D1Database, deps: OAuthDeps, offer: OfferRow, me: User
   if (!me.emailVerified) return err(403, "unverified_account", "Prove this account's address first (the sign-in link), then accept.");
   const vault = await getVault(db, offer.vault_name);
   const from = await getUserById(db, offer.from_user_id);
-  if (!vault || vault.vaultId !== offer.vault_id || vault.ownerUserId !== offer.from_user_id || !from || from.deletedAt !== null || from.suspendedAt !== null) {
+  if (!vault || vault.vaultId !== offer.vault_id || vault.ownerUserId !== offer.from_user_id || vault.deletedAt !== null || !from || from.deletedAt !== null || from.suspendedAt !== null) {
     return err(409, "offer_unavailable", "This vault can no longer be handed over by the account that offered it.");
   }
   if (vault.importPendingAt !== null) return err(409, "vault_busy", "This vault is still being imported or restored; accept once that finishes.");
-  const owned = (await db.prepare("SELECT COUNT(*) AS n FROM vaults WHERE owner_user_id = ?").bind(me.id).first<number>("n")) ?? 0;
+  const owned = await countVaultsForOwner(db, me.id); // live vaults: a soft-deleted one holds no slot (T-700 F3)
   if (owned >= vaultLimitFor(me, billingModeOf(deps), doorOf(deps))) {
     return err(403, "vault_limit_reached", `${vaultCapMessage(me.plan, billingModeOf(deps), me.pendingPlan, me.vaultLimitOverride, doorOf(deps))} The offer stays open until it expires, so you can accept once you have room.`);
   }

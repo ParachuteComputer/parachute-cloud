@@ -417,7 +417,7 @@ export async function sharedHereFor(db: D1Database, userId: string): Promise<Sha
          JOIN vaults v ON v.vault_id = m.vault_id AND v.owner_user_id = m.owner_user_id
          JOIN users o ON o.id = m.owner_user_id AND o.deleted_at IS NULL AND o.suspended_at IS NULL
          JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL AND u.suspended_at IS NULL AND u.email_verified = 1
-        WHERE m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL AND m.user_id <> v.owner_user_id
+        WHERE m.user_id = ? AND m.ended_at IS NULL AND v.import_pending_at IS NULL AND v.deleted_at IS NULL AND m.user_id <> v.owner_user_id
         ORDER BY m.created_at`,
     )
     .bind(userId)
@@ -656,7 +656,7 @@ async function loadSharedPageData(
 ): Promise<SharedPageData | null> {
   const member = await sharedHereByName(db, userId, vaultName);
   const vault = await getVault(db, vaultName);
-  if (!vault) return null;
+  if (!vault || vault.deletedAt !== null) return null; // a soft-deleted vault (T-700 F3) has no shared page
   const now = nowOf(deps);
   const isOwnerShared = !member && vault.ownerUserId === userId && (await sharedState(db, vault, now)).shared;
   if (!member && !isOwnerShared) return null;
@@ -833,7 +833,8 @@ export async function handleVaultWords(db: D1Database, req: Request, deps: OAuth
     }
     sub = auth.accountId;
   }
-  const vault = await getVault(db, vaultName);
+  const found = await getVault(db, vaultName);
+  const vault = found && found.deletedAt === null ? found : null; // soft-deleted (T-700 F3): not found
   const mine = !!vault && vault.ownerUserId === sub;
   const member = vault && !mine ? await memberLevel(db, sub, vaultName) : null;
   if (!vault || (!mine && member === null)) return err(404, "vault_not_found", `you have no vault named "${vaultName}"`);

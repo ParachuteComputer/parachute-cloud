@@ -31,7 +31,7 @@ import {
   retireSupersededConnections,
 } from "./oauth-connections.ts";
 import { findGrant, GrantWriteConflictError, isCoveredByGrant, recordGrant } from "./grants.ts";
-import { listVaultsForOwner, namedVaultsInScopes, unreachableNamedVaults, userOwnsVault } from "./vaults.ts";
+import { listActiveVaultsForOwner, namedVaultsInScopes, unreachableNamedVaults, userOwnsVault } from "./vaults.ts";
 import {
   SESSION_COOKIE,
   buildSessionCookie,
@@ -220,7 +220,7 @@ async function perVaultConsentScopes(
   params: AuthorizeParams,
   cap: "read" | "write",
 ): Promise<string[] | Response> {
-  const owned = new Set((await listVaultsForOwner(db, userId)).map((v) => v.name));
+  const owned = new Set((await listActiveVaultsForOwner(db, userId)).map((v) => v.name));
   const chosen: Array<[string, "read" | "write"]> = [];
   const unowned: string[] = [];
   const seen = new Set<string>();
@@ -533,7 +533,7 @@ async function authorizeCore(
     const csrf = ensureCsrfToken(req);
     const extra: Record<string, string> = csrf.setCookie ? { "set-cookie": csrf.setCookie } : {};
     const consentUser = await getUserById(db, session.userId);
-    const ownedVaults = (await listVaultsForOwner(db, session.userId)).map((v) => v.name);
+    const ownedVaults = (await listActiveVaultsForOwner(db, session.userId)).map((v) => v.name);
     // The vaults are chosen on this page, so name the same app's earlier
     // connections and say which choices replace them (Codex r1/r2 on #383).
     const earlier = await earlierSameAppReach(db, session.userId, client);
@@ -600,7 +600,7 @@ async function authorizeCore(
   const consentUser = await getUserById(db, session.userId);
   // Only the unnamed-verb pick branch needs the owner's vault list (the dropdown
   // that replaced the free-text input); every other branch skips the extra read.
-  const ownedVaults = needsVaultPick ? (await listVaultsForOwner(db, session.userId)).map((v) => v.name) : [];
+  const ownedVaults = needsVaultPick ? (await listActiveVaultsForOwner(db, session.userId)).map((v) => v.name) : [];
   // hub#689 port — the owner-elected read/write/admin selector. Offered only on
   // the unnamed-verb pick branch when the owner has at least one pickable
   // (owned) vault AND the client requested an upgradeable unnamed
@@ -990,7 +990,7 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
       return htmlError("Invalid request", "Choose a valid access level (read or read & write).", 400);
     }
 
-    const owned = (await listVaultsForOwner(db, session.userId)).map((v) => v.name);
+    const owned = (await listActiveVaultsForOwner(db, session.userId)).map((v) => v.name);
     const ownedSet = new Set(owned);
     const composedScopes: string[] = [];
 

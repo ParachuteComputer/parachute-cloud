@@ -9,8 +9,8 @@
  * The vault delete cascade (`deleteVaultD1Rows`) pre-filtered with
  * `%vault:<name>:%`, the name plus 9 bytes, and vault names may be 63
  * characters (VAULT_SLUG_RE). So for any vault named 42+ characters:
- *   - the single-vault delete door erases the storage, then answers 500
- *     d1_cleanup_failed on every retry; the vault row and its tokens stay;
+ *   - the single-vault delete erases the storage, then fails its D1 cleanup
+ *     on every retry; the vault row and its tokens stay;
  *   - the account purge sweep throws for its owner on every pass (a throw is
  *     not a deferral: no attempt counted, no alert, never purged).
  */
@@ -23,6 +23,7 @@ import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import type { OAuthDeps } from "../src/oauth-shared.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { getUserById } from "../src/users.ts";
+import { runVaultDeleteSweep } from "../src/vault-delete.ts";
 import { getVault, VAULT_SLUG_RE } from "../src/vaults.ts";
 import { ISSUER, deps, seedUser, seedVault } from "./helpers.ts";
 
@@ -59,7 +60,7 @@ async function revokedAt(jti: string): Promise<string | null | undefined> {
 }
 
 describe("deleting a vault with a long (legal) name, on D1's 50-byte LIKE cap", () => {
-  test("the single-vault delete door finishes for a 42-character name", async () => {
+  test("the single-vault delete (request, then its purge) finishes for a 42-character name", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const { id } = await seedUser("like-cap-door@example.com");
     const name = longName("door", 42);
@@ -83,7 +84,10 @@ describe("deleting a vault with a long (legal) name, on D1's 50-byte LIKE cap", 
       }),
       { ...deps(), vaultFetch: okVault },
     );
-    expect(res.status, await res.clone().text()).toBe(200);
+    expect(res.status, await res.clone().text()).toBe(202);
+    // The purge (T-700 F3: a vault delete waits out its undo window first), for this one vault, window waived.
+    const sweep = await runVaultDeleteSweep(env, { ...deps(), vaultFetch: okVault }, new Date(), { onlyVault: name, waiveWindow: true });
+    expect(sweep.purged).toBe(1);
     expect(await getVault(env.DB, name)).toBeNull();
     const revoked = await revokedAt("like-cap-door-token");
     // undefined = the token row is gone; the cascade must keep it, revoked.

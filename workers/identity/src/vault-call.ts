@@ -276,8 +276,8 @@ export type DestroyOutcome =
 
 /**
  * THE ONLY PLACE A DESTROY RESPONSE IS BELIEVED. Both callers of
- * {@link callVaultDestroy} — the single-vault door (account-api.ts) and the
- * account sweep (account-delete.ts) — go through here, because the thing they
+ * {@link callVaultDestroy} that then drop D1 rows — the vault-delete purge
+ * (vault-delete.ts) and the account sweep (account-delete.ts) — go through here, because the thing they
  * do next is delete the D1 rows that are the ONLY remaining record of which
  * tenant those bytes belonged to. If that record goes while the bytes stay,
  * the storage is orphaned: still billed, no longer attributable, and not
@@ -336,6 +336,8 @@ export interface ResolvedVaultEntitlement {
   /** The account-closed lock (T-318 delete request). Optional: an older vault
    *  worker doesn't report it. */
   closed?: boolean;
+  /** The vault-deleted lock (T-700 F3). Absent from an older vault worker, which never sets it. */
+  deleted?: boolean;
 }
 
 /** The usage split GET /api/internal/config reports (the rollup's read). */
@@ -431,6 +433,7 @@ export async function readVaultUsage(
     transcribe_minutes?: unknown;
     notes_changed_24h?: unknown;
     closed?: unknown;
+    deleted?: unknown;
     health?: unknown;
   };
   if (typeof body.db_bytes !== "number" || typeof body.r2_bytes !== "number") {
@@ -468,6 +471,7 @@ export async function readVaultUsage(
         transcriptionEnabled: body.transcription_enabled as boolean,
         transcribeMinutesLimit: body.transcribe_minutes_limit as number,
         closed: body.closed === true,
+        ...(typeof body.deleted === "boolean" ? { deleted: body.deleted } : {}),
       };
     } catch (err) {
       // Distinct from the rollback log the rollup emits: this vault DID answer

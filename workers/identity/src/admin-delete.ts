@@ -36,7 +36,7 @@ async function confirmPage(
       user: {
         id: target.id,
         email: target.email,
-        vaultCount: await countVaultsForOwner(db, target.id),
+        vaultCount: await countVaultsForOwner(db, target.id, { includeDeleted: true }),
         deletedAt: target.deletedAt,
         role: target.role,
       },

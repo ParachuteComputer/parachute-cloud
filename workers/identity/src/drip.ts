@@ -141,7 +141,7 @@ export async function eligibleFor(
                AND u.drip_unsubscribed IS NULL AND u.deleted_at IS NULL AND ${NO_LEDGER_ROW} AND ${HAS_MAILBOX}
                AND NOT EXISTS (SELECT 1 FROM tokens t WHERE t.user_id = u.id AND t.client_id <> ?4)
                AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.user_id = u.id AND g.client_id <> ?4)
-               AND EXISTS (SELECT 1 FROM vaults v WHERE v.owner_user_id = u.id)
+               AND EXISTS (SELECT 1 FROM vaults v WHERE v.owner_user_id = u.id AND v.deleted_at IS NULL)
              ORDER BY u.created_at LIMIT ?5`;
       binds = [kind, t(CONNECT_NUDGE_MIN_AGE_MS), t(CONNECT_NUDGE_MAX_AGE_MS), CONSOLE_CLIENT_ID, limit];
       break;
@@ -280,7 +280,7 @@ export interface DripRunSummary {
 /** The user's oldest vault (the one the first-run flow created), or null. */
 async function firstVaultName(db: D1Database, userId: string): Promise<string | null> {
   const row = await db
-    .prepare("SELECT name FROM vaults WHERE owner_user_id = ? ORDER BY created_at LIMIT 1")
+    .prepare("SELECT name FROM vaults WHERE owner_user_id = ? AND deleted_at IS NULL ORDER BY created_at LIMIT 1")
     .bind(userId)
     .first<{ name: string }>();
   return row?.name ?? null;

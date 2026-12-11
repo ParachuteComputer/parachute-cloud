@@ -45,6 +45,7 @@
 import type { Env } from "./env.ts";
 import type { EmailSender } from "./email.ts";
 import { runAccountDeleteSweep } from "./account-delete.ts";
+import { runVaultDeleteSweep } from "./vault-delete.ts";
 import { markAlerted, notifyOperators, operatorRecipients, opsWebhookUrl, raiseOpsAlert, shouldAlert } from "./ops-alerts.ts";
 import { OPS_BUCKET_MS, bumpOpsCounter, opsBucket, sumOpsCounter } from "./ops-counters.ts";
 import { runDailyLine } from "./ops-daily.ts";
@@ -145,6 +146,15 @@ export async function handleScheduled(cron: string, env: Env, sender: EmailSende
     } catch (err) {
       console.error(`event=account_delete_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
     }
+    // The vault-delete purge (T-700 F3, vault-delete.ts): soft-deleted vaults past their 24-hour window. After the
+    // account sweep, in its own try; it leaves a tombstoned owner's vaults to the account sweep.
+    try {
+      const purgeDeps = depsForEnv(env);
+      if (deps.now) purgeDeps.now = deps.now;
+      await runVaultDeleteSweep(env, purgeDeps, deps.now?.() ?? new Date(), { sender });
+    } catch (err) {
+      console.error(`event=vault_delete_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
+    }
     // Retention purge of spent sign-in artifacts (T-318, magic-links.ts):
     // links + pending 2FA logins + auth codes past their life by a week.
     // Own try — it must never starve, or be starved by, the jobs above.
@@ -183,7 +193,24 @@ export async function handleScheduled(cron: string, env: Env, sender: EmailSende
     const sweepDeps = depsForEnv(env);
     if (deps.now) sweepDeps.now = deps.now;
     // The sender goes in so a failed vault backup pages the operator.
-    await runSnapshotSweep(env, sweepDeps, { sender, fetchFn: deps.webhookFetchFn });
+    let snapshotError: unknown = null;
+    try {
+      await runSnapshotSweep(env, sweepDeps, { sender, fetchFn: deps.webhookFetchFn });
+    } catch (err) {
+      snapshotError = err;
+      console.error(`event=snapshot_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
+    }
+    // The vault-delete purge again, nightly (T-700 F3): a personal door's only cron is this one, so without it a
+    // deleted vault there would never be erased. On Cloud the hourly tick has usually done it already, so this
+    // pass finds only rows it deferred and tries them once more (one more attempt each). After the snapshots, which skip deleted vaults.
+    try {
+      const purgeDeps = depsForEnv(env);
+      if (deps.now) purgeDeps.now = deps.now;
+      await runVaultDeleteSweep(env, purgeDeps, deps.now?.() ?? new Date(), { sender });
+    } catch (err) {
+      console.error(`event=vault_delete_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (snapshotError) throw snapshotError;
   } else {
     await runHealthCheck(env, sender, deps);
   }

@@ -130,10 +130,12 @@ export async function runSnapshotSweep(
   const day = now.toISOString().slice(0, 10);
 
   // Excludes a tombstoned owner (`deleted_at`, migration 0023) — otherwise a
-  // deleted account's vault still gets snapshotted nightly.
+  // deleted account's vault still gets snapshotted nightly — and a soft-deleted
+  // vault (`v.deleted_at`, T-700 F3): its restore points stay exactly as they
+  // were for its undo window, and a new snapshot would prune older ones.
   const res = opts.onlyVault
     ? await env.DB.prepare(
-        `SELECT v.name, v.vault_id, v.owner_user_id, u.plan FROM vaults v JOIN users u ON u.id = v.owner_user_id WHERE v.name = ? AND u.deleted_at IS NULL LIMIT 1`,
+        `SELECT v.name, v.vault_id, v.owner_user_id, u.plan FROM vaults v JOIN users u ON u.id = v.owner_user_id WHERE v.name = ? AND u.deleted_at IS NULL AND v.deleted_at IS NULL LIMIT 1`,
       )
         .bind(opts.onlyVault)
         .all<{ name: string; vault_id: string; owner_user_id: string; plan: string }>()
@@ -144,12 +146,12 @@ export async function runSnapshotSweep(
             `SELECT v.name, v.vault_id, v.owner_user_id, u.plan FROM vaults v JOIN users u ON u.id = v.owner_user_id WHERE v.name IN (${set
               .slice(0, runCap)
               .map(() => "?")
-              .join(", ")}) AND u.deleted_at IS NULL ORDER BY v.name`,
+              .join(", ")}) AND u.deleted_at IS NULL AND v.deleted_at IS NULL ORDER BY v.name`,
           )
             .bind(...set.slice(0, runCap))
             .all<{ name: string; vault_id: string; owner_user_id: string; plan: string }>()
       : await env.DB.prepare(
-        `SELECT v.name, v.vault_id, v.owner_user_id, u.plan FROM vaults v JOIN users u ON u.id = v.owner_user_id WHERE u.deleted_at IS NULL ORDER BY v.name LIMIT ?`,
+        `SELECT v.name, v.vault_id, v.owner_user_id, u.plan FROM vaults v JOIN users u ON u.id = v.owner_user_id WHERE u.deleted_at IS NULL AND v.deleted_at IS NULL ORDER BY v.name LIMIT ?`,
       )
         .bind(runCap + 1)
         .all<{ name: string; vault_id: string; owner_user_id: string; plan: string }>();
@@ -314,7 +316,7 @@ export async function staleSnapshotVaults(
       `SELECT v.name, v.created_at, u.plan, MAX(s.taken_at) AS newest
        FROM vaults v JOIN users u ON u.id = v.owner_user_id
        LEFT JOIN vault_snapshots s ON s.vault_name = v.name
-       WHERE u.deleted_at IS NULL GROUP BY v.name ORDER BY v.name`,
+       WHERE u.deleted_at IS NULL AND v.deleted_at IS NULL GROUP BY v.name ORDER BY v.name`,
     )
     .all<{ name: string; created_at: string; plan: string; newest: string | null }>();
   const rows = res.results ?? [];

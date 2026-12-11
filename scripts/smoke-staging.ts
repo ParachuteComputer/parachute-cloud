@@ -3034,9 +3034,15 @@ async function invitedByEmailFlow(): Promise<void> {
     assert(r2.status === 401 || r2.status === 403, "invite: the ended member's read is refused", `status ${r2.status}`);
   } finally {
     // The vault goes, and its invites and members with it (a vault never made answers 403 not_owner: nothing to do).
+    // A delete opens a 24-hour undo window (T-700 F3); the staging hook purges this one vault now.
     const del = await fetch(`${IDENTITY}/account/vaults/${v}`, { method: "DELETE", headers: owner, body: JSON.stringify({ confirm: v }) });
     await del.text();
-    if (del.status !== 200 && del.status !== 403) advisory("invite: cleanup deleted the test vault", `status ${del.status}`);
+    if (del.status !== 202 && del.status !== 403) advisory("invite: cleanup deleted the test vault", `status ${del.status}`);
+    if (del.status === 202) {
+      const purge = await fetch(`${IDENTITY}/__test/vault-delete/sweep?vault=${encodeURIComponent(v)}`, { method: "POST" });
+      const swept = (await purge.json().catch(() => ({}))) as { purged?: number };
+      if (purge.status !== 200 || swept.purged !== 1) advisory("invite: cleanup purged the test vault", `status ${purge.status} purged ${swept.purged}`);
+    }
   }
 }
 
