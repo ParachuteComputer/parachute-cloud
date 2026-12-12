@@ -129,6 +129,9 @@ export async function handleSubscribe(
     return true;
   };
   const sink = sseLiveSink(push, () => {
+    // The hub can drop a stream itself (a failed write, a full buffer): close the handle too, so the manager forgets
+    // the stream's grant (idempotent; the hub has already let the subscription go).
+    handle?.close();
     if (cancelled) return;
     cancelled = true;
     clearTimers();

@@ -862,6 +862,9 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
     skillsPin: auth.skills_pin ?? null,
     grant: Boolean(auth.grant),
     privateTags: NO_PRIVATE_TAGS,
+    // The wrappers publish the key's resolved allowlist here; without it the engine scrubs a record's own types by
+    // root alone (a key held to `parachute/skill` would see its skill records with no types), as the box never does.
+    allowedHolder: { value: null },
   });
   const shaped = shapeRecordSurface(tools, {
     // T-476: the engine's `docs` tool, for this door's version and docs origin (none when the door has no docs).
@@ -1387,6 +1390,12 @@ export async function handleMcp(
       JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null }),
       { status: 405, headers: { Allow: "POST, DELETE", "Content-Type": "application/json" } },
     );
+  }
+
+  // A scope that names nothing sees nothing; the engine reads an empty list as no scope at all, so it is refused here
+  // (grants always name a type today; this keeps a future empty one from opening the whole vault).
+  if (auth.scoped_tags !== null && auth.scoped_tags.length === 0) {
+    return jsonRpcHttpError(403, -32000, "Forbidden: this key's scope names no type");
   }
 
   const accept = req.headers.get("accept") ?? "";

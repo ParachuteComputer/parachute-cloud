@@ -53,11 +53,13 @@ function doStub(vault: string): DurableObjectStub {
 }
 
 describe("attachment tickets — discoverability", () => {
-  it("tools/list includes both mint tools; initialize's instructions teach them", async () => {
+  it("tools/list lists attachment-url and the download mint Prism reads; initialize's instructions teach attachment-url", async () => {
     const v = freshVault("tk");
     const list = await mcpPost(v, OP, { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const names = ((await list.json()) as any).result.tools.map((t: any) => t.name);
-    expect(names).toContain("request-attachment-upload");
+    // T-700 C-6 (Decision 2): an old name leaves tools/list unless Prism lists it; request-attachment-upload still
+    // answers tools/call (the round trip below calls it).
+    expect(names).not.toContain("request-attachment-upload");
     expect(names).toContain("request-attachment-download");
 
     const init = await mcpPost(v, OP, {

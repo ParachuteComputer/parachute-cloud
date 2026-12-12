@@ -50,8 +50,10 @@ describe("door/0.9 MCP: the record door", () => {
     expect(listed).toContain("manage-types");
     expect(listed).toContain("attachment-url");
     expect(listed).not.toContain("manage-keys");
-    for (const old of ["query-notes", "create-note", "update-tag", "find-path"]) expect(listed).toContain(old);
-    expect(names.find((t) => t.name === "update-tag")!.description).toMatch(/^Deprecated \(gone in 1\.0\): use manage-types/);
+    // T-700 C-6 (Decision 2): only the old names Prism lists stay listed, marked deprecated; the rest still answer tools/call.
+    for (const old of ["query-notes", "create-note", "find-path"]) expect(listed).toContain(old);
+    expect(listed).not.toContain("update-tag");
+    expect(names.find((t) => t.name === "create-note")!.description).toMatch(/^Deprecated \(gone in 1\.0\): use create-record/);
   });
 
   it("a read-only key sees no write tools", async () => {
