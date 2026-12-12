@@ -470,6 +470,75 @@ describe("T-701 W5 §4.1: transcription.diarize hint, vault setting & capability
   });
 });
 
+describe("diarize: true, false, \"auto\" and omitted decide as a box decides (R3-P2-06)", () => {
+  /** A real http provider against a faked engine that names speakers only when asked to. */
+  async function vaultWithEngine(name: string, httpExtensions: boolean): Promise<{ v: string; asked: Array<string | null> }> {
+    const v = freshVault(name);
+    const asked: Array<string | null> = [];
+    await setProvider(
+      v,
+      new HttpTranscriptionProvider({
+        url: "https://asr.example",
+        model: "m",
+        httpExtensions,
+        fetchImpl: async (_url, init) => {
+          const diarize = (init?.body as FormData).get("diarize") as string | null;
+          asked.push(diarize);
+          return Response.json(
+            diarize === "true"
+              ? { text: "Hi. Hello.", segments: [{ start: 0, end: 1, text: "Hi.", speaker: "Ann" }, { start: 1, end: 2, text: "Hello.", speaker: "Ben" }] }
+              : { text: "Hi. Hello.", segments: [{ start: 0, end: 2, text: "Hi. Hello." }] },
+          );
+        },
+      }),
+    );
+    return { v, asked };
+  }
+  /** Attach one recording with this hint, transcribe it, and say what the engine was asked and what the row records. */
+  async function run(v: string, asked: Array<string | null>, transcription?: Record<string, unknown>) {
+    const note = await createNote(v, { content: "_Transcript pending._", path: `memo/${crypto.randomUUID()}`, metadata: { transcribe_stub: true } });
+    const path = await uploadAudio(v, crypto.getRandomValues(new Uint8Array(8)));
+    const made = await op(v, `/api/notes/${note.id}/attachments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, mimeType: "audio/webm", transcribe: true, ...(transcription ? { transcription } : {}) }),
+    });
+    expect(made.status).toBe(201);
+    const before = asked.length;
+    await runAlarm(v);
+    const [att] = (await (await op(v, `/api/notes/${note.id}/attachments`)).json()) as any[];
+    const body = ((await (await op(v, `/api/notes/${note.id}`)).json()) as any).content as string;
+    return { asked: asked.slice(before), diarize: att.metadata.transcribe_diarize, speakerBody: body.includes("**Ann:**") };
+  }
+
+  it("a capable engine, vault setting unset: auto diarizes; true diarizes; false and omitted don't", async () => {
+    const { v, asked } = await vaultWithEngine("r3-diar-capable", true);
+    expect(await run(v, asked, { diarize: "auto" })).toEqual({ asked: ["true"], diarize: "done", speakerBody: true });
+    expect(await run(v, asked, { diarize: true })).toEqual({ asked: ["true"], diarize: "done", speakerBody: true });
+    expect(await run(v, asked, { diarize: false })).toEqual({ asked: [null], diarize: "off", speakerBody: false });
+    expect(await run(v, asked)).toEqual({ asked: [null], diarize: undefined, speakerBody: false });
+  });
+
+  it("a capable engine, vault setting false: auto still diarizes; vault \"auto\" diarizes an upload that names nothing", async () => {
+    const { v, asked } = await vaultWithEngine("r3-diar-vault", true);
+    const setVault = async (diarize: unknown) =>
+      expect(
+        (await op(v, "/api/vault", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ config: { transcription: { diarize } } }) })).status,
+      ).toBe(200);
+    await setVault(false);
+    expect(await run(v, asked, { diarize: "auto" })).toEqual({ asked: ["true"], diarize: "done", speakerBody: true });
+    expect(await run(v, asked)).toEqual({ asked: [null], diarize: undefined, speakerBody: false });
+    await setVault("auto");
+    expect(await run(v, asked)).toEqual({ asked: ["true"], diarize: "done", speakerBody: true });
+  });
+
+  it("an engine that can't diarize: auto transcribes plainly and keeps \"auto\"; true leaves \"wanted\" for an enricher", async () => {
+    const { v, asked } = await vaultWithEngine("r3-diar-plain", false);
+    expect(await run(v, asked, { diarize: "auto" })).toEqual({ asked: [null], diarize: "auto", speakerBody: false });
+    expect(await run(v, asked, { diarize: true })).toEqual({ asked: [null], diarize: "wanted", speakerBody: false });
+  });
+});
+
 describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript write-back (with tag-scope safety)", () => {
   it("broadcasts attachment.transcribed on alarm done/failed and PUT write-back, strictly respecting tag-scope", async () => {
     const v = freshVault("w5-ws-wb");
@@ -737,7 +806,7 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
     }
   });
 
-  it("write-back keeps the engine's words, replaces its own body view, leaves other notes' bodies alone, and wins over a slower alarm", async () => {
+  it("write-back keeps the engine's words, replaces its own body view, leaves other notes' bodies alone, wins over a slower alarm, and waits for a pending one", async () => {
     const v = freshVault("w5-wb-body");
     await pushEntitlement(v, true, 600);
     await setProvider(
@@ -838,8 +907,8 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
     expect(raceMeta[0].metadata.transcript).toBe("Enriched first.");
     expect(((await (await op(v, `/api/notes/${race.id}`)).json()) as any).content).toBe("_Transcript pending._");
 
-    // 5. Text without segments drops the older engine's segments; a write-back before the engine ran applies the
-    //    vault's audio retention (the alarm, which would have, now stops).
+    // 5. Text without segments drops the older engine's segments; a write-back that names no engine records
+    //    "external", never the engine of the earlier run (R3-P2-08); one that names its engine keeps the name.
     const words = await createNote(v, { content: "w", path: "words" });
     const wordsAtt = await attach(words.id);
     await runAlarm(v);
@@ -847,6 +916,9 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
     const wordsRows = (await (await op(v, `/api/notes/${words.id}/attachments?include=derived`)).json()) as any[];
     expect(wordsRows).toHaveLength(1);
     expect(wordsRows[0].metadata.transcript_segments).toBeUndefined();
+    expect(wordsRows[0].metadata.transcribe_engine).toBe("external");
+    const named = (await (await put(words.id, wordsAtt.id, { text: "Named words.", engine: "My-Whisper" })).json()) as any;
+    expect(named.metadata.transcribe_engine).toBe("My-Whisper");
     expect(
       (
         await op(v, "/api/vault", {
@@ -856,7 +928,9 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
         })
       ).status,
     ).toBe(200);
-    // The engine is held mid-call; the write-back lands through the real route; then the engine answers.
+    // 6. A write-back while the engine runs is refused 409 transcription_pending, as a box refuses it (R3-P2-07): the
+    //    engine's run would overwrite it. Once the engine is done, the write-back lands.
+    //    The engine is held mid-call; the write-back tries the real route; then the engine answers.
     let release!: () => void;
     let engineCalled = false;
     await setProvider(v, {
@@ -877,12 +951,48 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
     for (let i = 0; i < 200 && !engineCalled; i++) await new Promise((r) => setTimeout(r, 10));
     expect(engineCalled).toBe(true);
     expect(await env.ATTACHMENTS.head(r2Key(v, earlyAtt.path))).not.toBeNull();
-    expect((await put(early.id, earlyAtt.id, { text: "Before the engine." })).status).toBe(200);
+    const refused = await put(early.id, earlyAtt.id, { text: "Before the engine." });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+      error: "this attachment is still being transcribed; write the transcript once it is done or failed",
+      error_type: "transcription_pending",
+      field: "attachmentId",
+    });
     release();
     await alarmDone;
+    // The engine's run applied the vault's audio retention, and its words stand.
     expect(await env.ATTACHMENTS.head(r2Key(v, earlyAtt.path))).toBeNull();
-    const earlyRows = (await (await op(v, `/api/notes/${early.id}/attachments?include=derived`)).json()) as any[];
+    let earlyRows = (await (await op(v, `/api/notes/${early.id}/attachments?include=derived`)).json()) as any[];
+    expect(earlyRows[0].metadata.transcript).toBe("Late engine.");
+    expect((await put(early.id, earlyAtt.id, { text: "After the engine." })).status).toBe(200);
+    earlyRows = (await (await op(v, `/api/notes/${early.id}/attachments?include=derived`)).json()) as any[];
     expect(earlyRows).toHaveLength(1);
-    expect(earlyRows[0].metadata.transcript).toBe("Before the engine.");
+    expect(earlyRows[0].metadata.transcript).toBe("After the engine.");
+
+    // 7. A write-back onto a row the engine failed applies the vault's audio retention, which the alarm never did.
+    await setProvider(v, {
+      name: "workers-ai",
+      async available() {
+        return { ok: false, code: "missing_provider", reason: "no engine" };
+      },
+      async transcribe() {
+        throw new Error("never called");
+      },
+    } as TranscriptionProvider);
+    const failed = await createNote(v, { content: "f", path: "failed" });
+    const failedAtt = await attach(failed.id);
+    await runAlarm(v);
+    expect(((await (await op(v, `/api/notes/${failed.id}/attachments`)).json()) as any[])[0].metadata.transcribe_status).toBe("failed");
+    expect(await env.ATTACHMENTS.head(r2Key(v, failedAtt.path))).not.toBeNull();
+    expect((await put(failed.id, failedAtt.id, { text: "Written by hand." })).status).toBe(200);
+    expect(await env.ATTACHMENTS.head(r2Key(v, failedAtt.path))).toBeNull();
+
+    // 8. An upload that said diarize: false stays "off", and plain, when a write-back brings speakers (a box, alike).
+    const plainOff = await createNote(v, { content: "_Transcript pending._", path: "off", metadata: { transcribe_stub: true } });
+    const offAtt = await attach(plainOff.id, { transcription: { diarize: false } });
+    await runAlarm(v);
+    const offMeta = ((await (await put(plainOff.id, offAtt.id, diarized)).json()) as any).metadata;
+    expect(offMeta.transcribe_diarize).toBe("off");
+    expect(((await (await op(v, `/api/notes/${plainOff.id}`)).json()) as any).content).not.toContain("**Ann:**");
   });
 });

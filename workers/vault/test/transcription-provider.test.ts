@@ -34,6 +34,7 @@ import {
   formatSpeakerTurns,
   joinNoteRawTranscript,
   resolveEffectiveDiarize,
+  resolveWorkerDiarize,
   segmentIndex,
   segmentPart,
   pendingMarker,
@@ -866,14 +867,32 @@ describe("T-701 W5: Workers AI K12 segments, speaker-turn formatting, and diariz
     ).toEqual(["Alice", "Bob"]);
   });
 
-  it("resolveEffectiveDiarize applies request override over vault default", () => {
+  it("resolveEffectiveDiarize: an upload is stamped \"wanted\" for true, or omitted on a vault set to true", () => {
     expect(resolveEffectiveDiarize(true, false)).toBe(true);
     expect(resolveEffectiveDiarize(false, true)).toBe(false);
-    expect(resolveEffectiveDiarize("auto", true)).toBe(true);
+    // "auto" is stamped "auto" and resolved by the worker against the engine (R3-P2-06), never "wanted".
+    expect(resolveEffectiveDiarize("auto", true)).toBe(false);
     expect(resolveEffectiveDiarize("auto", false)).toBe(false);
     expect(resolveEffectiveDiarize(undefined, true)).toBe(true);
     expect(resolveEffectiveDiarize(undefined, "auto")).toBe(false);
     expect(resolveEffectiveDiarize(undefined, undefined)).toBe(false);
+  });
+
+  it("resolveWorkerDiarize decides as a box's worker: \"auto\" follows the engine, whatever the vault says (R3-P2-06)", () => {
+    const pass = (stamp: unknown, vault: boolean | "auto" | undefined, can: boolean) => resolveWorkerDiarize(stamp, vault, can).pass;
+    expect(pass("auto", false, true)).toBe(true);
+    expect(pass("auto", undefined, true)).toBe(true);
+    expect(pass("auto", true, false)).toBe(false);
+    expect(pass("off", true, true)).toBe(false);
+    expect(pass("wanted", false, true)).toBe(true);
+    expect(pass(undefined, true, true)).toBe(true);
+    expect(pass(undefined, "auto", true)).toBe(true);
+    expect(pass(undefined, false, true)).toBe(false);
+    expect(pass(undefined, undefined, true)).toBe(false);
+    expect(pass("done", undefined, true)).toBe(true); // a retry of a row that got speakers asks again
+    expect(pass("done", false, true)).toBe(false);
+    expect(resolveWorkerDiarize("wanted", undefined, false)).toEqual({ wanted: true, explicit: true, pass: false });
+    expect(resolveWorkerDiarize("auto", undefined, false)).toEqual({ wanted: false, explicit: false, pass: false });
   });
 
 });

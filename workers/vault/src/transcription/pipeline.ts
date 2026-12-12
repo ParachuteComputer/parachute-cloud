@@ -83,18 +83,66 @@ export function parseDiarizeHeader(raw: string | null): { ok: true; value: Diari
 }
 
 /**
- * Resolve effective diarization from a per-request hint and the vault setting (T-701 §4.1):
+ * Whether an upload is stamped `transcribe_diarize: "wanted"` (T-701 §4.1), beside the engine's own stamp of the
+ * request hint (`"wanted"`, `"off"`, `"auto"`; core rest/notes.ts):
  *   - explicit `true`  → true
- *   - explicit `false` → false
- *   - `"auto"` or omitted → follows vault setting (`true` iff vault setting is `true`, default false)
+ *   - explicit `false` → false (stamped `"off"`)
+ *   - `"auto"`         → false (stamped `"auto"`: the worker diarizes when the engine can, whatever the vault says)
+ *   - omitted          → `true` iff the vault setting is `true` (default false; a vault `"auto"` is resolved by the
+ *                        worker, see {@link resolveWorkerDiarize})
  */
 export function resolveEffectiveDiarize(
   requestHint: DiarizeHint | undefined,
   vaultDefault: DiarizeHint | undefined,
 ): boolean {
   if (requestHint === true) return true;
-  if (requestHint === false) return false;
+  if (requestHint === false || requestHint === "auto") return false;
   return vaultDefault === true;
+}
+
+/** The `transcribe_diarize` stamp for an upload's request hint (core rest/notes.ts and attachment-tickets.ts, alike). */
+export function diarizeStampFor(requestHint: DiarizeHint | undefined): "wanted" | "off" | "auto" | undefined {
+  return requestHint === true ? "wanted" : requestHint === false ? "off" : requestHint === "auto" ? "auto" : undefined;
+}
+
+/**
+ * Whether the worker asks the engine for speakers, as a box's transcription worker decides (core
+ * packages/vault/src/transcription-worker.ts, T-701 C6 §4.1, R3-P2-06):
+ *   - stamp `"off"`    → never
+ *   - stamp `"wanted"` → wanted (explicitly: an engine that can't leaves `"wanted"` for an enricher)
+ *   - stamp `"auto"`   → iff the engine can, whatever the vault setting
+ *   - vault `true`     → wanted (explicitly)
+ *   - stamp `"done"`   → a retry asks a capable engine again, unless the vault setting is `false`
+ *   - vault `"auto"`   → iff the engine can
+ *   - otherwise        → no
+ * `pass` is what goes to the engine (`wanted && canDiarize`).
+ */
+export function resolveWorkerDiarize(
+  stamp: unknown,
+  vaultDefault: DiarizeHint | undefined,
+  canDiarize: boolean,
+): { wanted: boolean; explicit: boolean; pass: boolean } {
+  let wanted = false;
+  let explicit = false;
+  if (stamp === "off") wanted = false;
+  else if (stamp === "wanted" || stamp === true) wanted = explicit = true;
+  else if (stamp === "auto") wanted = canDiarize;
+  else if (vaultDefault === true) wanted = explicit = true;
+  else if (stamp === "done" && vaultDefault !== false) wanted = canDiarize;
+  else if (vaultDefault === "auto") wanted = canDiarize;
+  return { wanted, explicit, pass: wanted && canDiarize };
+}
+
+/**
+ * The `transcribe_diarize` a finished transcription records (a box's worker, alike): `"off"` stays; `"done"` once
+ * speakers came back; `"wanted"` when they were asked for explicitly and none came; `"auto"` stays; otherwise none.
+ */
+export function diarizeDoneState(stamp: unknown, hasSpeakers: boolean, explicit: boolean): "off" | "done" | "wanted" | "auto" | undefined {
+  if (stamp === "off") return "off";
+  if (hasSpeakers) return "done";
+  if (explicit) return "wanted";
+  if (stamp === "auto") return "auto";
+  return undefined;
 }
 
 /** Canonical storage path for the derived segments attachment beside an audio attachment (T-701 §4.2). */

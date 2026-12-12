@@ -123,6 +123,9 @@ sweep. A ticket-endpoint is a contract-compatible retrofit if abuse appears.
   fans out, close sockets whose `exp` has passed (4401) or whose `jti` is
   confirmed revoked (4401, best-effort, fail-open for an already-authed socket on
   a revocation-list outage), and pending sockets past the auth deadline (4408).
+  A key revocation pushed by identity (`POST /api/internal/keys/revoke`) runs the
+  sweep at once, so the revoked key's sockets close 4401 without waiting for a
+  write (R3-P2-03).
   **No standing timers/alarms** — they would pin the DO awake and defeat
   hibernation (and the DO's one alarm slot is the transcription pipeline's). A
   scheduled far-future transcription alarm does **not** keep an idle-WS vault
