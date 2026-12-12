@@ -408,10 +408,9 @@ describe("ws-subscribe — a member's cut (R4-P2-04)", () => {
     const closed = await a.waitClose(3000);
     expect(closed.code).toBe(WS_CLOSE.UNAUTHORIZED);
     // A's SSE stream ends too, before any write.
-    const until = (r: ReadableStreamDefaultReader<Uint8Array>, ms: number) =>
-      Promise.race([r.read(), new Promise<null>((res) => setTimeout(() => res(null), ms))]);
+    const until = <T,>(read: Promise<T>, ms: number) => Promise.race([read, new Promise<null>((res) => setTimeout(() => res(null), ms))]);
     for (;;) {
-      const r = await until(aSse, 3000);
+      const r = await until(aSse.read(), 3000);
       if (r === null) throw new Error("member A's SSE stream still open after the cut");
       if (r.done) break;
     }
@@ -420,7 +419,7 @@ describe("ws-subscribe — a member's cut (R4-P2-04)", () => {
     for (const h of [o, b, k]) expect((await h.nextMessage()).note.content).toBe("after the cut");
     let seen = "";
     while (!seen.includes("after the cut")) {
-      const r = await until(oSse, 5000);
+      const r = await until(oSse.read(), 5000);
       if (r === null || r.done) throw new Error("the owner's SSE stream lost the write after member A's cut");
       seen += new TextDecoder().decode(r.value);
     }
