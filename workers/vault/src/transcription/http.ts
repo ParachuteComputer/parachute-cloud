@@ -193,11 +193,12 @@ export interface HttpTranscriptionProviderOpts {
 
 export class HttpTranscriptionProvider implements TranscriptionProvider {
   readonly name = "http";
+  /** Configured model id forwarded on multipart uploads, or null when the endpoint chooses its own default. */
+  readonly model: string | null;
 
   private readonly rawUrl: string | undefined;
   private readonly endpoint: string | undefined;
   private readonly token: string | undefined;
-  private readonly model: string | undefined;
   private readonly httpExtensions: boolean;
   private readonly timeoutMs: number | undefined;
   private readonly maxTimeoutMs: number | undefined;
@@ -208,7 +209,7 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
     this.rawUrl = opts.url?.trim() || undefined;
     this.endpoint = resolveHttpTranscriptionEndpoint(this.rawUrl);
     this.token = opts.token?.trim() || undefined;
-    this.model = opts.model?.trim() || undefined;
+    this.model = opts.model?.trim() || null;
     this.httpExtensions = opts.httpExtensions ?? true;
     this.timeoutMs = opts.timeoutMs;
     this.maxTimeoutMs = opts.maxTimeoutMs;
@@ -280,7 +281,7 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
       form.append("file", file);
       form.append("response_format", "verbose_json");
 
-      const model = input.model?.trim() || this.model;
+      const model = input.model?.trim() || this.model || undefined;
       if (model) form.append("model", model);
 
       const language = input.language?.trim();

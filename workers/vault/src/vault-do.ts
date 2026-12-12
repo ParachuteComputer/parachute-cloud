@@ -181,6 +181,8 @@ import {
   TRANSCRIPT_LIMIT_REACHED,
   bodyWithFailureMarker,
   bodyWithTranscript,
+  joinNoteRawTranscript,
+  segmentIndex,
   segmentPart,
   unavailableMarker,
 } from "./transcription/pipeline.js";
@@ -1431,6 +1433,7 @@ export class VaultDO extends DurableObject {
         refuseLateWrite: (key) => this.refuseLateWrite(vaultName, key),
         scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
         transcriptionAvailable: () => this.transcriptionProvider().available(),
+        autoTranscribePolicy: () => this.autoTranscribePolicy(),
         onTranscriptionUnavailable: (att) => this.handleTranscriptionUnavailable(vaultName, att),
         markWritten: () => this.markWritten(),
         // The grant id is the key's own name (identity files it so): in force for that key, here, now.
@@ -1503,6 +1506,7 @@ export class VaultDO extends DurableObject {
               refuseLateWrite: (key) => this.refuseLateWrite(vaultName, key),
               scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
               transcriptionAvailable: () => this.transcriptionProvider().available(),
+              autoTranscribePolicy: () => this.autoTranscribePolicy(),
               onTranscriptionUnavailable: (att) => this.handleTranscriptionUnavailable(vaultName, att),
             }),
         },
@@ -1712,15 +1716,17 @@ export class VaultDO extends DurableObject {
     };
     const restCtx = (): RestContext => ({
       store: this.store,
-      host: this.doorHost(vaultName, transcriptionReady),
+      host: this.doorHost(vaultName, transcriptionReady, transcriptionPlanReady),
       tagScope: scope,
       writeCtx,
       auth: restAuth,
     });
-    // The engine's attach decision is synchronous: read the Worker's transcription engine first, only for an attach.
-    const transcriptionReady = request.method === "POST" && /^\/notes\/[^/]+\/attachments$/.test(apiPath)
-      ? await this.transcriptionProvider().available()
-      : undefined;
+    // The engine's attach decision is synchronous: read the Worker's transcription engine + plan readiness first, only for an attach.
+    const isAttachPost = request.method === "POST" && /^\/notes\/[^/]+\/attachments$/.test(apiPath);
+    const transcriptionReady = isAttachPost ? await this.transcriptionProvider().available() : undefined;
+    // Plan readiness only matters to an omitted `transcribe` with auto_transcribe on (it reads the minutes meter).
+    const transcriptionPlanReady =
+      isAttachPost && this.config?.auto_transcribe?.enabled === true ? this.transcriptionPlanReady() : undefined;
 
     // Internal (platform-owned) seams — /api/internal/*. ALL dispatched BEFORE
     // the cap gate ON PURPOSE: a plan upgrade must be able to RAISE the cap of
@@ -2193,7 +2199,11 @@ export class VaultDO extends DurableObject {
    * This vault's `DoorHost` for the engine's REST handlers (cloud-door-host.ts): its settings, R2, the transcription
    * alarm and `waitUntil`. `transcriptionReady` is the Worker's engine readiness when the request is an attach.
    */
-  private doorHost(vaultName: string, transcriptionReady?: TranscriptionAvailability): DoorHost {
+  private doorHost(
+    vaultName: string,
+    transcriptionReady?: TranscriptionAvailability,
+    transcriptionPlanReady?: boolean,
+  ): DoorHost {
     return createCloudDoorHost({
       store: this.store,
       vaultName,
@@ -2207,6 +2217,7 @@ export class VaultDO extends DurableObject {
       waitUntil: (p) => this.ctx.waitUntil(p),
       attachments: this.env.ATTACHMENTS,
       transcriptionReady,
+      transcriptionPlanReady,
       scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
       transcriptionCapability: () => this.transcriptionCapability(),
       embeddingCapability: () => this.embeddingCapability(),
@@ -2233,7 +2244,7 @@ export class VaultDO extends DurableObject {
     if (attach && request.method === "POST" && res.status === 201) {
       const made = (await res.clone().json().catch(() => null)) as { id?: unknown; noteId?: unknown; note_id?: unknown; metadata?: Record<string, unknown> } | null;
       const m = made?.metadata ?? {};
-      if (typeof made?.id === "string" && m.transcribe_status === "failed" && m.transcribe_error_code === "missing_provider") {
+      if (typeof made?.id === "string" && m.transcribe_status === "failed" && typeof m.transcribe_error_code === "string") {
         const noteId = typeof made.noteId === "string" ? made.noteId : typeof made.note_id === "string" ? made.note_id : null;
         const att = noteId ? (await this.store.getAttachments(noteId)).find((a) => a.id === made.id) : undefined;
         if (att) await this.handleTranscriptionUnavailable(vaultName, att);
@@ -3744,6 +3755,7 @@ export class VaultDO extends DurableObject {
       refuseLateWrite: (key: string) => this.refuseLateWrite(vaultName, key),
       scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
       transcriptionAvailable: () => this.transcriptionProvider().available(),
+      autoTranscribePolicy: () => this.autoTranscribePolicy(),
       onTranscriptionUnavailable: (att: Attachment) => this.handleTranscriptionUnavailable(vaultName, att),
     };
 
@@ -3862,7 +3874,7 @@ export class VaultDO extends DurableObject {
         mimeType: validated.mimeType,
         expectedSize: sizeBytes,
         expectedDigest,
-        transcribe: body.transcribe === true,
+        transcribe: body.transcribe === true ? true : body.transcribe === false ? false : undefined,
         grantId: auth.grant ?? null,
         scopedTags: auth.scoped_tags ? [...auth.scoped_tags] : null,
         skillAuthority: callerSkillAuthority,
@@ -4022,7 +4034,7 @@ export class VaultDO extends DurableObject {
         filename: staged.filename,
         mimeType: staged.mimeType,
         sizeBytes: size,
-        transcribe: staged.transcribe,
+        ...(staged.transcribe !== undefined ? { transcribe: staged.transcribe } : {}),
         ...(staged.scopedTags ? { scopedTags: staged.scopedTags } : {}),
         ...(staged.grantId ? { grant: staged.grantId } : {}),
         skillAuthority: effectiveSkillAuthority,
@@ -4125,7 +4137,9 @@ export class VaultDO extends DurableObject {
       const rawFilenameHeader = request.headers.get("x-parachute-filename");
       const rawFilename = rawFilenameHeader ? safeDecode(rawFilenameHeader) ?? undefined : undefined;
       const rawMime = request.headers.get("x-parachute-mime-type") ?? undefined;
-      const transcribe = request.headers.get("x-parachute-transcribe") === "true";
+      const rawTranscribeHeader = request.headers.get("x-parachute-transcribe")?.trim().toLowerCase();
+      const transcribe: boolean | undefined =
+        rawTranscribeHeader === "true" ? true : rawTranscribeHeader === "false" ? false : undefined;
 
       const note = await resolveScopedNote(recordRef);
       if (!note) {
@@ -4244,7 +4258,7 @@ export class VaultDO extends DurableObject {
         filename: validated.filename,
         mimeType: validated.mimeType,
         sizeBytes: actualSize,
-        transcribe,
+        ...(transcribe !== undefined ? { transcribe } : {}),
         ...(auth.scoped_tags ? { scopedTags: [...auth.scoped_tags] } : {}),
         ...(auth.grant ? { grant: auth.grant } : {}),
         skillAuthority: callerSkillAuthority,
@@ -5044,6 +5058,22 @@ export class VaultDO extends DurableObject {
     };
   }
 
+  /** Whether the vault's plan/voice entitlement (and monthly minutes) allow auto-transcription on the active engine. */
+  private transcriptionPlanReady(): boolean {
+    const provider = this.transcriptionProvider();
+    if (provider.name === "http") return true;
+    const ent = this.config?.transcription;
+    return Boolean(ent?.enabled) && ent!.minutes_limit - this.usedMinutesThisMonth() > 0;
+  }
+
+  /** Vault auto-transcribe switch + plan readiness for the §2.1 attach decision ladder (T-701 W2 K4). */
+  private autoTranscribePolicy(): { enabled: boolean; planReady: boolean } {
+    return {
+      enabled: this.config?.auto_transcribe?.enabled === true,
+      planReady: this.transcriptionPlanReady(),
+    };
+  }
+
   /** Honor `audio_retention: "never"` when an upload's `transcribe: true`
    *  request is immediately marked unavailable (no engine bound, T-701 W1). */
   private async handleTranscriptionUnavailable(vaultName: string, attachment: Attachment): Promise<void> {
@@ -5619,6 +5649,7 @@ export class VaultDO extends DurableObject {
     // the bare markers byte-identically. `markTerminal` re-derives the same
     // part from `meta` for the body write — only the "unavailable" marker
     // STRING is parted here (the limit marker stays un-parted by design).
+    const segIdx = segmentIndex(meta);
     const part = segmentPart(meta);
     const unavailable = unavailableMarker(part);
 
@@ -5628,18 +5659,36 @@ export class VaultDO extends DurableObject {
     // Workers AI (`workers-ai`, hosted Cloud + personal `VOICE=workers-ai`)
     // preserves full plan entitlement + monthly soft-cap metering.
     const provider = this.transcriptionProvider();
+    const providerModel =
+      "model" in provider && typeof (provider as { model?: unknown }).model === "string"
+        ? (provider as { model: string }).model
+        : null;
     const metered = provider.name !== "http";
 
     if (metered) {
       // --- Entitlement gate: no plan voice → honest terminal, no eternal spinner.
       const ent = this.config?.transcription;
       if (!ent?.enabled) {
-        await this.markTerminal(vaultName, attachment, meta, "voice not enabled for this plan", unavailable, attSkillAuthority);
+        await this.markTerminal(
+          vaultName,
+          attachment,
+          { ...meta, transcribe_error_code: "voice_not_enabled" },
+          "voice not enabled for this plan",
+          unavailable,
+          attSkillAuthority,
+        );
         return;
       }
       // --- Soft cap: out of monthly minutes → limit marker, never touch text.
       if (ent.minutes_limit - this.usedMinutesThisMonth() <= 0) {
-        await this.markTerminal(vaultName, attachment, meta, "monthly voice limit reached", TRANSCRIPT_LIMIT_REACHED, attSkillAuthority);
+        await this.markTerminal(
+          vaultName,
+          attachment,
+          { ...meta, transcribe_error_code: "monthly_limit_reached" },
+          "monthly voice limit reached",
+          TRANSCRIPT_LIMIT_REACHED,
+          attSkillAuthority,
+        );
         return;
       }
     }
@@ -5653,7 +5702,7 @@ export class VaultDO extends DurableObject {
       await this.markTerminal(
         vaultName,
         attachment,
-        { ...meta, transcribe_error_code: "missing_provider" },
+        { ...meta, transcribe_error_code: avail.code ?? "missing_provider" },
         avail.reason ?? "transcription provider unavailable",
         unavailable,
         attSkillAuthority,
@@ -5687,13 +5736,21 @@ export class VaultDO extends DurableObject {
     const obj = await this.env.ATTACHMENTS.get(key);
     if (!obj) {
       // Audio gone — nothing to transcribe. Terminal (never loops).
-      await this.markTerminal(vaultName, attachment, meta, "audio file not found", unavailable, attSkillAuthority);
+      await this.markTerminal(
+        vaultName,
+        attachment,
+        { ...meta, transcribe_error_code: "audio_not_found" },
+        "audio file not found",
+        unavailable,
+        attSkillAuthority,
+      );
       return;
     }
     const audio = new Uint8Array(await obj.arrayBuffer());
 
     let text: string;
     let audioSeconds: number | undefined;
+    const startedAt = Date.now();
     try {
       const result = await provider.transcribe({
         audio,
@@ -5708,6 +5765,7 @@ export class VaultDO extends DurableObject {
     } catch (err) {
       // An import began while whisper ran: write nothing (T-318, alarmMustYield).
       if (this.alarmMustYield(generation)) return;
+      const durationMs = Math.max(0, Date.now() - startedAt);
       const errMsg = err instanceof Error ? err.message : String(err);
       const apiErr = err instanceof TranscriptionError ? err : null;
       const nonRetriable = apiErr !== null && !apiErr.retriable;
@@ -5715,11 +5773,19 @@ export class VaultDO extends DurableObject {
       const terminal = nonRetriable || nextAttempts >= TRANSCRIBE_MAX_ATTEMPTS;
 
       if (terminal) {
-        console.error(`[transcribe ${vaultName}] giving up on ${attachment.id} (${apiErr?.code ?? "error"}):`, errMsg);
+        const errorCode = apiErr?.code ?? "provider_error";
+        console.error(`[transcribe ${vaultName}] giving up on ${attachment.id} (${errorCode}):`, errMsg);
         await this.markTerminal(
           vaultName,
           attachment,
-          { ...meta, transcribe_attempts: nextAttempts, ...(apiErr?.code ? { transcribe_error_code: apiErr.code } : {}) },
+          {
+            ...meta,
+            transcribe_attempts: nextAttempts,
+            transcribe_error_code: errorCode,
+            transcribe_engine: provider.name,
+            transcribe_model: providerModel,
+            transcribe_duration_ms: durationMs,
+          },
           errMsg,
           unavailable,
           attSkillAuthority,
@@ -5738,6 +5804,7 @@ export class VaultDO extends DurableObject {
             transcribe_attempts: nextAttempts,
             transcribe_backoff_until: backoffUntil,
             transcribe_error: errMsg,
+            ...(apiErr?.code ? { transcribe_error_code: apiErr.code } : {}),
           },
           { skillAuthority: attSkillAuthority },
         );
@@ -5750,60 +5817,78 @@ export class VaultDO extends DurableObject {
       }
       return;
     }
+    const durationMs = Math.max(0, Date.now() - startedAt);
 
-    // --- Cleanup pass (default ON): tidy punctuation / casing / paragraphs /
-    // fillers into a readable body WITHOUT ever changing the words. The
-    // deterministic faithfulness guard (cleanupTranscript → checkFaithful)
-    // makes shipping an altered word structurally impossible — any add/change
-    // is discarded and we fall back to the RAW transcript. SOFT-FAIL: an
-    // unbound model / model error / guard rejection all keep raw, so cleanup
-    // can never block a transcript from landing (`cleanupTranscript` never
-    // throws; the try/catch is belt-and-suspenders). Metering is untouched — it
-    // rides the raw whisper `audioSeconds`, so the meter can't drift from the
-    // model's reported duration. RAW IS SACRED: it is preserved on both the
-    // note (`metadata.raw_transcript`) and the attachment (`transcript` /
-    // `raw_transcript`) so it is always recoverable; the note BODY carries the
-    // cleaned view (a derived view of the sacred raw capture).
+    // --- Cleanup pass & note body patch (T-701 W2 K7/K8):
+    // Only legacy stub notes (`transcribe_origin !== "auto"` and note has
+    // `transcribe_stub: true` and is not a skill) write a cleaned view to the
+    // note body. Auto-transcribed attachments leave the note body untouched and
+    // store their canonical transcript on the attachment metadata (`transcribe_cleaned: false`).
+    const isAutoOrigin = meta.transcribe_origin === "auto";
+    let canPatchBody = !isAutoOrigin;
+    if (canPatchBody) {
+      const owner = await this.store.getNote(attachment.noteId);
+      const ownerMeta = (owner?.metadata as Record<string, unknown> | undefined) ?? {};
+      canPatchBody = Boolean(
+        owner && !isSkillTags(owner.tags, skillTypeNames(this.store.db)) && ownerMeta.transcribe_stub === true,
+      );
+    }
+
     let display = text;
     let cleaned = false;
-    try {
-      // Cleanup runs on the `[ai]` binding whichever engine transcribed; `VOICE=http` binds none, so it keeps raw.
-      const result = await cleanupTranscript(this.cleanupGenerator(), text);
-      display = result.text;
-      cleaned = result.cleaned;
-    } catch (e) {
-      console.warn(`[transcribe ${vaultName}] cleanup threw, keeping raw:`, errText(e));
-      display = text;
-      cleaned = false;
-    }
-    // An import began while the models ran: write nothing; the attachment
-    // stays pending and is transcribed after the import (T-318).
-    if (this.alarmMustYield(generation)) return;
+    let bodyWritten = false;
+    if (canPatchBody) {
+      try {
+        // Cleanup runs on the `[ai]` binding whichever engine transcribed; `VOICE=http` binds none, so it keeps raw.
+        const result = await cleanupTranscript(this.cleanupGenerator(), text);
+        display = result.text;
+        cleaned = result.cleaned;
+      } catch (e) {
+        console.warn(`[transcribe ${vaultName}] cleanup threw, keeping raw:`, errText(e));
+        display = text;
+        cleaned = false;
+      }
+      // An import began while the models ran: write nothing; the attachment
+      // stays pending and is transcribed after the import (T-318).
+      if (this.alarmMustYield(generation)) return;
 
-    // --- Success. Surgically patch the note (legacy voice-memo stub path): the
-    // body shows the cleaned view; the RAW transcript is stamped into the note's
-    // own metadata so it is always recoverable. `part` scopes the replace to
-    // this segment's own slot; keep the note's `transcribe_stub` opt-in alive
-    // while OTHER segments of the same note are still pending (else the first
-    // segment to resolve would opt the note out and strand the rest — this
-    // attachment is still `pending` here, so exclude it from the check).
-    const keepStub = await this.otherSegmentsPending(attachment.noteId, attachment.id);
-    await this.patchNoteBody(
-      attachment.noteId,
-      (content) => bodyWithTranscript(content, display, part),
-      (noteMeta) => ({ ...noteMeta, raw_transcript: text }),
-      keepStub,
-    );
+      // --- Success. Surgically patch the note (legacy voice-memo stub path):
+      // the body shows the cleaned view; note-level `raw_transcript` joins all
+      // completed parts in ascending `segment_index` order (K7 — never clobber
+      // earlier parts). Keep `transcribe_stub` alive while sibling segments are
+      // still pending.
+      const noteAtts = await this.store.getAttachments(attachment.noteId).catch(() => [] as Attachment[]);
+      const keepStub = noteAtts.some((a) => {
+        const am = a.metadata as Record<string, unknown> | undefined;
+        // An auto-origin sibling never writes the body, so it must not hold the stub open.
+        return a.id !== attachment.id && am?.transcribe_status === "pending" && am?.transcribe_origin !== "auto";
+      });
+      const joinedRaw = joinNoteRawTranscript(noteAtts, {
+        id: attachment.id,
+        text,
+        segmentIndex: segIdx,
+      });
+      bodyWritten = await this.patchNoteBody(
+        attachment.noteId,
+        (content) => bodyWithTranscript(content, display, part),
+        (noteMeta) => ({ ...noteMeta, raw_transcript: joinedRaw }),
+        keepStub,
+      );
+    }
 
     const doneMeta: Record<string, unknown> = {
       ...meta,
       transcribe_status: "done",
       transcribe_attempts: attempts + 1,
       transcribe_done_at: new Date().toISOString(),
-      transcript: text, // RAW (sacred capture) — unchanged field semantics.
-      raw_transcript: text, // explicit raw, recoverable even if the note write is skipped.
-      transcribe_cleaned: cleaned, // whether the note body shows the cleaned view.
-      ...(typeof audioSeconds === "number" ? { transcribe_audio_seconds: audioSeconds } : {}),
+      transcript: text, // Canonical raw words (always).
+      // Legacy transition alias kept for one release (smoke-staging.ts & existing clients); canonical field is `transcript`.
+      raw_transcript: text,
+      transcribe_cleaned: cleaned && bodyWritten, // true only when cleanup passed guard AND was written to the note body.
+      transcribe_audio_seconds: typeof audioSeconds === "number" && Number.isFinite(audioSeconds) ? audioSeconds : null,
+      transcribe_duration_ms: durationMs,
+      transcribe_engine: provider.name,
+      transcribe_model: providerModel,
     };
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
@@ -5889,18 +5974,23 @@ export class VaultDO extends DurableObject {
       }
       throw e;
     }
-    // `part` scopes the body replace to this segment's slot; the marker STRING
-    // is already parted (or the un-parted limit marker) by the caller. Keep the
-    // note's stub alive while sibling segments are still pending (this
-    // attachment is already `failed` above, so it can't count itself).
-    const part = segmentPart(meta);
-    const keepStub = await this.otherSegmentsPending(attachment.noteId, attachment.id);
-    await this.patchNoteBody(
-      attachment.noteId,
-      (content) => bodyWithFailureMarker(content, marker, part),
-      undefined,
-      keepStub,
-    );
+    // An auto-origin attachment never touches the note body (T-701 W2 K4): its
+    // failure lives on the attachment, and a sibling legacy upload's pending
+    // marker on the same note must not be replaced by it.
+    if (meta.transcribe_origin !== "auto") {
+      // `part` scopes the body replace to this segment's slot; the marker STRING
+      // is already parted (or the un-parted limit marker) by the caller. Keep the
+      // note's stub alive while sibling segments are still pending (this
+      // attachment is already `failed` above, so it can't count itself).
+      const part = segmentPart(meta);
+      const keepStub = await this.otherSegmentsPending(attachment.noteId, attachment.id);
+      await this.patchNoteBody(
+        attachment.noteId,
+        (content) => bodyWithFailureMarker(content, marker, part),
+        undefined,
+        keepStub,
+      );
+    }
     if ((this.config?.audio_retention ?? "keep") === "never") {
       try { await this.discardFile(vaultName, attachment); } catch { /* best-effort */ }
     }
@@ -5916,11 +6006,11 @@ export class VaultDO extends DurableObject {
   private async otherSegmentsPending(noteId: string, excludeAttachmentId: string): Promise<boolean> {
     try {
       const atts = await this.store.getAttachments(noteId);
-      return atts.some(
-        (a) =>
-          a.id !== excludeAttachmentId &&
-          (a.metadata as Record<string, unknown> | undefined)?.transcribe_status === "pending",
-      );
+      return atts.some((a) => {
+        const am = a.metadata as Record<string, unknown> | undefined;
+        // An auto-origin sibling never writes the body (T-701 W2), so it must not hold the stub open.
+        return a.id !== excludeAttachmentId && am?.transcribe_status === "pending" && am?.transcribe_origin !== "auto";
+      });
     } catch {
       return false; // best-effort — a read failure just falls back to clearing the stub
     }
@@ -5942,16 +6032,16 @@ export class VaultDO extends DurableObject {
     transform: (content: string) => string,
     metaTransform?: (meta: Record<string, unknown>) => Record<string, unknown>,
     keepStub = false,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         const note = await this.store.getNote(noteId);
-        if (!note) return;
+        if (!note) return false;
         // T-641: transcription never writes into a skill's body (even for an admin's recording; the transcript stays
         // on the attachment). The store write below also passes "caller-may-not" as defense-in-depth.
-        if (isSkillTags(note.tags, skillTypeNames(this.store.db))) return;
+        if (isSkillTags(note.tags, skillTypeNames(this.store.db))) return false;
         const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
-        if (noteMeta.transcribe_stub !== true) return; // opted out / not a stub note
+        if (noteMeta.transcribe_stub !== true) return false; // opted out / not a stub note
         const body = transform(note.content);
         const { transcribe_stub: _drop, ...restMeta } = noteMeta;
         const base = keepStub ? { ...restMeta, transcribe_stub: true } : restMeta;
@@ -5964,14 +6054,16 @@ export class VaultDO extends DurableObject {
             if_updated_at: note.updatedAt,
             skillAuthority: "caller-may-not",
           });
-          return;
+          return true;
         } catch (err: any) {
           if (!err || err.code !== "CONFLICT" || attempt === 1) throw err;
           // else: a user edit landed between read and write — re-read + retry.
         }
       }
+      return false;
     } catch (e) {
       console.error(`[transcribe] patch note ${noteId} failed:`, errText(e));
+      return false;
     }
   }
 

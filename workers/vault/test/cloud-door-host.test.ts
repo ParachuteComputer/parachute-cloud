@@ -195,7 +195,7 @@ describe("attachments on R2", () => {
     expect(await env.ATTACHMENTS.head(r2Key(v, p2))).toBeNull();
   });
 
-  it("auto_transcribe on still transcribes nothing unasked (Cloud's alarm has no auto path yet)", async () => {
+  it("auto_transcribe on stays quiet when engine is unavailable (saves audio without error)", async () => {
     const v = freshVault("dh-auto");
     await createNote(v, { content: "wake" });
     await op(v, "/api/vault", { ...json({ config: { auto_transcribe: { enabled: true } } }), method: "PATCH" });
@@ -212,13 +212,23 @@ describe("attachments on R2", () => {
 describe("the attach decision (decideCloudTranscription)", () => {
   const ready = { ok: true };
   const down = { ok: false, reason: "no engine bound" };
-  it("only transcribe:true transcribes, by readiness; nothing said never does", () => {
-    expect(decideCloudTranscription({ mimeType: "audio/webm", transcribe: false }, ready)).toEqual({ action: "skip" });
-    expect(decideCloudTranscription({ mimeType: "audio/webm", transcribe: true }, ready)).toEqual({ action: "enqueue", origin: "legacy" });
+  it("follows §2.1 decision ladder: explicit false skips, explicit true checks engine, omitted consults auto_transcribe + audio MIME + engine & plan", () => {
+    // Explicit transcribe: false → NEVER transcribe, even when auto_transcribe + engine + plan are all ready.
+    expect(decideCloudTranscription({ mimeType: "audio/webm", transcribe: false }, ready, { enabled: true, planReady: true })).toEqual({ action: "skip" });
+    // Explicit transcribe: true → enqueue legacy when ready, else fail missing_provider.
+    expect(decideCloudTranscription({ mimeType: "audio/webm", transcribe: true }, ready, { enabled: false, planReady: false })).toEqual({ action: "enqueue", origin: "legacy" });
     expect(decideCloudTranscription({ mimeType: "image/png", transcribe: true }, down)).toMatchObject({ action: "fail", origin: "legacy", code: "missing_provider", reason: "no engine bound" });
-    // Readiness not read for this request: an attach that asks is refused, never left pending.
     expect(decideCloudTranscription({ mimeType: "audio/webm", transcribe: true }, undefined)).toMatchObject({ action: "fail" });
+    // Omitted transcribe → auto_transcribe off (default) skips quietly.
     expect(decideCloudTranscription({ mimeType: "audio/webm" }, ready)).toEqual({ action: "skip" });
+    expect(decideCloudTranscription({ mimeType: "audio/webm" }, ready, { enabled: false, planReady: true })).toEqual({ action: "skip" });
+    // Omitted transcribe → auto_transcribe on + audio MIME + engine & plan ready → enqueue auto!
+    expect(decideCloudTranscription({ mimeType: "audio/webm" }, ready, { enabled: true, planReady: true })).toEqual({ action: "enqueue", origin: "auto" });
+    expect(decideCloudTranscription({ mimeType: "AUDIO/MPEG" }, ready, { enabled: true, planReady: true })).toEqual({ action: "enqueue", origin: "auto" });
+    // Omitted transcribe → non-audio, engine down, or plan not ready → skip quietly (no error).
+    expect(decideCloudTranscription({ mimeType: "image/png" }, ready, { enabled: true, planReady: true })).toEqual({ action: "skip" });
+    expect(decideCloudTranscription({ mimeType: "audio/webm" }, down, { enabled: true, planReady: true })).toEqual({ action: "skip" });
+    expect(decideCloudTranscription({ mimeType: "audio/webm" }, ready, { enabled: true, planReady: false })).toEqual({ action: "skip" });
   });
 
   it("paths: one spelling, nothing above the top; fresh means the upload shape within the hour", () => {

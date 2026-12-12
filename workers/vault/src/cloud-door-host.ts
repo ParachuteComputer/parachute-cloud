@@ -65,6 +65,11 @@ export interface CloudDoorHostDeps {
    * engine's `decide` is synchronous). Absent: not read for this request, so an attach that asks is refused.
    */
   transcriptionReady?: ProviderAvailability;
+  /**
+   * Whether the vault's plan/voice entitlement (and monthly voice budget) allow auto-transcription on the active
+   * engine (`true` for the unmetered `http` engine). Read alongside `transcriptionReady` for attach requests.
+   */
+  transcriptionPlanReady?: boolean;
   /** Arm the DO alarm that drains pending transcriptions. */
   scheduleTranscription: () => Promise<void>;
   /** `GET /api/vault`'s `transcription` (with Cloud's `minutes_remaining`). */
@@ -108,20 +113,38 @@ export function isFreshUploadPath(relPath: string, now = Date.now()): boolean {
 }
 
 /**
- * The engine's attach decision for Cloud: only `transcribe: true` transcribes, as on every Cloud upload path (REST
- * attach, tickets, add-attachment). It transcribes when the Worker's engine is ready, and otherwise is refused at
- * once (`missing_provider`, the note's pending marker replaced) so it never sits pending. Saying nothing never
- * transcribes, whatever `auto_transcribe` says: Cloud's alarm writes a transcript only into a note that asked for
- * one (`transcribe_stub`) and has no path for the box's auto origin (a sibling transcript note) yet. Plan entitlement
- * and the monthly minutes are the alarm's to enforce.
+ * The §2.1 attach transcription decision ladder for Cloud (T-701 W2 K4), shared by REST
+ * (`POST /api/notes/:id/attachments`), upload tickets, inline MCP `add-attachment`, staged uploads, and stream uploads:
+ *
+ * 1. Explicit `transcribe: false` → NEVER transcribe (`skip`).
+ * 2. Explicit `transcribe: true`  → transcribe (`enqueue`, `origin: "legacy"`) when the engine is ready (plan
+ *    entitlement and monthly minutes are enforced by the alarm), else refuse immediately (`fail`, `missing_provider`).
+ * 3. Omitted (`transcribe === undefined`) → when the vault's `auto_transcribe.enabled === true` AND the attachment has
+ *    an `audio/*` MIME type AND engine + plan are ready, automatically enqueue (`enqueue`, `origin: "auto"`) and arm
+ *    the DO alarm. Otherwise (`auto_transcribe` off by default, non-audio, or engine/plan unavailable), save quietly
+ *    with NO error (`skip`).
  */
 export function decideCloudTranscription(
   opts: { mimeType: string; transcribe?: boolean },
   ready: ProviderAvailability | undefined,
+  auto?: { enabled: boolean; planReady: boolean },
 ): AttachmentTranscriptionDecision {
-  if (opts.transcribe !== true) return { action: "skip" };
-  if (ready?.ok) return { action: "enqueue", origin: "legacy" };
-  return { action: "fail", origin: "legacy", code: "missing_provider", reason: ready?.reason ?? "transcription provider unavailable" };
+  if (opts.transcribe === false) return { action: "skip" };
+  if (opts.transcribe === true) {
+    if (ready?.ok) return { action: "enqueue", origin: "legacy" };
+    return {
+      action: "fail",
+      origin: "legacy",
+      code: ready?.code ?? "missing_provider",
+      reason: ready?.reason ?? "transcription provider unavailable",
+    };
+  }
+  if (!auto?.enabled) return { action: "skip" };
+  if (typeof opts.mimeType !== "string" || !opts.mimeType.trim().toLowerCase().startsWith("audio/")) {
+    return { action: "skip" };
+  }
+  if (!ready?.ok || !auto.planReady) return { action: "skip" };
+  return { action: "enqueue", origin: "auto" };
 }
 
 export function createCloudDoorHost(deps: CloudDoorHostDeps): DoorHost {
@@ -191,7 +214,11 @@ export function createCloudDoorHost(deps: CloudDoorHostDeps): DoorHost {
     },
 
     autoTranscribe: {
-      decide: (opts) => decideCloudTranscription(opts, deps.transcriptionReady),
+      decide: (opts) =>
+        decideCloudTranscription(opts, deps.transcriptionReady, {
+          enabled: deps.settings().auto_transcribe?.enabled === true,
+          planReady: deps.transcriptionPlanReady ?? false,
+        }),
       onRefused: (reason) => console.warn(`[transcribe ${vaultName}] refused at attach: ${reason}`),
       // The note's pending marker becomes "unavailable", on a fresh read and only if nothing changed it since (the
       // box's markNotePendingMarkerUnavailable): an edit that landed while the upload was in flight is never

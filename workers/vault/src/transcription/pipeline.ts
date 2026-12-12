@@ -80,6 +80,15 @@ function escapeRegExp(s: string): string {
 }
 
 /**
+ * The 0-based `segment_index` for an attachment, or `undefined` when it is NOT
+ * segmented (missing, negative, fractional, or non-number).
+ */
+export function segmentIndex(meta: Record<string, unknown> | undefined | null): number | undefined {
+  const idx = meta?.["segment_index"];
+  return typeof idx === "number" && Number.isInteger(idx) && idx >= 0 ? idx : undefined;
+}
+
+/**
  * The 1-based part number (N = segment_index + 1) for an attachment, or
  * `undefined` when it is NOT segmented — in which case every helper below falls
  * back to the byte-identical BARE markers. Only a genuine non-negative integer
@@ -88,8 +97,67 @@ function escapeRegExp(s: string): string {
  * can never silently corrupt the bare flow.
  */
 export function segmentPart(meta: Record<string, unknown> | undefined | null): number | undefined {
-  const idx = meta?.["segment_index"];
-  return typeof idx === "number" && Number.isInteger(idx) && idx >= 0 ? idx + 1 : undefined;
+  const idx = segmentIndex(meta);
+  return idx !== undefined ? idx + 1 : undefined;
+}
+
+/**
+ * Compute note-level `metadata.raw_transcript` without clobbering earlier parts
+ * of a multi-part (`segment_index`) recording (T-701 K7).
+ *
+ * - For an un-segmented attachment (`current.segmentIndex === undefined`),
+ *   returns `current.text` verbatim.
+ * - For a segmented attachment, joins the raw transcripts of all completed
+ *   segmented attachments on the note (overlaying `current.text` for
+ *   `current.id`) in ascending `segment_index` order with `"\n\n"`.
+ */
+export function joinNoteRawTranscript(
+  attachments: ReadonlyArray<{ id: string; createdAt?: string; metadata?: Record<string, unknown> | null }>,
+  current: { id: string; text: string; segmentIndex?: number },
+): string {
+  if (current.segmentIndex === undefined) return current.text;
+
+  const entries: Array<{ segmentIndex: number; createdAt: string; id: string; text: string }> = [];
+  let sawCurrent = false;
+  for (const att of attachments) {
+    if (att.id === current.id) {
+      sawCurrent = true;
+      entries.push({
+        segmentIndex: current.segmentIndex,
+        createdAt: att.createdAt ?? "",
+        id: att.id,
+        text: current.text,
+      });
+      continue;
+    }
+    const m = att.metadata ?? undefined;
+    const idx = segmentIndex(m);
+    // An auto-origin part never writes the note (its transcript stays on the attachment), so it joins nothing here.
+    if (idx === undefined || m?.transcribe_status !== "done" || m?.transcribe_origin === "auto") continue;
+    const raw =
+      typeof m.transcript === "string"
+        ? m.transcript
+        : typeof m.raw_transcript === "string"
+          ? m.raw_transcript
+          : null;
+    if (raw !== null) {
+      entries.push({ segmentIndex: idx, createdAt: att.createdAt ?? "", id: att.id, text: raw });
+    }
+  }
+  if (!sawCurrent) {
+    entries.push({
+      segmentIndex: current.segmentIndex,
+      createdAt: "",
+      id: current.id,
+      text: current.text,
+    });
+  }
+
+  entries.sort(
+    (a, b) => a.segmentIndex - b.segmentIndex || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+  );
+  const nonEmpty = entries.map((e) => e.text).filter((t) => t.length > 0);
+  return nonEmpty.length > 0 ? nonEmpty.join("\n\n") : current.text;
 }
 
 /** The pending marker for a part (bare when `part` is undefined). */
