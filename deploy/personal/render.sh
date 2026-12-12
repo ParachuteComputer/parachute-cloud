@@ -52,7 +52,8 @@ case "$VOICE" in
   http)
     TURL="${TRANSCRIPTION_URL:-}"
     [ -n "$TURL" ] || { echo "refused: VOICE=http requires TRANSCRIPTION_URL (an http:// or https:// URL)" >&2; exit 2; }
-    [[ "$TURL" =~ ^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/%+-]*)?(\?[A-Za-z0-9._~/%+=\&-]*)?$ ]] || { echo "refused: TRANSCRIPTION_URL must be a plain http:// or https:// URL" >&2; exit 2; }
+    # A base URL, as on a box: the engine appends /v1/audio/transcriptions, so no query (and no backslash, which TOML reads as an escape).
+    [[ "$TURL" =~ ^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/%+-]*)?$ ]] || { echo "refused: TRANSCRIPTION_URL must be a plain http:// or https:// base URL, without a query" >&2; exit 2; }
     VOICE_VARS=$'# VOICE=http: external HTTP transcription endpoint (optional bearer token: wrangler secret put TRANSCRIPTION_TOKEN -c workers/vault/wrangler.personal.gen.toml)\nTRANSCRIPTION_ENGINE = "http"\n'"TRANSCRIPTION_URL = \"$TURL\""
     if [ -n "${TRANSCRIPTION_MODEL:-}" ]; then
       [[ "$TRANSCRIPTION_MODEL" =~ ^[A-Za-z0-9._:/@-]+$ ]] || { echo "refused: TRANSCRIPTION_MODEL contains invalid characters" >&2; exit 2; }

@@ -1185,7 +1185,8 @@ describe("T-701 P2: HTTP transcription engine in VaultDO", () => {
     });
     const { noteId: rateNoteId } = await setupVoiceNote(vRate);
     await runAlarmWith(vRate, rateProvider);
-    await settled(vRate, rateNoteId, (m) => m.transcribe_attempts === 1);
+    await settled(vRate, rateNoteId, (m) => m.transcribe_status === "pending" && m.transcribe_attempts === 1);
+    expect(attempt).toBe(1);
 
     const afterFirst = (await attachments(vRate, rateNoteId))[0];
     expect(afterFirst.metadata.transcribe_status).toBe("pending");
@@ -1195,6 +1196,7 @@ describe("T-701 P2: HTTP transcription engine in VaultDO", () => {
     await clearBackoff(vRate, afterFirst.id);
     await runAlarmWith(vRate, rateProvider);
     await settled(vRate, rateNoteId, (m) => m.transcribe_status === "done");
+    expect(attempt).toBe(2);
     expect(await noteBody(vRate, rateNoteId)).toContain("recovered after 429");
   });
 });

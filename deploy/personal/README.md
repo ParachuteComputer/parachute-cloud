@@ -44,7 +44,7 @@ OWNER_PUBKEY=npub1...        # or 64 hex; "rehearsal": a made-up key made by the
 ADMIN_PUBKEYS=npub1...       # comma- or space-separated; "rehearsal" as above
 OWNER_PLAN=power             # entry | standard | plus | power
 # VOICE=off                  # off (default, Free plan) | http | workers-ai (Workers Paid plan)
-# TRANSCRIPTION_URL=https://whisper.example.com   (required when VOICE=http; an origin or a base ending in /v1 gets /v1/audio/transcriptions added; any other path is used as given)
+# TRANSCRIPTION_URL=https://whisper.example.com   (required when VOICE=http; a base URL, as on a box: a trailing /v1 is dropped and /v1/audio/transcriptions added; no query)
 # TRANSCRIPTION_MODEL=whisper-1                   (optional when VOICE=http; a model that answers verbose_json, e.g. whisper-1 or whisper-large-v3)
 # TRANSCRIPTION_HTTP_EXTENSIONS=false             (optional when VOICE=http; false keeps Parachute's diarize/context fields off strict OpenAI/Groq APIs; default true)
 # PUBLIC_DOMAIN=parachute.example.com   (optional: one public name, on the identity worker)

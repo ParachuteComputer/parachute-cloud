@@ -105,12 +105,15 @@ describe("deploy/personal VOICE setting (T-701 P1/P2)", () => {
     expect(r.raw).not.toContain(secret);
   });
 
-  it("VOICE=http keeps a query string (an endpoint that takes its model as a parameter)", () => {
-    const url = "https://whisper.example.com/v1/audio?model=large-v3&lang=en";
-    const r = render(`VOICE=http\nTRANSCRIPTION_URL='${url}'`);
+  it("VOICE=http takes a base URL, as a box does: a query or a backslash is refused (the model goes in TRANSCRIPTION_MODEL)", () => {
+    for (const url of ["https://whisper.example.com/v1/audio?model=large-v3&lang=en", "https://h.example/x\\u0041"]) {
+      const r = render(`VOICE=http\nTRANSCRIPTION_URL='${url}'`);
+      expect(r.code, url).not.toBe(0);
+      expect(r.err).toContain("refused: TRANSCRIPTION_URL");
+    }
+    const r = render("VOICE=http\nTRANSCRIPTION_URL='https://scribe.example.com/scribe'");
     expect(r.code).toBe(0);
-    expect(r.vault!.vars.TRANSCRIPTION_ENGINE).toBe("http");
-    expect(r.vault!.vars.TRANSCRIPTION_URL).toBe(url);
+    expect(r.vault!.vars.TRANSCRIPTION_URL).toBe("https://scribe.example.com/scribe");
   });
 
   it("VOICE=http refuses when TRANSCRIPTION_URL is unset or empty", () => {
@@ -155,9 +158,11 @@ describe("deploy/personal VOICE setting (T-701 P1/P2)", () => {
 describe("hosted Cloud keeps Workers AI (T-701 P2)", () => {
   // The http engine skips the plan's voice entitlement and the minute meter (the owner runs the endpoint), so a
   // hosted config that selected it would give every tenant unmetered voice. Production and staging stay on [ai].
-  it("neither production nor staging selects the http engine or sets a transcription URL", () => {
+  it("no hosted scope (production or any named env) selects the http engine or sets a transcription URL", () => {
     const toml = Bun.TOML.parse(readFileSync(join(ROOT, "workers/vault/wrangler.toml"), "utf8")) as any;
-    for (const [scope, cfg] of [["production", toml], ["staging", toml.env.staging]] as const) {
+    const scopes: [string, any][] = [["production", toml], ...Object.entries(toml.env ?? {})];
+    expect(scopes.map(([s]) => s)).toContain("staging");
+    for (const [scope, cfg] of scopes) {
       expect(cfg.ai?.binding, scope).toBe("AI");
       for (const key of ["TRANSCRIPTION_URL", "TRANSCRIPTION_ENGINE"]) expect(cfg.vars?.[key], `${scope} ${key}`).toBeUndefined();
     }

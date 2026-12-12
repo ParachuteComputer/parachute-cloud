@@ -51,33 +51,25 @@ export function computeHttpTimeoutMs(
 }
 
 /**
- * Validate and normalize `TRANSCRIPTION_URL` into the POST endpoint for
- * `/v1/audio/transcriptions`.
+ * `TRANSCRIPTION_URL` → the POST endpoint, by the box's own rule (parachute-core
+ * `transcription/providers/http.ts`): the URL is a base; a trailing `/` and a trailing `/v1` (the OpenAI SDK
+ * `base_url` convention) are dropped, and `/v1/audio/transcriptions` is always appended. The same setting reaches the
+ * same endpoint on a box and on a door.
  *
- * Accepts `http://` or `https://` URLs:
- *   - a bare origin (`https://api.openai.com`) → appends `/v1/audio/transcriptions`
- *   - an OpenAI SDK `base_url` ending in `/v1` (`https://api.groq.com/openai/v1`) → appends `/audio/transcriptions`
- *   - any other path is the endpoint itself, used as given (query string kept): a self-hosted `/transcribe`,
- *     an Azure deployment URL or a gateway path must not be rewritten
- *
- * Returns `undefined` when missing, non-http(s), or malformed.
+ * Returns `undefined` when missing, not http(s), or malformed.
  */
 export function resolveHttpTranscriptionEndpoint(raw: string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
+  const base = (raw ?? "").trim().replace(/\/+$/, "").replace(/\/v1$/, "");
+  if (!base) return undefined;
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(base);
   } catch {
     return undefined;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-  if (!parsed.hostname) return undefined;
-
-  const path = parsed.pathname.replace(/\/+$/, "");
-  if (path === "") parsed.pathname = "/v1/audio/transcriptions";
-  else if (path.endsWith("/v1")) parsed.pathname = `${path}/audio/transcriptions`;
-  return parsed.toString();
+  if (!parsed.hostname || parsed.search || parsed.hash) return undefined;
+  return `${base}/v1/audio/transcriptions`;
 }
 
 /**
@@ -236,7 +228,7 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
       return {
         ok: false,
         code: "missing_provider",
-        reason: "invalid TRANSCRIPTION_URL (must be an http:// or https:// URL)",
+        reason: "invalid TRANSCRIPTION_URL (must be an http:// or https:// base URL, without a query)",
       };
     }
     return { ok: true };
@@ -389,6 +381,12 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
       try {
         raw = await resp.json();
       } catch {
+        if (timedOut) {
+          throw new TranscriptionError(`transcription request timed out after ${effectiveTimeoutMs}ms`, {
+            code: "provider_timeout",
+            retriable: true,
+          });
+        }
         throw new TranscriptionError("transcription server returned invalid JSON", {
           code: "provider_error",
           retriable: true,

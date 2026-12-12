@@ -245,29 +245,17 @@ describe("HttpTranscriptionProvider (T-701 P2)", () => {
   }
 
   it("validates and normalizes URLs (bare origin, /v1, full endpoint, query string, rejects non-http)", () => {
-    expect(resolveHttpTranscriptionEndpoint("https://api.openai.com")).toBe(
-      "https://api.openai.com/v1/audio/transcriptions",
-    );
-    expect(resolveHttpTranscriptionEndpoint("https://api.openai.com/v1/")).toBe(
-      "https://api.openai.com/v1/audio/transcriptions",
-    );
-    expect(resolveHttpTranscriptionEndpoint("https://api.groq.com/openai/v1")).toBe(
-      "https://api.groq.com/openai/v1/audio/transcriptions",
-    );
-    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com/v1/audio/transcriptions")).toBe(
-      "https://whisper.example.com/v1/audio/transcriptions",
-    );
-    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com/v1/audio/transcriptions?lang=en")).toBe(
-      "https://whisper.example.com/v1/audio/transcriptions?lang=en",
-    );
-    // Any other path is the endpoint itself, used as given.
-    expect(resolveHttpTranscriptionEndpoint("http://127.0.0.1:8080/asr")).toBe("http://127.0.0.1:8080/asr");
-    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com/transcribe/")).toBe(
-      "https://whisper.example.com/transcribe/",
-    );
-    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com/v1/audio?model=large-v3&lang=en")).toBe(
-      "https://whisper.example.com/v1/audio?model=large-v3&lang=en",
-    );
+    // The box's rule: a base URL; a trailing "/" or "/v1" is dropped, "/v1/audio/transcriptions" always appended.
+    const cases: [string, string][] = [
+      ["https://api.openai.com", "https://api.openai.com/v1/audio/transcriptions"],
+      ["https://api.openai.com/v1/", "https://api.openai.com/v1/audio/transcriptions"],
+      ["https://api.groq.com/openai/v1", "https://api.groq.com/openai/v1/audio/transcriptions"],
+      ["https://scribe.example.com/scribe", "https://scribe.example.com/scribe/v1/audio/transcriptions"],
+      ["http://127.0.0.1:8080/asr/", "http://127.0.0.1:8080/asr/v1/audio/transcriptions"],
+    ];
+    for (const [given, endpoint] of cases) expect(resolveHttpTranscriptionEndpoint(given), given).toBe(endpoint);
+    // A query can't survive the box's appended path: refused, not silently mangled.
+    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com?lang=en")).toBeUndefined();
     expect(resolveHttpTranscriptionEndpoint(undefined)).toBeUndefined();
     expect(resolveHttpTranscriptionEndpoint("   ")).toBeUndefined();
     expect(resolveHttpTranscriptionEndpoint("ftp://whisper.example.com")).toBeUndefined();
