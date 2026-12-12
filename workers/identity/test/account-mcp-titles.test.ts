@@ -11,13 +11,11 @@ import { ISSUER, seedUser, seedVault } from "./helpers.ts";
 
 const HINTS = ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint"] as const;
 const MCP_DOCS_URL = "https://parachute.computer/docs/build/reference/mcp/";
+// The record read and write tools a writer sees (T-700 K-8: their old note names are no longer listed).
 const DOCS_URL_TOOLS = [
   "query-records",
   "create-record",
   "update-record",
-  "query-notes",
-  "create-note",
-  "update-note",
 ] as const;
 
 type ListedTool = {
@@ -131,11 +129,12 @@ describe("T-573: account door MCP tool titles and docs URLs", () => {
     expect(byName.get("create-record")?.title).toBe("Create record");
     expect(byName.get("update-record")?.title).toBe("Update record");
     expect(byName.get("delete-record")?.title).toBe("Delete record");
-    expect(byName.get("query-notes")?.title).toBe("Query notes (deprecated)");
+    // T-700 K-8: old names are unlisted; they still answer calls.
+    expect(byName.has("query-notes")).toBe(false);
     expect(byName.get("docs")?.title).toBe("Parachute docs");
   });
 
-  test("the 6 record/note read & write tools on /mcp include the MCP API docs URL in their description", async () => {
+  test("the record read & write tools on /mcp include the MCP API docs URL in their description", async () => {
     const writeBearer = await mintFor("write");
     const writeTools = await listTools(writeBearer, "/mcp");
     const byName = new Map(writeTools.map((t) => [t.name, t]));

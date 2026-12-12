@@ -76,6 +76,7 @@ async function mintVaultsToken(
     ttlSeconds?: number;
     now?: () => Date;
     extraScopes?: string[];
+    permissions?: Record<string, unknown>;
   } = {},
 ): Promise<{ token: string; jti: string }> {
   const accountId = opts.accountId ?? userId;
@@ -91,6 +92,7 @@ async function mintVaultsToken(
     vaultScope: [],
     ttlSeconds: opts.ttlSeconds ?? 600,
     now: opts.now,
+    ...(opts.permissions ? { permissions: opts.permissions } : {}),
   });
   return { token: signed.token, jti: signed.jti };
 }
@@ -265,7 +267,8 @@ describe("account MCP — tools/list", () => {
     const { body } = await callJson(res);
     const names = body.result.tools.map((t: any) => t.name).sort();
     // T-573: and the rest of a vault's reading tools, so this one address loses nothing a single vault's would give.
-    expect(names).toEqual(["attachment-url", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-notes", "query-records", "read-attachment", "vault-info"]);
+    // T-700 K-8: no old name is listed (query-notes still answers a call, test/account-multi-vault.test.ts).
+    expect(names).toEqual(["attachment-url", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-records", "read-attachment", "vault-info"]);
     for (const t of body.result.tools) {
       expect(typeof t.description).toBe("string");
       expect(t.inputSchema).toBeTruthy();
@@ -288,6 +291,23 @@ describe("account MCP — auth gate", () => {
     expect(wa!).toContain(CHALLENGE_TAIL);
     expect(res.headers.get("access-control-expose-headers")).toContain("WWW-Authenticate");
   }
+
+  // T-700 K-8 (as the box's account door): a hop through this door carries no tag scope, skills pin or grant, so a key
+  // narrowed by one would come out wider than it went in. It is refused here, never widened; a null scoped_tags is
+  // unscoped (as on the vault), and a null skills_pin or grant is malformed.
+  test("a key narrowed to tags, a skills pin or a grant → 403; a null scoped_tags opens the door", async () => {
+    const id = await seedOwner("a-narrowed@example.com");
+    for (const permissions of [{ scoped_tags: ["work"] }, { skills_pin: "none" }, { grant: "g1" }, { skills_pin: null }, { grant: null }]) {
+      const { token } = await mintVaultsToken(id, { blanket: true, permissions });
+      const res = await handleAccountMcp(db(), mcpReq(token, rpc("tools/list")), mcpDeps());
+      expect(res.status, JSON.stringify(permissions)).toBe(403);
+      const body = (await res.json()) as { error?: string; error_description?: string };
+      expect(body.error_description ?? "", JSON.stringify(permissions)).toMatch(/narrowed|malformed/);
+    }
+    const { token } = await mintVaultsToken(id, { blanket: true, permissions: { scoped_tags: null, principal_pubkey: "ab".repeat(32) } });
+    const res = await handleAccountMcp(db(), mcpReq(token, rpc("tools/list")), mcpDeps());
+    expect(res.status).toBe(200);
+  });
 
   test("no bearer → 401 with the PRM challenge", async () => {
     const res = await handleAccountMcp(db(), mcpReq(null, rpc("tools/list")), mcpDeps());
@@ -906,6 +926,6 @@ describe("account MCP — one way to refuse", () => {
     const { body: required } = await callJson(
       await handleAccountMcp(db(), mcpReq(token, rpc("tools/call", { name: "create-record", arguments: { body: "where?" } })), mcpDeps()),
     );
-    expect(refused(required, "vault_required").vaults).toEqual({ w: "write" });
+    expect(refused(required, "invalid_vault").vaults).toEqual({ w: "write" });
   });
 });

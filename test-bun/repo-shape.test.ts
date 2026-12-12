@@ -44,6 +44,25 @@ describe("repo shape", () => {
     }
   });
 
+  test("MCP's one tool list and tag scope are the engine's: Cloud's old copies stay deleted (T-700 C-6/C-7)", () => {
+    // core mcp-surface.ts (OLD_TOOL_NAMES, listedTools, callableTool) and core mcp-scope.ts (the tag-scope wrappers,
+    // deny by default) decide what a key lists and calls, on the vault door and the account door alike. A Cloud copy
+    // of the wrappers is how a tool reached a typed key that the box refuses.
+    expect(tracked).not.toContain("workers/vault/src/mcp-tag-scope.ts");
+    expect(existsSync(join(ROOT, "workers/vault/src/mcp-tag-scope.ts"))).toBe(false);
+    const vaultMcp = readFileSync(join(ROOT, "workers/vault/src/mcp.ts"), "utf8");
+    expect(vaultMcp).toMatch(/import \{[^}]*\bapplyTagScopeWrappers\b[^}]*\} from "@openparachute\/core\/src\/mcp-scope\.js"/);
+    for (const f of ["listedTools", "callableTool"]) {
+      expect(vaultMcp, f).toMatch(new RegExp(`import \\{[^}]*\\b${f}\\b[^}]*\\} from "@openparachute/core/src/mcp-surface\\.js"`));
+    }
+    // No hand-kept list of old names anywhere in the workers: the engine's OLD_TOOL_NAMES is the one list.
+    const sources = tracked.filter((f) => /^workers\/(vault|identity)\/src\/.*\.ts$/.test(f));
+    for (const f of sources) {
+      const text = readFileSync(join(ROOT, f), "utf8");
+      expect(/\b(ACCOUNT_OLD_NAMES|NARROWED_TOOLS|applyScopeWrappers)\b/.test(text), f).toBe(false);
+    }
+  });
+
   test("workers/ tracks the four workers, and no folder there, tracked or not, is a copy of one", () => {
     const trackedWorkers = [...new Set(tracked.filter((f) => f.startsWith("workers/")).map((f) => f.split("/")[1]))].sort();
     expect(trackedWorkers).toEqual(["app-redirect", "identity", "notes-redirect", "vault"]);

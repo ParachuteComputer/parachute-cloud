@@ -251,7 +251,7 @@ describe("created_by and last_updated_by in a person's words", () => {
 
     const hopsBefore = a.hops.length;
     const no = await a.tool(ai, "query-records", { created_by: "Tester A" });
-    expect(no.refused.error_type).toBe("vault_required");
+    expect(no.refused.error_type).toBe("invalid_vault");
     expect(no.refused.message).toContain('"me" works across your vaults');
     expect(a.hops.length).toBe(hopsBefore); // refused before any vault is asked
   });

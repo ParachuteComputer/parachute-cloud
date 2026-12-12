@@ -196,14 +196,16 @@ describe("one multi-vault door: a key read on A and write on B", () => {
     const o = await owner();
     const key = (await a.call("/account/keys", { method: "POST", auth: o.owner, body: { name: "two-vaults", vaults: { [o.A]: "read", [o.B]: "write" } } })).json.token;
     const tools = await a.tools(key);
-    for (const name of ["create-note", "update-note", "delete-note"]) {
+    for (const name of ["create-record", "update-record", "delete-record"]) {
       const t = tools.find((x) => x.name === name);
       expect(t, name).toBeTruthy();
       expect(t!.inputSchema.required, name).toContain("vault");
     }
+    // The old names are unlisted (T-700 K-8) and still answer: the call below is refused for its missing vault.
+    for (const name of ["create-note", "update-note", "delete-note"]) expect(tools.find((x) => x.name === name), name).toBeUndefined();
     const r = await a.tool(key, "create-note", { path: "x", content: "where?" });
     expect(r.ok).toBe(false);
-    expect(r.ok ? null : r.data?.error_type).toBe("vault_required");
+    expect(r.ok ? null : r.data?.error_type).toBe("invalid_vault");
     expect(r.ok ? null : r.data?.vaults).toEqual({ [o.A]: "read", [o.B]: "write" });
     expect(r.ok ? "" : r.message).toContain(`${o.A} (read)`);
     expect(r.ok ? "" : r.message).toContain(`${o.B} (write)`);
@@ -282,7 +284,9 @@ describe("one multi-vault door: a key read on A and write on B", () => {
     expect(w.ok).toBe(false);
     expect(a.hops.length).toBe(1);
     // Its tool list is the tools it had before and the vault's reading tools (T-573): nothing that writes.
-    expect((await a.tools(legacy)).map((t) => t.name).sort()).toEqual(["attachment-url", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-notes", "query-records", "read-attachment", "vault-info"]);
+    // Its tool list is the tools it had before and the vault's reading tools (T-573): nothing that writes, and no old
+    // name (T-700 K-8; query-notes still answers above).
+    expect((await a.tools(legacy)).map((t) => t.name).sort()).toEqual(["attachment-url", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-records", "read-attachment", "vault-info"]);
   });
 });
 
@@ -294,12 +298,12 @@ describe("the account door on record names (T-456)", () => {
     expect(minted.status, minted.text).toBe(201);
     const key: string = minted.json.token;
     const names = (await a.tools(key)).map((t) => t.name);
-    // The record names first, then the old names, kept through 0.9.
+    // The record names; the old names are no longer listed (T-700 K-8) and still answer calls, below. A key makes no
+    // vaults, so create-vault isn't listed to it (the box's rule: listed only to a connection that may create).
     expect(names).toEqual([
-      "list-vaults", "create-vault", "query-records", "create-record", "update-record", "delete-record",
+      "list-vaults", "query-records", "create-record", "update-record", "delete-record",
       // T-573 + T-646: the rest of a vault's tools, in the order a vault lists them.
       "list-types", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types",
-      "query-notes", "create-note", "update-note", "delete-note",
     ]);
 
     const q = await a.tool(key, "query-records", { type: "invoice", fields: { status: { eq: "open" } }, limit: 5 });

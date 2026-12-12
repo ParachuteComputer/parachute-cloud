@@ -1,6 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { TOOL_ALIASES } from "@openparachute/core/src/mcp-short.js";
+import { OLD_NAMES_PRISM_LISTS, OLD_TOOL_NAMES } from "@openparachute/core/src/mcp-surface.js";
 import { base, createNote, freshVault, mintToken, op, OP } from "./helpers.ts";
 
 /**
@@ -44,22 +44,41 @@ describe("backwards compat: MCP doors", () => {
     const root = (await rpcAt(`${APEX}/mcp`, "tools/list", {}, token)).result.tools.map((t: any) => t.name);
     expect(root).toEqual(own);
     expect(own).toContain("query-records");
+    // Prism's agents still find it by its old name (core OLD_NAMES_PRISM_LISTS).
     expect(own).toContain("query-notes");
   });
 
-  it("the note tools and every engine alias are still listed, each marked deprecated", async () => {
+  // Aaron's Decision 2 (T-700 Pass 2, 2026-12-11; core K-8 #279): the old names leave tools/list, but for the seven
+  // Prism's agent allowlists name (core OLD_NAMES_PRISM_LISTS), and every one still answers a call until 1.0, with its
+  // deprecation note and its use counted (test/names.test.ts counts them). Retiring a call is still a 1.0 decision.
+  it("old names leave tools/list but for Prism's seven, each of those marked deprecated; every old name still answers", async () => {
     const v = freshVault("bclist");
     const tools = (await rpcAt(`${base(v)}/mcp`, "tools/list", {})).result.tools as { name: string; description: string }[];
     const byName = new Map(tools.map((t) => [t.name, t]));
     // manage-token is the box's key tool's old name: Cloud's keys come from the identity worker, so it was never here.
-    const aliases = Object.keys(TOOL_ALIASES).filter((n) => n !== "manage-token");
-    for (const name of [...NOTE_ALIASES, ...aliases]) {
+    const oldNames = Object.keys(OLD_TOOL_NAMES).filter((n) => n !== "manage-token");
+    for (const name of oldNames) {
       const t = byName.get(name);
-      expect(t, `${name} is listed`).toBeTruthy();
-      // The engine's exact words are door-parity's to compare; here only that a client is told it is leaving.
-      expect(t!.description, name).toMatch(/^Deprecated/);
+      if (OLD_NAMES_PRISM_LISTS.has(name)) {
+        expect(t, `${name} stays listed for Prism`).toBeTruthy();
+        // The engine's exact words are door-parity's to compare; here only that a client is told it is leaving.
+        expect(t!.description, name).toMatch(/Deprecated|deprecated/);
+      } else {
+        expect(t, `${name} is no longer listed`).toBeUndefined();
+      }
     }
     expect(byName.has("manage-token")).toBe(false);
+    // Unlisted is not uncallable: each old name reaches its tool (a call without its arguments is refused for the
+    // arguments, or answered, never as an unknown tool).
+    for (const name of oldNames) {
+      const msg = await rpcAt(`${base(v)}/mcp`, "tools/call", { name, arguments: {} });
+      expect(msg.error, name).toBeUndefined();
+      expect(msg.result.structuredContent?.error_type, `${name}: ${JSON.stringify(msg.result)}`).not.toBe("unknown_tool");
+    }
+    // An object answer under an old name carries the deprecation note.
+    const made = await rpcAt(`${base(v)}/mcp`, "tools/call", { name: "create-note", arguments: { content: "old name, new note" } });
+    expect(made.result.isError, JSON.stringify(made.result)).toBeFalsy();
+    expect(made.result.content[1]?.text ?? "", "create-note's answer tells the client to move").toContain("create-record");
   });
 
   it("create-note, query-notes, update-note, list-tags and delete-note round-trip a note as they did", async () => {

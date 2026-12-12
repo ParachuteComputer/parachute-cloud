@@ -109,7 +109,7 @@ describe("tools/list: a vault's tools at the account door", () => {
     const listed = await a.tools(await p.sign([`account:${p.id}:vaults:*:write`]));
     for (const name of VAULT_TOOLS) {
       const t = listed.find((x) => x.name === name)!;
-      expect(t.inputSchema.properties.vault, name).toEqual({ type: "string", description: "Vault name (list-vaults shows them)." });
+      expect(t.inputSchema.properties.vault, name).toEqual({ type: "string", description: "Vault name" });
       expect(t.inputSchema.required, name).toContain("vault");
     }
     const docs = listed.find((t) => t.name === "docs")!;
@@ -271,7 +271,7 @@ describe("a vault's tools: one named vault, at the level the call needs there", 
       const outside = await a.call(key, name, { vault: C, ...args });
       expect(outside.structuredContent?.error_type, name).toBe("vault_not_covered");
       const none = await a.call(key, name, args);
-      expect(none.structuredContent?.error_type, name).toBe("vault_required");
+      expect(none.structuredContent?.error_type, name).toBe("invalid_vault");
       expect(none.structuredContent.message).toContain(`${A} (read)`);
       expect(none.structuredContent.message).toContain(`${B} (write)`);
       // Not someone else's vault either, nor a spelling of one.

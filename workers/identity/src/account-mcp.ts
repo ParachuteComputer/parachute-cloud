@@ -58,6 +58,7 @@ import { hashToolArguments, signUploadRequestState, verifyUploadRequestState } f
 import {
   DOCS_TOOL,
   OLD_QUERY_TOOL,
+  OLD_TOOL_NAMES,
   OLD_WRITE_TOOLS as OLD_VAULT_WRITE_TOOLS,
   QUERY_NOTES_ACCEPTED,
   QUERY_RECORDS_ACCEPTED,
@@ -729,8 +730,8 @@ type VaultQueryEntry =
  *  VAULT_FIELD_FAN_OUT), and a fan-out reads only the person's own vaults (a shared one is reached when named). */
 const VAULT_FIELD_FAN_OUT = {
   type: "string",
-  description:
-    "Vault name (list-vaults shows them). Omit to ask every vault of your own, answers grouped per vault; a semantic or hybrid search, aggregate, near, versions or cursor needs one vault named.",
+  // The box's words (T-700 K-7 fingerprints them). Which questions need one vault named, the refusal says (runQuery).
+  description: "Vault name; omit for all vaults",
 } as const;
 
 /** A vault's answer to `tools/call`, as much of it as a query row needs. */
@@ -831,13 +832,13 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
   const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
   const { vault: named, ...rest } = args;
   if (named !== undefined && named !== null && named !== "" && typeof named !== "string") {
-    throw new AccountToolError("vault_required", `\`vault\` is one vault's name, as a string. This connection reaches ${reachList(coverage, ctx.grant)}.`, { field: "vault" });
+    throw new AccountToolError("invalid_vault", `\`vault\` is one vault's name, as a string. This connection reaches ${reachList(coverage, ctx.grant)}.`, { field: "vault" });
   }
   if (typeof named === "string" && named.length > 0) {
     // A vault on another door is queried only when named: the fan-out stays among the account's own vaults.
     if (ctx.deps.crossDoor && named.includes("@")) {
       const there = await doorTarget(ctx, named.toLowerCase());
-      if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches.`);
+      if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches.`, { vaults: reachMap(coverage, ctx.grant) });
       const ref = doorVaultRef(there.m);
       // Another door mints the member's token at the member's level there, so a query takes only the parameters this
       // pin's engine lists for it (refused in the engine's own words): no name another engine might run as a write.
@@ -851,7 +852,7 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
     const wanted = named.toLowerCase();
     // A vault shared with the person is queried only when named (sharedTarget): the fan-out stays among their own.
     if (!coverage.names.includes(wanted) && !(await sharedTarget(ctx, wanted))) {
-      throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches (list-vaults names them).`);
+      throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches (list-vaults names them).`, { vaults: reachMap(coverage, ctx.grant) });
     }
     const here = await getVault(ctx.db, wanted);
     const asked = await personFilters(rest, ctx, { vault: here, name: wanted });
@@ -861,9 +862,9 @@ async function runQuery(args: Record<string, unknown>, ctx: AccountToolContext, 
   const oneVault = coverage.names.length > 1 ? Object.keys(rest).filter((k) => rest[k] !== undefined && oneVaultQuery(k, rest[k])) : [];
   if (oneVault.length > 0) {
     throw new AccountToolError(
-      "vault_required",
+      "invalid_vault",
       `${door === "records" ? "query-records" : "query-notes"} with ${oneVault.map((k) => `\`${k}\``).join(", ")} needs \`vault\`: name the one vault to ask. This connection reaches ${reachList(coverage, ctx.grant)}.`,
-      { vaults: Object.fromEntries(coverage.names.map((n) => [n, keyLevelOnVault(ctx.grant, n)])) },
+      { vaults: reachMap(coverage, ctx.grant) },
     );
   }
   // A limit as a numeric string ("10") is taken as the number it says, as the REST fan-out took it.
@@ -916,7 +917,7 @@ async function personFilters(
     if (me) stamp = ctx.accountId;
     else {
       if (!where) {
-        throw new AccountToolError("vault_required", `\`${field}\` by a person's name needs \`vault\`: a name belongs to one vault. "me" works across your vaults.`, { field });
+        throw new AccountToolError("invalid_vault", `\`${field}\` by a person's name needs \`vault\`: a name belongs to one vault. "me" works across your vaults.`, { field });
       }
       const said = cleanLabel(v) ?? "";
       const found = where.vault ? await personNamed(ctx.db, where.vault, v) : "none";
@@ -1089,19 +1090,24 @@ function readOnlyRefusal(tool: string, named: string, ctx: AccountToolContext, m
  * person on this door is reached as {@link sharedTarget} says), and carry `need` or more at the level seam.
  * Every refusal names the vaults the connection reaches and its level on each.
  */
+/** What a refusal hands back so the next call can be right: each vault this connection reaches, at its level there. */
+function reachMap(coverage: { names: readonly string[] }, grant: AccountConnectionGrant): Record<string, ComposedVaultVerb | null> {
+  return Object.fromEntries(coverage.names.map((n) => [n, keyLevelOnVault(grant, n)]));
+}
+
 async function vaultFor(tool: string, args: Record<string, unknown>, ctx: AccountToolContext, need: "read" | "write"): Promise<string> {
   const coverage = await resolveCoverage(ctx.db, ctx.accountId, ctx.grant);
   const named = args.vault;
   if (typeof named !== "string" || named.length === 0) {
     throw new AccountToolError(
-      "vault_required",
+      "invalid_vault",
       `${tool} needs \`vault\`: the vault to ${need === "write" ? "write to" : "read"}. This connection reaches ${reachList(coverage, ctx.grant)}.`,
-      { vaults: Object.fromEntries(coverage.names.map((n) => [n, keyLevelOnVault(ctx.grant, n)])) },
+      { vaults: reachMap(coverage, ctx.grant) },
     );
   }
   if (ctx.deps.crossDoor && named.includes("@")) {
     const there = await doorTarget(ctx, named.toLowerCase());
-    if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`);
+    if (!there) throw new AccountToolError("vault_not_covered", `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`, { vaults: reachMap(coverage, ctx.grant) });
     if (need === "write" && there.level !== "write") readOnlyRefusal(tool, named, ctx, there.m, doorSharePage(ctx.deps, there.m));
     return named;
   }
@@ -1114,6 +1120,7 @@ async function vaultFor(tool: string, args: Record<string, unknown>, ctx: Accoun
     throw new AccountToolError(
       "vault_not_covered",
       `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`,
+      { vaults: reachMap(coverage, ctx.grant) },
     );
   }
   const level = keyLevelOnVault(ctx.grant, named);
@@ -1123,6 +1130,7 @@ async function vaultFor(tool: string, args: Record<string, unknown>, ctx: Accoun
       need === "write"
         ? `This connection can only read "${named}", so ${tool} is refused there. It reaches ${reachList(coverage, ctx.grant)}.`
         : `Vault "${named}" is not among the vaults this connection reaches: ${reachList(coverage, ctx.grant)}.`,
+      { vaults: reachMap(coverage, ctx.grant) },
     );
   }
   return named;
@@ -1135,7 +1143,7 @@ function callLabel(name: string, args: Record<string, unknown>): string {
 }
 
 /** The `vault` selector every vault tool takes here (the box's account door's words, parachute-core hub account-mcp-backend.ts). */
-const VAULT_FIELD = { type: "string", description: "Vault name (list-vaults shows them)." } as const;
+const VAULT_FIELD = { type: "string", description: "Vault name" } as const;
 
 /**
  * One account-door vault tool: the vault's own MCP tool of the same name, reached through one hop at the level the call
@@ -1759,13 +1767,6 @@ const docsTool: AccountMcpTool = {
   },
 };
 
-/** The account door's old names and the name each is counted against (T-456): 1.0 removes them on these counts. */
-export const ACCOUNT_OLD_NAMES: Readonly<Record<string, string>> = {
-  "query-notes": "query-records",
-  "create-note": "create-record",
-  "update-note": "update-record",
-  "delete-note": "delete-record",
-};
 
 /** Whether this connection holds write (or more) on any vault — the write tools are listed only then, so a read-only
  *  connection (every Wave A level-less grant among them) sees only the tools that read (and create-vault). */
@@ -1775,15 +1776,26 @@ export function grantCanWrite(grant: AccountConnectionGrant): boolean {
 }
 
 /**
- * The tools this connection is shown, with the hints that hold for it: everything but the write-only tools, plus
- * those (the record writes, their old note names, manage-types) when it can write somewhere. `docs` is listed while
- * this door has docs (`docs.origin`; PARACHUTE_DOCS_URL=off: none).
+ * The tools a call by this connection may reach, with the hints that hold for it: everything but the write-only tools,
+ * plus those (the record writes, their old note names, manage-types) when it can write somewhere. `docs` is here while
+ * this door has docs (`docs.origin`; PARACHUTE_DOCS_URL=off: none). A tool its level doesn't reach reads as unknown.
  */
-export function toolsFor(grant: AccountConnectionGrant, docs: DocsContext = ACCOUNT_DOCS): readonly AccountMcpTool[] {
+export function callableToolsFor(grant: AccountConnectionGrant, docs: DocsContext = ACCOUNT_DOCS): readonly AccountMcpTool[] {
   const canWrite = grantCanWrite(grant);
   return ACCOUNT_MCP_TOOLS.filter((t) => (canWrite || !t.writeOnly) && (t !== docsTool || docs.origin !== null)).map((t) =>
     t.annotationsFor ? { ...t, annotations: t.annotationsFor(canWrite) } : t,
   );
+}
+
+/**
+ * What tools/list shows this connection, as the box's account door lists it (parachute-core hub account-mcp-backend.ts,
+ * T-700 K-8): what it may call, less the old names 1.0 removes (core OLD_TOOL_NAMES: still callable, with their
+ * deprecation note and use counted), and create-vault only for a connection that may create one. Unlike the box's,
+ * this door lists add-attachment: its schema is shaped per client on tools/list (T-646, a Claude file input or
+ * ChatGPT's file params), and that is how an AI learns it can hand this door a large file.
+ */
+export function toolsFor(grant: AccountConnectionGrant, docs: DocsContext = ACCOUNT_DOCS): readonly AccountMcpTool[] {
+  return callableToolsFor(grant, docs).filter((t) => !Object.hasOwn(OLD_TOOL_NAMES, t.name) && (t.name !== "create-vault" || grant.create));
 }
 
 /** The account-MCP tool set: list-vaults, create-vault, the record tools, the rest of a vault's tools and docs, then

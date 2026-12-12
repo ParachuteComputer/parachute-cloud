@@ -35,13 +35,15 @@ import { isDoorGuest } from "./door-gate.ts";
 import { parseKeyLabel } from "@openparachute/core/src/write-stamp.js";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "@openparachute/core/src/mcp-refusal.js";
+import { RECORD_TOOL_NAMES } from "@openparachute/core/src/mcp-records.js";
+import { OLD_TOOL_NAMES } from "./account-vault-tools.js";
 import { withRefusalDocs } from "@openparachute/core/src/docs-tool.js";
 import { accountBrief } from "@openparachute/core/src/account-brief.js";
 import { FILES_EXTENSION, MAX_INLINE_ATTACHMENT_BYTES } from "@openparachute/core/src/attachment/inline.js";
 import { validateAccountToken } from "./account-auth.ts";
 import {
-  ACCOUNT_OLD_NAMES,
   AccountRpcError,
+  callableToolsFor,
   toolsFor,
   briefRows,
   docsOf,
@@ -256,6 +258,20 @@ async function authenticate(db: D1Database, req: Request, deps: OAuthDeps): Prom
   // confers nothing that opens this door (no all-vaults grant, no per-vault grant,
   // no create capability). A read/admin-only account token (the cookie-minted
   // 10-min bearer) carries no such grant → 403; it is not an MCP credential.
+  // T-700 K-8 (fail closed, as the box's account door): this door keeps no tag scope, skills pin or grant, and its hop
+  // to a vault is minted without one (account-mcp.ts), so a narrowed key would come out wider than it went in. No key
+  // identity mints for this door carries one; a key that does is refused, never widened. As on the vault (auth.ts, core
+  // skills-rev.ts): a null scoped_tags is unscoped; a skills_pin or grant that is present is never ignored, and a null
+  // one is malformed.
+  const permissions = (validated.token.payload as { permissions?: unknown }).permissions;
+  if (permissions && typeof permissions === "object") {
+    const p = permissions as Record<string, unknown>;
+    const malformed = ["skills_pin", "grant"].find((k) => k in p && p[k] === null);
+    if (malformed) return { ok: false, status: 403, error: "insufficient_scope", message: `malformed key: permissions.${malformed} is present but null` };
+    if (p.scoped_tags != null || "skills_pin" in p || "grant" in p) {
+      return { ok: false, status: 403, error: "insufficient_scope", message: "a key narrowed to tags, a skills pin or a grant can't use the account door: connect it to its vault" };
+    }
+  }
   const grant = buildAccountConnectionGrant(validated.token.scopes, accountId);
   if (grant === null) {
     return {
@@ -337,7 +353,9 @@ async function handleToolCall(
 ): Promise<JsonRpcMessage> {
   const name = typeof params?.name === "string" ? params.name : "";
   const args = (params?.arguments ?? {}) as Record<string, unknown>;
-  const tool = toolsFor(ctx.grant, docsOf(ctx.deps)).find((t) => t.name === name);
+  // One call rule (T-700 K-8): an old name 1.0 removes is unlisted but still callable; a tool above this connection's
+  // level reads as one that doesn't exist.
+  const tool = callableToolsFor(ctx.grant, docsOf(ctx.deps)).find((t) => t.name === name);
   // One way to refuse (T-476, the engine's mcp-refusal.ts, as core's hub answers): every refusal is an isError result
   // with structuredContent {error_type, message, ...}, never a JSON-RPC error; a vault's own refusal comes back as the
   // vault said it. Unknown tool → `unknown_tool`, the same as the vault door: "hidden" and "no such tool" look alike.
@@ -346,9 +364,10 @@ async function handleToolCall(
   if (hasRequestState && name !== "add-attachment") {
     return rpcError(id, INVALID_PARAMS, "Invalid requestState for tool.");
   }
-  // Name use (T-456): the old note names and their record names, counted so 1.0 can drop the old ones on real use.
-  if (ACCOUNT_OLD_NAMES[name]) ctx.countName?.(name, "old");
-  else if (Object.values(ACCOUNT_OLD_NAMES).includes(name)) ctx.countName?.(name, "new");
+  // Name use (T-456): the old names (the engine's one list, core OLD_TOOL_NAMES) and the record names that replace the
+  // note names, counted so 1.0 can drop the old ones on real use.
+  if (Object.hasOwn(OLD_TOOL_NAMES, name)) ctx.countName?.(name, "old");
+  else if (Object.values(RECORD_TOOL_NAMES).includes(name)) ctx.countName?.(name, "new");
   const callCtx: AccountToolContext = {
     ...ctx,
     clientFiles: readClientFilesCapability(params?._meta),
