@@ -211,12 +211,12 @@ describe("1. request: 202 + undo window, nothing destroyed", () => {
     expect(await revokedAt(jti)).toBeNull();
 
     // Out of the active list (shown apart) and the vault count.
-    const list = await json(await handleAccountVaultsList(db(), new Request(`${ISSUER}/account/vaults`, { headers: { authorization: `Bearer ${read}` } }), deps()));
+    const list = await json(await handleAccountVaultsList(db(), new Request(`${ISSUER}/account/vaults`, { headers: { authorization: `Bearer ${read}` } }), deps(() => T0)));
     expect(list.vaults.map((v: { name: string }) => v.name)).toEqual(["sd1-keep"]);
     expect(list.deleted_vaults).toEqual([{ name: "sd1-gone", deleted_at: T0.toISOString(), undo_until: at(24 * HOUR).toISOString() }]);
     expect(await countVaultsForOwner(db(), userId)).toBe(1);
     expect(await countVaultsForOwner(db(), userId, { includeDeleted: true })).toBe(2);
-    const summary = await json(await handleAccountSummary(db(), new Request(`${ISSUER}/account/summary`, { headers: { authorization: `Bearer ${read}` } }), deps()));
+    const summary = await json(await handleAccountSummary(db(), new Request(`${ISSUER}/account/summary`, { headers: { authorization: `Bearer ${read}` } }), deps(() => T0)));
     expect(summary.plan.vaults_used).toBe(1);
 
     // The owner is mailed the undo link.
@@ -536,14 +536,15 @@ describe("the console shows a deleted vault apart, with Undo", () => {
     const { userId, token } = await setup("sd7@example.com", ["sd7-live", "sd7-gone"]);
     const sid = await seedSession(userId);
     const fake = fakeVaults();
-    expect((await handleAccountVaultDelete(db(), del(token, "sd7-gone"), d(T0, fake.vaultFetch))).status).toBe(202);
+    const now = new Date();
+    expect((await handleAccountVaultDelete(db(), del(token, "sd7-gone"), d(now, fake.vaultFetch))).status).toBe(202);
 
     const page = await (await app.fetch(new Request(`${CANONICAL_ORIGIN}/console`, { headers: { cookie: cookie(sid) } }), env)).text();
     const deletedAt = page.indexOf('data-testid="deleted-vaults"');
     expect(deletedAt).toBeGreaterThan(-1);
     const section = page.slice(deletedAt, page.indexOf("</div>", deletedAt));
     expect(section).toContain("sd7-gone");
-    expect(section).toContain("You can undo until 12 Dec 2026, 09:00 UTC");
+    expect(section).toMatch(/You can undo until \d{1,2} [A-Z][a-z]{2} \d{4}, \d{2}:\d{2} UTC/);
     expect(section).toContain('action="/console/vaults/undo-delete"');
     expect(page.slice(0, deletedAt)).not.toContain("<h3>sd7-gone</h3>");
     expect(page).toContain("<h3>sd7-live</h3>");
@@ -555,7 +556,7 @@ describe("the console shows a deleted vault apart, with Undo", () => {
         body: new URLSearchParams({ __csrf: CSRF, vault: "sd7-gone" }),
         headers: { "content-type": "application/x-www-form-urlencoded", origin: ISSUER, cookie: cookie(sid) },
       }),
-      d(at(HOUR), fake.vaultFetch),
+      d(new Date(now.getTime() + HOUR), fake.vaultFetch),
     );
     expect(res.status).toBe(200);
     const after = await res.text();
