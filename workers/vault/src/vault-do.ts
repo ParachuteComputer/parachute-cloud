@@ -6179,7 +6179,7 @@ export class VaultDO extends DurableObject {
       );
       // Say at once which words went into the body, so a write-back that lands before this pass ends can replace them.
       const written = bodyWritten ? await this.store.getAttachment(attachment.id) : null;
-      if (written) await this.store.setAttachmentMetadata(attachment.id, { ...(written.metadata ?? {}), transcript_body: display }, { skillAuthority: attSkillAuthority }).catch(() => {});
+      if (written?.metadata?.transcribe_status === "pending") await this.store.setAttachmentMetadata(attachment.id, { ...(written.metadata ?? {}), transcript_body: display }, { skillAuthority: attSkillAuthority }).catch(() => {});
     }
 
     // Store timed segments as a derived `<audio path>.transcript.json` attachment (T-701 §4.2, K12)
