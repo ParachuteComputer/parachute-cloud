@@ -32,7 +32,7 @@ async function setup() {
     return await res.json() as any[];
   };
   const schema = async (name: string, fields: Record<string, unknown>) => {
-    const res = await SELF.fetch(`${base(v)}/api/tags/${name}`, {
+    const res = await SELF.fetch(`${base(v)}/api/types/${name}`, {
       method: "PUT", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ fields }),
     });
@@ -148,10 +148,14 @@ describe("B2 exclusions and malformed parameters", () => {
     const body = await expectInvalid(res, field);
     if (name.startsWith("P12")) expect(body.got).toBe("average");
   });
-  it("P10 near is excluded", async () => {
+  // The box allows aggregate + near: the neighborhood composes as an id-set scope (core src/aggregate-routes.test.ts
+  // "aggregate + near is allowed"). Cloud's old copy refused it; the engine's handler serves both doors now.
+  it("P10 near composes as a scope", async () => {
     const f = await setup();
     const note = await createNote(f.v, { content: "anchor" });
-    await expectInvalid(await f.get(`aggregate[op]=count&near[note_id]=${note.id}`));
+    const res = await f.get(`aggregate[op]=count&near[note_id]=${note.id}`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual([{ group: null, value: 1 }]);
   });
   it("P15 non-indexed group preserves QueryError code and fallback discriminator", async () => {
     const f = await setup();

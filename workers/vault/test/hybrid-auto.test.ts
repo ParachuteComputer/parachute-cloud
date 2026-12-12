@@ -46,7 +46,7 @@ describe("auto hybrid search on cloud", () => {
     const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
     const write = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
 
-    expect(((await (await api(v, admin)).json()) as any).search).toEqual({ auto_hybrid: false });
+    expect(((await (await api(v, admin)).json()) as any).config.search).toEqual({ auto_hybrid: false });
     const before = stub.calls;
     expect(await ask(v, admin)).not.toContain("search_auto");
     expect(stub.calls).toBe(before); // off: no embed call
@@ -54,13 +54,13 @@ describe("auto hybrid search on cloud", () => {
     expect((await api(v, write, "PATCH", { config: { search: { auto_hybrid: true } } })).status).toBe(403);
     expect((await api(v, admin, "PATCH", { config: { search: { auto_hybrid: "yes" } } })).status).toBe(400);
     expect((await api(v, admin, "PATCH", { config: { search: { auto_hybrid: true } } })).status).toBe(200);
-    expect(((await (await api(v, admin)).json()) as any).search).toEqual({ auto_hybrid: true });
+    expect(((await (await api(v, admin)).json()) as any).config.search).toEqual({ auto_hybrid: true });
     expect(await ask(v, admin)).toContain("search_auto");
     expect(stub.calls).toBeGreaterThan(before);
 
     expect((await api(v, admin, "PATCH", { config: { search: { auto_hybrid: null } } })).status).toBe(200);
-    expect(((await (await api(v, admin)).json()) as any).search).toEqual({ auto_hybrid: false });
+    expect(((await (await api(v, admin)).json()) as any).config.search).toEqual({ auto_hybrid: false });
     // A write token's GET doesn't show the vault's search settings.
-    expect(((await (await api(v, write)).json()) as any).search).toBeUndefined();
+    expect(((await (await api(v, write)).json()) as any).config.search).toBeUndefined();
   });
 });

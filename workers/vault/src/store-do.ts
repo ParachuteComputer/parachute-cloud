@@ -5,9 +5,10 @@
  * core's atomic blocks route through the seam rather than emitting raw
  * `BEGIN`/`COMMIT` (the one construct DO's `sql.exec` blocks). `Store.transaction`
  * is the object-level entry point (core/src/types.ts): the bun backend runs it
- * as `BEGIN IMMEDIATE … COMMIT`; here we run it as `ctx.storage.transactionSync`,
- * which is a REAL DO transaction — commit on return, rollback on throw — with no
- * raw `BEGIN` reaching the shim.
+ * as `BEGIN IMMEDIATE … COMMIT`; here the engine's own `transaction` finds the
+ * shim's `transactionSync` and runs it as `ctx.storage.transactionSync`, which is
+ * a REAL DO transaction — commit on return, rollback on throw — with no raw
+ * `BEGIN` reaching the shim, and with the engine's post-commit callbacks.
  *
  * This makes `upsertTagRecord`'s indexed-field reconciliation atomic on DO: the
  * schema row + `ALTER TABLE … ADD COLUMN … GENERATED` + `CREATE INDEX` all
@@ -61,12 +62,12 @@ export class DoSqliteStore extends BunSqliteStore {
   }
 
   /**
-   * The door's file seam (T-700 F2): called once per attachment path no row holds any more, after the delete
-   * commits. Core next has the same seam (`releaseAttachmentFile`, T-684 0.2, a constructor option); until the engine
-   * pin moves (C-2) the three overrides below supply what core next does itself. When it moves: pass the callback to
-   * the constructor, keep the `forgetNote` override's erase flag and `keepAttachmentFiles`, and drop the rest.
+   * The door's file seam (T-700 F2), with the mode core's own seam (`releaseAttachmentFile`, T-684 0.2) doesn't carry.
+   * Core calls {@link releaseUnreferencedAttachmentFiles} after every delete that drops a file's last row (a record's
+   * delete, its erase, a notification's purge, removing one attachment, a blow-away import's wipe); the override below
+   * passes each path on here with how it leaves. Core's own `releaseAttachmentFile` stays unset.
    */
-  releaseAttachmentFile?: (path: string, mode: FileReleaseMode, noteId?: string) => void;
+  doorReleaseFile?: (path: string, mode: FileReleaseMode, noteId?: string) => void;
 
   /**
    * Called after an erase commits, with the erased note's id, even when the note was already deleted (T-700 F2): the
@@ -83,53 +84,64 @@ export class DoSqliteStore extends BunSqliteStore {
   /** Set by the DO while a blow-away import or restore replays: the wipe keeps files (the DO settles them after). */
   keepAttachmentFiles = false;
 
-  /** The attachment paths of one note, read before a delete cascades its rows away. */
-  private attachmentPathsOf(noteId: string): string[] {
-    if (this.keepAttachmentFiles || !this.releaseAttachmentFile) return [];
-    const rows = this.db.prepare("SELECT DISTINCT path FROM attachments WHERE note_id = ?").all(noteId) as { path: string }[];
-    return rows.map((r) => r.path);
+  /** How the files of the delete in progress leave, and whose they were (set around core's delete; see below). */
+  private releasing: { mode: FileReleaseMode; noteId?: string } | null = null;
+
+  /**
+   * Hand each of `paths` no attachment row holds any more to {@link doorReleaseFile}. Core calls this after the
+   * delete commits, so a delete that rolls back releases nothing. A blow-away import keeps its files.
+   */
+  override releaseUnreferencedAttachmentFiles(paths: Iterable<string>): void {
+    const release = this.doorReleaseFile;
+    if (!release || this.keepAttachmentFiles) return;
+    const list = [...new Set(paths)];
+    if (list.length === 0) return;
+    const { mode, noteId } = this.releasing ?? { mode: "release" as const };
+    const stillHeld = this.db.prepare(`SELECT 1 FROM attachments WHERE path = ? AND ${HOLDS_FILE} LIMIT 1`);
+    for (const path of list) {
+      if (stillHeld.get(path)) continue;
+      try {
+        release(path, mode, noteId);
+      } catch (err) {
+        console.warn(`[vault] could not release attachment file ${path}:`, err);
+      }
+    }
   }
 
   /**
-   * Hand each of `paths` no attachment row holds any more to {@link releaseAttachmentFile} (core next's
-   * `releaseUnreferencedAttachmentFiles`, plus the mode). Runs after the surrounding transaction commits, so a delete
-   * that rolls back releases nothing.
+   * Run core's delete with the release mode and note id its post-commit release reads. Core's delete bodies are
+   * synchronous, and queue their release with `afterCommit`; this queues "set the mode" before them and "clear it"
+   * after, so the three run in that order whenever the commit lands: at once, or when an enclosing transaction (a
+   * skills precondition, a batch) commits. Nothing else can run between them, and a delete that rolls back drops all
+   * three.
    */
-  releaseUnreferencedAttachmentFiles(paths: Iterable<string>, mode: FileReleaseMode = "release", noteId?: string): void {
-    const release = this.releaseAttachmentFile;
-    if (!release) return;
-    const list = [...new Set(paths)];
-    if (list.length === 0) return;
-    afterCommit(this.db as never, () => {
-      const stillHeld = this.db.prepare(`SELECT 1 FROM attachments WHERE path = ? AND ${HOLDS_FILE} LIMIT 1`);
-      for (const path of list) {
-        if (stillHeld.get(path)) continue;
-        try {
-          release(path, mode, noteId);
-        } catch (err) {
-          console.warn(`[vault] could not release attachment file ${path}:`, err);
-        }
-      }
+  private withReleasing<T>(mode: FileReleaseMode, noteId: string, fn: () => Promise<T>): Promise<T> {
+    const db = this.db as never;
+    afterCommit(db, () => {
+      this.releasing = { mode, noteId };
     });
+    try {
+      return fn();
+    } finally {
+      afterCommit(db, () => {
+        this.releasing = null;
+      });
+    }
   }
 
   override async deleteNote(
     id: string,
-    opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority },
+    opts: Parameters<BunSqliteStore["deleteNote"]>[1],
   ): Promise<void> {
-    const paths = this.attachmentPathsOf(id);
-    await super.deleteNote(id, opts);
-    this.releaseUnreferencedAttachmentFiles(paths, "release", id);
+    return this.withReleasing("release", id, () => super.deleteNote(id, opts));
   }
 
   /** An erase (T-412) takes the note's files now, snapshots or not: erasing means gone. */
   override async forgetNote(
     id: string,
-    opts: { actor?: string | null; via?: string | null; skillAuthority: SkillAuthority },
+    opts: Parameters<BunSqliteStore["forgetNote"]>[1],
   ): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
-    const paths = this.attachmentPathsOf(id);
-    const out = await super.forgetNote(id, opts);
-    this.releaseUnreferencedAttachmentFiles(paths, "erase", id);
+    const out = await this.withReleasing("erase", id, () => super.forgetNote(id, opts));
     const erased = this.noteErased;
     if (erased) afterCommit(this.db as never, () => erased(id));
     return out;
@@ -154,16 +166,12 @@ export class DoSqliteStore extends BunSqliteStore {
     attachmentId: string,
     opts: { skillAuthority: SkillAuthority },
   ): Promise<{ deleted: boolean; path: string | null; orphaned: boolean }> {
-    const out = await super.deleteAttachment(noteId, attachmentId, opts);
-    if (out.deleted && out.path) this.releaseUnreferencedAttachmentFiles([out.path], "release", noteId);
-    return out;
+    return this.withReleasing("release", noteId, () => super.deleteAttachment(noteId, attachmentId, opts));
   }
 
-  /** DO backend of the transaction seam: a real `transactionSync` (commit on
-   *  return, rollback on throw), replacing the bun `BEGIN IMMEDIATE … COMMIT`. */
-  override transaction<T>(fn: () => T): T {
-    return this.storage.transactionSync(fn);
-  }
+  // `Store.transaction` is the engine's own (core txn.ts `transaction`): it duck-types the shim's `transactionSync` (a
+  // real `ctx.storage.transactionSync`) and keeps the post-commit frames, so a file is released only after its delete
+  // commits (T-684 0.2). An override that called `transactionSync` directly ran those callbacks inside the transaction.
 
   /**
    * Replace the history policy every later capture, prune and compaction uses

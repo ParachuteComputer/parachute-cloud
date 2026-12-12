@@ -75,10 +75,13 @@ async function contentDump(vault: string): Promise<Record<string, string[]>> {
     const db = inst.store.db;
     const q = (sql: string) => (db.prepare(sql).all() as unknown[]).map((r) => JSON.stringify(r)).sort();
     out.notes = q("SELECT id, path, extension, content FROM notes");
-    out.links = q("SELECT source_id, target_id, relationship FROM links");
-    const has = (t: string) => db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?").all(t).length > 0;
-    out.unresolved = has("unresolved_wikilinks") ? q("SELECT source_id, target_path FROM unresolved_wikilinks") : [];
-    out.ambiguous = has("ambiguous_wikilinks") ? q("SELECT source_id, target_path, candidate_count FROM ambiguous_wikilinks") : [];
+    // Schema 35: one links table, a state per row (bound / missing / ambiguous); the unresolved and ambiguous
+    // tables are gone. Each state is its own list, so a retry that lost or doubled one kind still shows.
+    const cols = "source_id, via, relationship, text_key, target_id";
+    out.links = q(`SELECT ${cols} FROM links WHERE state = 'bound'`);
+    out.unresolved = q(`SELECT ${cols} FROM links WHERE state = 'missing'`);
+    out.ambiguous = q(`SELECT ${cols} FROM links WHERE state = 'ambiguous'`);
+    out.other = q(`SELECT ${cols}, state FROM links WHERE state NOT IN ('bound', 'missing', 'ambiguous')`);
   });
   return out;
 }
@@ -95,6 +98,7 @@ describe("import retry after a part-way failure (T-318 review)", () => {
     expect(want.notes.length).toBe(NOTES + 2);
     expect(want.links.length).toBeGreaterThan(NOTES);
     expect(want.ambiguous.length).toBeGreaterThan(0);
+    expect(want.unresolved.length).toBeGreaterThan(0);
 
     // The vault under test: the replay throws at its fourth checkpoint (after
     // the wipe and ~600 notes), the way a mid-replay error would. The retry
@@ -117,6 +121,7 @@ describe("import retry after a part-way failure (T-318 review)", () => {
     expect(half.notes.length).toBeGreaterThan(500);
     expect(half.notes.length).toBeLessThan(NOTES + 2);
     expect(half.links.length).toBe(0);
+    expect(half.unresolved.length + half.ambiguous.length + half.other.length).toBe(0);
     // The lock was released: the vault answers again.
     expect((await op(v, "/api/notes?limit=1")).status).toBe(200);
 

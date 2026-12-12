@@ -104,7 +104,10 @@ describe("export — tarball shape", () => {
     const tar = parseTar(new Uint8Array(await res.arrayBuffer()));
     const byName = new Map(tar.map((e) => [e.name, e.text]));
     expect(byName.has(".parachute/vault.yaml")).toBe(true);
-    expect(byName.has(".parachute/schemas/project.yaml")).toBe(true);
+    // A plain tag with a description is `.parachute/tags/<name>.yaml` at the engine's format (3 and later; formats 1
+    // and 2 put it under `schemas/`).
+    expect(byName.has(".parachute/tags/project.yaml")).toBe(true);
+    expect(byName.get(".parachute/vault.yaml")).toMatch(/^export_format_version: 4$/m);
     // A note file is portable-md (frontmatter-wrapped).
     const noteEntry = tar.find((e) => e.name === "notes/first.md");
     expect(noteEntry).toBeTruthy();

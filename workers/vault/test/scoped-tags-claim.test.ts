@@ -12,10 +12,9 @@
  *
  * The parser is a port of the bun vault's `parseScopedTagsFromPermissions`
  * (`parachute-vault/src/auth.ts`) with the same three outcomes. The RUNTIME
- * answer differs by necessity: bun ENFORCES an allowlist (`src/tag-scope.ts`),
- * cloud's `rest/tag-scope.ts` is a documented stub that no caller can reach a
- * non-null branch of, so cloud REFUSES a scoped token instead of pretending.
- * Widening is the one outcome that is never acceptable.
+ * answer differs: bun ENFORCES the claim's allowlist; Cloud takes a scope only
+ * from a key's grant (T-476, grants.ts), so it REFUSES a token's own claim
+ * rather than trusting it. Widening is the one outcome that is never acceptable.
  */
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
@@ -82,7 +81,7 @@ describe("parseScopedTagsFromPermissions — bun parity, fail closed", () => {
 
   it("PRESENT and malformed ⇒ throws; NEVER coerced to null or []", () => {
     // `[]` and `null` are the two coercions that would WIDEN: cloud's
-    // `rest/tag-scope.ts` helpers read both as "unscoped = every note".
+    // core `rest/scope.ts` helpers read both as "unscoped = every note".
     for (const raw of [[], "work", 7, {}, ["work", ""], ["work", 3], ["work", null], true]) {
       expect(() => parseScopedTagsFromPermissions({ scoped_tags: raw })).toThrow(
         MalformedScopedTagsError,

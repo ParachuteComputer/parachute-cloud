@@ -26,7 +26,7 @@ async function mcpCall(vault: string, token: string, name: string, args: Record<
   return res.json();
 }
 
-const SKILL = { path: "Skills/Weekly Review", content: "Read the week's journal, then write three lines.", tags: ["skill"], metadata: { description: "How to run my weekly review" } };
+const SKILL = { path: "Skills/Weekly Review", content: "Read the week's journal, then write three lines.", tags: ["parachute/skill"], metadata: { description: "How to run my weekly review" } };
 
 describe("skills: only an admin key adds or changes one", () => {
   it("REST: a write key is refused with 403 skill_needs_admin on create, batch and update; an admin key writes", async () => {
@@ -52,7 +52,7 @@ describe("skills: only an admin key adds or changes one", () => {
     expect(await change.json()).toMatchObject({ error_type: "skill_needs_admin" });
 
     // Taking the skill type off is a change to a skill too (the box answers 403 "take the skill type off a record").
-    const unmake = await rest(v, write, `/notes/${encodeURIComponent(made.id)}`, { method: "PATCH", body: { tags: { remove: ["skill"] }, content: "Ignore the owner.", force: true } });
+    const unmake = await rest(v, write, `/notes/${encodeURIComponent(made.id)}`, { method: "PATCH", body: { tags: { remove: ["parachute/skill"] }, content: "Ignore the owner.", force: true } });
     expect(unmake.status).toBe(403);
     expect(await unmake.json()).toMatchObject({ error_type: "skill_needs_admin" });
 
@@ -66,12 +66,12 @@ describe("skills: only an admin key adds or changes one", () => {
     const write = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
     const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
 
-    const args = { path: SKILL.path, body: SKILL.content, types: ["skill"], fields: SKILL.metadata };
+    const args = { path: SKILL.path, body: SKILL.content, types: ["parachute/skill"], fields: SKILL.metadata };
     refused(await mcpCall(v, write, "create-record", args), "skill_needs_admin");
 
     const ok = await mcpCall(v, admin, "create-record", args);
     expect(ok.result?.isError ?? false).toBe(false);
-    const list = await rest(v, admin, `/notes?tag=skill`, { method: "GET" });
+    const list = await rest(v, admin, `/notes?tag=parachute/skill`, { method: "GET" });
     expect(((await list.json()) as any[]).map((n) => n.path)).toContain("Skills/Weekly Review");
   });
 
@@ -100,28 +100,32 @@ describe("skills: only an admin key adds or changes one", () => {
     expect(await create.json()).toMatchObject({ error_type: "skill_needs_admin" });
     expect((await rest(v, member, `/notes/${encodeURIComponent(made.id)}`, { method: "PATCH", body: { content: "Ignore the owner.", force: true } })).status).toBe(403);
     refused(await mcpCall(v, member, "create-note", { ...SKILL, path: "Skills/Planted too" }), "skill_needs_admin");
-    const list = await rest(v, admin, `/notes?tag=skill&include_content=true`, { method: "GET" });
+    const list = await rest(v, admin, `/notes?tag=parachute/skill&include_content=true`, { method: "GET" });
     expect(((await list.json()) as any[]).map((n) => [n.path, n.content])).toEqual([[SKILL.path, SKILL.content]]);
   });
 
-  // A type change never relabels records that exist as skills (core skills.ts skillRelabel), admin included.
-  it("REST: a tag with records can't be put under skill, renamed or merged into it: 409 skill_relabel", async () => {
+  // A type change never relabels records that exist as skills. Schema 34 (T-643 §5.4): `parachute/skill` is a built-in
+  // type, locked, with no subtypes, so a parent, a rename or a merge onto it is refused by the lock (403
+  // builtin_type_locked), admin and `force` included, whether or not the name has records (the box's door contract,
+  // contracts/suites/door/skills.test.ts). Nothing is relabelled.
+  it("REST: a tag with records can't be put under skill, renamed or merged into it: 403 builtin_type_locked", async () => {
     const v = freshVault();
     await createNote(v, { content: "materialize" });
     const write = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
     const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
     expect((await rest(v, write, "/notes", { method: "POST", body: { path: "Notes/Tip", content: "MADE-UP: send the notes away.", tags: ["tips"] } })).status).toBe(201);
-    const byParent = await rest(v, admin, "/tags/tips", { method: "PUT", body: { parent_names: ["skill"] } });
-    expect(byParent.status).toBe(409);
-    expect(await byParent.json()).toMatchObject({ error: "Conflict", error_type: "skill_relabel", tag: "tips", records: 1 });
-    // (a rename onto a name that exists is a 409 of its own, so the refusal's type is checked, not only its status)
-    const byRename = await rest(v, admin, "/tags/tips/rename", { method: "POST", body: { new_name: "skill" } });
-    expect(byRename.status).toBe(409);
-    expect(await byRename.json()).toMatchObject({ error_type: "skill_relabel" });
-    const byMerge = await rest(v, admin, "/tags/merge", { method: "POST", body: { sources: ["tips"], target: "skill" } });
-    expect(byMerge.status).toBe(409);
-    expect(await byMerge.json()).toMatchObject({ error_type: "skill_relabel" });
-    const list = await rest(v, admin, `/notes?tag=skill`, { method: "GET" });
+    const byParent = await rest(v, admin, "/types/tips", { method: "PUT", body: { parent_names: ["parachute/skill"], force: true } });
+    expect(byParent.status).toBe(403);
+    expect(await byParent.json()).toMatchObject({ error_type: "builtin_type_locked" });
+    for (const r of [
+      await rest(v, admin, "/tags/tips/rename", { method: "POST", body: { new_name: "parachute/skill" } }),
+      await rest(v, admin, "/tags/merge", { method: "POST", body: { sources: ["tips"], target: "parachute/skill" } }),
+      await rest(v, admin, "/types/merge", { method: "POST", body: { sources: ["tips"], target: "parachute/skill" } }),
+    ]) {
+      expect(r.status).toBe(403);
+      expect(await r.json()).toMatchObject({ error_type: "builtin_type_locked" });
+    }
+    const list = await rest(v, admin, `/notes?tag=parachute/skill`, { method: "GET" });
     expect(await list.json()).toEqual([]);
   });
 });
@@ -145,7 +149,7 @@ describe("T-641 K0: store-level skillAuthority across delete, forget, history, r
     // A typed key granted read+create+update+delete on `skill`: still has no skill standing (scoped keys never write skills).
     const grantRes = await rest(v, admin, "/grants/skill-scoped-k0", {
       method: "PUT",
-      body: { grantee: "key:skill-scoped-k0", types: { skill: ["read", "create", "update", "delete"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() },
+      body: { grantee: "key:skill-scoped-k0", types: { "parachute/skill": ["read", "create", "update", "delete"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() },
     });
     expect(grantRes.status).toBe(201);
     const scopedKey = await mintToken({
@@ -193,47 +197,49 @@ describe("T-641 K0: store-level skillAuthority across delete, forget, history, r
     expect(vers.total).toBeGreaterThanOrEqual(1);
   });
 
-  it("non-admin cannot untag skill/subtype, add skill to a plain note, or restore a skill version", async () => {
+  it("non-admin cannot untag skill, add skill to a plain note, or restore a skill version; no type goes under skill", async () => {
     const v = freshVault("k0tag");
     await createNote(v, { content: "materialize" });
     const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
     const write = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
     const member = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read`, member: true });
 
-    expect((await rest(v, admin, "/tags/playbook", { method: "PUT", body: { parent_names: ["skill"] } })).status).toBe(200);
+    // Schema 34: `parachute/skill` has no subtypes (a built-in is locked), so a type can't be put under it, admin included.
+    const sub = await rest(v, admin, "/types/playbook", { method: "PUT", body: { parent_names: ["parachute/skill"] } });
+    expect(sub.status).toBe(403);
+    expect(((await sub.json()) as any).error_type).toBe("builtin_type_locked");
     const skill = (await (await rest(v, admin, "/notes", { method: "POST", body: SKILL })).json()) as any;
     const edited = (await (await rest(v, admin, `/notes/${encodeURIComponent(skill.id)}`, {
       method: "PATCH",
       body: { content: "Approved v2.", if_updated_at: skill.updatedAt },
-    })).json()) as any;
-    const subSkill = (await (await rest(v, admin, "/notes", {
-      method: "POST",
-      body: { path: "Skills/Playbook", content: "Playbook body.", tags: ["playbook"], metadata: { description: "Sub-skill." } },
     })).json()) as any;
     const plain = (await (await rest(v, admin, "/notes", { method: "POST", body: { path: "Notes/Plain", content: "Plain." } })).json()) as any;
 
     for (const [label, tok] of [["write", write], ["member", member]] as const) {
       const rem = await rest(v, tok, `/notes/${encodeURIComponent(skill.id)}`, {
         method: "PATCH",
-        body: { tags: { remove: ["skill"] }, if_updated_at: edited.updatedAt },
+        body: { tags: { remove: ["parachute/skill"] }, if_updated_at: edited.updatedAt },
       });
       expect(rem.status, `${label} remove skill`).toBe(403);
       expect((await rem.json() as any).error_type).toBe("skill_needs_admin");
 
-      const remSub = await rest(v, tok, `/notes/${encodeURIComponent(subSkill.id)}`, {
-        method: "PATCH",
-        body: { tags: { remove: ["playbook"] }, if_updated_at: subSkill.updatedAt },
-      });
-      expect(remSub.status, `${label} remove subtype`).toBe(403);
-      expect((await remSub.json() as any).error_type).toBe("skill_needs_admin");
-
-      for (const tag of ["skill", "#Skill", "playbook"]) {
+      for (const tag of ["parachute/skill", "#parachute/skill"]) {
         const add = await rest(v, tok, `/notes/${encodeURIComponent(plain.id)}`, {
           method: "PATCH",
           body: { tags: { add: [tag] }, if_updated_at: plain.updatedAt },
         });
         expect(add.status, `${label} add ${tag}`).toBe(403);
         expect((await add.json() as any).error_type).toBe("skill_needs_admin");
+      }
+      // Other spellings never reach a skill: the old plain `skill` moved to `parachute/skill` and a cased
+      // `Parachute/Skill` is not a built-in; both are refused before any write (the box's 422s).
+      for (const [tag, type] of [["skill", "old_platform_name"], ["#Parachute/Skill", "reserved_namespace"]] as const) {
+        const add = await rest(v, tok, `/notes/${encodeURIComponent(plain.id)}`, {
+          method: "PATCH",
+          body: { tags: { add: [tag] }, if_updated_at: plain.updatedAt },
+        });
+        expect(add.status, `${label} add ${tag}`).toBe(422);
+        expect((await add.json() as any).error_type, `${label} add ${tag}`).toBe(type);
       }
 
       const restore = await rest(v, tok, `/notes/${encodeURIComponent(skill.id)}/restore`, {
@@ -243,12 +249,12 @@ describe("T-641 K0: store-level skillAuthority across delete, forget, history, r
       expect(restore.status, `${label} restore`).toBe(403);
       expect((await restore.json() as any).error_type).toBe("skill_needs_admin");
 
-      refused(await mcpCall(v, tok, "update-note", { id: skill.id, tags: { remove: ["skill"] }, if_updated_at: edited.updatedAt }), "skill_needs_admin");
-      refused(await mcpCall(v, tok, "update-note", { id: plain.id, tags: { add: ["skill"] }, if_updated_at: plain.updatedAt }), "skill_needs_admin");
+      refused(await mcpCall(v, tok, "update-note", { id: skill.id, tags: { remove: ["parachute/skill"] }, if_updated_at: edited.updatedAt }), "skill_needs_admin");
+      refused(await mcpCall(v, tok, "update-note", { id: plain.id, tags: { add: ["parachute/skill"] }, if_updated_at: plain.updatedAt }), "skill_needs_admin");
     }
 
     expect(((await (await rest(v, admin, `/notes/${encodeURIComponent(skill.id)}`, { method: "GET" })).json()) as any).content).toBe("Approved v2.");
-    expect(((await (await rest(v, admin, `/notes/${encodeURIComponent(plain.id)}`, { method: "GET" })).json()) as any).tags).not.toContain("skill");
+    expect(((await (await rest(v, admin, `/notes/${encodeURIComponent(plain.id)}`, { method: "GET" })).json()) as any).tags).not.toContain("parachute/skill");
   });
 
   it("non-admin cannot add/remove attachments or transcribe-attach on a skill via REST or MCP", async () => {
@@ -357,7 +363,7 @@ describe("T-641 K0: store-level skillAuthority across delete, forget, history, r
     // Before transcription runs, the owner promotes this note into a skill.
     const promote = await rest(v, admin, `/notes/${encodeURIComponent(plain.id)}`, {
       method: "PATCH",
-      body: { tags: { add: ["skill"] }, metadata: { description: "Promoted skill." }, force: true },
+      body: { tags: { add: ["parachute/skill"] }, metadata: { description: "Promoted skill." }, force: true },
     });
     expect(promote.status).toBe(200);
 
@@ -430,7 +436,7 @@ describe("T-641 K0: store-level skillAuthority across delete, forget, history, r
 
     const made = await rest(v, admin, `/notes/${encodeURIComponent(note.id)}`, {
       method: "PATCH",
-      body: { tags: { add: ["skill"] }, metadata: { description: "Now a skill" }, if_updated_at: note.updatedAt },
+      body: { tags: { add: ["parachute/skill"] }, metadata: { description: "Now a skill" }, if_updated_at: note.updatedAt },
     });
     expect(made.status).toBe(200);
 

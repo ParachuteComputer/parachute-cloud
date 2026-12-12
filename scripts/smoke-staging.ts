@@ -338,6 +338,21 @@ async function main() {
   const upd = (await updRes.json()) as { content?: string };
   assert(updRes.status === 200 && (upd.content ?? "").includes("UPDATED"), "REST PATCH /api/notes/:id → updated", `status ${updRes.status}`);
 
+  // 5b. The engine this door runs (T-700 C-2, One Door Parity §4.2): GET /api/vault reports the schema of the engine
+  // pinned in scripts/core-source.env and materialized beside this repository. A deploy that landed an older vault
+  // worker, or an edge still serving one, answers a smaller number (or none, before the engine said it).
+  {
+    const schemaTs = readFileSync(join(HERE, "../../parachute-core/packages/vault/core/src/schema.ts"), "utf8");
+    const pinned = Number(schemaTs.match(/^export const SCHEMA_VERSION = (\d+);/m)?.[1]);
+    const vr = await fetch(`${VAULT}/vault/${VAULT_NAME}/api/vault`, { headers: AUTH });
+    const vj = (await vr.json()) as { schema_version?: unknown };
+    assert(
+      vr.status === 200 && Number.isInteger(pinned) && vj.schema_version === pinned,
+      "REST GET /api/vault reports the pinned engine's schema_version",
+      `status ${vr.status} schema_version ${JSON.stringify(vj.schema_version)} pinned ${pinned}`,
+    );
+  }
+
   // 6. MCP — initialize / tools.list / tools.call create-note.
   const MCP_HEADERS = { ...AUTH, "content-type": "application/json", accept: "application/json, text/event-stream" };
   async function mcp(body: unknown): Promise<any> {
@@ -3103,7 +3118,7 @@ async function workingRulesFlow(o: {
     body: JSON.stringify({
       content: `Write in short sentences. ${RULE_V1}`,
       metadata: { description: "How we work here" },
-      tags: { add: ["skill"] },
+      tags: { add: ["parachute/skill"] },
       if_updated_at: note.updatedAt ?? note.createdAt,
       if_skills_rev: s0.body.rev,
     }),
@@ -3125,8 +3140,8 @@ async function workingRulesFlow(o: {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      // `tag`, not `type`: in a fresh vault `skill` is a plain tag ("not a type" refuses a type filter)
-      params: { name: "query-records", arguments: { vault: v, tag: "skill", include_body: true } },
+      // Schema 34: the working rules are the built-in type `parachute/skill` (a bare `skill` is refused, old_platform_name)
+      params: { name: "query-records", arguments: { vault: v, type: "parachute/skill", include_body: true } },
     }, "/mcp");
     const j = (await r.json().catch(() => ({}))) as any;
     const text: string = j.result?.content?.[0]?.text ?? "";

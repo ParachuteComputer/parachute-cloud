@@ -177,11 +177,10 @@ export default {
         // twin (`url.pathname` already starts with `/mcp`).
         const rootCanonical = new URL(url);
         rootCanonical.pathname = `/vault/${derived.vaultName}${url.pathname}`;
-        const rootForwarded = new Request(rootCanonical.toString(), request);
         const rootId = env.VAULT.idFromName(derived.vaultName);
         const rootStub = env.VAULT.get(rootId);
         try {
-          const response = await rootStub.fetch(rootForwarded);
+          const response = await forwardToVault(rootStub, rootCanonical.toString(), request);
           if (response.status === 401) {
             // The DO correctly challenges its rewritten per-vault URL. The
             // caller entered through the root resource, though, so preserve the
@@ -224,12 +223,10 @@ export default {
     // Canonicalize to `/vault/<name><rel>` so the DO sees the wire-contract path.
     const canonical = new URL(url);
     canonical.pathname = `/vault/${resolved.name}${resolved.rel}`;
-    const forwarded = new Request(canonical.toString(), request);
-
     const id = env.VAULT.idFromName(resolved.name);
     const stub = env.VAULT.get(id);
     try {
-      const res = await stub.fetch(forwarded);
+      const res = await forwardToVault(stub, canonical.toString(), request);
       // A WebSocket upgrade returns a 101 carrying a `webSocket` handle.
       // `withCors` does `new Response(res.body, res)`, which CANNOT reconstruct a
       // 101 (the status is protected) nor carry the `webSocket` — it would break
@@ -261,4 +258,87 @@ function noteRouterFailure(stub: DurableObjectStub, err: unknown, ctx: Execution
   if (!kind) return;
   const p = (stub as unknown as DurableObjectStub<VaultDO>).recordRouterFailure(kind).catch(() => {});
   if (ctx?.waitUntil) ctx.waitUntil(p);
+}
+
+/**
+ * Hand a request to its vault's DO with a body the router controls, and finish with the caller's body before the
+ * DO's answer leaves here. The engine refuses an oversized JSON body after reading only up to its cap (core K-2), so
+ * the DO can answer 413 with part of a streamed body still unsent. Piped straight through, the router would go on
+ * reading the caller's stream after the answer is out: "Can't read from request stream after response has been
+ * sent", which local workerd answers by restarting the worker. And a body left half-read holds the connection, so
+ * the next request waits behind it. So once the DO has answered 413, the rest of the caller's body is read and thrown
+ * away (at most {@link ROUTER_DRAIN_BYTES} more, for at most {@link ROUTER_DRAIN_MS}), then cancelled; any other
+ * early answer cancels it at once. A body the DO read to its end is already done.
+ */
+const ROUTER_DRAIN_BYTES = 16 * 1024 * 1024;
+const ROUTER_DRAIN_MS = 2000;
+export async function forwardToVault(stub: { fetch(req: Request): Promise<Response> }, url: string, request: Request): Promise<Response> {
+  if (!request.body) return stub.fetch(new Request(url, request));
+  const header = request.headers.get("content-length");
+  const declared = header !== null && /^\d+$/.test(header.trim()) ? Number(header) : NaN;
+  // A body of known length stays one (the DO and the engine read Content-Length to refuse early).
+  const pass: TransformStream<Uint8Array, Uint8Array> = Number.isSafeInteger(declared)
+    ? new FixedLengthStream(declared)
+    : new TransformStream<Uint8Array, Uint8Array>();
+  const reader = request.body.getReader();
+  const writer = pass.writable.getWriter();
+  let answered!: () => void;
+  const answeredP = new Promise<"answered">((resolve) => (answered = () => resolve("answered")));
+  let finished = false;
+  // The pump's read still waiting when the DO answered: the drain takes it over (a reader has one read at a time).
+  let inflight: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+  // Caller → DO. The answer ends every wait: a caller that stalls mid-body, or a write the DO will never read. A
+  // write or close left behind settles quietly.
+  const pump = (async (): Promise<void> => {
+    try {
+      for (;;) {
+        inflight = reader.read();
+        const step = await Promise.race([inflight, answeredP]);
+        if (step === "answered") return;
+        inflight = null;
+        if (step.done) {
+          finished = true;
+          await Promise.race([writer.close().catch(() => {}), answeredP]);
+          return;
+        }
+        const wrote = writer.write(step.value).then(() => "written" as const, () => "broken" as const);
+        const next = await Promise.race([wrote, answeredP]);
+        if (next !== "written") return;
+      }
+    } catch {
+      // the caller's body broke: nothing more to hand the DO
+    }
+  })();
+  let status = 0;
+  try {
+    const res = await stub.fetch(new Request(url, { method: request.method, headers: request.headers, body: pass.readable, redirect: request.redirect }));
+    status = res.status;
+    return res;
+  } finally {
+    answered();
+    await pump;
+    // Only the engine's body cap (413, after sign-in) drains; any other early answer (a refusal before sign-in among
+    // them) cancels at once, so whoever is refused never holds the refusal open (the DO's own dropUnreadBody already
+    // drained a small declared body).
+    if (!finished && status === 413) {
+      // The writer is left as it is: erroring it (abort) is reported as an uncaught error on the DO's side of the hop.
+      let seen = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), ROUTER_DRAIN_MS)));
+      try {
+        while (seen <= ROUTER_DRAIN_BYTES) {
+          const read = inflight ?? reader.read();
+          inflight = null;
+          const step = await Promise.race([read, late]);
+          if (step === "late" || step.done) break;
+          seen += step.value?.byteLength ?? 0;
+        }
+      } catch {
+        // a broken body has nothing left to read
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    if (!finished) await reader.cancel().catch(() => {});
+  }
 }

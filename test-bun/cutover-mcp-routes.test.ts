@@ -121,6 +121,8 @@ function makeRehearsal(name: string, opts: {
   /** Override the lines written to staging SUMMARY.txt (default: all required suites PASS for wantSha). */
   stagingSummary?: (wantSha: string) => string[];
   routes?: Array<{ id: string; pattern: string; script: string }>;
+  /** The pinned engine's SCHEMA_VERSION (core schema.ts); default 32, the schema production's vault runs. */
+  schema?: number;
 } = {}) {
   const root = join(tmp, `rehearsal-${name}`);
   const home = join(root, "home");
@@ -181,6 +183,8 @@ function makeRehearsal(name: string, opts: {
     runGit(dir, ["commit", "-q", "-m", label]);
     return runGit(dir, ["rev-parse", "HEAD"]);
   };
+  mkdirSync(join(core, "packages/vault/core/src"), { recursive: true });
+  writeFileSync(join(core, "packages/vault/core/src/schema.ts"), `export const SCHEMA_VERSION = ${opts.schema ?? 32};\n`);
   const coreSha = initPin(core, "core");
   const hubSha = initPin(hub, "hub");
   const appSha = initPin(app, "app");
@@ -202,7 +206,7 @@ function makeRehearsal(name: string, opts: {
     writeFileSync(p, `#!/usr/bin/env bash\necho "EVENT prep:${s}" >> ${JSON.stringify(eventsFile)}\n`);
     chmodSync(p, 0o755);
   }
-  writeFileSync(join(cloud, "scripts/core-source.env"), `PARACHUTE_CORE_REF="${coreSha}"\nPARACHUTE_CORE_VERSION="0.9.0"\n`);
+  writeFileSync(join(cloud, "scripts/core-source.env"), `PARACHUTE_CORE_REF="${coreSha}"\nPARACHUTE_CORE_VERSION="0.9.0"\nCORE_ENGINE_DIR="packages/vault/core"\n`);
   writeFileSync(join(cloud, "scripts/door-contract-source.env"), `DOOR_CONTRACT_HUB_REF="${hubSha}"\n`);
   writeFileSync(
     join(cloud, "scripts/spa-source.env"),
@@ -940,5 +944,96 @@ describe("prod-job.sh staging evidence gate (door-contracts)", () => {
     expect(r.exitCode, `stdout:\n${r.stdout.toString()}\nstderr:\n${r.stderr.toString()}`).toBe(0);
     expect(fx.events()).toContain(`WRANGLER:versions-deploy:parachute-vault-do:${NEW_VAULT}`);
     expect(fx.events()).toContain(`WRANGLER:versions-deploy:parachute-identity:${NEW_ID}`);
+  }, 60_000);
+});
+
+// T-700 C-2: the engine moves the vault's SQLite schema forward (32 -> 35), one way. A vault DO that booted the new
+// engine can't be read by an older vault worker, so with FORWARD_ONLY_VAULT=1 the vault worker is never rolled back:
+// a failure rolls back identity alone, and the job stops with exit 5 and the fix-forward step. Without the mode, a
+// release that crosses the schema refuses; one that doesn't behaves as before (the normal-release tests above).
+describe("prod-job.sh forward-only vault mode (FORWARD_ONLY_VAULT=1)", () => {
+  const runJob = (fx: ReturnType<typeof makeRehearsal>, env: Record<string, string> = {}) =>
+    Bun.spawnSync(["bash", join(fx.cloud, "scripts/release/prod-job.sh"), fx.cloud, fx.wantSha, fx.evid, fx.stg], {
+      env: { ...fx.env, ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  const out = (r: ReturnType<typeof runJob>) => `stdout:\n${r.stdout.toString()}\nstderr:\n${r.stderr.toString()}`;
+  const FWD = { FORWARD_ONLY_VAULT: "1" };
+
+  it("refuses (exit 2) before any Cloudflare call when the engine schema moves forward without the mode", () => {
+    const fx = makeRehearsal("fwd-required", { normal: true, schema: 35 });
+    const r = runJob(fx);
+    expect(r.exitCode, out(r)).toBe(2);
+    expect(r.stderr.toString()).toContain("schema goes 32 -> 35, one way");
+    expect(r.stderr.toString()).toContain("FORWARD_ONLY_VAULT=1");
+    expect(fx.events()).toEqual([]);
+  }, 60_000);
+
+  it("ships across the schema with the mode, and says the vault is forward-only from here", () => {
+    const fx = makeRehearsal("fwd-happy", { normal: true, schema: 35 });
+    const r = runJob(fx, FWD);
+    expect(r.exitCode, out(r)).toBe(0);
+    expect(fx.events()).toContain(`WRANGLER:versions-deploy:parachute-vault-do:${NEW_VAULT}`);
+    expect(fx.events()).toContain(`WRANGLER:versions-deploy:parachute-identity:${NEW_ID}`);
+    expect(readFileSync(join(fx.evid, "checks.txt"), "utf8")).toContain("the vault is forward-only from here");
+  }, 60_000);
+
+  it("identity fails after the vault deployed: rolls back identity ONLY, the vault stays new, exit 5 with the next step", () => {
+    const fx = makeRehearsal("fwd-identity-fail", { normal: true, schema: 35, failIdentityDeploy: true });
+    const r = runJob(fx, FWD);
+    expect(r.exitCode, out(r)).toBe(5);
+    const ev = fx.events();
+    const vDep = ev.indexOf(`WRANGLER:versions-deploy:parachute-vault-do:${NEW_VAULT}`);
+    expect(vDep).toBeGreaterThan(-1);
+    expect(ev.indexOf(`WRANGLER:rollback:parachute-identity:${OLD_ID}`)).toBeGreaterThan(vDep);
+    expect(ev.some((e) => e.startsWith("WRANGLER:rollback:parachute-vault-do"))).toBe(false);
+    const log = readFileSync(join(fx.evid, "log.txt"), "utf8");
+    expect(log).toContain("NEVER rolled back");
+    expect(log).toContain(`next: fix the vault forward`);
+    expect(log).toContain(`EXPECT_LIVE_VAULT=<the vault's version now, ${NEW_VAULT}>`);
+    expect(log).not.toContain("wrangler rollback 7a62e925");
+    expect(readFileSync(join(fx.evid, "exit-code.txt"), "utf8").trim()).toBe("5");
+  }, 60_000);
+
+  it("a vault-side failure after both deployed (smoke-prod): identity rolled back, the vault never, exit 5", () => {
+    const fx = makeRehearsal("fwd-smoke-fail", { normal: true, schema: 35, failSmokeProd: true });
+    const r = runJob(fx, FWD);
+    expect(r.exitCode, out(r)).toBe(5);
+    const ev = fx.events();
+    expect(ev).toContain(`WRANGLER:rollback:parachute-identity:${OLD_ID}`);
+    expect(ev.some((e) => e.startsWith("WRANGLER:rollback:parachute-vault-do"))).toBe(false);
+  }, 60_000);
+
+  it("the vault upload fails: nothing moved, nothing rolled back (exit 1), as without the mode", () => {
+    const fx = makeRehearsal("fwd-vault-upload-fail", { normal: true, schema: 35, failVaultDeploy: true });
+    const r = runJob(fx, FWD);
+    expect(r.exitCode, out(r)).toBe(1);
+    expect(fx.events().some((e) => e.startsWith("WRANGLER:rollback"))).toBe(false);
+  }, 60_000);
+
+  it("without the mode on the same schema, a failure still rolls back both (behavior unchanged)", () => {
+    const fx = makeRehearsal("fwd-off-same-schema", { normal: true, schema: 32, failSmokeProd: true });
+    const r = runJob(fx);
+    expect(r.exitCode, out(r)).toBe(1);
+    const ev = fx.events();
+    expect(ev).toContain(`WRANGLER:rollback:parachute-identity:${OLD_ID}`);
+    expect(ev).toContain(`WRANGLER:rollback:parachute-vault-do:${OLD_VAULT}`);
+  }, 60_000);
+
+  it("refuses a pinned engine schema older than production's vaults (a vault rollback by another name)", () => {
+    const fx = makeRehearsal("fwd-older-pin", { normal: true, schema: 32 });
+    const r = runJob(fx, { PROD_VAULT_SCHEMA: "35" });
+    expect(r.exitCode, out(r)).toBe(2);
+    expect(r.stderr.toString()).toContain("older than production's vaults");
+    expect(fx.events()).toEqual([]);
+  }, 60_000);
+
+  it("refuses the mode together with the retired T-573 cutover", () => {
+    const fx = makeRehearsal("fwd-cutover", { schema: 35 });
+    const r = runJob(fx, { ...FWD, CUTOVER_DROP_MCP_ROUTES: "1" });
+    expect(r.exitCode, out(r)).toBe(2);
+    expect(r.stderr.toString()).toContain("don't go together");
+    expect(fx.events()).toEqual([]);
   }, 60_000);
 });

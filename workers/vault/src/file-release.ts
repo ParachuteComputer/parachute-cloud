@@ -27,7 +27,7 @@
  */
 import { SIDECAR_DIR } from "@openparachute/core/src/portable-md.js";
 import { HOLDS_FILE } from "./store-do.js";
-import { r2Key } from "./rest/notes.js";
+import { r2Key } from "./rest/storage-constants.js";
 import { snapshotPrefix } from "./snapshots.js";
 
 /** The tar entry that lists a snapshot's attachment rows. */

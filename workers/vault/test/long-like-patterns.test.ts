@@ -97,8 +97,9 @@ describe("LIKE patterns over 50 bytes outside wikilinks", () => {
     const text = await res.text();
     expect(res.status, text).toBe(200);
     expect(JSON.parse(text).parent_refs_updated).toBe(1);
+    // Schema 34 moved parent_names off the `tags` table onto the type's record; read it through the store.
     const parents = await runInDurableObject<DurableObject, string[]>(stub, async (inst: any) =>
-      JSON.parse((inst.store.db.prepare("SELECT parent_names FROM tags WHERE name = 'child'").get() as any).parent_names),
+      (await inst.store.getTagRecord("child")).parent_names,
     );
     expect(parents).toEqual(["area/short"]);
   });

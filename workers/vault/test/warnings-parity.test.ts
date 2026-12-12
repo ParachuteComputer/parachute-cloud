@@ -53,7 +53,7 @@ describe("B6 REST warnings parity", () => {
   });
   it("P2 expansion-known parent does not warn", async () => {
     const f = await fixture();
-    const res = await op(f.vault, `/api/tags/child-${f.vault}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_names: [`parent-${f.vault}`] }) });
+    const res = await op(f.vault, `/api/types/child-${f.vault}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_names: [`parent-${f.vault}`] }) });
     expect(res.status).toBe(200);
     await createNote(f.vault, { content: "child", tags: [`child-${f.vault}`] });
     expect((await f.get(`tag=parent-${f.vault}`)).headers.get("X-Parachute-Warnings")).toBeNull();
@@ -68,6 +68,7 @@ describe("B6 REST warnings parity", () => {
     expect(warnings.every(w => w.code === "removed_param")).toBe(true);
     expect(warnings.map(w => w.param).sort()).toEqual(["date_field", "date_from", "date_to"]);
   });
+  // The box sends the cursor in the body only (core rest/notes.ts); Cloud's old copy also set X-Next-Cursor.
   it("P4 cursor warnings ride body and headers", async () => {
     const f = await fixture();
     const res = await f.get(`cursor=&tag=doesnotexist-${f.vault}`);

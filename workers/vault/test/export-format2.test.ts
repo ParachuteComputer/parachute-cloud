@@ -1,10 +1,12 @@
-// T-700 B1 + F7. A whole-vault export (the download and the nightly snapshot) is format 2, so a list inside a list
-// comes back exact: format 1 wrote `[["d","x"],["t","y"]]` as `["d,x","t,y"]`, which broke every signed applet
-// approval on restore. A `?since=` pull stays format 1 and answers 200 (the engine refuses format 2 with since; the
-// box answers 200). An export the vault can't read is refused with a reason and a hint a person can act on.
+// T-700 B1 + F7, moved to the engine's format at C-2. Every export (the download, a `?since=` pull and the nightly
+// snapshot) is the engine's default format (`EXPORT_FORMAT_VERSION`, 4 at this pin), so a list inside a list comes
+// back exact: format 1 wrote `[["d","x"],["t","y"]]` as `["d,x","t,y"]`, which broke every signed applet approval on
+// restore. A format 1 snapshot still restores and says so. An export the vault can't read (a format newer than the
+// engine's READABLE_FORMATS) is refused with a reason and a hint a person can act on. (The file keeps its B1 name.)
 // Made-up data.
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { EXPORT_FORMAT_VERSION, READABLE_FORMATS } from "@openparachute/core/src/portable-md.js";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
 import { toTar } from "../src/export.ts";
 import { parseTarBinary } from "../src/restore.ts";
@@ -70,8 +72,8 @@ async function importInto(target: string, tar: Uint8Array): Promise<Response> {
   });
 }
 
-describe("a list inside a list survives export and snapshot (T-700 B1)", () => {
-  it("the download is format 2 and imports back exact", async () => {
+describe("a list inside a list survives export and snapshot, at the engine's format (T-700 B1, C-2)", () => {
+  it("the download is the engine's format (4) and imports back exact", async () => {
     const src = freshVault("f2d");
     const id = await seed(src);
     const r = await op(src, "/api/export");
@@ -83,10 +85,11 @@ describe("a list inside a list survives export and snapshot (T-700 B1)", () => {
     const imp = await importInto(dst, tar);
     expect(imp.status, await imp.clone().text()).toBe(200);
     expect(await metadataOf(dst, id)).toEqual(NESTED);
-    expect(vaultYaml(tar)).toMatch(/^export_format_version: 2$/m);
+    expect(EXPORT_FORMAT_VERSION).toBe(4);
+    expect(vaultYaml(tar)).toMatch(/^export_format_version: 4$/m);
   });
 
-  it("the nightly snapshot is format 2 and restores exact, and says so", async () => {
+  it("the nightly snapshot is the engine's format (4) and restores exact, and says so", async () => {
     const src = freshVault("f2s");
     const id = await seed(src);
     const snap = await takeSnapshot(src);
@@ -94,9 +97,9 @@ describe("a list inside a list survives export and snapshot (T-700 B1)", () => {
     const res = await restoreInto(dst, src, snap.key);
     expect(res.status).toBe(200);
     expect(await metadataOf(dst, id)).toEqual(NESTED);
-    expect(((await res.json()) as { export_format_version: number }).export_format_version).toBe(2);
+    expect(((await res.json()) as { export_format_version: number }).export_format_version).toBe(4);
     const stored = await env.ATTACHMENTS.get(snap.key);
-    expect(vaultYaml(new Uint8Array(await stored!.arrayBuffer()))).toMatch(/^export_format_version: 2$/m);
+    expect(vaultYaml(new Uint8Array(await stored!.arrayBuffer()))).toMatch(/^export_format_version: 4$/m);
   });
 
   it("a snapshot taken before the fix (format 1) still restores, and the reply says it is format 1", async () => {
@@ -119,28 +122,42 @@ describe("a list inside a list survives export and snapshot (T-700 B1)", () => {
   });
 });
 
-describe("GET /api/export?since= (T-700 B1)", () => {
-  it("answers 200 with a format 1 piece of the vault, never a 500", async () => {
+describe("GET /api/export?since= (T-700 B1, C-2)", () => {
+  it("answers 200 with a piece of the vault in the engine's format (4), never a 500", async () => {
     const v = freshVault("f2since");
     await seed(v);
     for (const since of ["2000-01-01T00:00:00Z", "2999-01-01T00:00:00Z"]) {
       const r = await op(v, `/api/export?since=${since}`);
       expect(r.status, `since=${since}`).toBe(200);
       const tar = new Uint8Array(await r.arrayBuffer());
-      expect(vaultYaml(tar)).toMatch(/^export_format_version: 1$/m);
+      expect(vaultYaml(tar)).toMatch(/^export_format_version: 4$/m);
       const notes = parseTarBinary(tar).filter((f) => f.name.endsWith(".md"));
       expect(notes.length).toBe(since.startsWith("2000") ? 1 : 0);
     }
   });
+
+  it("a since pull keeps a list inside a list exact: it imports back as it was", async () => {
+    const src = freshVault("f4since");
+    const id = await seed(src);
+    const r = await op(src, "/api/export?since=2000-01-01T00:00:00Z");
+    expect(r.status).toBe(200);
+    const tar = new Uint8Array(await r.arrayBuffer());
+    const dst = freshVault("f4sincei");
+    expect((await op(dst, "")).status).toBe(200);
+    const imp = await importInto(dst, tar);
+    expect(imp.status, await imp.clone().text()).toBe(200);
+    expect(await metadataOf(dst, id)).toEqual(NESTED);
+  });
 });
 
 describe("an export this vault can't read is refused in words a person can act on (T-700 F7)", () => {
-  it("a format 3 export: 400 import_unreadable with reason, message and hint", async () => {
-    const dst = freshVault("f3i");
+  it("a format 5 export (newer than the engine reads): 400 import_unreadable with reason, message and hint", async () => {
+    expect(READABLE_FORMATS).toEqual([1, 2, 3, 4]);
+    const dst = freshVault("f5i");
     expect((await op(dst, "")).status).toBe(200);
     const enc = new TextEncoder();
     const tar = toTar([
-      { name: ".parachute/vault.yaml", bytes: enc.encode("export_format_version: 3\nexported_at: 2026-12-01T00:00:00.000Z\nname: box\n") },
+      { name: ".parachute/vault.yaml", bytes: enc.encode("export_format_version: 5\nexported_at: 2026-12-01T00:00:00.000Z\nname: box\n") },
       { name: "Notes/a.md", bytes: enc.encode("---\nparachute:\n  id: 01M66HE43WKN0Z7EZ0766D7S6Q\n---\nhi\n") },
     ]);
     const res = await importInto(dst, tar);
@@ -148,9 +165,10 @@ describe("an export this vault can't read is refused in words a person can act o
     const body = (await res.json()) as Record<string, string>;
     expect(body.error_type).toBe("import_unreadable");
     expect(body.reason).toBe("unsupported_format");
-    expect(body.message).toContain("format 3");
-    expect(body.message).toContain("formats 1 and 2");
-    expect(body.hint).toContain("--format 2");
+    expect(body.message).toContain("format 5");
+    expect(body.message).toContain("newer");
+    expect(body.message).toContain("formats 1, 2, 3 and 4");
+    expect(body.hint).toContain("--format 4");
     // Nothing landed.
     const list = await op(dst, "/api/notes");
     expect(((await list.json()) as unknown[]).length).toBe(0);

@@ -4,7 +4,7 @@ import { mintToken as mintClientToken } from "./helpers.ts";
 import { describe, it, expect } from "vitest";
 import { SignJWT, importJWK } from "jose";
 import { TEST_PRIVATE_JWK, TEST_KID } from "./test-keys.ts";
-import { r2Key } from "../src/rest/notes.ts";
+import { r2Key } from "../src/rest/storage-constants.ts";
 
 /**
  * Wire-contract conformance for the Vault DO + edge router. Targets the
@@ -119,6 +119,8 @@ describe("conventions + note shapes", () => {
 });
 
 describe("cursor pagination", () => {
+  // The box answers the cursor in the body only (core rest/notes.ts; box src/vault.test.ts "returns {notes,
+  // next_cursor} envelope"). Cloud also sends it as an X-Next-Cursor header, as it always has (vault-do.ts afterNotes).
   it("?cursor= → {notes, next_cursor} body + X-Next-Cursor header", async () => {
     const v = freshVault();
     await createNote(v, { content: "n1" });
@@ -232,7 +234,7 @@ describe("transaction seam (vault#521 / DoSqliteStore)", () => {
     const v = freshVault();
     // Declare an indexed integer field `priority` on `meeting` → creates the
     // meta_priority generated column (INTEGER) + index.
-    const a = await op(v, "/api/tags/meeting", {
+    const a = await op(v, "/api/types/meeting", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fields: { priority: { type: "integer", indexed: true } } }),
@@ -244,7 +246,7 @@ describe("transaction seam (vault#521 / DoSqliteStore)", () => {
     // mismatch: priority is already INTEGER). Under a real transaction the whole
     // write rolls back; under the old no-op interception the schema row would
     // have persisted.
-    const b = await op(v, "/api/tags/standup", {
+    const b = await op(v, "/api/types/standup", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fields: { priority: { type: "string", indexed: true } } }),
@@ -257,7 +259,7 @@ describe("transaction seam (vault#521 / DoSqliteStore)", () => {
     // with a structured 404 rather than an all-null 200 — a STRONGER rollback
     // proof than `fields === null` was (that shape could not distinguish
     // "declared with no fields" from "never declared").
-    const check = await op(v, "/api/tags/standup");
+    const check = await op(v, "/api/types/standup");
     expect(check.status).toBe(404);
     expect(((await check.json()) as any).error_type).toBe("tag_not_found");
   });
@@ -550,8 +552,9 @@ describe("vault landing + config", () => {
     const v = freshVault();
     const apiVault = (await (await op(v, "/api/vault")).json()) as any;
     const landing = (await (await op(v, "")).json()) as any;
-    expect(apiVault.embeddings).toEqual({ enabled: false });
-    expect(apiVault.embeddings).toEqual(landing.embeddings);
+    // The engine's capability also says its `state` (core capability.ts): "off" when no provider is bound.
+    expect(apiVault.embeddings).toEqual({ enabled: false, state: "off" });
+    expect(landing.embeddings).toEqual(apiVault.embeddings);
   });
 });
 
@@ -736,7 +739,8 @@ describe("write/admin scope split — tag-schema mutations require vault:admin",
 
     const put = await SELF.fetch(
       `${base(v)}/api/tags/t1`,
-      asToken(admin, "PUT", { description: "curated", fields: { status: { type: "string" } } }),
+      // A plain tag takes only a description (Schema 34); fields are a type's, at /api/types/:name.
+      asToken(admin, "PUT", { description: "curated" }),
     );
     expect(put.status).toBe(200);
 
@@ -816,7 +820,8 @@ describe("write/admin scope split — tag-schema mutations require vault:admin",
     const v = freshVault();
     // The owner curates `view`'s schema themselves (admin-equivalent operator
     // token) BEFORE a write-tier token ever touches the vault.
-    const curate = await op(v, "/api/tags/view", {
+    // Schema 34: fields live on a type, so the owner curates the `view` TYPE.
+    const curate = await op(v, "/api/types/view", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -835,7 +840,7 @@ describe("write/admin scope split — tag-schema mutations require vault:admin",
     // Read back with the operator (admin-equivalent) token — proves nothing
     // landed: the owner's curated `fields` survive byte-for-byte, and the
     // pack's own tags/notes never got created.
-    const tag = (await (await op(v, "/api/tags/view")).json()) as any;
+    const tag = (await (await op(v, "/api/types/view")).json()) as any;
     expect(tag.fields).toEqual({ custom_field: { type: "string" } });
     expect(tag.description).toBe("owner's own curated view tag — not the pack's");
     const notes = (await (await op(v, "/api/notes?include_content=true")).json()) as any[];
@@ -1093,16 +1098,17 @@ describe("contracts-brief C1.4 — cross-door parity pins", () => {
       expect(warnings.some((w: any) => w.code === "ignored_param" && w.param === "offset")).toBe(true);
     });
 
-    it("?search=x&search_mode=advanced&sort=desc → unsupported_param warnings, results unaffected (C1.5)", async () => {
+    // The engine's handler supports search_mode and sort on search (core rest/notes.ts), so neither warns any more;
+    // Cloud's old copy didn't, and flagged both as unsupported_param.
+    it("?search=x&search_mode=advanced&sort=desc → honored, no unsupported_param warning", async () => {
       const v = freshVault();
-      await createNote(v, { content: "warnme modetest" });
+      const made = await createNote(v, { content: "warnme modetest" });
       const res = await op(v, "/api/notes?search=modetest&search_mode=advanced&sort=desc");
       expect(res.status).toBe(200);
+      expect(((await res.json()) as any[]).map((n) => n.id)).toEqual([made.id]);
       const raw = res.headers.get("X-Parachute-Warnings");
-      expect(raw).toBeTruthy();
-      const warnings = JSON.parse(decodeURIComponent(raw!));
-      expect(warnings.some((w: any) => w.code === "unsupported_param" && w.param === "search_mode")).toBe(true);
-      expect(warnings.some((w: any) => w.code === "unsupported_param" && w.param === "sort")).toBe(true);
+      const warnings = raw ? JSON.parse(decodeURIComponent(raw)) : [];
+      expect(warnings.some((w: any) => w.code === "unsupported_param")).toBe(false);
     });
 
     it("structured-query offset is UNAFFECTED (still honored, no warning)", async () => {
@@ -1217,7 +1223,7 @@ describe("contracts-brief C1.4 — cross-door parity pins", () => {
  * Parity residue — cloud#112 (cursor bootstrap + live-subscription cursor
  * guard, porting parachute-vault#559), cloud#113/#157 (honest tag-not-found
  * answers: `tag_not_found` + `did_you_mean` + `expanded_count`, porting
- * vault#550), cloud#115 (the `error_type` taxonomy residue in rest/notes.ts,
+ * vault#550), cloud#115 (the `error_type` taxonomy residue in the REST notes handler,
  * porting vault#554).
  *
  * The invariant these pin is "one contract, two doors": a client must not be
@@ -1354,16 +1360,19 @@ describe("parity residue — cloud#112 / #113 / #115 / #157", () => {
       expect(res.status).toBe(200);
       const tag = (await res.json()) as any;
       expect(tag.count).toBe(0);
-      expect(tag.expanded_count).toBe(0);
+      // Schema 34: a plain tag has no subtypes, so its read carries no expanded_count (a type's does, below).
+      expect(tag.expanded_count).toBeUndefined();
     });
 
-    it("single-tag reads carry expanded_count (both forms)", async () => {
+    // Schema 34: expanded_count is a type's (the subtypes axis lives on types), read at /api/types.
+    it("single-type reads carry expanded_count (both forms)", async () => {
       const v = freshVault();
+      expect((await op(v, "/api/types/alpha", { method: "PUT", headers: { "Content-Type": "application/json" }, body: "{}" })).status).toBe(200);
       await createNote(v, { content: "x", tags: ["alpha"] });
-      const byQuery = (await (await op(v, "/api/tags?tag=alpha")).json()) as any;
+      const byQuery = (await (await op(v, "/api/types?tag=alpha")).json()) as any;
       expect(byQuery.count).toBe(1);
       expect(byQuery.expanded_count).toBe(1);
-      const byPath = (await (await op(v, "/api/tags/alpha")).json()) as any;
+      const byPath = (await (await op(v, "/api/types/alpha")).json()) as any;
       expect(byPath.count).toBe(1);
       expect(byPath.expanded_count).toBe(1);
     });
@@ -1371,7 +1380,7 @@ describe("parity residue — cloud#112 / #113 / #115 / #157", () => {
     it("expanded_count rolls up the subtypes axis (parent counts its children's notes)", async () => {
       const v = freshVault();
       const declare = (name: string, body: Record<string, unknown>) =>
-        op(v, `/api/tags/${name}`, {
+        op(v, `/api/types/${name}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
@@ -1379,7 +1388,7 @@ describe("parity residue — cloud#112 / #113 / #115 / #157", () => {
       expect((await declare("parent", { description: "rollup label" })).status).toBe(200);
       expect((await declare("child", { parent_names: ["parent"] })).status).toBe(200);
       await createNote(v, { content: "c", tags: ["child"] });
-      const parent = (await (await op(v, "/api/tags/parent")).json()) as any;
+      const parent = (await (await op(v, "/api/types/parent")).json()) as any;
       // `count` alone reads as "this tag is dead"; expanded_count is the
       // honest rollup — the whole point of the vault#550 field.
       expect(parent.count).toBe(0);
@@ -1390,13 +1399,13 @@ describe("parity residue — cloud#112 / #113 / #115 / #157", () => {
     // candidates to a tag-scoped token's allowlist so a suggestion can't leak
     // an out-of-scope tag's existence. Cloud v1 has no tag-scoped tokens at
     // all — every handler is wired with `NO_TAG_SCOPE` (see
-    // src/rest/tag-scope.ts), so that branch is unreachable from the wire
-    // here. The scope-restricted candidate list IS ported in rest/tags.ts so
+    // core rest/scope.ts), so that branch is unreachable from the wire
+    // here. The scope-restricted candidate list is the engine's (core rest/tags.ts) so
     // the door is scope-safe on the day cloud grows scoped tokens; there is
     // just no request that can exercise it yet.
   });
 
-  describe("error_type taxonomy residue in rest/notes.ts (cloud#115 / vault#554)", () => {
+  describe("error_type taxonomy residue in the REST notes handler (cloud#115 / vault#554)", () => {
     it("PATCH content + content_edit → 400 mutually_exclusive", async () => {
       const v = freshVault();
       const n = await createNote(v, { content: "hello" });

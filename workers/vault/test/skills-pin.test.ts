@@ -97,18 +97,13 @@ async function seedVaultWithSkill() {
 
   // Two ordinary notes (n1 links to the skill; n2 is linked FROM the skill so a path n1 -> skill -> n2 exists)
   const n2 = await createNote(v, { path: "Guides/Target", content: "Ordinary target note.", tags: ["guide"] });
-  // Ensure `skill` is registered as a type (`kind: "type"`) so `query-records { type: "skill" }` matches it.
-  const typeRes = await rest(v, admin, "/api/tags/skill", {
-    method: "PUT",
-    body: JSON.stringify({ kind: "type", description: "Working rules" }),
-  });
-  expect(typeRes.status, await typeRes.clone().text()).toBe(200);
+  // Schema 34: a skill is a record of the built-in type `parachute/skill` (no declaration needed).
   const skillRes = await rest(v, admin, "/api/notes", {
     method: "POST",
     body: JSON.stringify({
       path: "Skills/How We Work",
       content: `Follow these rules.\n${CANARY_V1}\nSee [[Guides/Target]].`,
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: `Shared workflow (${CANARY_V1})` },
     }),
   });
@@ -309,16 +304,20 @@ describe("C3: fail-closed zero-leak sweep across all vault read surfaces", () =>
 
   it("a withheld pass's REST aggregate counts every record but the skills, and a matching pin counts them all", async () => {
     const { v, admin, reader, rev1 } = await seedVaultWithSkill();
+    // Schema 34: `parachute/skill` is a hidden built-in, which an unnamed query leaves out (core rest/parse.ts
+    // `excludeHiddenTypes`), so the rollup asks for hidden types: the skill is in the admin's count, out of a withheld one.
     const agg = async (tok: string, q: string) => {
-      const res = await rest(v, tok, `/api/notes?${q}`, { method: "GET" });
+      const res = await rest(v, tok, `/api/notes?include_hidden=true&${q}`, { method: "GET" });
       expect(res.status, await res.clone().text()).toBe(200);
       return (await res.json()) as Array<{ group: string | null; value: number }>;
     };
     const total = (await agg(admin, "aggregate[op]=count"))[0]!.value;
     expect((await agg(await reader(rev1), "aggregate[op]=count"))[0]!.value).toBe(total);
     expect((await agg(await reader("none"), "aggregate[op]=count"))[0]!.value).toBe(total - 1);
+    // (the owner's rollup names the skill's group, so its absence below is the withholding, not the grouping)
+    expect((await agg(admin, "aggregate[group_by]=tag&aggregate[op]=count")).some((r) => r.group === "parachute/skill")).toBe(true);
     const byTag = await agg(await reader("none"), "aggregate[group_by]=tag&aggregate[op]=count");
-    expect(byTag.some((r) => r.group === "skill")).toBe(false);
+    expect(byTag.some((r) => r.group === "parachute/skill")).toBe(false);
     expect(byTag.some((r) => r.group === "note")).toBe(true);
   });
 
@@ -327,7 +326,7 @@ describe("C3: fail-closed zero-leak sweep across all vault read surfaces", () =>
 
     // 1. Positive baseline: with matching pin === rev1, the member CAN see the skill and download its attachment
     const matchTok = await reader(rev1);
-    const matchList = await mcpCall(v, matchTok, "query-records", { type: "skill", include_body: true });
+    const matchList = await mcpCall(v, matchTok, "query-records", { type: "parachute/skill", include_body: true });
     expect(mcpText(matchList)).toContain(CANARY_V1);
 
     // Mint an attachment download ticket while rev1 still matches (for TOCTOU check after edit)
@@ -375,7 +374,7 @@ describe("C3: fail-closed zero-leak sweep across all vault read surfaces", () =>
       assertNoCanary("GET /api/notes", restAllText, true);
       expect((JSON.parse(restAllText) as any[]).map((n) => n.id)).not.toContain(skill.id);
 
-      const restSkillTag = await rest(v, tok, "/api/notes?tag=skill&include_content=true");
+      const restSkillTag = await rest(v, tok, "/api/notes?tag=parachute%2Fskill&include_content=true");
       expect(restSkillTag.status).toBe(200);
       expect(restSkillTag.headers.get("x-parachute-skills-withheld")).toBe("true");
       expect(await restSkillTag.json()).toEqual([]);
@@ -410,10 +409,10 @@ describe("C3: fail-closed zero-leak sweep across all vault read surfaces", () =>
       const tagsRes = await rest(v, tok, "/api/tags");
       expect(tagsRes.status).toBe(200);
       const tagsJson = (await tagsRes.json()) as any[];
-      const skillTagEntry = tagsJson.find((t) => t.name === "skill");
+      const skillTagEntry = tagsJson.find((t) => t.name === "parachute/skill");
       expect(skillTagEntry?.note_count ?? 0).toBe(0);
 
-      const singleTagRes = await rest(v, tok, "/api/tags/skill");
+      const singleTagRes = await rest(v, tok, "/api/tags/parachute%2Fskill");
       if (singleTagRes.status === 200) {
         const singleTag = (await singleTagRes.json()) as any;
         expect(singleTag.note_count ?? 0).toBe(0);
@@ -472,8 +471,8 @@ describe("C3: fail-closed zero-leak sweep across all vault read surfaces", () =>
       expect(instr).not.toContain("## Skills");
       assertNoCanary("MCP initialize", instr);
 
-      // MCP query-records: type=skill returns withheld envelope
-      const qSkill = await mcpCall(v, tok, "query-records", { type: "skill", include_body: true });
+      // MCP query-records: type=parachute/skill returns withheld envelope
+      const qSkill = await mcpCall(v, tok, "query-records", { type: "parachute/skill", include_body: true });
       const qSkillJson = JSON.parse(mcpText(qSkill));
       expect(qSkillJson.withheld).toBe(true);
       expect(qSkillJson.records ?? qSkillJson.notes).toEqual([]);

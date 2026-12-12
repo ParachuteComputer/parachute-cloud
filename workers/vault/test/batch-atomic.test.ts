@@ -9,7 +9,7 @@ import { base, freshVault, op, OP } from "./helpers.ts";
  * written, because core's async batch seam (transactionAsync) issued BEGIN/COMMIT, which the DO shim
  * turns into counted no-ops. A client that retries then makes duplicates.
  *
- * The REST batch is cloud's own handler (rest/notes.ts); the MCP batch is core's create-note /
+ * The REST batch is the engine's handler (core rest/notes.ts); the MCP batch is core's create-note /
  * update-note executor. Both go through core's transactionAsync.
  */
 

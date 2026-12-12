@@ -173,9 +173,13 @@ describe("B9 D.7 addressing", () => {
  * P26 standing scope/transaction suites stay unchanged; P27 is only the
  * B7 comment correction. P28 ignore core.test.ts:7704-7725.
  */
+// Schema 35: one record's `include_links` answer is grouped ({out, in} groups of {relationship, via, items}, core
+// link-reads.ts groupedLinks), no longer a flat edge array. Flatten the links out to {targetId, relationship, via}.
 async function outgoing(v: string, id: string) {
   const n = await get(v, `id=${id}&include_links=true`);
-  return n.links.filter((l: any) => l.sourceId === id);
+  return n.links.out.flatMap((g: any) =>
+    g.items.map((i: any) => ({ targetId: i.id, relationship: g.relationship, via: g.via })),
+  );
 }
 function warning(n: any, code: string, target: string, relationship: string) {
   expect(n.warnings).toHaveLength(1);

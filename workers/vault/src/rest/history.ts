@@ -1,7 +1,8 @@
 import type { Store } from "@openparachute/core/src/types.js";
 import { skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
 import { BodyTooLargeError, readCappedBody } from "../restore.js";
-import { json, NO_TAG_SCOPE, type TagScopeCtx } from "./parse.js";
+import { json } from "@openparachute/core/src/rest/json.js";
+import { NO_TAG_SCOPE, type TagScopeCtx } from "@openparachute/core/src/rest/host.js";
 
 const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024;
 

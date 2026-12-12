@@ -39,6 +39,7 @@
  */
 import {
   READABLE_FORMATS,
+  EXPORT_FORMAT_VERSION,
   SIDECAR_DIR,
   importVault,
   parseFrontmatter,
@@ -226,8 +227,9 @@ export class TarImportSource implements ImportSource {
     this.attachmentsEnabled = opts.collectAttachments === true;
   }
 
-  readSchemaFiles(): Array<{ name: string; text: string }> {
-    const dir = `${SIDECAR_DIR}/schemas/`;
+  /** The `*.yaml` files directly under `.parachute/<sub>/`, by name (the engine's FsImportSource reads the same). */
+  private sidecarYamls(sub: string): Array<{ name: string; text: string }> {
+    const dir = `${SIDECAR_DIR}/${sub}/`;
     const out: Array<{ name: string; text: string }> = [];
     for (const [name, bytes] of this.files) {
       if (name.startsWith(dir) && name.endsWith(".yaml") && !name.slice(dir.length).includes("/")) {
@@ -235,6 +237,21 @@ export class TarImportSource implements ImportSource {
       }
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** Formats 1 and 2: a tag's schema under `.parachute/schemas/`. */
+  readSchemaFiles(): Array<{ name: string; text: string }> {
+    return this.sidecarYamls("schemas");
+  }
+
+  /** Formats 3 and 4: a type's definition (fields, parents, relationships) under `.parachute/types/`. */
+  readTypeFiles(): Array<{ name: string; text: string }> {
+    return this.sidecarYamls("types");
+  }
+
+  /** Formats 3 and 4: a plain tag's description under `.parachute/tags/`. */
+  readTagFiles(): Array<{ name: string; text: string }> {
+    return this.sidecarYamls("tags");
   }
 
   readNotesMetaFiles(): Array<{ name: string; text: string }> {
@@ -332,7 +349,7 @@ export function exportFormatOfTar(files: Array<{ name: string; bytes?: Uint8Arra
       ? `This ${what} is export format ${version}, newer than this vault reads (formats ${readable}).`
       : `This ${what} names an export format this vault doesn't know (it reads formats ${readable}).`,
     what === "export"
-      ? "On your Parachute, export again in format 2 (`parachute-vault export <folder> --format 2`), pack the folder as a .tar (`tar -cf export.tar -C <folder> .`) and upload that; or wait until Parachute Cloud reads the newer format."
+      ? `On your Parachute, export again in format ${EXPORT_FORMAT_VERSION} (\`parachute-vault export <folder> --format ${EXPORT_FORMAT_VERSION}\`), pack the folder as a .tar (\`tar -cf export.tar -C <folder> .\`) and upload that; or wait until Parachute Cloud reads the newer format.`
       : "This snapshot can't be restored; choose another restore point.",
   );
 }

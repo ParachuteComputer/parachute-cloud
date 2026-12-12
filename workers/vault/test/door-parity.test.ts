@@ -52,7 +52,7 @@ describe("a refusal says what to do next", () => {
 
   it("a strict field refused (422)", async () => {
     const v = freshVault();
-    const put = await op(v, "/api/tags/task", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fields: { status: { type: "string", enum: ["open", "done"], strict: true } } }) });
+    const put = await op(v, "/api/types/task", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fields: { status: { type: "string", enum: ["open", "done"], strict: true } } }) });
     expect(put.status).toBe(200);
     const bad = await op(v, "/api/notes", json({ path: "t", content: "x", tags: ["task"], metadata: { status: "maybe" } }));
     expect(bad.status).toBe(422);

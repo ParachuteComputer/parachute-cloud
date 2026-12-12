@@ -13,7 +13,7 @@ import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
 import { toTar } from "../src/export.ts";
 import { ATTACHMENTS_NDJSON, filesSidecarKey, isSafeAttachmentPath, parseAttachmentListing } from "../src/file-release.ts";
 import { parseTarBinary } from "../src/restore.ts";
-import { r2Key } from "../src/rest/notes.ts";
+import { r2Key } from "../src/rest/storage-constants.ts";
 import type { SnapshotEntry } from "../src/snapshots.ts";
 import { base, createNote, freshVault, mintToken, op } from "./helpers.ts";
 
@@ -256,6 +256,34 @@ describe("the three exits", () => {
     const t = freshVault("set");
     const res = await restore(t, v, entry.key);
     expect(res.files).toEqual({ copied: 0, released: 0, missing: 1, missing_paths: [path] });
+  });
+
+  it("erase inside an enclosing transaction (a skill record, if_skills_rev): its files go now too", async () => {
+    const v = freshVault("sk");
+    const { noteId, path } = await noteWithFile(v, FOUR);
+    const other = await noteWithFile(v, new Uint8Array([8]), "other.png");
+    await snapshot(v);
+    // The engine runs this erase inside withSkillsPrecondition's transaction: the file leaves when that commits.
+    const { rev } = (await (await op(v, "/api/skills")).json()) as { rev: string };
+    const r = await op(v, `/api/notes/${noteId}?erase_history=true&if_skills_rev=${encodeURIComponent(rev)}`, { method: "DELETE" });
+    expect(r.status, await r.clone().text()).toBe(200);
+    expect(await inR2(r2Key(v, path))).toBe(false);
+    expect(await pending(v)).toEqual([]);
+    // A plain delete in the same kind of transaction still waits for the snapshots, as its own.
+    const { rev: rev2 } = (await (await op(v, "/api/skills")).json()) as { rev: string };
+    const d = await op(v, `/api/notes/${other.noteId}?if_skills_rev=${encodeURIComponent(rev2)}`, { method: "DELETE" });
+    expect(d.status).toBe(200);
+    expect(await inR2(r2Key(v, other.path))).toBe(true);
+    expect(await pending(v)).toHaveLength(1);
+    // ...and erasing it later still finds it by its note.
+    const e = await op(v, "/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delete-note", arguments: { id: other.noteId, erase_history: true } } }),
+    });
+    expect(e.status).toBe(200);
+    expect(await inR2(r2Key(v, other.path))).toBe(false);
+    expect(await pending(v)).toEqual([]);
   });
 
   it("erase of a note already deleted: its files, pending for snapshots, go now", async () => {

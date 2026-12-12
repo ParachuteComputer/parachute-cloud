@@ -78,7 +78,7 @@ describe("owner write evolves types over REST (/api/types/*)", () => {
     expect(read.status).toBe(200);
     expect(JSON.stringify(await read.json())).toMatch(/guest[\s\S]*number|number[\s\S]*guest/);
     await runInDurableObject(env.VAULT.get(env.VAULT.idFromName(v)), async (_inst, state) => {
-      const row = [...state.storage.sql.exec("SELECT created_by, created_via FROM tags WHERE name = 'episode'")][0] as any;
+      const row = [...state.storage.sql.exec("SELECT created_by, created_via FROM types WHERE name = 'episode'")][0] as any;
       expect(row.created_via).toBe("key:podcast-studio");
     });
   });
@@ -272,13 +272,13 @@ describe("owner write evolves types over MCP (manage-types + doctor title matchi
     });
     expect(inv2.ok, inv2.text).toBe(true);
 
-    // Doctor detects plain-text title matches as declared_reference_gap with target_tags remedy.
+    // Doctor detects plain-text title matches as declared_reference_gap; its remedy names target_types (Schema 34).
     const doc = await callTool(v, b, "doctor", {});
     expect(doc.ok, doc.text).toBe(true);
     const findings = JSON.parse(doc.text).findings as any[];
     const refGap = findings.find((f) => f.type === "declared_reference_gap" && f.subject === "client");
     expect(refGap, JSON.stringify(findings)).toBeTruthy();
-    expect(String(refGap.remedy)).toContain('target_tags: ["client"]');
+    expect(String(refGap.remedy)).toContain('target_types: ["client"]');
 
     // Another AI (claude-b) performs lossless evolution on types claude-a created:
     // 1. string -> reference with target_tags: ["client"]

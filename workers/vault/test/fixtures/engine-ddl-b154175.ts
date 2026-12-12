@@ -1,24 +1,33 @@
 /**
  * The engine's DDL on a fresh SQLite file, as written by the ROLLBACK engine:
- * parachute-vault f147e34 core (the cloud's engine pin before cloud#329).
+ * parachute-core b154175f (packages/vault/core), Schema 35, the engine pin of
+ * T-700 C-2. That pin is a one-way schema crossing (32 -> 35: types split from
+ * tags, one links table). The engines before it write schema 32: the old
+ * rollback engine (parachute-vault f147e34, this fixture's predecessor
+ * engine-ddl-f147e34.ts) and the previous pin (parachute-core 8ed99b88, which
+ * reads at most schema 33) refuse a vault this engine wrote
+ * (NewerSchemaError). So from this pin on the rollback target is this engine
+ * itself; going back past it is not a redeploy.
  * Generated under bun:sqlite: that engine's BunSqliteStore on `:memory:`, then
- * four notes that create the lazy link tables (an unresolved and an ambiguous
- * wikilink: "x [[Nowhere]]", A/Same, B/Same, "[[Same]]"), then
+ * the same four notes as before ("x [[Nowhere]]", A/Same, B/Same, "[[Same]]";
+ * at Schema 35 their unresolved and ambiguous links are rows of `links`), then
  *   SELECT type, name, tbl_name, sql FROM sqlite_master
  *   WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name
- * parachute-core 54475a5 and a9c9024 produce the identical list (checked when
- * this file was written). engine-upgrade.test.ts compares a fresh DO against
- * it: while they match, a rollback to f147e34 opens what the current engine
- * wrote. A pin bump that changes the DDL or SCHEMA_VERSION fails there and
- * must decide the rollback story before this fixture moves.
+ * The additions the f147e34 comparison carved out (idx_notes_path_nocase, the
+ * 0.9.3 search objects, tags.kind/created_by/created_via,
+ * note_versions.via_kind, key_names) are this engine's own DDL now, so they
+ * are in the list and need no carve-out. engine-upgrade.test.ts compares a
+ * fresh DO against it: while they match, a rollback to b154175f opens what
+ * the current engine wrote. A pin bump that changes the DDL or SCHEMA_VERSION
+ * fails there and must decide the rollback story before this fixture moves.
  */
-export const ROLLBACK_ENGINE = "parachute-vault f147e34620322c53395d810b8496801ffa1748b3";
+export const ROLLBACK_ENGINE = "parachute-core b154175f7db3fed2ee9a0bb4757d916649e2e7e4";
 export const ROLLBACK_ENGINE_DDL: {
   schema_version: number;
   objects: { type: string; name: string; tbl_name: string; sql: string | null }[];
 } =
 {
- "schema_version": 32,
+ "schema_version": 35,
  "objects": [
   {
    "type": "index",
@@ -28,21 +37,15 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "index",
+   "name": "idx_attachments_path",
+   "tbl_name": "attachments",
+   "sql": "CREATE INDEX idx_attachments_path ON attachments(path)"
+  },
+  {
+   "type": "index",
    "name": "idx_history_compact_candidates",
    "tbl_name": "history_compact_state",
    "sql": "CREATE INDEX idx_history_compact_candidates ON history_compact_state(refused, stored DESC)"
-  },
-  {
-   "type": "index",
-   "name": "idx_links_source",
-   "tbl_name": "links",
-   "sql": "CREATE INDEX idx_links_source ON links(source_id)"
-  },
-  {
-   "type": "index",
-   "name": "idx_links_target",
-   "tbl_name": "links",
-   "sql": "CREATE INDEX idx_links_target ON links(target_id)"
   },
   {
    "type": "index",
@@ -136,6 +139,12 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "index",
+   "name": "idx_notes_path_nocase",
+   "tbl_name": "notes",
+   "sql": "CREATE INDEX idx_notes_path_nocase ON notes(path COLLATE NOCASE) WHERE path IS NOT NULL"
+  },
+  {
+   "type": "index",
    "name": "idx_notes_updated",
    "tbl_name": "notes",
    "sql": "CREATE INDEX idx_notes_updated ON notes(updated_at, id)"
@@ -148,15 +157,45 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "index",
+   "name": "idx_record_types_note",
+   "tbl_name": "record_types",
+   "sql": "CREATE INDEX idx_record_types_note ON record_types(note_id, type_name)"
+  },
+  {
+   "type": "index",
    "name": "idx_tokens_vault_name",
    "tbl_name": "tokens",
    "sql": "CREATE INDEX idx_tokens_vault_name ON tokens(vault_name)"
   },
   {
-   "type": "table",
-   "name": "ambiguous_wikilinks",
-   "tbl_name": "ambiguous_wikilinks",
-   "sql": "CREATE TABLE ambiguous_wikilinks (\n      source_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,\n      target_path TEXT NOT NULL COLLATE NOCASE,\n      relationship TEXT NOT NULL DEFAULT 'wikilink',\n      candidate_count INTEGER NOT NULL DEFAULT 0,\n      PRIMARY KEY (source_id, target_path, relationship)\n    )"
+   "type": "index",
+   "name": "links_by_was",
+   "tbl_name": "links",
+   "sql": "CREATE INDEX links_by_was ON links(was_id) WHERE state = 'orphaned'"
+  },
+  {
+   "type": "index",
+   "name": "links_by_words",
+   "tbl_name": "links",
+   "sql": "CREATE INDEX links_by_words ON links(text_key, state) WHERE state <> 'external'"
+  },
+  {
+   "type": "index",
+   "name": "links_ext",
+   "tbl_name": "links",
+   "sql": "CREATE INDEX links_ext ON links(text_key, relationship, created_at) WHERE state = 'external'"
+  },
+  {
+   "type": "index",
+   "name": "links_in",
+   "tbl_name": "links",
+   "sql": "CREATE INDEX links_in ON links(target_id, relationship) WHERE target_id IS NOT NULL"
+  },
+  {
+   "type": "index",
+   "name": "record_types_by_type",
+   "tbl_name": "record_types",
+   "sql": "CREATE INDEX record_types_by_type ON record_types(type_name, note_id)"
   },
   {
    "type": "table",
@@ -196,9 +235,15 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "table",
+   "name": "key_names",
+   "tbl_name": "key_names",
+   "sql": "CREATE TABLE key_names (via TEXT PRIMARY KEY, name TEXT, kind TEXT, seen_at TEXT NOT NULL)"
+  },
+  {
+   "type": "table",
    "name": "links",
    "tbl_name": "links",
-   "sql": "CREATE TABLE links (\n  source_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,\n  target_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,\n  relationship TEXT NOT NULL,\n  metadata TEXT DEFAULT '{}',\n  created_at TEXT NOT NULL,\n  UNIQUE(source_id, target_id, relationship)\n)"
+   "sql": "CREATE TABLE links (\n  source_id    TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,\n  via          TEXT NOT NULL CONSTRAINT links_via CHECK (via IN ('body', 'field', 'direct')),\n  relationship TEXT NOT NULL,\n  written      TEXT NOT NULL,\n  text_key     TEXT NOT NULL,\n  state        TEXT NOT NULL CONSTRAINT links_state CHECK (state IN ('bound', 'missing', 'ambiguous', 'orphaned', 'external')),\n  target_id    TEXT REFERENCES notes(id),\n  was_id       TEXT,\n  scope        TEXT,\n  bound_at     TEXT,\n  metadata     TEXT NOT NULL DEFAULT '{}',\n  created_at   TEXT NOT NULL,\n  CONSTRAINT links_bound CHECK (\n    (state = 'bound' AND target_id IS NOT NULL AND bound_at IS NOT NULL) OR (state <> 'bound' AND target_id IS NULL AND bound_at IS NULL)\n  ),\n  CONSTRAINT links_orphaned CHECK ((state = 'orphaned') = (was_id IS NOT NULL)),\n  CONSTRAINT links_external CHECK (state <> 'external' OR (scope IS NULL AND was_id IS NULL)),\n  PRIMARY KEY (source_id, via, relationship, text_key)\n)"
   },
   {
    "type": "table",
@@ -228,7 +273,7 @@ export const ROLLBACK_ENGINE_DDL: {
    "type": "table",
    "name": "note_versions",
    "tbl_name": "note_versions",
-   "sql": "CREATE TABLE note_versions (\n  note_id       TEXT NOT NULL,\n  version_ix    INTEGER NOT NULL,\n  content_hash  TEXT REFERENCES note_blobs(hash),\n  path          TEXT,\n  metadata      TEXT,\n  extension     TEXT,\n  superseded_at TEXT NOT NULL,\n  actor         TEXT,\n  via           TEXT,\n  op            TEXT NOT NULL,\n  content_len   INTEGER NOT NULL,\n  encoding      TEXT,\n  created_at    TEXT,\n  PRIMARY KEY (note_id, version_ix)\n)"
+   "sql": "CREATE TABLE note_versions (\n  note_id       TEXT NOT NULL,\n  version_ix    INTEGER NOT NULL,\n  content_hash  TEXT REFERENCES note_blobs(hash),\n  path          TEXT,\n  metadata      TEXT,\n  extension     TEXT,\n  superseded_at TEXT NOT NULL,\n  actor         TEXT,\n  via           TEXT,\n  -- The write stamp (0.9.1): the kind of the key in via (person, agent, app, service), NULL when via is no named\n  -- key. Additive, with no schema number: see ensureRevisionKeyKind.\n  via_kind      TEXT,\n  op            TEXT NOT NULL,\n  content_len   INTEGER NOT NULL,\n  encoding      TEXT,\n  created_at    TEXT,\n  -- Schema 35 (D7): on a delete version only, the outgoing links the record wrote (JSON), for its restore.\n  links         TEXT,\n  PRIMARY KEY (note_id, version_ix)\n)"
   },
   {
    "type": "table",
@@ -238,9 +283,15 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "table",
+   "name": "notes_field_text",
+   "tbl_name": "notes_field_text",
+   "sql": "CREATE TABLE notes_field_text (\n  note_id TEXT PRIMARY KEY,\n  text TEXT NOT NULL\n) WITHOUT ROWID"
+  },
+  {
+   "type": "table",
    "name": "notes_fts",
    "tbl_name": "notes_fts",
-   "sql": "CREATE VIRTUAL TABLE notes_fts USING fts5(\n  path,\n  content,\n  content='notes',\n  content_rowid='rowid',\n  tokenize='porter unicode61'\n)"
+   "sql": "CREATE VIRTUAL TABLE notes_fts USING fts5(\n  path,\n  content,\n  fields,\n  content='notes_fts_source',\n  content_rowid='rid',\n  tokenize='porter unicode61'\n)"
   },
   {
    "type": "table",
@@ -280,6 +331,12 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "table",
+   "name": "record_types",
+   "tbl_name": "record_types",
+   "sql": "CREATE TABLE record_types (\n  note_id   TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,\n  type_name TEXT NOT NULL REFERENCES types(name) ON UPDATE CASCADE,\n  PRIMARY KEY (note_id, type_name)\n)"
+  },
+  {
+   "type": "table",
    "name": "schema_version",
    "tbl_name": "schema_version",
    "sql": "CREATE TABLE schema_version (\n  version INTEGER PRIMARY KEY,\n  applied_at TEXT NOT NULL\n)"
@@ -288,7 +345,7 @@ export const ROLLBACK_ENGINE_DDL: {
    "type": "table",
    "name": "tags",
    "tbl_name": "tags",
-   "sql": "CREATE TABLE tags (\n  name TEXT PRIMARY KEY,\n  description TEXT,\n  fields TEXT,\n  relationships TEXT,\n  parent_names TEXT,\n  created_at TEXT,\n  updated_at TEXT\n)"
+   "sql": "CREATE TABLE tags (\n  name        TEXT PRIMARY KEY,\n  description TEXT,\n  created_at  TEXT,\n  updated_at  TEXT,\n  created_by  TEXT,\n  created_via TEXT\n)"
   },
   {
    "type": "table",
@@ -304,27 +361,45 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "table",
-   "name": "unresolved_wikilinks",
-   "tbl_name": "unresolved_wikilinks",
-   "sql": "CREATE TABLE unresolved_wikilinks (\n      source_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,\n      target_path TEXT NOT NULL COLLATE NOCASE,\n      relationship TEXT NOT NULL DEFAULT 'wikilink',\n      PRIMARY KEY (source_id, target_path, relationship)\n    )"
+   "name": "types",
+   "tbl_name": "types",
+   "sql": "CREATE TABLE types (\n  name          TEXT PRIMARY KEY,\n  description   TEXT,\n  fields        TEXT NOT NULL DEFAULT '{}',\n  parents       TEXT NOT NULL DEFAULT '[]',\n  relationships TEXT,\n  origin        TEXT NOT NULL DEFAULT 'user',\n  hidden        INTEGER NOT NULL DEFAULT 0,\n  created_at    TEXT,\n  updated_at    TEXT,\n  created_by    TEXT,\n  created_via   TEXT\n)"
+  },
+  {
+   "type": "trigger",
+   "name": "links_orphan_target",
+   "tbl_name": "notes",
+   "sql": "CREATE TRIGGER links_orphan_target BEFORE DELETE ON notes BEGIN\n  UPDATE links SET state = 'orphaned', was_id = OLD.id, target_id = NULL, bound_at = NULL\n   WHERE target_id = OLD.id AND source_id <> OLD.id;\nEND"
   },
   {
    "type": "trigger",
    "name": "notes_fts_delete",
    "tbl_name": "notes",
-   "sql": "CREATE TRIGGER notes_fts_delete AFTER DELETE ON notes BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content);\nEND"
+   "sql": "CREATE TRIGGER notes_fts_delete AFTER DELETE ON notes BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = old.id), ''));\n  DELETE FROM notes_field_text WHERE note_id = old.id;\nEND"
   },
   {
    "type": "trigger",
    "name": "notes_fts_insert",
    "tbl_name": "notes",
-   "sql": "CREATE TRIGGER notes_fts_insert AFTER INSERT ON notes BEGIN\n  INSERT INTO notes_fts(rowid, path, content) VALUES (new.rowid, COALESCE(new.path, ''), new.content);\nEND"
+   "sql": "CREATE TRIGGER notes_fts_insert AFTER INSERT ON notes BEGIN\n  DELETE FROM notes_field_text WHERE note_id = new.id;\n  INSERT INTO notes_field_text(note_id, text) SELECT new.id, t FROM (SELECT COALESCE(CASE WHEN json_valid(new.metadata) THEN (SELECT group_concat(CASE type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE value END, ' ') FROM json_tree(new.metadata) WHERE type NOT IN ('object', 'array')) END, '') AS t) WHERE t <> '';\n  INSERT INTO notes_fts(rowid, path, content, fields) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''));\nEND"
   },
   {
    "type": "trigger",
    "name": "notes_fts_update",
    "tbl_name": "notes",
-   "sql": "CREATE TRIGGER notes_fts_update AFTER UPDATE OF content, path ON notes BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content);\n  INSERT INTO notes_fts(rowid, path, content) VALUES (new.rowid, COALESCE(new.path, ''), new.content);\nEND"
+   "sql": "CREATE TRIGGER notes_fts_update AFTER UPDATE OF content, path, metadata ON notes\nWHEN old.content IS NOT new.content OR old.path IS NOT new.path OR old.metadata IS NOT new.metadata BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = old.id), ''));\n  DELETE FROM notes_field_text WHERE note_id = old.id;\n  INSERT OR REPLACE INTO notes_field_text(note_id, text) SELECT new.id, t FROM (SELECT COALESCE(CASE WHEN json_valid(new.metadata) THEN (SELECT group_concat(CASE type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE value END, ' ') FROM json_tree(new.metadata) WHERE type NOT IN ('object', 'array')) END, '') AS t) WHERE t <> '';\n  INSERT INTO notes_fts(rowid, path, content, fields) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''));\nEND"
+  },
+  {
+   "type": "view",
+   "name": "notes_fts_source",
+   "tbl_name": "notes_fts_source",
+   "sql": "CREATE VIEW notes_fts_source AS\n  SELECT n.rowid AS rid, COALESCE(n.path, '') AS path, n.content AS content, COALESCE(f.text, '') AS fields\n  FROM notes n LEFT JOIN notes_field_text f ON f.note_id = n.id"
+  },
+  {
+   "type": "view",
+   "name": "record_names",
+   "tbl_name": "record_names",
+   "sql": "CREATE VIEW record_names AS\n  SELECT note_id, type_name AS name, 'type' AS space FROM record_types\n  UNION ALL\n  SELECT note_id, tag_name AS name, 'tag' AS space FROM note_tags"
   }
  ]
 };

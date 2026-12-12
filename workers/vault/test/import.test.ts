@@ -31,11 +31,14 @@ async function firstPartyToken(vault: string): Promise<string> {
  *  (4-byte binary). Mirrors the restore suite's seed so the two doors are
  *  exercised over the same shape. */
 async function seedSource(v: string): Promise<{ noteId: string; attachmentPath: string }> {
-  await op(v, "/api/tags/project", {
+  // A tag with fields is a type since Schema 34: `PUT /api/tags` with fields is refused (use_types_endpoint), so the
+  // definition goes through `/api/types`. Asserted, so a refused seed can't leave the schema checks below vacuous.
+  const def = await op(v, "/api/types/project", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ description: "a project tag", fields: { priority: { type: "integer", indexed: true } } }),
   });
+  expect(def.status, await def.clone().text()).toBeLessThan(300);
   const a = await createNote(v, {
     content: "alpha note #project — links to [[notes/beta]]",
     path: "notes/alpha",

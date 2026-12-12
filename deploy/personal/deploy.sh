@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# deploy/personal/deploy.sh PROFILE [EVIDENCE_DIR]: deploy the personal door (door/0.9) to the profile's own Cloudflare
+# deploy/personal/deploy.sh PROFILE [EVIDENCE_DIR] [--confirm-schema-upgrade] [--allow-format-1-export]: deploy the personal door (door/0.9) to the profile's own Cloudflare
 # account: with your own wrangler sign-in (`wrangler login`, or CLOUDFLARE_API_TOKEN), or inside ONE sealed job
 # (README.md; the card's templates: d1-write, r2-admin, workers-scripts-write), where each wrangler call gets its own
 # short-lived child key through ./wr. Idempotent: run it again to upgrade in place.
 #   1 refusals: the job's account is the profile's, never a Parachute account; the engine pin is 0.9; clean checkout
-#   2 the workers.dev subdomain (asked of the account unless the profile names it)
+#   2 the workers.dev subdomain (asked of the account unless the profile names it); then schema-guard.sh: an upgrade
+#     that moves the vaults' schema forward is one way, so it needs --confirm-schema-upgrade and exports every vault
+#     into PRIVATE/pre-upgrade-exports/ first; a pre-format-2 export also needs --allow-format-1-export (schema-guard.sh)
 #   3 R2 bucket <PREFIX>-vault (attachments and the nightly snapshots), created if missing
 #   4 D1 <PREFIX>-identity, created if missing; render the two wrangler configs
 #   5 vault worker; identity's D1 migrations; identity worker; its OPS_RUN_TOKEN (a random one, kept in PRIVATE)
@@ -12,6 +14,16 @@
 # PRIVATE (default: <profile dir>/private, 0700) holds what must not be printed: the OPS token, and for a rehearsal
 # profile (OWNER_PUBKEY=rehearsal) made-up owner and admin keys. Nothing secret is printed.
 set -uo pipefail
+CONFIRM_SCHEMA_UPGRADE=0; ALLOW_FORMAT_1_EXPORT=0; POS=()
+for a in "$@"; do
+  case "$a" in
+    --confirm-schema-upgrade) CONFIRM_SCHEMA_UPGRADE=1 ;;
+    --allow-format-1-export) ALLOW_FORMAT_1_EXPORT=1 ;;
+    -*) echo "refused: unknown flag $a (--confirm-schema-upgrade, --allow-format-1-export)" >&2; exit 2 ;;
+    *) POS+=("$a") ;;
+  esac
+done
+set -- "${POS[@]}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"
 PROFILE="$(cd "$(dirname "${1:?profile}")" && pwd)/$(basename "$1")"
 EVID="$(mkdir -p "${2:-$(dirname "$PROFILE")/evidence}" && cd "${2:-$(dirname "$PROFILE")/evidence}" && pwd)"
@@ -69,6 +81,15 @@ if [ -z "$SUB" ]; then
 fi
 [ -n "$SUB" ] || fail "the account has no workers.dev subdomain (or it couldn't be read); set WORKERS_SUBDOMAIN"
 step "account ok; workers.dev subdomain $SUB; core $CORE_VERSION; cloud $(git -C "$ROOT" rev-parse --short HEAD)"
+
+# The vault schema this engine runs, and what the deployed vault worker runs: a one-way upgrade needs a yes and an
+# export of every vault first (schema-guard.sh). A fresh install passes untouched.
+CORE_DIR="$(. "$ROOT/scripts/core-source.env"; echo "${PARACHUTE_CORE_REPO:-$ROOT/../parachute-core}/${CORE_ENGINE_DIR:-packages/vault/core}")"
+SCHEMA="$(sed -n 's/^export const SCHEMA_VERSION = \([0-9][0-9]*\);.*/\1/p' "$CORE_DIR/src/schema.ts" 2>/dev/null | head -1)"
+[ -n "$SCHEMA" ] || die "can't read the engine's SCHEMA_VERSION ($CORE_DIR/src/schema.ts)"
+CONFIRM_SCHEMA_UPGRADE="$CONFIRM_SCHEMA_UPGRADE" ALLOW_FORMAT_1_EXPORT="$ALLOW_FORMAT_1_EXPORT" \
+  bash "$HERE/schema-guard.sh" "https://$PREFIX-identity.$SUB.workers.dev" "https://$PREFIX-vault.$SUB.workers.dev" "$SCHEMA" "$PRIVATE" \
+  || exit 2
 
 # --- 3 R2 bucket ---
 out="$("$WR" r2 bucket create "$PREFIX-vault" 2>&1)" || grep -qi "already exists" <<<"$out" || { grep -vi token <<<"$out" | tail -5; fail "r2 bucket create"; }

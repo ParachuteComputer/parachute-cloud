@@ -62,7 +62,7 @@ const tool = async (v: string, token: string, name: string, args: Record<string,
 async function world(prefix: string) {
   const v = freshVault(prefix);
   for (const t of ["recipe", "journal"]) {
-    expect((await op(v, `/api/tags/${t}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "type", description: t }) })).status).toBe(200);
+    expect((await op(v, `/api/types/${t}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ description: t }) })).status).toBe(200);
   }
   const j1 = await createNote(v, { path: "diary/today", content: "a private zqword entry", tags: ["journal"] });
   const r1 = await createNote(v, { path: "food/soup", content: "soup, as in [[diary/today]]", tags: ["recipe"] });
@@ -135,12 +135,14 @@ describe("a key held to recipes, at the REST door", () => {
     const k = await typedKey(v, "claude-w");
     for (const [method, path] of [
       ["GET", "/export"], ["GET", "/history/deleted"], ["GET", "/doctor"], ["GET", "/find-path?from=a&to=b"],
-      ["GET", "/storage/x"], ["GET", "/grants"], ["PUT", "/tags/recipe"], ["GET", "/notes?aggregate[group_by]=tag"],
+      ["GET", "/grants"], ["PUT", "/tags/recipe"], ["GET", "/notes?aggregate[group_by]=tag"],
       ["POST", "/packs/core"], ["PATCH", "/vault"], ["GET", "/health"],
     ] as const) {
       const r = await rest(v, k, path, { method, ...(method === "PUT" || method === "PATCH" || method === "POST" ? { body: "{}" } : {}) });
       expect(r.status, `${method} ${path}`).toBe(403);
     }
+    // A file's bytes are per file, as on a box (T-684): a file no visible record holds is a 404, never the whole vault.
+    expect((await rest(v, k, "/storage/2026-01-01/x.png")).status).toBe(404);
     // the type door's write is refused too (a narrowed key never defines types)
     expect((await rest(v, k, "/types/recipe", { method: "PUT", body: JSON.stringify({ fields: { x: { type: "string" } } }) })).status).toBe(403);
   });
@@ -307,7 +309,7 @@ describe("review round 1 (#439): the paths a typed key must not see through", ()
 
   it("a hidden type's schema never shows in validation_status, at REST or MCP", async () => {
     const { v } = await world("tkvalid");
-    expect((await op(v, "/api/tags/journal", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fields: { mood: { type: "string", required: true } } }) })).status).toBe(200);
+    expect((await op(v, "/api/types/journal", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fields: { mood: { type: "string", required: true } } }) })).status).toBe(200);
     const both = await createNote(v, { path: "food/both2", content: "both", tags: ["recipe", "journal"] });
     await fileGrant(v, "claude-v", { recipe: ALL });
     const k = await typedKey(v, "claude-v");
@@ -419,7 +421,7 @@ describe("review round 2 (#439, #440): more paths a typed key must not see throu
 
   it("a live socket follows the hierarchy now: a subtype moved out of the key's types stops streaming", async () => {
     const { v } = await world("tklivemove");
-    expect((await op(v, "/api/tags/soup", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "type", parent_names: ["recipe"] }) })).status).toBe(200);
+    expect((await op(v, "/api/types/soup", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_names: ["recipe"] }) })).status).toBe(200);
     await fileGrant(v, "claude-lm", { recipe: ALL });
     const k = await typedKey(v, "claude-lm");
     const res = await SELF.fetch(`${base(v)}/api/subscribe`, { headers: { Upgrade: "websocket" } });
@@ -431,7 +433,7 @@ describe("review round 2 (#439, #440): more paths a typed key must not see throu
     for (let i = 0; i < 100 && !frames.some((f) => f.type === "snapshot" && f.done); i++) await new Promise((r) => setTimeout(r, 50));
     // Moving soup out from under the key's type changes what the key reaches: the tag-change guard (T-576 C2) refuses
     // admin 409 tag_in_use until it passes force.
-    const moveOut = (q: string) => op(v, `/api/tags/soup${q}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_names: ["journal"] }) });
+    const moveOut = (q: string) => op(v, `/api/types/soup${q}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_names: ["journal"] }) });
     expect((await moveOut("")).status).toBe(409);
     expect((await moveOut("?force=true")).status).toBe(200);
     await createNote(v, { content: "a soup that is now a journal's", tags: ["soup"] });
@@ -496,7 +498,10 @@ describe("review round 3 (#439): a typed key searches, and can't unpublish by re
     expect(mNone.text).not.toContain("zqword entry");
   });
 
-  it("after a full page of hidden matches there is no any-word fallback: no false 'no record holds every word'", async () => {
+  // The engine decides the any-word fallback on what the key sees (core #227, fix 8; parachute-core's
+  // contracts/suites/mcp/search-any-word.test.ts): no visible record holds every word, so the key gets its partial
+  // answer from its own records, and a hidden record that holds every word is never named or counted.
+  it("a hidden record holding every word doesn't stop the key's any-word answer, and never shows in it", async () => {
     const { v } = await world("tkanyfull");
     // The hidden record holds both words; the visible one holds one, in its path (ranked high in an any-word search).
     await createNote(v, { path: "diary/dinner", content: `${"a long day of nothing much. ".repeat(20)}qalpha qbeta`, tags: ["journal"] });
@@ -506,11 +511,13 @@ describe("review round 3 (#439): a typed key searches, and can't unpublish by re
     await fileGrant(v, "claude-af", { recipe: ALL });
     const k = await typedKey(v, "claude-af");
     const r = await rest(v, k, "/notes?search=qalpha%20qbeta&limit=1");
-    expect(await r.clone().json()).toEqual([]);
-    expect(r.headers.get("X-Parachute-Warnings") ?? "").not.toContain("search_any_word");
+    expect(((await r.clone().json()) as any[]).map((n) => n.path)).toEqual(["food/qalpha"]);
+    expect(decodeURIComponent(r.headers.get("X-Parachute-Warnings") ?? "")).toContain("search_any_word");
+    // MCP still runs through Cloud's own typed-key wrapper (mcp-tag-scope.ts, retired in C-7), which answers this one
+    // with nothing rather than the partial answer; until then it must still never name a hidden record.
     const m = await tool(v, k, "query-notes", { search: "qalpha qbeta", limit: 1 });
-    expect(m.text).not.toContain("search_any_word");
-    expect(m.text).not.toContain("food/qalpha");
+    expect(m.text).not.toContain("diary/");
+    expect(JSON.stringify(await r.clone().json())).not.toContain("diary/");
   });
 
   it("an MCP cursor walk never names a hidden record, and a search with a cursor is refused", async () => {
@@ -552,9 +559,11 @@ describe("review round 3 (#439): a typed key searches, and can't unpublish by re
     for (const path of ["/food/pub", "food//pub", " food/pub"]) expect((await post({ path, ...replace })).status, path).toBe(403);
     expect((await post({ notes: [{ path: "food/pub", ...replace }] })).status).toBe(403);
     // decoys that would steer a lookup other than the handler's: a sibling at the same path with another extension,
-    // and a record whose id is the path
+    // and a record whose id is the path (a device-chosen id must be a ULID now, so that one can't be planted at all)
     expect((await post({ path: "food/pub", extension: "txt", content: "sibling", tags: ["recipe"] })).status).toBe(201);
-    expect((await post({ id: "food/pub", path: "food/decoy", content: "decoy", tags: ["recipe"] })).status).toBe(201);
+    const idDecoy = await post({ id: "food/pub", path: "food/decoy", content: "decoy", tags: ["recipe"] });
+    expect(idDecoy.status).toBe(400);
+    expect(((await idDecoy.json()) as any).error_type).toBe("invalid_id");
     expect((await post({ path: "food/pub", ...replace })).status).toBe(403);
     expect(((await (await op(v, `/api/notes/${pub.id}`)).json()) as any).metadata?.published).toBe(true);
     // a state transition on `published` sets the flag directly: refused both ways, at both REST doors
@@ -579,7 +588,7 @@ describe("check beyond the cap (#439): a type's default can't publish for a type
   it("a default published: true is a publish, at REST and MCP, as the engine counts it", async () => {
     const { v, r1 } = await world("tkdefault");
     const json = { "Content-Type": "application/json" };
-    expect((await op(v, "/api/tags/dessert", { method: "PUT", headers: json, body: JSON.stringify({ kind: "type", fields: { published: { type: "boolean", default: true } } }) })).status).toBe(200);
+    expect((await op(v, "/api/types/dessert", { method: "PUT", headers: json, body: JSON.stringify({ fields: { published: { type: "boolean", default: true } } }) })).status).toBe(200);
     await fileGrant(v, "claude-df", { recipe: ALL, dessert: ALL });
     const k = await typedKey(v, "claude-df");
     const published = async (id: string) => ((await (await op(v, `/api/notes/${id}`)).json()) as any).metadata?.published;
@@ -624,8 +633,8 @@ describe("links into the person's Parachute app (core #181) on this door", () =>
     expect(changed.out.open_in).toBeUndefined();
     // an applet that opens recipes in food/
     const applet = await tool(v, owner, "create-record", {
-      path: "Applets/Cookbook", extension: "tsx", tags: ["applet"], body: "export default () => null;",
-      fields: { applet: { contract: 2, id: "cookbook", name: "Cookbook", access: [{ vault: "here", allow: [{ path: "food/", verbs: ["read"] }] }] }, opens: [{ type: "recipe", path: "food/" }] },
+      path: "Applets/Cookbook", extension: "tsx", types: ["parachute/applet"], body: "export default () => null;",
+      fields: { contract: 2, slug: "cookbook", name: "Cookbook", access: [{ vault: "here", allow: [{ path: "food/", verbs: ["read"] }] }], opens: [{ type: "recipe", path: "food/" }] },
     });
     expect(applet.ok, applet.text).toBe(true);
     expect(applet.out.warnings).toBeUndefined();
@@ -642,10 +651,15 @@ describe("links into the person's Parachute app (core #181) on this door", () =>
     expect(typed.out.open_in).toBeUndefined();
     expect(typed.text).not.toContain("Cookbook");
     // the owner tags the recipe `applet` too: the key still gets a record's link, never an applet's address
-    expect((await op(v, `/api/notes/${r1}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tags: { add: ["applet"] }, force: true }) })).status).toBe(200);
+    expect((await op(v, `/api/notes/${r1}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tags: { add: ["parachute/applet"] }, metadata: { contract: 2, slug: "soup", name: "Soup" }, force: true }) })).status).toBe(200);
+    // (schema 34: a record of a built-in app type is written only by an unscoped key, so the key's write is refused,
+    // in words that name no applet and give no applet's address)
     const hidden = await tool(v, k, "update-record", { id: r1, body: "soup, by the key again", force: true });
-    expect(hidden.out.link).toBe(`https://app.test.example/v/${v}/n/${r1}`);
+    expect(hidden.ok).toBe(false);
+    expect(hidden.out?.error_type ?? hidden.text).toContain("builtin_class_forbidden");
     expect(hidden.text).not.toContain("/a/");
+    expect(hidden.text).not.toContain("Cookbook");
+    expect(hidden.text).not.toContain("applet");
     const seen = await tool(v, owner, "update-record", { id: r1, body: "soup, by the owner", force: true });
     expect(seen.out.link).toBe(`https://app.test.example/v/${v}/a/${r1}`);
   });
@@ -655,8 +669,9 @@ describe("the engine's applet_manifest warning (core #180) and a typed key", () 
   it("a key that can't see the `applet` tag isn't told of it in a write's reply; the owner's key is", async () => {
     // (the vault's name is in every reply's `link`, so it must not hold the word this test looks for)
     const { v, r1 } = await world("tkwarn");
-    // the owner tags the recipe `applet` too: a record the app can't run as an applet (no manifest, not tsx)
-    expect((await op(v, `/api/notes/${r1}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tags: { add: ["applet"] }, force: true }) })).status).toBe(200);
+    // the owner tags the recipe `applet` too: a record the app can't run as an applet (not tsx; schema 34's built-in
+    // `parachute/applet` requires its manifest's contract, slug and name, so those are given)
+    expect((await op(v, `/api/notes/${r1}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tags: { add: ["parachute/applet"] }, metadata: { contract: 2, slug: "soup", name: "Soup" }, force: true }) })).status).toBe(200);
     // the owner's write key: the write's reply says so (the engine's warning reaches this door)
     const owner = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write` });
     const told = await tool(v, owner, "update-note", { id: r1, content: "soup, by the owner", force: true });
@@ -665,13 +680,14 @@ describe("the engine's applet_manifest warning (core #180) and a typed key", () 
     // a key held to recipes: the write lands, and nothing in its reply names the tag it can't see
     await fileGrant(v, "claude-ap", { recipe: ALL });
     const k = await typedKey(v, "claude-ap");
+    // Schema 34: the record is now a built-in app record, which only an unscoped key writes, so the key's write is
+    // refused (builtin_class_forbidden); the refusal names no applet either.
     const upd = await tool(v, k, "update-note", { id: r1, content: "soup, by the key", force: true });
-    expect(upd.ok, upd.text).toBe(true);
-    expect(upd.out.tags).toEqual(["recipe"]);
+    expect(upd.ok, upd.text).toBe(false);
+    expect(upd.text).toContain("builtin_class_forbidden");
     expect(upd.text).not.toContain("applet");
-    expect(upd.out.link).toBe(`https://app.test.example/v/${v}/n/${r1}`);
     const rec = await tool(v, k, "update-record", { id: r1, body: "soup, by the key again", force: true });
-    expect(rec.ok, rec.text).toBe(true);
+    expect(rec.ok, rec.text).toBe(false);
     expect(rec.text).not.toContain("applet");
   });
 });

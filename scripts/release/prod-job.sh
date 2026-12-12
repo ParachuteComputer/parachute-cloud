@@ -17,7 +17,8 @@
 # check-triggers.sh refuses a release that changes routes, crons or DO migrations). A rollback is both workers under
 # one key, kept the last 180 s of the window. Exit (also in <evidence dir>/exit-code.txt): 0 shipped and checked; 1
 # failed and rolled back (proven); 2 refused, nothing changed; 3 the health gate said something got worse, nothing
-# deployed; 4 a rollback that could not be proven: the "!!" lines give the commands to run by hand. Nothing secret
+# deployed; 4 a rollback that could not be proven: the "!!" lines give the commands to run by hand; 5 (FORWARD_ONLY_VAULT=1)
+# identity rolled back, the vault stays on its new version and fixes forward: the "!!" lines give the next step. Nothing secret
 # printed. Rehearsed by T-413's harness (fake wrangler, curl, sealed CLI; the real deploy-prod.sh).
 # Inputs by env, each checked against production before anything changes: EXPECT_LIVE_VAULT / EXPECT_LIVE_IDENTITY (the
 # versions production runs, the rollback targets) and PROD_LIVE (the commit they were built from, for check-triggers.sh);
@@ -33,6 +34,14 @@
 # then passes only if every worse finding is one of them, and deploy-prod.sh gets HEALTH_GATE=ack for its own read of
 # the gate seconds later; anything else worse stops the job as before (exit 3). The full report stays in
 # <evidence dir>/private (0700); the log gets counts only.
+# FORWARD_ONLY_VAULT=1: forward-only vault mode (T-700 C-2), for a release whose engine moves the vault's SQLite schema
+# forward. A vault Durable Object that has booted the new engine is migrated for good, and an older vault worker can't
+# read it, so once the vault worker has deployed it is NEVER rolled back: any failure rolls back identity alone (the new
+# vault takes the old identity's tokens) and the job stops with exit 5 and the fix-forward step. Required, not guessed:
+# the job refuses (exit 2) when the pinned engine's SCHEMA_VERSION (core schema.ts) is above PROD_VAULT_SCHEMA (the
+# schema production's vault runs; default below) and FORWARD_ONLY_VAULT is not 1. After such a release, set
+# PROD_VAULT_SCHEMA to the new schema; a pinned schema below PROD_VAULT_SCHEMA is refused (that worker can't read the
+# vaults). Not with CUTOVER_DROP_MCP_ROUTES (retired; its own rollback order).
 set -uo pipefail
 CLOUD="$(cd "${1:?usage: prod-job.sh <cloud checkout> <sha> <evidence dir> <staging evidence dir>}" && pwd)"
 WANT="${2:?sha}"; EVID="$(mkdir -p "${3:?evidence dir}" && cd "$3" && pwd)"; STG="$(cd "${4:?staging evidence dir}" && pwd)"
@@ -42,6 +51,9 @@ CF_ACCOUNT=d5d7c8646c3b69ce9f16bfd12ecbe98a
 PROD_LIVE="${PROD_LIVE:-b77fc25}"
 OLD_VAULT="${EXPECT_LIVE_VAULT:-7a62e925-0b2c-4b6c-9d5c-0fb0eab55b35}"
 OLD_ID="${EXPECT_LIVE_IDENTITY:-2037efa6-7066-417e-83f0-19ce9e52198f}"
+# The vault engine schema production runs: 32 (b77fc25 pins core 53f956f, SCHEMA_VERSION 32; C-1's pin is 32 too).
+PROD_VAULT_SCHEMA="${PROD_VAULT_SCHEMA:-32}"
+FWD="${FORWARD_ONLY_VAULT:-0}"
 ISSUER=https://cloud.parachute.computer; MY=https://my.parachute.computer; VH=https://u.parachute.computer
 WINDOW_S="${WINDOW_S:-600}"
 # The broker refuses a mint with under 60 s left and revokes every key 30 s before the window ends; a mint can take
@@ -84,6 +96,17 @@ lives() {
 [ -z "$(git -C "$CLOUD" status --porcelain --untracked-files=no)" ] || refuse "checkout has local changes"
 CORE_WANT="$(. "$CLOUD/scripts/core-source.env"; echo "$PARACHUTE_CORE_REF")"
 [ "$(git -C "$CLOUD/../parachute-core" rev-parse HEAD)" = "$CORE_WANT" ] || refuse "core checkout is not the pin"
+# The vault's one-way schema boundary: the pinned engine's SCHEMA_VERSION against what production's vault runs.
+case "$FWD" in 0|1) ;; *) refuse "FORWARD_ONLY_VAULT is 1 or unset" ;; esac
+[[ "$PROD_VAULT_SCHEMA" =~ ^[0-9]+$ ]] || refuse "PROD_VAULT_SCHEMA is not a number"
+CORE_DIR="$(. "$CLOUD/scripts/core-source.env"; echo "${CORE_ENGINE_DIR:-packages/vault/core}")"
+NEW_SCHEMA="$(sed -n 's/^export const SCHEMA_VERSION = \([0-9][0-9]*\);.*/\1/p' "$CLOUD/../parachute-core/$CORE_DIR/src/schema.ts" 2>/dev/null | head -1)"
+[ -n "$NEW_SCHEMA" ] || refuse "can't read the pinned engine's SCHEMA_VERSION ($CORE_DIR/src/schema.ts)"
+[ "$NEW_SCHEMA" -ge "$PROD_VAULT_SCHEMA" ] || refuse "the pinned engine's schema $NEW_SCHEMA is older than production's vaults ($PROD_VAULT_SCHEMA): that vault worker can't read them"
+if [ "$NEW_SCHEMA" -gt "$PROD_VAULT_SCHEMA" ] && [ "$FWD" != 1 ]; then
+  refuse "the vault engine schema goes $PROD_VAULT_SCHEMA -> $NEW_SCHEMA, one way: an older vault worker can't read a migrated vault, so this release runs only with FORWARD_ONLY_VAULT=1 (the vault is never rolled back; it fixes forward)"
+fi
+[ "$FWD" = 1 ] && [ "${CUTOVER_DROP_MCP_ROUTES:-0}" = "1" ] && refuse "FORWARD_ONLY_VAULT=1 and CUTOVER_DROP_MCP_ROUTES=1 don't go together"
 HUB_WANT="$(. "$CLOUD/scripts/door-contract-source.env"; echo "$DOOR_CONTRACT_HUB_REF")"
 [ "$(git -C "$CLOUD/../parachute-hub" rev-parse HEAD)" = "$HUB_WANT" ] || refuse "hub checkout is not the door-contract pin"
 SPA_REF="$(. "$CLOUD/scripts/spa-source.env"; echo "$SPA_APP_REF")"; SPA_WANT="$(. "$CLOUD/scripts/spa-source.env"; echo "$SPA_APP_VERSION")"
@@ -126,6 +149,7 @@ trap 'rc=$?; if [ -f "$BK" ]; then mv -f "$BK" "$DS"; else rm -f "$DS"; fi; echo
 (umask 077; cp "$OPF" "$DS") && cmp -s "$OPF" "$DS" || refuse "could not put the operator address in place for smoke-prod"
 
 step "cloud $(git -C "$CLOUD" log --oneline -1 | cut -c1-70) (staged ${STAGED:0:7}); core ${CORE_WANT:0:7}; app $SPA_WANT"
+[ "$FWD" = 1 ] && step "forward-only vault: schema $PROD_VAULT_SCHEMA -> $NEW_SCHEMA; once deployed the vault is never rolled back, only identity"
 # Production must be exactly where we think it is, or the rollback targets are wrong.
 read -r LV LI <<<"$(lives)"; E0="$(edge)"
 echo "before: parachute-vault-do ${LV:-?}, parachute-identity ${LI:-?}, edge ${E0:-?}" | tee "$EVID/versions-before.txt"
@@ -136,8 +160,11 @@ echo "before: parachute-vault-do ${LV:-?}, parachute-identity ${LI:-?}, edge ${E
 # so an old vault never meets the new identity's skills_pin tokens),
 # no reads before it (rolling back a worker that never moved is a harmless new deployment of the same version), then
 # proof: the edge serves the old identity and the vault reads back old. Exit 1 when proven, 4 when not.
+# FORWARD_ONLY_VAULT=1: identity alone; the vault is never rolled back. Exit 1 when identity is proven back and the vault
+# never moved, 5 when identity is back and the vault stays on its new version (fix forward), 4 when identity isn't proven.
 rollback() {
-  local why="$1" out routes_ok=1
+  local why="$1" out routes_ok=1 pairs=("parachute-identity $OLD_ID identity" "parachute-vault-do $OLD_VAULT vault")
+  [ "$FWD" = 1 ] && pairs=("parachute-identity $OLD_ID identity")
   step "!! $why -> rolling back to ${PROD_LIVE}'s state"; echo "why: $why" >> "$EVID/rollback.txt"
   # T-573 route cutover: if any my./mcp* zone routes were deleted, re-create them FIRST before rolling back
   # identity/vault so my./mcp never falls through to an older identity worker without /mcp.
@@ -161,14 +188,24 @@ rollback() {
         sleep 5
       done
       [ $done_ = 1 ] || echo "!! ROLLBACK FAILED for $1: by hand: wrangler rollback $2 --name $1"
-    done' "$CLOUD/workers" "$RBX" "parachute-identity $OLD_ID identity" "parachute-vault-do $OLD_VAULT vault" 2>&1)"
+    done' "$CLOUD/workers" "$RBX" "${pairs[@]}" 2>&1)"
   echo "$out" | grep -E "rolled back|ROLLBACK FAILED|refused|minted" | tee -a "$EVID/rollback.txt"
-  grep -q "parachute-vault-do rolled back" <<<"$out" || echo "!! ROLLBACK FAILED for parachute-vault-do (no key, or wrangler refused): by hand: wrangler rollback $OLD_VAULT --name parachute-vault-do" | tee -a "$EVID/rollback.txt"
+  [ "$FWD" = 1 ] || grep -q "parachute-vault-do rolled back" <<<"$out" || echo "!! ROLLBACK FAILED for parachute-vault-do (no key, or wrangler refused): by hand: wrangler rollback $OLD_VAULT --name parachute-vault-do" | tee -a "$EVID/rollback.txt"
   grep -q "parachute-identity rolled back" <<<"$out" || echo "!! ROLLBACK FAILED for parachute-identity (no key, or wrangler refused): by hand: wrangler rollback $OLD_ID --name parachute-identity" | tee -a "$EVID/rollback.txt"
   local e="" v
   for i in $(seq 1 30); do e="$(edge)"; [ "$e" = "$OLD_ID" ] && break; sleep 3; done
   read -r v i <<<"$(lives)"
   echo "after rollback: edge ${e:-?}, vault $v, identity $i, routes_ok=$routes_ok (- = unreadable)" | tee -a "$EVID/rollback.txt"
+  if [ "$FWD" = 1 ]; then
+    if grep -q "parachute-identity rolled back" <<<"$out" && [ "$e" = "$OLD_ID" ] && { [ "$i" = "$OLD_ID" ] || [ "$i" = - ]; }; then
+      [ "$v" = "$OLD_VAULT" ] && { step "rolled back: identity is on ${PROD_LIVE}'s version again; the vault never moved"; exit 1; }
+      step "!! identity rolled back to $OLD_ID. The vault stays on ${v/#-/its new version (unreadable now)}: it crossed to engine schema $NEW_SCHEMA, which an older vault worker can't read, so it is NEVER rolled back (FORWARD_ONLY_VAULT=1). The new vault takes the old identity's tokens."
+      step "!! next: fix the vault forward. Land the fix on door/0.9, let staging prove it, then run prod-job.sh again with FORWARD_ONLY_VAULT=1 EXPECT_LIVE_VAULT=<the vault's version now, $v> EXPECT_LIVE_IDENTITY=$OLD_ID PROD_VAULT_SCHEMA=$NEW_SCHEMA. Do not run wrangler rollback on parachute-vault-do."
+      exit 5
+    fi
+    step "!! IDENTITY NOT ROLLED BACK (edge ${e:-?}, identity ${i:-?}): by hand: wrangler rollback $OLD_ID --name parachute-identity"
+    step "!!   the vault (${v:-?}) is forward-only: never roll it back; fix it forward"; exit 4
+  fi
   # Proven only if route restore (when needed) and both worker rollbacks succeeded AND what we can read says old:
   # the edge alone can still show the old identity when the new one never propagated, while the worker itself is on the new version.
   if [ "$routes_ok" = 1 ] && grep -q "parachute-vault-do rolled back" <<<"$out" && grep -q "parachute-identity rolled back" <<<"$out" \
@@ -310,5 +347,9 @@ SMOKE_ENV=()
 [ "${CUTOVER_DROP_MCP_ROUTES:-0}" = "1" ] && SMOKE_ENV=(EXPECT_MY_MCP=account)
 (cd "$CLOUD" && timeout -k 10 "$(( L < 240 ? L : 240 ))" env "${SMOKE_ENV[@]}" bun scripts/smoke-prod.ts) > "$EVID/smoke-prod.txt" 2>&1 || { tail -4 "$EVID/smoke-prod.txt"; rollback "smoke-prod failed or ran out of time"; }
 tail -1 "$EVID/smoke-prod.txt" | tee -a "$C"
-echo "rollback targets if needed later: vault $OLD_VAULT / identity $OLD_ID (wrangler rollback <id> --name <worker>)" | tee -a "$C"
+if [ "$FWD" = 1 ]; then
+  echo "rollback target if needed later: identity $OLD_ID (wrangler rollback <id> --name parachute-identity); the vault is forward-only from here (engine schema $NEW_SCHEMA): never roll it back, fix forward; next release: PROD_VAULT_SCHEMA=$NEW_SCHEMA" | tee -a "$C"
+else
+  echo "rollback targets if needed later: vault $OLD_VAULT / identity $OLD_ID (wrangler rollback <id> --name <worker>)" | tee -a "$C"
+fi
 step "shipped: cloud ${WANT:0:7} on production, checks + smoke-prod passed"

@@ -70,12 +70,9 @@ export interface AuthResult {
   permission: "full" | "read";
   scopes: string[];
   /**
-   * null = unscoped, and in cloud today that is the ONLY value that ever
-   * reaches a handler: `authenticateVaultToken` parses
-   * `permissions.scoped_tags` for real (cloud#278) but REFUSES any token that
-   * carries one, because the runtime has no enforcement seam (`rest/tag-scope.ts`
-   * is a stub and nothing reads this field). Typed `string[] | null` so the
-   * refusal can be lifted without a type change once tag scope is enforced.
+   * null = unscoped. A token's own `permissions.scoped_tags` claim is parsed (cloud#278) and refused; a scope reaches
+   * a handler only from the key's grant (T-476 typed keys, grants.ts), and the engine's REST handlers enforce it
+   * (core `rest/scope.ts`), as do MCP (mcp-tag-scope.ts), live queries and storage.
    */
   scoped_tags: string[] | null;
   actor: string | null;
@@ -470,7 +467,7 @@ export class MalformedScopedTagsError extends Error {
  *      non-string / empty string, or the empty array `[]` → throws. We do NOT
  *      coerce: `null` would widen a token meant to be scoped up to full vault,
  *      and `[]` is read as "unscoped" by the enforcement helpers in
- *      `rest/tag-scope.ts`, so it would widen too.
+ *      core `rest/scope.ts`, so it would widen too.
  *
  * DELIBERATELY the opposite of {@link parsePrincipalPubkey}, which fails SOFT:
  * that claim only labels a write, this one bounds what a token may see.
@@ -632,21 +629,14 @@ export async function authenticateVaultToken(
   }
 
   // TAG SCOPE (cloud#278). Read the claim for real instead of hardcoding
-  // `null`. Both non-unscoped outcomes REJECT, because the cloud runtime has
-  // no enforcement seam to honour an allowlist with:
+  // `null`. Both non-unscoped outcomes REJECT:
   //
   //   - MALFORMED → 401, byte-parity with the bun vault (`auth.ts`
   //     MalformedScopedTagsError → 401 "token has a malformed tag-scope claim").
-  //   - WELL-FORMED → 401 too, and this is the cloud-specific half. On bun,
-  //     returning the array enforces it: `src/tag-scope.ts` filters every REST
-  //     handler, MCP read tool and write gate. Cloud's `rest/tag-scope.ts` is a
-  //     documented STUB whose non-null branches no caller can reach —
-  //     `AuthResult.scoped_tags` is read nowhere that enforces (only the MCP
-  //     instructions' read sentence names it, `connectionReachFor`), and every
-  //     handler is dispatched with the `NO_TAG_SCOPE` literal (`vault-do.ts`
-  //     818/829/832/835/1908/1982). So passing the array through would look
-  //     like honouring the claim while serving the WHOLE vault — the silent
-  //     widening this issue exists to prevent, only now wearing a parser.
+  //   - WELL-FORMED → 401 too, the cloud-specific half. Cloud's scopes come
+  //     from a key's grant (T-476, grants.ts: the grant names its types), never
+  //     from a claim the token carries, so a claim scope is refused rather than
+  //     trusted or ignored.
   //
   // This is DEFENSE IN DEPTH, not a live hole. `ALLOWED_ISSUERS` widens which
   // `iss` values are accepted, but `getGuard` passes `jwksOrigin: issuer`, so
@@ -656,10 +646,7 @@ export async function authenticateVaultToken(
   // ISSUER_ORIGIN is the cloud identity worker, `wrangler.toml`). So the
   // well-formed branch is unreachable in any current deployment — only one that
   // pointed ISSUER_ORIGIN at a hub could reach it. A loud 401 is the fail-closed
-  // answer until cloud ports `parachute-vault/src/tag-scope.ts` and threads a
-  // real `TagScopeCtx` from this result through REST + MCP + WS +
-  // export/attachments. That port is a feature in its own right, not this fix
-  // (tracked in #278).
+  // answer for it.
   let scopedTags: string[] | null;
   try {
     scopedTags = parseScopedTagsFromPermissions(claims.permissions);

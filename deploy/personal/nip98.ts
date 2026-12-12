@@ -6,6 +6,9 @@
 //                                                                 sign in (POST /account/token); the 10-minute account
 //                                                                 token goes to out-file (0600), never to stdout; an
 //                                                                 out-file ending in .curl is a curl config: curl -K it
+//   bun deploy/personal/nip98.ts header <url> <secret-file> <method> <out-file>
+//                                                                 a curl config (0600) carrying the NIP-98 header for one
+//                                                                 bodiless request; curl makes it (schema-guard.sh's sign-in)
 // A secret file holds 64 hex characters, or an nsec1… (bech32). Nothing secret is printed.
 // The identity worker's own Schnorr (its NIP-98 verifier uses the same package): no second copy to install.
 import { schnorr } from "../../workers/identity/node_modules/@noble/curves/secp256k1.js";
@@ -108,8 +111,12 @@ if (import.meta.main) {
       writeFileSync(c, text, { mode: 0o600 });
       console.log(`account token (10 min) in ${c}`);
     } else console.log("signed in (pass an out-file to keep the token)");
+  } else if (cmd === "header" && a && b && c && process.argv[6]) {
+    const out = process.argv[6];
+    writeFileSync(out, `header = "Authorization: ${await nip98Header(readSecret(b), a, c.toUpperCase())}"\n`, { mode: 0o600 });
+    chmodSync(out, 0o600);
   } else {
-    console.error("usage: nip98.ts keygen <secret-file> | pubkey <secret-file> | hex <npub> | token <identity-origin> <secret-file> [out-file]");
+    console.error("usage: nip98.ts keygen <secret-file> | pubkey <secret-file> | hex <npub> | token <identity-origin> <secret-file> [out-file] | header <url> <secret-file> <method> <out-file>");
     process.exit(2);
   }
 }

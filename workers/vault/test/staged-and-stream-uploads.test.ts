@@ -192,7 +192,7 @@ describe("Vault DO staged uploads (Claude io.modelcontextprotocol/files)", () =>
     const reader = await mintToken({ vault: v, scopes: `vault:${v}:read` });
 
     // Create a skill record and a plain record
-    const skill = (await (await apiPost(v, admin, "/notes", { path: "Skills/Test", content: "Do X", tags: ["skill"], metadata: { description: "s" } })).json()) as any;
+    const skill = (await (await apiPost(v, admin, "/notes", { path: "Skills/Test", content: "Do X", tags: ["parachute/skill"], metadata: { description: "s" } })).json()) as any;
     const plain = (await (await apiPost(v, admin, "/notes", { path: "Notes/SoonSkill", content: "Plain", tags: ["work"] })).json()) as any;
     const privateNote = (await (await apiPost(v, admin, "/notes", { path: "Notes/Secret", content: "Private", tags: ["private"] })).json()) as any;
 
@@ -216,7 +216,7 @@ describe("Vault DO staged uploads (Claude io.modelcontextprotocol/files)", () =>
     await SELF.fetch(`${base(v)}/api/notes/${encodeURIComponent(plain.id)}`, {
       method: "PATCH",
       headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
-      body: JSON.stringify({ tags: { add: ["skill"] }, metadata: { description: "promoted" }, force: true }),
+      body: JSON.stringify({ tags: { add: ["parachute/skill"] }, metadata: { description: "promoted" }, force: true }),
     });
 
     const finRefused = await apiPost(v, member, `/attachments/staged/${st.ticket_id}/finalize`, {});
@@ -416,7 +416,7 @@ describe("Vault DO preflight + streamed uploads (ChatGPT openai/fileParams)", ()
     await createNote(v, { content: "materialize" });
     const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
     const member = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read`, member: true });
-    const skill = (await (await apiPost(v, admin, "/notes", { path: "Skills/Guard", content: "Rules", tags: ["skill"], metadata: { description: "s" } })).json()) as any;
+    const skill = (await (await apiPost(v, admin, "/notes", { path: "Skills/Guard", content: "Rules", tags: ["parachute/skill"], metadata: { description: "s" } })).json()) as any;
     const plain = (await (await apiPost(v, admin, "/notes", { path: "Notes/Ok", content: "ok" })).json()) as any;
 
     const preSkill = await apiPost(v, member, "/attachments/preflight", { record: skill.id, filename: "a.pdf", mime_type: "application/pdf" });
