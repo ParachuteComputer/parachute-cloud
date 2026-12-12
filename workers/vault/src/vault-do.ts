@@ -4866,12 +4866,12 @@ export class VaultDO extends DurableObject {
         continue;
       }
       if (att.state !== "ready") continue; // pending: registers on auth
-      if (ws.readyState !== WebSocket.OPEN) continue; // closing (a cut just closed it): never registers again
 
       // No snapshot on a wake (the client keeps its set): the engine's snapshot=none path builds the matcher and, for a
       // narrowed socket (a typed key's, or a pinned pass's, T-641), seeds the ids it holds from an ids-only query (no
       // record is read whole). A narrowed socket is told of a delete only for a record it holds.
       const prepared = await this.prepareSocket(att, { wake: true });
+      if (ws.readyState !== WebSocket.OPEN) continue; // closing (a cut closed it): never registers again
       if (prepared === "invalid") {
         this.closeWs(ws, WS_CLOSE.PROTOCOL, "invalid subscription query");
         continue;

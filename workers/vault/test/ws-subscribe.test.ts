@@ -396,6 +396,9 @@ describe("ws-subscribe — a member's cut (R4-P2-04)", () => {
     const [owner, memberA, memberB] = [await person("user-owner"), await member("user-member-a"), await member("user-member-b")];
     const appKey = await mintToken({ vault: v, sub: "user-owner", scopes: `vault:${v}:read`, vaultScope: [v], clientId: "parachute-app-key", expiresIn: "365d" });
     const { h: a } = await openAuthed(v, "?tag=watch", memberA);
+    // A key member A made: its socket carries A's subject, so the cut ends it too.
+    const aKey = await mintToken({ vault: v, sub: "user-member-a", scopes: `vault:${v}:read`, vaultScope: [v], clientId: "parachute-app-key", expiresIn: "365d", member: true });
+    const { h: aK } = await openAuthed(v, "?tag=watch", aKey);
     const { h: o } = await openAuthed(v, "?tag=watch", owner);
     const { h: b } = await openAuthed(v, "?tag=watch", memberB);
     const { h: k } = await openAuthed(v, "?tag=watch", appKey);
@@ -418,6 +421,7 @@ describe("ws-subscribe — a member's cut (R4-P2-04)", () => {
     expect(cut.status).toBe(200);
     const closed = await a.waitClose(3000);
     expect(closed.code).toBe(WS_CLOSE.UNAUTHORIZED);
+    expect((await aK.waitClose(3000)).code).toBe(WS_CLOSE.UNAUTHORIZED);
     // A's SSE stream ends too, before any write.
     const until = <T,>(read: Promise<T>, ms: number) => Promise.race([read, new Promise<null>((res) => setTimeout(() => res(null), ms))]);
     for (;;) {
