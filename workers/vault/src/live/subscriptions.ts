@@ -58,6 +58,8 @@ export interface RegisterArgs extends Omit<RegisterLiveSubscriptionArgs, "vaultN
   keyName?: string | null;
   /** The account the stream was opened for (the token's subject): a member's cut or a handover closes that account's alone. */
   actor?: string | null;
+  /** The token's `jti`: revoking that key closes the stream at once. */
+  jti?: string | null;
 }
 
 export class SubscriptionManager {
@@ -66,8 +68,8 @@ export class SubscriptionManager {
   private unregisters: Array<() => void> = [];
   /** Subscriptions under a typed key's grant, with the key's name (closed when the grant stops being that key's). */
   private readonly keyed = new Map<SubscriptionHandle, { grant: string; keyName: string | null }>();
-  /** Subscriptions opened for a known account, with that account (closed when the vault bars the account). */
-  private readonly actors = new Map<SubscriptionHandle, string>();
+  /** Who each subscription was opened for (closed when the vault bars that account or revokes that key). */
+  private readonly owners = new Map<SubscriptionHandle, { actor: string | null; jti: string | null }>();
   private readonly resolveVault: () => string;
 
   constructor(
@@ -87,7 +89,7 @@ export class SubscriptionManager {
   }
 
   register(args: RegisterArgs): SubscriptionHandle | null {
-    const { keyName, actor, ...rest } = args;
+    const { keyName, actor, jti, ...rest } = args;
     const vaultName = this.resolveVault();
     if ((rest.countsTowardCap ?? true) && !this.hub.hasCapacity(vaultName)) return null;
     this.ensureHooks();
@@ -97,12 +99,12 @@ export class SubscriptionManager {
       flushed: inner.flushed,
       close: (code, reason) => {
         this.keyed.delete(handle);
-        this.actors.delete(handle);
+        this.owners.delete(handle);
         inner.close(code, reason);
       },
     };
     if (rest.grant) this.keyed.set(handle, { grant: rest.grant, keyName: keyName ?? null });
-    if (actor) this.actors.set(handle, actor);
+    if (actor || jti) this.owners.set(handle, { actor: actor ?? null, jti: jti ?? null });
     return handle;
   }
 
@@ -112,7 +114,12 @@ export class SubscriptionManager {
    * now refuses it). A WebSocket the DO registers here without an actor is closed by its own sweep instead.
    */
   closeActor(actor: string, reason: string): void {
-    for (const [handle, a] of [...this.actors]) if (a === actor) handle.close(WS_CLOSE.UNAUTHORIZED, reason);
+    for (const [handle, o] of [...this.owners]) if (o.actor === actor) handle.close(WS_CLOSE.UNAUTHORIZED, reason);
+  }
+
+  /** Close every subscription opened with the key `jti` now (4401): a revoked key's SSE streams end with its sockets. */
+  closeJti(jti: string, reason: string): void {
+    for (const [handle, o] of [...this.owners]) if (o.jti === jti) handle.close(WS_CLOSE.UNAUTHORIZED, reason);
   }
 
   /** Close every subscription under grant `id` now (T-476: ending a typed key closes its live streams at once). */
@@ -135,7 +142,7 @@ export class SubscriptionManager {
    */
   closeAll(): void {
     this.keyed.clear();
-    this.actors.clear();
+    this.owners.clear();
     this.hub.closeAll();
   }
 

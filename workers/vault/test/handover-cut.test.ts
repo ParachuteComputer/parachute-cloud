@@ -106,6 +106,10 @@ describe("a handover's owner cut at the vault", () => {
     await reader.read(); // the snapshot: the stream is open
     const other = (await call(v, "/api/subscribe", await person(v, "user-cy"))).body!.getReader();
     await other.read();
+    // The new owner's stream from before, opened as a member with the skills pin they had then.
+    const asMember = await mintToken({ vault: v, sub: BAKERY, scopes: `vault:${v}:read vault:${v}:write`, vaultScope: [v], clientId: "parachute-account", member: true, permissions: { skills_pin: "none" } });
+    const toReader = (await call(v, "/api/subscribe", asMember)).body!.getReader();
+    await toReader.read();
     expect((await cut(v, MARA)).status).toBe(200);
     // The bakery writes; Mara's stream must have ended, not carry the write.
     await call(v, "/api/notes", await person(v, BAKERY), { method: "POST", body: JSON.stringify({ content: "Fernhill rye (made up)" }) });
@@ -118,6 +122,12 @@ describe("a handover's owner cut at the vault", () => {
       seen.push(new TextDecoder().decode(r.value));
     }
     expect(seen.join("")).not.toContain("Fernhill rye");
+    // The new owner's member stream ended too, so it reconnects as the owner's (never pinned).
+    for (;;) {
+      const r = await Promise.race([toReader.read(), new Promise<null>((res) => setTimeout(() => res(null), 5000))]);
+      if (r === null) throw new Error("the new owner's member stream is still open after the handover");
+      if (r.done) break;
+    }
     // Another account's stream on the vault stayed open and carries the write.
     let kept = "";
     while (!kept.includes("Fernhill rye")) {
