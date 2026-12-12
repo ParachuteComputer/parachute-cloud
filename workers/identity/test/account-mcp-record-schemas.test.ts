@@ -12,6 +12,7 @@ import { SHORT_TOOLS } from "@openparachute/core/src/mcp-short.js";
 import worker from "../src/index.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { signAccessToken } from "../src/tokens.ts";
+import { buildAccountConnectionGrant, callableToolsFor } from "../src/account-mcp.ts";
 import { ISSUER, decodeJwtPayload, seedUser, seedVault } from "./helpers.ts";
 
 type Hop = { url: string; method: string; vault: string; claims: Record<string, any>; body: any };
@@ -202,9 +203,11 @@ describe("T-592: /mcp tools/list serves real core schemas for record tools", () 
     expect(qr.inputSchema.required ?? []).not.toContain("vault");
     expect(qr.inputSchema.additionalProperties).not.toBe(false);
 
-    // Old note aliases also carry real core noteAliasSchema properties + vault.
+    // Old note aliases are no longer listed (T-700 K-8); a call still reaches them with these schemas + vault.
+    for (const noteName of ["create-note", "update-note", "delete-note", "query-notes"]) expect(by.has(noteName), noteName).toBe(false);
+    const callable = new Map(callableToolsFor(buildAccountConnectionGrant(["account:schemas:vaults:*:write"], "schemas")!).map((t) => [t.name, t as any]));
     for (const noteName of ["create-note", "update-note", "delete-note", "query-notes"]) {
-      const t = by.get(noteName)!;
+      const t = callable.get(noteName)!;
       const aliasProps = (noteAliasSchema(SHORT_TOOLS[noteName]!.inputSchema).properties ?? {}) as Record<string, unknown>;
       for (const [prop, def] of Object.entries(aliasProps)) {
         expect(t.inputSchema.properties[prop], `${noteName}.${prop}`).toEqual(def);
@@ -364,7 +367,7 @@ describe("T-592: query-records single-vault MCP hop vs multi-vault fan-out", () 
     ]) {
       const r = await a.call(s.mixed, "query-records", args);
       expect(r.isError, JSON.stringify(args)).toBe(true);
-      expect(r.structuredContent.error_type).toBe("vault_required");
+      expect(r.structuredContent.error_type).toBe("invalid_vault");
       expect(r.structuredContent.vaults).toEqual({ [s.A]: "read", [s.B]: "write" });
     }
     expect(a.hops).toHaveLength(0);

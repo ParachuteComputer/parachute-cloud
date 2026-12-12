@@ -210,9 +210,8 @@ describe("MCP — tools", () => {
     const v = freshVault();
     const writeToken = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
     const adminToken = await mintToken({ vault: v, scopes: `vault:${v}:admin` });
-    // The admin tier's MCP surface (core 0.7.1 re-tier) — enumerated so a
-    // future core tool landing at admin without cloud noticing still gets the
-    // write-tier-exclusion property pinned for these five.
+    // The admin tier's tag-schema tools (core 0.7.1 re-tier). T-700 C-6 (Decision 2): all five are old names now (one
+    // `manage-types`), so they leave tools/list at every level; an admin's call still runs them, a write token's doesn't.
     const ADMIN_TOOLS = ["update-tag", "delete-tag", "rename-tag", "merge-tags", "prune-schema"];
 
     const writeList = await mcpPost(v, writeToken, { jsonrpc: "2.0", id: 7, method: "tools/list" });
@@ -221,8 +220,10 @@ describe("MCP — tools", () => {
     const adminNames = ((await adminList.json() as any).result.tools as any[]).map((t) => t.name);
     for (const tool of ADMIN_TOOLS) {
       expect(writeNames).not.toContain(tool);
-      expect(adminNames).toContain(tool);
+      expect(adminNames).not.toContain(tool);
     }
+    const adminCall = (await (await mcpPost(v, adminToken, { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "update-tag", arguments: { tag: "x", description: "curated" } } })).json()) as any;
+    expect(JSON.stringify(adminCall)).not.toContain("unknown_tool");
     // Write-tier tools stay with the write token — the split never costs it.
     expect(writeNames).toContain("create-note");
     expect(writeNames).toContain("update-note");

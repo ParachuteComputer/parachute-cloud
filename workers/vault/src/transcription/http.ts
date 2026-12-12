@@ -174,8 +174,8 @@ export interface HttpTranscriptionProviderOpts {
 
 export class HttpTranscriptionProvider implements TranscriptionProvider {
   readonly name = "http";
-  /** Configured model id forwarded on multipart uploads, or null when the endpoint chooses its own default. */
-  readonly model: string | null;
+  /** Configured model id forwarded on multipart uploads, or undefined when the endpoint chooses its own default. */
+  readonly model: string | undefined;
 
   private readonly rawUrl: string | undefined;
   private readonly endpoint: string | undefined;
@@ -190,7 +190,7 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
     this.rawUrl = opts.url?.trim() || undefined;
     this.endpoint = resolveHttpTranscriptionEndpoint(this.rawUrl);
     this.token = opts.token?.trim() || undefined;
-    this.model = opts.model?.trim() || null;
+    this.model = opts.model?.trim() || undefined;
     this.httpExtensions = opts.httpExtensions ?? true;
     this.timeoutMs = opts.timeoutMs;
     this.maxTimeoutMs = opts.maxTimeoutMs;
@@ -233,6 +233,12 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
         retriable: false,
       });
     }
+    // The Cloud door always hands over the bytes (it reads them from R2); a
+    // path-only input is a box shape this runtime has no file system for.
+    const audio = input.audio;
+    if (!audio) {
+      throw new TranscriptionError("no audio bytes to transcribe", { code: "missing_audio", retriable: false });
+    }
 
     const effectiveTimeoutMs =
       this.timeoutMs ?? computeHttpTimeoutMs(input.audioDurationSec, { maxMs: this.maxTimeoutMs });
@@ -255,11 +261,7 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
 
     try {
       // Zero-base64 multipart upload: wrap the exact Uint8Array window in a File.
-      const audioView = new Uint8Array(
-        input.audio.buffer as ArrayBuffer,
-        input.audio.byteOffset,
-        input.audio.byteLength,
-      );
+      const audioView = new Uint8Array(audio.buffer as ArrayBuffer, audio.byteOffset, audio.byteLength);
       const file = new File([audioView], input.filename || "audio", {
         type: input.mimeType || "application/octet-stream",
       });

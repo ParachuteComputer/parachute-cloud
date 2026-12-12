@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 import { base, createNote, freshVault, mintToken, OP } from "./helpers.ts";
 
@@ -201,4 +201,54 @@ describe("subscribe — rejected query shapes + auth", () => {
     expect(res.status).toBe(200);
     await res.body?.cancel();
   });
+});
+
+describe("subscribe — the engine's live start (T-700 C-4)", () => {
+  it("snapshot=none: one snapshot event {mode:none, notes:[]}, then live changes", async () => {
+    const v = freshVault();
+    await createNote(v, { content: "already here", tags: ["watch"] });
+    const sse = sseReader(await sub(v, "?tag=watch&snapshot=none"));
+    const snap = await sse.next();
+    expect(snap).toEqual({ event: "snapshot", data: { mode: "none", notes: [] } });
+    await createNote(v, { content: "new one", tags: ["watch"] });
+    expect(await sse.next()).toMatchObject({ event: "upsert", data: { note: { content: "new one" } } });
+    await sse.cancel();
+  });
+
+  it("include_body=false: the snapshot and live upserts carry no body", async () => {
+    const v = freshVault();
+    await createNote(v, { content: "body before", tags: ["watch"] });
+    const sse = sseReader(await sub(v, "?tag=watch&include_body=false"));
+    const snap = await sse.next();
+    expect(snap.data.notes).toHaveLength(1);
+    expect(snap.data.notes[0].content).toBeUndefined();
+    await createNote(v, { content: "body after", tags: ["watch"] });
+    const up = await sse.next();
+    expect(up.event).toBe("upsert");
+    expect(up.data.note.content).toBeUndefined();
+    await sse.cancel();
+  });
+
+  it("an ordinary snapshot is still exactly {notes} (no done, no truncated)", async () => {
+    const v = freshVault();
+    await createNote(v, { content: "x", tags: ["watch"] });
+    const sse = sseReader(await sub(v, "?tag=watch"));
+    const snap = await sse.next();
+    expect(Object.keys(snap.data)).toEqual(["notes"]);
+    await sse.cancel();
+  });
+
+  it("a full snapshot stops at 5,000 records and says so (truncated: true)", async () => {
+    const v = freshVault();
+    await createNote(v, { content: "first", tags: ["bulk"] });
+    const stub = env.VAULT.get(env.VAULT.idFromName(v)) as unknown as DurableObjectStub;
+    await runInDurableObject<DurableObject, void>(stub, async (inst: any) => {
+      for (let i = 1; i < 5_001; i++) await inst.store.createNote(`record ${i}`, { tags: ["bulk"] });
+    });
+    const sse = sseReader(await sub(v, "?tag=bulk&include_body=false"));
+    const snap = await sse.next(60_000);
+    expect(snap.data.notes).toHaveLength(5_000);
+    expect(snap.data.truncated).toBe(true);
+    await sse.cancel();
+  }, 120_000);
 });

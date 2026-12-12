@@ -5,24 +5,23 @@
  * the SSE `data:` body carry a byte-IDENTICAL serialization of the inner payload
  * (`notes` / `note` / `id`) — the ONLY difference is the `type` discriminator the
  * WS message folds in (and the snapshot `done` chunk flag). Plus unit coverage
- * of the pure helpers that back the DO integration: snapshot chunking, the
- * versioned attachment guards, first-message parsing, and the revocation tracker.
+ * of Cloud's own helpers: the versioned attachment guards and the revocation
+ * tracker. Snapshot chunking and first-message parsing are the engine's
+ * (core `live/`, tested there).
  */
 import { describe, it, expect } from "vitest";
-import { sseFrame, wsFrame } from "../src/live/subscriptions.ts";
+import { wsFrame } from "@openparachute/core/src/live/index.js";
+import { sseFrame } from "../src/live/subscriptions.ts";
 import {
-  buildSnapshotFrames,
   buildPendingAttachment,
   parseAttachment,
-  parseClientMessage,
   attachmentBytes,
   RevocationTracker,
   WS_ATTACHMENT_VERSION,
-  SNAPSHOT_CHUNK_MAX_NOTES,
   type WsAttachment,
 } from "../src/live/ws-subscribe.ts";
 import { vaultVerbRank } from "../src/auth.ts";
-import { FRAME_CORPUS, NOTE_A } from "./fixtures/live-frame-corpus.ts";
+import { FRAME_CORPUS } from "./fixtures/live-frame-corpus.ts";
 import type { RevocationListBody } from "@openparachute/scope-guard";
 
 /** Strip the SSE `data:` body out of a single-event SSE frame. */
@@ -59,46 +58,6 @@ describe("live-frame parity — WS payload === SSE data body (+ type discriminat
   }
 });
 
-describe("buildSnapshotFrames — chunking + done flag", () => {
-  it("empty set → exactly one done:true frame", () => {
-    const frames = buildSnapshotFrames([]);
-    expect(frames.length).toBe(1);
-    const f = JSON.parse(frames[0]!);
-    expect(f).toEqual({ type: "snapshot", notes: [], done: true });
-  });
-
-  it("small set → one done:true frame carrying every note", () => {
-    const frames = buildSnapshotFrames([NOTE_A as any, NOTE_A as any]);
-    expect(frames.length).toBe(1);
-    const f = JSON.parse(frames[0]!);
-    expect(f.done).toBe(true);
-    expect(f.notes.length).toBe(2);
-  });
-
-  it("> SNAPSHOT_CHUNK_MAX_NOTES → multiple frames, only the last done:true, concat = full set", () => {
-    const many = Array.from({ length: SNAPSHOT_CHUNK_MAX_NOTES + 5 }, (_, i) => ({ ...NOTE_A, id: `n-${i}` }));
-    const frames = buildSnapshotFrames(many as any);
-    expect(frames.length).toBeGreaterThan(1);
-    const parsed = frames.map((f) => JSON.parse(f));
-    // Exactly one done:true, and it's the last.
-    expect(parsed.filter((p) => p.done).length).toBe(1);
-    expect(parsed[parsed.length - 1]!.done).toBe(true);
-    parsed.slice(0, -1).forEach((p) => expect(p.done).toBe(false));
-    // Concatenation reconstructs the full set in order.
-    const concat = parsed.flatMap((p) => p.notes);
-    expect(concat.map((n: any) => n.id)).toEqual(many.map((n) => n.id));
-  });
-
-  it("each frame stays under the WS message ceiling with large notes", () => {
-    const big = Array.from({ length: 8 }, (_, i) => ({ ...NOTE_A, id: `big-${i}`, content: "x".repeat(200_000) }));
-    const frames = buildSnapshotFrames(big as any);
-    expect(frames.length).toBeGreaterThan(1);
-    for (const f of frames) expect(new TextEncoder().encode(f).byteLength).toBeLessThan(1_000_000);
-    const concat = frames.flatMap((f) => JSON.parse(f).notes);
-    expect(concat.length).toBe(8);
-  });
-});
-
 describe("attachment guards", () => {
   it("buildPendingAttachment stores the raw query + a fresh subId, under the size cap", () => {
     const built = buildPendingAttachment("?tag=watch&path_prefix=meetings/");
@@ -128,21 +87,6 @@ describe("attachment guards", () => {
       actor: "u", via: "api", clientId: null, connectedAt: 42, subId: "s",
     };
     expect(parseAttachment(ok)).toEqual(ok);
-  });
-});
-
-describe("parseClientMessage", () => {
-  it("auth message → { kind: auth, token }", () => {
-    expect(parseClientMessage(JSON.stringify({ type: "auth", token: "abc" }))).toEqual({ kind: "auth", token: "abc" });
-  });
-  it("auth without a token → malformed", () => {
-    expect(parseClientMessage(JSON.stringify({ type: "auth" })).kind).toBe("malformed");
-  });
-  it("non-JSON → malformed", () => {
-    expect(parseClientMessage("not json").kind).toBe("malformed");
-  });
-  it("other typed message → other", () => {
-    expect(parseClientMessage(JSON.stringify({ type: "hello" }))).toEqual({ kind: "other", type: "hello" });
   });
 });
 

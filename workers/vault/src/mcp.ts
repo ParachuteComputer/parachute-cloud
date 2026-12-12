@@ -44,7 +44,7 @@ import { generateMcpTools, type McpToolDef } from "@openparachute/core/src/mcp.j
 import { buildVaultProjection, connectionReach, projectionToMarkdown, resolveTagInheritance, type VaultProjection } from "@openparachute/core/src/vault-projection.js";
 import { loadSchemaConfig } from "@openparachute/core/src/schema-defaults.js";
 import { listTagRecords } from "@openparachute/core/src/tag-schemas.js";
-import type { Store } from "@openparachute/core/src/types.js";
+import type { Note, Store } from "@openparachute/core/src/types.js";
 import { SCHEMA_VERSION } from "@openparachute/core/src/schema.js";
 import { appCoordinates, appOrigin, type AppAddress } from "@openparachute/core/src/app-links.js";
 import type { AttachmentTicket, AttachmentTicketProvider } from "@openparachute/core/src/attachment/tickets.js";
@@ -58,14 +58,16 @@ import { publicOrigin } from "./discovery.js";
 import { applyOnBehalf } from "./rest/write-stamp.js";
 import { tagVisibleInScope, scopedCountFilterWithSkillsPin } from "@openparachute/core/src/rest/scope.js";
 import type { TagScopeCtx } from "@openparachute/core/src/rest/host.js";
-import { tagScopeFor } from "./cloud-scope.js";
+import { idVisibility, NO_PRIVATE_TAGS, scopeVisibility, tagScopeFor } from "./cloud-scope.js";
 import { hiddenTypeNames } from "@openparachute/core/src/tag-kind.js";
 import { isBuiltinTypeName } from "@openparachute/core/src/builtin-types.js";
 import { skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
 import { getVaultMap, getVaultStats } from "@openparachute/core/src/notes.js";
-import { applyScopeWrappers, idVisibility, NARROWED_TOOLS, scopeVisibility } from "./mcp-tag-scope.js";
+import { applyTagScopeWrappers, tagScopedToolRefusal } from "@openparachute/core/src/mcp-scope.js";
+import { anyWordFallbackQuery } from "@openparachute/core/src/hybrid.js";
+import { searchAnyWordWarning } from "@openparachute/core/src/query-warnings.js";
 import { NOTE_TOOL_NAMES, recordWords } from "@openparachute/core/src/mcp-records.js";
-import { recordErrorData, shapeRecordSurface, vaultInfoDescriptionRefusal } from "@openparachute/core/src/mcp-surface.js";
+import { callableTool, listedTools, recordErrorData, shapeRecordSurface, vaultInfoDescriptionRefusal, type McpCaller } from "@openparachute/core/src/mcp-surface.js";
 import { latestRelease, newerRelease, withRefusalDocs, withWarningDocs, type DocsContext } from "@openparachute/core/src/docs-tool.js";
 import { toolAnnotations, type McpLevel } from "@openparachute/core/src/mcp-annotations.js";
 import { mcpCallResult } from "@openparachute/core/src/mcp-result.js";
@@ -162,10 +164,6 @@ function isJsonRpc(m: unknown): m is JsonRpcMessage {
 /** A request carries both a method and an id; a notification has no id. */
 function isRequest(m: JsonRpcMessage): boolean {
   return typeof m.method === "string" && m.id !== undefined;
-}
-
-function requiredVerbForTool(tool: { requiredVerb?: VaultVerb }): VaultVerb {
-  return tool.requiredVerb ?? "write";
 }
 
 /**
@@ -578,8 +576,10 @@ function overrideUpdateVault(
  * `attachmentTickets` is ALWAYS passed (this door always wires a provider —
  * see `VaultDO`'s constructor), so `request-attachment-upload`/`-download`
  * are always present, mirroring bun's "tools omitted only when unwired"
- * posture (D10) staying vacuously true here. `noteVisible` is omitted here:
- * a typed key's scope is applied around the tools by mcp-tag-scope.ts.
+ * posture (D10) staying vacuously true here. A typed key's scope is the
+ * engine's (core mcp-scope.ts applyTagScopeWrappers, in {@link scopedTools}):
+ * this builds the visibility seams it reads, and the one Cloud-only seam, the
+ * narrowed search ({@link narrowedSearch}).
  */
 function visibleTools(
   store: Store,
@@ -599,7 +599,7 @@ function visibleTools(
   // `src/mcp-tools.ts`. (cloud#277)
   const writeContext = { actor: auth.actor, via: refineMcpVia(auth.via) };
   // A typed key (T-476): its types are the session's scope. The engine narrows what it can (search, rollups, links,
-  // near walks, if_exists, references, files); mcp-tag-scope.ts wraps the rest; scopedTools lists only what is narrowed.
+  // near walks, if_exists, references, files); core mcp-scope.ts wraps the rest and denies what it doesn't narrow.
   const tagScope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags) : null;
   const skillsPin = auth.skills_pin ?? null;
   const effectiveScope: TagScopeCtx | null =
@@ -658,7 +658,7 @@ function visibleTools(
           // `searchVisibility` scopes the engine's cursor paging (its watermark follows visible records only). A
           // search can't take it: the engine ranks a visible-only search inside a temporary FTS table, which a
           // Durable Object's SQLite refuses; so a narrowed/pinned search runs on a second tool set without it, and
-          // query-notes' wrapper filters its results (mcp-tag-scope.ts).
+          // narrowedSearch filters its results.
           searchVisibility: vis,
           resolveVisibility: vis,
           ambiguityVisible: idVis,
@@ -716,9 +716,9 @@ function visibleTools(
       }
     };
   }
-  if (effectiveScope) {
+  if (effectiveScope && vis) {
     const searchOnly = generateMcpTools(store, { ...toolOpts, searchVisibility: undefined }).find((t) => t.name === "query-notes");
-    applyScopeWrappers(tools, store, effectiveScope, !!auth.grant, searchOnly ? (p) => Promise.resolve(searchOnly.execute(p)) : undefined);
+    if (searchOnly) narrowedSearch(tools, vis, auth.scoped_tags != null, (p) => Promise.resolve(searchOnly.execute(p)));
   }
   diarizeBinders.set(tools, (diarize, fn) => {
     const prevActive = diarizeOverrideActive;
@@ -731,6 +731,67 @@ function visibleTools(
     });
   });
   return tools;
+}
+
+/** The engine's query-notes default page (core mcp.ts), for {@link narrowedSearch}'s full-page rule. */
+const QUERY_NOTES_DEFAULT_LIMIT = 50;
+const warningCode = (w: unknown): unknown => (w as { code?: unknown } | null)?.code;
+
+/**
+ * The one Cloud seam under the engine's query-notes scope wrapper (core mcp-scope.ts), for a narrowed or pinned
+ * session's search. The engine ranks a visible-only search inside a temporary FTS table, which a Durable Object's
+ * SQLite refuses, so a search (text or meaning) runs on a tool set built without `searchVisibility` and is filtered
+ * here; every other query keeps the engine's visibility. Two things follow from running over the whole vault:
+ *   - a cursor would page by hidden records too, so a typed key's search takes none (it asks for a higher limit);
+ *   - the engine's any-word fallback (core #227) was decided over every record, so it is decided again here over the
+ *     visible ones: a hidden record holding every word must not keep it from falling back, and `search_any_word` is
+ *     said only when a visible record holds some of the words.
+ * The engine's wrapper then resolves, filters and scrubs the answer as on a box.
+ */
+function narrowedSearch(
+  tools: McpToolDef[],
+  visible: (n: Note) => boolean,
+  tagScoped: boolean,
+  searchQuery: (params: Record<string, unknown>) => Promise<unknown>,
+): void {
+  const tool = tools.find((t) => t.name === "query-notes");
+  if (!tool) return;
+  const orig = tool.execute;
+  tool.execute = async (params) => {
+    const p = (params ?? {}) as Record<string, any>;
+    const isSearch = (typeof p.search === "string" && p.search !== "") || p.near_text !== undefined;
+    if (!isSearch || p.aggregate !== undefined || p.versions !== undefined || (typeof p.id === "string" && p.id)) return orig(params);
+    if (tagScoped && p.cursor !== undefined) {
+      return { error: "A search with a cursor isn't available to a key held to some types; ask for a higher limit instead.", error_type: "invalid_query", field: "cursor" };
+    }
+    const result: any = await searchQuery(params);
+    const isList = Array.isArray(result);
+    if (!isList && !(result && typeof result === "object" && Array.isArray(result.notes))) return result;
+    const raws: any[] = isList ? result : result.notes;
+    let notes: any[] = raws.filter(visible);
+    const engineWarnings: unknown[] = !isList && Array.isArray(result.warnings) ? result.warnings : [];
+    // The engine's own any-word warning stands only when a visible record holds some of the words.
+    const warnings = engineWarnings.filter((w) => warningCode(w) !== "search_any_word" || notes.length > 0);
+    const fellBack = engineWarnings.some((w) => warningCode(w) === "search_any_word");
+    const literal = p.search_mode === undefined || p.search_mode === "literal";
+    // Only when the page wasn't full: a full page of hidden records may have crowded out a visible one holding every
+    // word, and then "no record holds every word" would be false (the limit counts before the scope on this door).
+    const limit = typeof p.limit === "number" ? p.limit : QUERY_NOTES_DEFAULT_LIMIT;
+    const pageFull = limit >= 0 && raws.length >= limit;
+    if (!fellBack && notes.length === 0 && !pageFull && typeof p.search === "string" && literal && !warnings.some((w) => warningCode(w) === "search_auto")) {
+      const anyWord = anyWordFallbackQuery(p.search);
+      if (anyWord) {
+        const again: any = await searchQuery({ ...params, search: anyWord, search_mode: "advanced" });
+        const partial = (Array.isArray(again) ? again : Array.isArray(again?.notes) ? again.notes : []).filter(visible);
+        if (partial.length > 0) {
+          notes = partial;
+          warnings.unshift(searchAnyWordWarning(p.search, p.sort !== undefined));
+        }
+      }
+    }
+    if (isList && warnings.length === 0) return notes;
+    return { notes, ...(!isList && "next_cursor" in result ? { next_cursor: result.next_cursor } : {}), ...(warnings.length > 0 ? { warnings } : {}) };
+  };
 }
 
 const diarizeBinders = new WeakMap<McpToolDef[], <T>(diarize: DiarizeHint | undefined, fn: () => Promise<T>) => Promise<T>>();
@@ -782,14 +843,28 @@ function applyTagChangeGuard(tools: McpToolDef[], store: Store, vaultName: strin
 }
 
 /**
- * The caller's tools: the engine's 0.9 surface (core mcp-surface.ts, the same one a box builds), filtered to what its
- * scopes permit for THIS vault. Cloud has no in-vault token tool, so it passes none. A typed key (`auth.scoped_tags`) is
- * the tag-change guard's `scoped` caller, as REST's `tagScope.raw !== null` is (vault-do.ts scopeOf).
+ * The caller's surface: the engine's 0.9 surface (core mcp-surface.ts, the same one a box builds), every tool of it,
+ * old names included; what this caller may list and call is {@link callerOf}'s, decided by the engine's
+ * `listedTools`/`callableTool` (T-700 K-8). Cloud has no in-vault token tool, so it passes none. A typed key
+ * (`auth.scoped_tags`) is the tag-change guard's `scoped` caller, as REST's `tagScope.raw !== null` is (vault-do.ts
+ * scopeOf), and the engine's tag-scope wrappers (core mcp-scope.ts) narrow it, deny by default; they run outside the
+ * guard, so a key never learns what a tag outside its scope is held by.
  */
 function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth: AuthResult, countName?: NameCount, docs?: DocsContext): McpToolDef[] {
   applyTagChangeGuard(tools, store, vaultName, {
     admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
     scoped: auth.scoped_tags != null, // as REST: any typed key (vault-do.ts scopeOf)
+  });
+  // After the vault-info/update-vault overrides (handleMcp) and the guard, as a box orders them (src/mcp-tools.ts).
+  applyTagScopeWrappers(tools, {
+    store,
+    scopedTags: auth.scoped_tags,
+    skillsPin: auth.skills_pin ?? null,
+    grant: Boolean(auth.grant),
+    privateTags: NO_PRIVATE_TAGS,
+    // The wrappers publish the key's resolved allowlist here; without it the engine scrubs a record's own types by
+    // root alone (a key held to `parachute/skill` would see its skill records with no types), as the box never does.
+    allowedHolder: { value: null },
   });
   const shaped = shapeRecordSurface(tools, {
     // T-476: the engine's `docs` tool, for this door's version and docs origin (none when the door has no docs).
@@ -802,7 +877,7 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
     // (T-581: owner write may otherwise evolve any type losslessly). (The engine lists
     // manage-types to any write session; the stamp is what makes "a type you made" hold.)
     writer: { by: auth.actor, via: refineMcpVia(auth.via), ...(auth.member === true ? { member: true } : {}) },
-    // A typed key: the record surface's own type lookups see only its types (and it is refused manage-types anyway).
+    // A typed key: the record surface's own type lookups see only its types.
     ...(auth.scoped_tags
       ? (() => {
           const sc = tagScopeFor(store, auth.scoped_tags!);
@@ -812,20 +887,11 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
     // Old and new names, as a box counts them (`mcp <tool>`, `mcp <tool> <param>`): the DO adds the client.
     ...(countName ? { onUse: (name: string, kind: "old" | "new") => countName(`mcp ${name}`, kind) } : {}),
   });
-  const tagScoped = auth.scoped_tags != null;
-  const isMember = auth.member === true;
   const bindDiarize = diarizeBinders.get(tools);
-  const finalTools = shaped.filter((t) => {
-    if (!hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t))) return false;
-    if (auth.scoped_tags && !NARROWED_TOOLS.has(t.name)) return false;
-    // T-573: update-vault is unscoped, non-member admin only (never listed for read, write, tag-scoped, or members).
-    if (t.name === "update-vault" && (tagScoped || isMember)) return false;
-    return true;
-  });
   // T-701 W5 (§4.1): accept optional `transcription: { diarize?: boolean | "auto" }` on upload-ticket & inline
   // attachment tools without altering the advertised MCP tool schemas (preserves door-parity fingerprints).
   if (bindDiarize) {
-    for (const tool of finalTools) {
+    for (const tool of shaped) {
       if (tool.name !== "attachment-url" && tool.name !== ATTACHMENT_UPLOAD_MINT_TOOL && tool.name !== ATTACHMENT_INLINE_TOOL) continue;
       const orig = tool.execute;
       tool.execute = async (params) => {
@@ -843,7 +909,39 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
       };
     }
   }
-  return finalTools;
+  return shaped;
+}
+
+/** Who is calling, as the engine's list and call rule read it (core mcp-surface.ts McpCaller, as a box builds it). */
+function callerOf(auth: AuthResult, vaultName: string): McpCaller {
+  return {
+    hasVerb: (verb) => hasScopeForVault(auth.scopes, vaultName, verb),
+    tagScoped: auth.scoped_tags != null,
+    member: auth.member === true,
+  };
+}
+
+/** What a connection may see and call on THIS vault: one list and one call rule for every door (T-700 K-8). */
+export interface CallerTools {
+  /** tools/list: what it may call, less the old names 1.0 removes (but for the ones Prism's allowlists name). */
+  listed: McpToolDef[];
+  /** The tool a call by this name reaches, old names too (callable until 1.0), or undefined. */
+  callable: (name: string) => McpToolDef | undefined;
+  /** A tool this caller's level has but its tag scope doesn't cover: refused as tag scope, never as unknown. */
+  scopeRefusal: (name: string) => Error | undefined;
+}
+
+function callerTools(surface: McpToolDef[], auth: AuthResult, vaultName: string): CallerTools {
+  const caller = callerOf(auth, vaultName);
+  return {
+    listed: listedTools(surface, caller),
+    callable: (name) => callableTool(surface, caller, name),
+    // The same key without the scope sees it listed, so naming the reason leaks nothing (core src/mcp-http.ts).
+    scopeRefusal: (name) =>
+      caller.tagScoped && callableTool(surface, { ...caller, tagScoped: false }, name)
+        ? tagScopedToolRefusal(name, auth.scoped_tags ?? [])
+        : undefined,
+  };
 }
 
 /**
@@ -868,7 +966,7 @@ const noLog: ToolCrashLog = () => {};
 async function handleToolCall(
   id: JsonRpcId,
   params: Record<string, unknown> | undefined,
-  tools: McpToolDef[],
+  tools: CallerTools,
   writeGate: McpWriteGate,
   attachmentMintGate: (declaredBytes: number) => Response | null,
   record: HealthRecord = noRecord,
@@ -879,11 +977,20 @@ async function handleToolCall(
 ): Promise<JsonRpcMessage> {
   const name = typeof params?.name === "string" ? params.name : "";
   const args = (params?.arguments ?? {}) as Record<string, unknown>;
-  const tool = tools.find((t) => t.name === name);
+  // One list and one call rule (core mcp-surface.ts callableTool, T-700 K-8): an old name 1.0 removes is unlisted and
+  // still callable; a tool above this key's level reads as one that doesn't exist.
+  const tool = tools.callable(name);
   // One way to refuse (T-476, core mcp-refusal.ts): every refusal below is an isError result with structuredContent
   // {error_type, message, ...}, never a JSON-RPC error; only the protocol's own errors stay those.
   // Unknown / not-visible tool → `unknown_tool`, so callers can't distinguish "hidden admin tool" from "no such tool".
   if (!tool) {
+    // A tool this key's level has but its tag scope doesn't cover (core mcp-scope.ts, deny by default): tag scope.
+    const scoped = tools.scopeRefusal(name);
+    const refused = scoped ? refusalOfError(scoped) : null;
+    if (refused) {
+      await record("mcp:tag-scope", refusalOutcome(refused.error_type));
+      return result(id, refusalResult(refused));
+    }
     // The caller's string is never stored: an unknown name counts as one subject.
     await record("mcp:unknown-tool", "unknown_tool");
     return result(id, refusalResult(unknownToolRefusal(name, level)));
@@ -891,8 +998,8 @@ async function handleToolCall(
   // From here `name` is one of this vault's own visible tools (server-defined).
   const subject = `mcp:${name}`;
   // attachment-url is listed for readers (download); its upload needs write, checked before the gate answers anything.
-  // The visible set is already scope-filtered: a caller with write on this vault sees the old upload mint.
-  const writeAllowed = tools.some((t) => t.name === ATTACHMENT_UPLOAD_MINT_TOOL);
+  // A caller with write on this vault may call the old upload mint (unlisted, still callable).
+  const writeAllowed = tools.callable(ATTACHMENT_UPLOAD_MINT_TOOL) !== undefined;
   if (name === "attachment-url" && args.action === "upload" && !writeAllowed) {
     await record(subject, refusalOutcome("insufficient_scope"));
     // Its own hint (T-476): a bare insufficient_scope gets the engine's admin step, and this one needs write, not admin.
@@ -976,9 +1083,12 @@ const CATCHABLE_METHODS = new Set(["initialize", "tools/list"]);
 async function handleOne(
   m: JsonRpcMessage,
   ctx: {
-    tools: McpToolDef[];
+    tools: CallerTools;
     /** The connection's level on this vault, for the tools' MCP annotations (attachment-url follows it). */
     level: McpLevel;
+    /** The level that decides what is listed (a typed key's level, before its scope): what an unknown tool's refusal
+     *  says the caller has, so it never tells a caller to ask for a level it holds. */
+    listedLevel: McpLevel;
     vaultName: string;
     description: string | null;
     /** The connect-time brief (`serverInstruction`), built only when a client asks for it. */
@@ -1017,7 +1127,7 @@ async function handleOne(
           // T-573: mirror `annotations.title` at top-level `title` (MCP spec 2025-06-18), as a box lists it (core src/mcp-http.ts).
           // T-476: a file argument is marked `x-mcp-file` only for a client that declared the file-transfer extension,
           // as a box lists it (core src/mcp-http.ts).
-          tools: ctx.tools.map((t) => {
+          tools: ctx.tools.listed.map((t) => {
             const annotations = toolAnnotations(t.name, ctx.level);
             return {
               name: t.name,
@@ -1031,7 +1141,7 @@ async function handleOne(
       case "tools/call":
         // T-476: every refusal (the tool's, the gate's, an unknown tool's) carries `docs`, as a box's does. Returned
         // un-awaited, as before: a rejection still unwinds past this try (CATCHABLE_METHODS).
-        return handleToolCall(id, params, ctx.tools, ctx.writeGate, ctx.attachmentMintGate, record, logCrash, ctx.level, ctx.docs).then((answered) => {
+        return handleToolCall(id, params, ctx.tools, ctx.writeGate, ctx.attachmentMintGate, record, logCrash, ctx.listedLevel, ctx.docs).then((answered) => {
           const r = answered.result as { isError?: unknown } | undefined;
           return r && r.isError === true ? { ...answered, result: withRefusalDocs(r as never, ctx.docs) } : answered;
         });
@@ -1282,6 +1392,12 @@ export async function handleMcp(
     );
   }
 
+  // A scope that names nothing sees nothing; the engine reads an empty list as no scope at all, so it is refused here
+  // (grants always name a type today; this keeps a future empty one from opening the whole vault).
+  if (auth.scoped_tags !== null && auth.scoped_tags.length === 0) {
+    return jsonRpcHttpError(403, -32000, "Forbidden: this key's scope names no type");
+  }
+
   const accept = req.headers.get("accept") ?? "";
   if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
     return jsonRpcHttpError(
@@ -1358,32 +1474,34 @@ export async function handleMcp(
   overrideUpdateVault(all, { vaultName, auth, ctx: vaultInfo, description: served });
   // A skills request reads through query-records, which the client never called: it counts no name use.
   const skillsCall = modern && SKILL_METHODS.has(messages[0]?.method ?? "");
-  const tools = scopedTools(store, all, vaultName, auth, skillsCall ? undefined : countName, docs);
+  const surface = scopedTools(store, all, vaultName, auth, skillsCall ? undefined : countName, docs);
   // The write stamp (rest/write-stamp.ts): a key with the owner's on-behalf-of grant names who a write is for with
   // `on_behalf_of`; the call runs on the same tools built for that "by", with the token's own scopes.
-  applyOnBehalf(tools, auth, (by) => {
+  applyOnBehalf(surface, auth, (by) => {
     const forBy: AuthResult = { ...auth, actor: by, acts_for: null };
     const twin = visibleTools(store, vaultName, forBy, ticketSeam, tickets.bytes, vaultInfo.hybridAuto, app);
     overrideVaultInfo(twin, { vaultName, description: served, origin, ctx: vaultInfo, docsOrigin: docs?.origin ?? null, store, auth: forBy });
     overrideUpdateVault(twin, { vaultName, auth: forBy, ctx: vaultInfo, description: served });
     return scopedTools(store, twin, vaultName, forBy, countName, docs);
   });
+  const tools = callerTools(surface, auth, vaultName);
   const instructions = () =>
     serverInstruction(vaultName, served.current, connectionReachFor(auth, vaultName), projectionFor(store, auth, docs?.origin ?? null), {
       readEnabled: tickets.bytes !== undefined,
       // As a box says it (core src/mcp-tools.ts): the brief names add-attachment where this connection lists it.
-      addEnabled: tools.some((t) => t.name === ATTACHMENT_INLINE_TOOL),
+      addEnabled: tools.callable(ATTACHMENT_INLINE_TOOL) !== undefined,
     }, docs);
-  // The connection's level here (cloud has no tag-scoped passes, so an admin scope is a vault-wide admin).
-  const level: McpLevel = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
-  const ctx = { tools, level, vaultName, description: served.current, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
+  // The connection's level here, as a box reads it (core src/mcp-http.ts): a typed key is never a vault-wide admin.
+  const listedLevel: McpLevel = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
+  const level: McpLevel = listedLevel === "admin" && auth.scoped_tags != null ? "write" : listedLevel;
+  const ctx = { tools, level, listedLevel, vaultName, description: served.current, instructions, writeGate, attachmentMintGate: tickets.mintGate, record, logCrash, docs };
   if (modern) {
     // The Skills extension reads through this connection's own query-records and projection, so a key sees only the
     // skill records it could read anyway, and only this vault's (the store is this Durable Object's).
     const skills = vaultSkillMethods({
       vaultName,
       guideTags: () => guideTagsFor(store, auth),
-      queryRecords: tools.find((t) => t.name === "query-records"),
+      queryRecords: tools.callable("query-records"),
       isWithheld: () => skillsHiddenForPin(store.db as never, auth.skills_pin),
     });
     return handleModern(messages[0]!, { ...ctx, skills });

@@ -10,6 +10,8 @@ import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { base, createNote, freshVault, mintToken, op } from "./helpers.ts";
 import { appAddress } from "../src/mcp.js";
+import { tagScopeCovers } from "@openparachute/core/src/mcp-scope.js";
+import { OLD_TOOL_NAMES } from "@openparachute/core/src/mcp-surface.js";
 
 const BOTH_ACCEPT = "application/json, text/event-stream";
 const ALL = ["read", "create", "update", "delete"];
@@ -166,7 +168,10 @@ describe("a key held to recipes, at the MCP door", () => {
     const names = ((await rpc(v, k, "tools/list", {})).body.result.tools as { name: string }[]).map((t) => t.name);
     expect(names).toContain("query-records");
     expect(names).toContain("create-record");
-    for (const wide of ["vault-info", "doctor", "manage-types", "find-path", "update-tag"]) expect(names).not.toContain(wide);
+    // The engine's deny-by-default set (core mcp-scope.ts TAG_SCOPE, T-700 K-8): the tools it narrows are listed; the
+    // whole-vault ones never are. Old names are unlisted for every key (but Prism's seven, core OLD_NAMES_PRISM_LISTS).
+    for (const narrowed of ["vault-info", "doctor", "manage-types", "list-types", "attachment-url"]) expect(names).toContain(narrowed);
+    for (const wide of ["prune-schema", "update-vault", "update-tag", "manage-keys"]) expect(names).not.toContain(wide);
     const found = await tool(v, k, "query-notes", { search: "zqword" });
     expect(JSON.stringify(found.out)).not.toContain(j1);
     const byId = await tool(v, k, "query-notes", { id: j1 });
@@ -183,6 +188,139 @@ describe("a key held to recipes, at the MCP door", () => {
     expect((await op(v, `/api/notes/${encodeURIComponent("diary/mcp")}`)).status).toBe(404);
     const records = await tool(v, k, "query-records", { type: "journal" });
     expect(records.text).not.toContain(j1);
+  });
+});
+
+/**
+ * The engine's tag scope on Cloud's MCP door (T-700 C-7; core mcp-scope.ts, deny by default): a typed key reaches only
+ * the tools the engine says how to narrow, by their 0.9 names and their old ones, and every one of those stays inside
+ * the key's types. A key on this door never holds admin (a grant caps at read and write), so an admin-only tool reads
+ * as one that doesn't exist; a whole-vault action its level has is refused as tag scope.
+ */
+describe("a key held to recipes reaches nothing vault-wide over MCP, by any name", () => {
+  it("whole-vault tools and actions are refused, by their new names and their old ones", async () => {
+    const { v } = await world("tkwidemcp");
+    await fileGrant(v, "claude-wm", { recipe: ALL });
+    const k = await typedKey(v, "claude-wm");
+    const typesBefore = await (await op(v, "/api/tags")).text();
+    const refused: Array<[string, Record<string, unknown>]> = [
+      ["prune-schema", {}],
+      ["manage-types", { action: "prune" }],
+      ["manage-types", { action: "promote", name: "journal" }],
+      // in its own type too: migrate rewrites every record of the type, ones outside the key's types among them
+      ["manage-types", { action: "migrate", name: "recipe", field: "x", transform: { kind: "to_string" } }],
+      ["manage-types", { action: "merge", kind: "relationship", sources: ["mentions"], target: "cites" }],
+      ["update-vault", { description: "taken over" }],
+      ["manage-keys", { action: "list" }],
+      ["manage-token", { action: "list" }],
+      ["promote-tag", { tag: "journal" }],
+      ["migrate-field", { type: "journal", field: "x", to: "y" }],
+    ];
+    for (const [name, args] of refused) {
+      const r = await rpc(v, k, "tools/call", { name, arguments: args });
+      expect(r.status).toBe(200);
+      const res = r.body.result;
+      expect(res?.isError, `${name} ${JSON.stringify(args)}: ${JSON.stringify(r.body)}`).toBe(true);
+      // tag scope; an admin-only tool or action reads as above this key's level (a typed key never holds admin)
+      expect(["tag_scope_violation", "unknown_tool", "insufficient_scope"], `${name} ${JSON.stringify(args)}`).toContain(res.structuredContent.error_type);
+    }
+    expect((await op(v, "/api/tags").then((r) => r.text()))).toBe(typesBefore);
+  });
+
+  it("deny by default: every tool the engine doesn't narrow is unlisted and refused, by tag scope or by level", async () => {
+    const { v } = await world("tkdenymcp");
+    await fileGrant(v, "claude-dd", { recipe: ALL });
+    const k = await typedKey(v, "claude-dd");
+    // The same level with no tag scope: what this key's level would reach on its own (old names are callable too).
+    const plain = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write`, vaultScope: [v] });
+    const listOf = async (t: string) => ((await rpc(v, t, "tools/list", {})).body.result.tools as { name: string }[]).map((x) => x.name);
+    const typed = await listOf(k);
+    for (const name of typed) expect(tagScopeCovers(name), `${name} is listed to a typed key but has no TAG_SCOPE entry`).toBe(true);
+    const levelOnly = [...new Set([...(await listOf(plain)), ...Object.keys(OLD_TOOL_NAMES)])];
+    const denied = levelOnly.filter((n) => !tagScopeCovers(n));
+    expect(denied.length, "the engine refuses some tool to a write-level typed key").toBeGreaterThan(0);
+    const byScope: string[] = [];
+    for (const name of denied) {
+      expect(typed, name).not.toContain(name);
+      const r = await rpc(v, k, "tools/call", { name, arguments: {} });
+      const type = r.body.result?.structuredContent?.error_type;
+      // a tool the plain key may call is refused as tag scope; one above the level (or not on this door) as unknown
+      const plainReaches = (await rpc(v, plain, "tools/call", { name, arguments: {} })).body.result?.structuredContent?.error_type !== "unknown_tool";
+      expect(type, `${name}: ${JSON.stringify(r.body)}`).toBe(plainReaches ? "tag_scope_violation" : "unknown_tool");
+      if (plainReaches) byScope.push(name);
+    }
+    // Today every whole-vault tool needs admin, which a typed key never holds here, so `byScope` is empty at write
+    // level; a whole-vault tool that a writer may call would land in it, refused as tag scope (core mcp-scope.ts).
+    expect(byScope.every((n) => !tagScopeCovers(n))).toBe(true);
+  });
+
+  it("the type tools change only its own types, by the new name and the old ones", async () => {
+    const { v } = await world("tktagsmcp");
+    await fileGrant(v, "claude-tm", { recipe: ALL });
+    const k = await typedKey(v, "claude-tm");
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ["manage-types", { action: "update", name: "journal", description: "mine now" }],
+      ["manage-types", { action: "rename", old_name: "journal", new_name: "diary" }],
+      ["manage-types", { action: "rename", old_name: "recipe", new_name: "journal" }],
+      ["manage-types", { action: "merge", sources: ["journal"], target: "recipe" }],
+      ["manage-types", { action: "delete", name: "journal" }],
+      ["update-tag", { tag: "journal", description: "mine now" }],
+      ["rename-tag", { old_name: "journal", new_name: "diary" }],
+      ["rename-tag", { old_name: "recipe", new_name: "journal" }],
+      ["merge-tags", { sources: ["journal"], target: "recipe" }],
+      ["merge-tags", { sources: ["recipe"], target: "journal" }],
+      ["delete-tag", { tag: "journal" }],
+    ];
+    for (const [name, args] of calls) {
+      const r = await tool(v, k, name, args);
+      expect(r.ok, `${name} ${JSON.stringify(args)}: ${r.text}`).toBe(false);
+      // refused for its scope, for its level (a typed key's type changes need admin, which it never holds), or a hidden
+      // name read as missing; never for how the call was written
+      expect(r.text, `${name} ${JSON.stringify(args)}`).toMatch(/tag_scope_violation|insufficient_scope|not_found|unknown_tool/);
+    }
+    const journal: any = await (await op(v, "/api/types/journal")).json();
+    expect(JSON.stringify(journal)).toContain('"journal"');
+    expect(JSON.stringify(journal)).not.toContain("mine now");
+    expect(((await (await op(v, "/api/notes?tag=journal")).json()) as any[]).length).toBe(1);
+  });
+
+  it("reads, writes and deletes stay inside its types, by the new names and the old ones", async () => {
+    const { v, j1, r1 } = await world("tkrwmcp");
+    await fileGrant(v, "claude-rw", { recipe: ALL });
+    const k = await typedKey(v, "claude-rw");
+    for (const [name, args] of [
+      ["query-records", { id: j1 }], ["query-notes", { id: j1 }], ["query-records", { id: "diary/today" }],
+      ["query-records", { search: "zqword" }], ["query-notes", { search: "zqword" }], ["query-records", { tag: "journal" }],
+      ["query-records", { near: { note_id: j1, depth: 2 } }], ["find-path", { source: r1, target: j1 }],
+      ["query-records", { path_between: { source: r1, target: j1 } }], ["vault-info", {}], ["doctor", {}],
+      ["list-types", {}], ["list-tags", {}], ["list-types", { tag: "journal" }], ["list-tags", { tag: "journal" }],
+      ["query-records", { aggregate: { group_by: "tag", fn: "count" } }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const r = await tool(v, k, name, args);
+      const said = JSON.stringify(args);
+      expect(r.text, `${name} ${said}`).not.toContain("zqword");
+      // A reference the caller sent comes back as its own words in a not_found; nothing else names the journal.
+      if (!said.includes(j1)) expect(r.text, `${name} ${said}`).not.toContain(j1);
+      if (!said.includes("diary/today")) expect(r.text, `${name} ${said}`).not.toContain("diary/today");
+      if (!said.includes('"journal"')) expect(r.text, `${name} ${said}`).not.toMatch(/"journal"/);
+    }
+    for (const [name, args] of [
+      ["update-record", { id: j1, body: "overwritten", force: true }], ["update-note", { id: j1, content: "overwritten", force: true }],
+      ["update-record", { id: "diary/today", body: "overwritten", force: true }],
+      ["update-record", { id: r1, types: { add: ["journal"] }, force: true }], ["update-note", { id: r1, tags: { add: ["journal"] }, force: true }],
+      ["update-record", { id: r1, types: { remove: ["recipe"] }, force: true }],
+      ["delete-record", { id: j1 }], ["delete-note", { id: j1 }], ["delete-record", { id: "diary/today" }],
+      ["create-record", { body: "new journal", types: ["journal"] }], ["create-note", { content: "new journal", tags: ["journal"] }],
+      ["create-note", { content: "untyped" }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const r = await tool(v, k, name, args);
+      expect(r.ok, `${name} ${JSON.stringify(args)}: ${r.text}`).toBe(false);
+    }
+    const journal: any = await (await op(v, `/api/notes/${j1}`)).json();
+    expect(journal.content).toBe("a private zqword entry");
+    const soup: any = await (await op(v, `/api/notes/${r1}`)).json();
+    expect(soup.tags).toEqual(["recipe"]);
+    expect(((await (await op(v, "/api/notes?tag=journal")).json()) as any[]).length).toBe(1);
   });
 });
 
@@ -513,8 +651,8 @@ describe("review round 3 (#439): a typed key searches, and can't unpublish by re
     const r = await rest(v, k, "/notes?search=qalpha%20qbeta&limit=1");
     expect(((await r.clone().json()) as any[]).map((n) => n.path)).toEqual(["food/qalpha"]);
     expect(decodeURIComponent(r.headers.get("X-Parachute-Warnings") ?? "")).toContain("search_any_word");
-    // MCP still runs through Cloud's own typed-key wrapper (mcp-tag-scope.ts, retired in C-7), which answers this one
-    // with nothing rather than the partial answer; until then it must still never name a hidden record.
+    // MCP runs the engine's typed-key wrapper (core mcp-scope.ts) over Cloud's narrowed search seam (mcp.ts
+    // narrowedSearch): whatever it answers, it never names a hidden record.
     const m = await tool(v, k, "query-notes", { search: "qalpha qbeta", limit: 1 });
     expect(m.text).not.toContain("diary/");
     expect(JSON.stringify(await r.clone().json())).not.toContain("diary/");

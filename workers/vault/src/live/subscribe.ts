@@ -1,94 +1,79 @@
 /**
- * Live-query SSE subscribe route in the DO — `GET /vault/<name>/api/subscribe`
- * (ground truth `parachute-vault/src/subscribe.ts`). Emits an `event: snapshot`
- * of the currently-matching (scoped) notes, then live `upsert` / `remove` events
- * as notes change, `:` keepalives every ~25s. Auth + tag-scope are resolved by
- * the caller (the DO's fetch) and threaded in; this route adds no auth plumbing.
+ * Live-query SSE subscribe route in the DO: `GET /vault/<name>/api/subscribe` without `Upgrade: websocket`. One
+ * `event: snapshot` of the matching (scoped) records, then live `upsert` / `remove` events, `:` keepalives every
+ * ~25s. Auth and scope are resolved by the caller (the DO's fetch); the query, the snapshot and every live decision
+ * are the engine's (`@openparachute/core/src/live/`, T-700 C-4), the same code the WebSocket path runs:
  *
- * The wire contract is byte-identical to bun (surface-client parses the same
- * frames). Two DO-specific facts:
+ *   - the query is `validateWsSubscribeQuery` (same refusals as the WebSocket upgrade, plus `include_body` /
+ *     `include_content` and `snapshot=full|none`);
+ *   - the snapshot is `prepareLiveSubscription`: at most 5,000 records (`truncated: true` past that),
+ *     `snapshot=none` reads nothing on a whole-vault key and only ids on a narrowed one.
  *
- *  - **The manager is per-DO** (bound to the DO's own hook registry), passed in
- *    rather than a module singleton — the single-writer property (design §3).
- *  - **MAX_STREAM_LIFETIME.** An open SSE stream pins the DO awake and bills
- *    duration (design §3.1). After ~15 min the stream closes cleanly; the client
- *    reconnects and re-snapshots (bun's no-`Last-Event-ID` model —
- *    surface-client/src/subscribe.ts:26 — makes a drop self-healing, so a
- *    deadline is transparent to the consumer). The WS-hibernation transport that
- *    restores ~$0 idle with a tab open is the deferred Phase-4 upgrade.
+ * SSE sends the snapshot as ONE event (the WebSocket's chunks joined), so its bytes stay `{"notes":[...]}` for an
+ * ordinary snapshot; a cut one adds `"truncated":true`, a `snapshot=none` one is `{"mode":"none","notes":[]}`.
+ *
+ * MAX_STREAM_LIFETIME: an open SSE stream pins the DO awake and bills duration. After ~15 min the stream closes
+ * cleanly; the client reconnects and re-snapshots. The WebSocket path is the one that hibernates.
  */
-import type { Store, QueryOpts } from "@openparachute/core/src/types.js";
-import { parseNotesQueryOpts } from "@openparachute/core/src/rest/parse.js";
+import type { Store } from "@openparachute/core/src/types.js";
 import type { TagScopeCtx } from "@openparachute/core/src/rest/host.js";
-import { filterNotesByVisibility } from "@openparachute/core/src/rest/scope.js";
-import { buildLiveMatcher, unsupportedSubscriptionReason } from "@openparachute/core/src/live-match.js";
-import { snapshotFrame, SseSink, type SubscriptionManager } from "./subscriptions.js";
+import { prepareLiveSubscription, subscriptionCapResponse, validateWsSubscribeQuery } from "@openparachute/core/src/live/index.js";
+import { NO_PRIVATE_TAGS } from "../cloud-scope.js";
+import { sseFrame, sseLiveSink, type SubscriptionHandle, type SubscriptionManager } from "./subscriptions.js";
 
 /** Keepalive interval — `:` comment every ~25s to defeat idle-proxy timeouts. */
 const KEEPALIVE_MS = 25_000;
 
-/**
- * Max wall-clock a single stream stays open before a clean server close. Keeps a
- * forgotten tab from pinning the DO awake indefinitely; the client re-snapshots
- * on reconnect (no-replay contract), so it's transparent.
- */
+/** Max wall-clock a single stream stays open before a clean server close (the client re-snapshots on reconnect). */
 const MAX_STREAM_LIFETIME_MS = 15 * 60_000;
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
 }
 
+/** The WebSocket snapshot frames as the one SSE snapshot event's data. */
+export function sseSnapshotData(frames: string[]): Record<string, unknown> {
+  const notes: unknown[] = [];
+  let truncated = false;
+  let none = false;
+  for (const f of frames) {
+    const frame = JSON.parse(f) as { notes?: unknown[]; truncated?: boolean; mode?: string };
+    if (frame.mode === "none") none = true;
+    if (frame.truncated) truncated = true;
+    if (frame.notes) notes.push(...frame.notes);
+  }
+  return { ...(none ? { mode: "none" } : {}), notes, ...(truncated ? { truncated: true } : {}) };
+}
+
 export async function handleSubscribe(
   req: Request,
   store: Store,
-  vaultName: string,
   tagScope: TagScopeCtx,
   manager: SubscriptionManager,
-  /** A typed key's grant (T-476): the stream closes once it is no longer in force. */
-  grant?: { id: string; inForce: () => boolean },
+  /** A typed key's grant (T-476) and the key's name: the stream closes once the grant is no longer that key's in force. */
+  grant?: { id: string; keyName: string | null },
 ): Promise<Response> {
   if (req.method !== "GET") {
     return json({ error: "Method not allowed", message: "subscribe is GET-only" }, 405);
   }
-
-  const url = new URL(req.url);
-
-  // Reject the un-live-evaluable shapes up front (before any stream). Same 400
-  // bodies as bun so surface-client's client-side guard and the server agree.
-  if (url.searchParams.get("search")) {
-    return json(
-      {
-        error:
-          "search (full-text) is not supported for live subscriptions — FTS can't be evaluated against a single changed note. Drop `search` or poll GET /notes?search=.",
-        code: "UNSUPPORTED_SUBSCRIPTION_QUERY",
-      },
-      400,
-    );
-  }
-  if (url.searchParams.get("near[note_id]")) {
-    return json(
-      {
-        error:
-          "near (graph neighborhood) is not supported for live subscriptions — BFS can't be evaluated against a single changed note. Drop `near` or poll GET /notes?near[note_id]=.",
-        code: "UNSUPPORTED_SUBSCRIPTION_QUERY",
-      },
-      400,
-    );
+  const validated = validateWsSubscribeQuery(new URL(req.url));
+  if ("error" in validated) return validated.error;
+  // A scope that names nothing sees nothing; the engine reads an empty list as the whole vault, so it is refused here.
+  if (tagScope.raw !== null && tagScope.raw.length === 0) {
+    return json({ error: "Forbidden", error_type: "tag_scope_violation", message: "This key's scope names no type." }, 403);
   }
 
-  const parsed = parseNotesQueryOpts(url);
-  if (parsed.error) return parsed.error;
-  const queryOpts = parsed.queryOpts!;
-
-  // Belt-and-suspenders: reject cursor / has_links / date filters too.
-  const unsupported = unsupportedSubscriptionReason(queryOpts);
-  if (unsupported) {
-    return json({ error: unsupported, code: "UNSUPPORTED_SUBSCRIPTION_QUERY" }, 400);
-  }
-
-  let matcher;
+  let prepared;
   try {
-    matcher = await buildLiveMatcher(store, queryOpts);
+    prepared = await prepareLiveSubscription({
+      store,
+      queryOpts: validated.queryOpts,
+      includeContent: validated.includeContent,
+      snapshotNone: validated.snapshotNone,
+      tagScopeRaw: tagScope.raw,
+      skillsPin: tagScope.skillsPin ?? null,
+      privateTags: NO_PRIVATE_TAGS,
+    });
   } catch (e: any) {
     if (e && e.name === "QueryError") {
       return json({ error: e.message, code: e.code ?? "INVALID_QUERY" }, 400);
@@ -96,35 +81,11 @@ export async function handleSubscribe(
     throw e;
   }
 
-  // Snapshot: the COMPLETE scoped matching set — strip paging so snapshot ⊇ live.
-  const SNAPSHOT_UNBOUNDED = Number.MAX_SAFE_INTEGER;
-  const snapshotOpts: QueryOpts = { ...queryOpts, limit: SNAPSHOT_UNBOUNDED, offset: undefined };
-  let snapshotNotes;
-  try {
-    const raw = await store.queryNotes(snapshotOpts);
-    snapshotNotes = filterNotesByVisibility(store.db as never, raw, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
-  } catch (e: any) {
-    if (e && e.name === "QueryError") {
-      return json({ error: e.message, code: e.code ?? "INVALID_QUERY" }, 400);
-    }
-    throw e;
-  }
-
-  // Cap check BEFORE opening a stream (a real 503). The in-`start` re-check
-  // guards only the rare interleave race.
-  if (!manager.hasCapacity(vaultName)) {
-    return json(
-      {
-        error:
-          "subscription cap reached for this vault — too many concurrent live subscriptions. Retry shortly or close idle streams.",
-        code: "SUBSCRIPTION_CAP_REACHED",
-      },
-      503,
-    );
-  }
+  // Cap check BEFORE opening a stream (a real 503); register re-checks for the rare interleave.
+  if (!manager.hasCapacity()) return subscriptionCapResponse();
 
   // ---- Build the SSE stream ----
-  let handle: { flushed: () => void; close: () => void } | null = null;
+  let handle: SubscriptionHandle | null = null;
   let keepalive: ReturnType<typeof setInterval> | null = null;
   let lifetime: ReturnType<typeof setTimeout> | null = null;
 
@@ -167,7 +128,10 @@ export async function handleSubscribe(
     flushQueue();
     return true;
   };
-  const sink = new SseSink(push, () => {
+  const sink = sseLiveSink(push, () => {
+    // The hub can drop a stream itself (a failed write, a full buffer): close the handle too, so the manager forgets
+    // the stream's grant (idempotent; the hub has already let the subscription go).
+    handle?.close();
     if (cancelled) return;
     cancelled = true;
     clearTimers();
@@ -182,18 +146,18 @@ export async function handleSubscribe(
     start(controller) {
       controllerRef = controller;
       // 1. Snapshot first (flushed on this tick, before any live event).
-      queue.push(snapshotFrame(snapshotNotes));
+      queue.push(sseFrame("snapshot", sseSnapshotData(prepared.frames)));
 
       // 2. Register the live subscription synchronously (hook dispatch is
       //    deferred to a microtask, so no live event can slip in front).
       handle = manager.register({
-        vaultName,
-        matcher,
-        tagScopeAllowed: tagScope.allowed,
+        matcher: prepared.matcher,
+        tagScopeAllowed: prepared.tagScopeAllowed,
         tagScopeRaw: tagScope.raw,
         skillsPin: tagScope.skillsPin ?? null,
-        heldIds: snapshotNotes.map((n) => n.id),
-        ...(grant ? { grant } : {}),
+        heldIds: prepared.heldIds,
+        lean: prepared.lean,
+        ...(grant ? { grant: grant.id, keyName: grant.keyName } : {}),
         sink,
       });
       if (!handle) {
@@ -212,7 +176,7 @@ export async function handleSubscribe(
       // 3. Keepalive comments + the stream-lifetime cap.
       keepalive = setInterval(() => {
         if (cancelled) return;
-        sink.comment(); // `:\n\n` — byte-identical keepalive comment.
+        push(":\n\n"); // the keepalive comment
       }, KEEPALIVE_MS);
       lifetime = setTimeout(() => {
         // Clean close → client reconnects + re-snapshots (no-replay contract).

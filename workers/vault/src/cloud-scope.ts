@@ -2,17 +2,33 @@
  * The few tag-scope helpers Cloud needs that the engine's REST layer (`core/src/rest/scope.ts`) does not export
  * (T-700 C-2). Every rule here is the engine's: a typed key's scope is built by `expandTokenTagScopeNow`, the box's
  * own, and visibility is `noteVisibleWithSkillsPin` / `tagVisibleInScope`. Cloud keeps only what its own surfaces
- * (live subscriptions, the socket, MCP's hydrated links, the typed-key pre-gate) call outside the REST handlers.
+ * (live subscriptions, the socket, MCP's visibility seams, the typed-key pre-gate) call outside the REST handlers.
  */
 import type { Note, Store } from "@openparachute/core/src/types.js";
+import { getNoteTags, type NoteVisible } from "@openparachute/core/src/notes.js";
 import {
+  buildNoteVisibility,
   expandTokenTagScopeNow,
   noteVisibleWithSkillsPin,
-  scrubNoteTagsByScope,
   tagVisibleInScope,
   OUT_OF_SCOPE_QUERY_TAG,
 } from "@openparachute/core/src/rest/scope.js";
-import { NO_TAG_SCOPE, type TagScopeCtx } from "@openparachute/core/src/rest/host.js";
+import { NO_TAG_SCOPE, type PrivateTagsHost, type TagScopeCtx } from "@openparachute/core/src/rest/host.js";
+
+/** A Cloud vault has no `private_tags` (cloud-door-host.ts answers `none` too): what the engine's scope code is handed. */
+export const NO_PRIVATE_TAGS: PrivateTagsHost = { privateTags: () => ({ state: "none" }) };
+
+/** The engine's visibility predicate for a scope + skills_pin, with the per-tag rule its SQL arms use (core notes.ts NoteVisible). */
+export function scopeVisibility(db: Store["db"], scope: TagScopeCtx): NoteVisible | undefined {
+  return buildNoteVisibility(db as never, scope.allowed, scope.raw, scope.skillsPin);
+}
+
+/** By id: is the record visible under this scope + skills_pin? */
+export function idVisibility(db: Store["db"], scope: TagScopeCtx): ((noteId: string) => boolean) | undefined {
+  if (scope.raw === null && !scope.skillsPin) return undefined;
+  return (noteId: string) =>
+    noteVisibleWithSkillsPin(db as never, { tags: getNoteTags(db as never, noteId) } as Note, scope.allowed, scope.raw, scope.skillsPin);
+}
 
 /**
  * The scope for a typed key's `roots`, read from the vault's tag hierarchy now: the engine's expansion (each root,
@@ -54,33 +70,4 @@ export function scopeQueryParams(params: URLSearchParams, scope: TagScopeCtx): U
     for (const v of scoped) out.append(key, v);
   }
   return changed ? out : params;
-}
-
-type LinkEnd = { tags?: string[] } | null | undefined;
-
-/** Hydrated links whose both ends are visible (tag scope and `skills_pin`), each end's tags scrubbed if tag-scoped. */
-export function filterHydratedLinksByVisibility<T>(
-  db: Store["db"],
-  links: T[],
-  allowed: Set<string> | null,
-  rawRoots: string[] | null,
-  skillsPin?: string | null,
-): T[] {
-  if (rawRoots === null && !skillsPin) return links;
-  const visible = (end: LinkEnd) => !end || noteVisibleWithSkillsPin(db, end as Note, allowed, rawRoots, skillsPin);
-  return links
-    .filter((l) => {
-      const link = l as unknown as { sourceNote?: LinkEnd; targetNote?: LinkEnd };
-      if (rawRoots !== null && (!link.sourceNote || !link.targetNote)) return false;
-      return visible(link.sourceNote) && visible(link.targetNote);
-    })
-    .map((l) => {
-      if (rawRoots === null) return l;
-      const link = l as unknown as { sourceNote?: { tags?: string[] }; targetNote?: { tags?: string[] } };
-      return {
-        ...link,
-        ...(link.sourceNote ? { sourceNote: scrubNoteTagsByScope(link.sourceNote, allowed, rawRoots) } : {}),
-        ...(link.targetNote ? { targetNote: scrubNoteTagsByScope(link.targetNote, allowed, rawRoots) } : {}),
-      } as unknown as T;
-    });
 }

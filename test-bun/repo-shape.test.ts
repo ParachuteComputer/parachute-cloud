@@ -44,6 +44,44 @@ describe("repo shape", () => {
     }
   });
 
+  test("MCP's one tool list and tag scope are the engine's: Cloud's old copies stay deleted (T-700 C-6/C-7)", () => {
+    // core mcp-surface.ts (OLD_TOOL_NAMES, listedTools, callableTool) and core mcp-scope.ts (the tag-scope wrappers,
+    // deny by default) decide what a key lists and calls, on the vault door and the account door alike. A Cloud copy
+    // of the wrappers is how a tool reached a typed key that the box refuses.
+    expect(tracked).not.toContain("workers/vault/src/mcp-tag-scope.ts");
+    expect(existsSync(join(ROOT, "workers/vault/src/mcp-tag-scope.ts"))).toBe(false);
+    const vaultMcp = readFileSync(join(ROOT, "workers/vault/src/mcp.ts"), "utf8");
+    expect(vaultMcp).toMatch(/import \{[^}]*\bapplyTagScopeWrappers\b[^}]*\} from "@openparachute\/core\/src\/mcp-scope\.js"/);
+    for (const f of ["listedTools", "callableTool"]) {
+      expect(vaultMcp, f).toMatch(new RegExp(`import \\{[^}]*\\b${f}\\b[^}]*\\} from "@openparachute/core/src/mcp-surface\\.js"`));
+    }
+    // No hand-kept list of old names anywhere in the workers: the engine's OLD_TOOL_NAMES is the one list.
+    const sources = tracked.filter((f) => /^workers\/(vault|identity)\/src\/.*\.ts$/.test(f));
+    for (const f of sources) {
+      const text = readFileSync(join(ROOT, f), "utf8");
+      expect(/\b(ACCOUNT_OLD_NAMES|NARROWED_TOOLS|applyScopeWrappers)\b/.test(text), f).toBe(false);
+    }
+  });
+
+  test("live queries are the engine's: Cloud keeps no copy of the query check, snapshot framing or fan-out (T-700 C-4)", () => {
+    // core live/ (validateWsSubscribeQuery, prepareLiveSubscription, buildSnapshotFrames, LiveHub / decideNoteEvent)
+    // decides what a subscriber is sent; Cloud's live/ only wires the DO and renders SSE.
+    const live = tracked.filter((f) => /^workers\/vault\/src\/(live\/.*|vault-do)\.ts$/.test(f));
+    for (const f of live) {
+      const text = readFileSync(join(ROOT, f), "utf8");
+      expect(
+        /\bfunction (validateWsSubscribeQuery|buildSnapshotFrames|parseClientMessage|decideNoteEvent|urlFromQuery)\b|\bclass (WsSink|SseSink)\b/.test(text),
+        f,
+      ).toBe(false);
+    }
+    const manager = readFileSync(join(ROOT, "workers/vault/src/live/subscriptions.ts"), "utf8");
+    expect(manager).toMatch(/import \{[^}]*\bLiveHub\b[^}]*\} from "@openparachute\/core\/src\/live\/index\.js"/);
+    const sse = readFileSync(join(ROOT, "workers/vault/src/live/subscribe.ts"), "utf8");
+    expect(sse).toMatch(/import \{[^}]*\bprepareLiveSubscription\b[^}]*\} from "@openparachute\/core\/src\/live\/index\.js"/);
+    const vaultDo = readFileSync(join(ROOT, "workers/vault/src/vault-do.ts"), "utf8");
+    expect(vaultDo).toMatch(/\bprepareLiveSubscription\b[^;]*from "@openparachute\/core\/src\/live\/index\.js"/s);
+  });
+
   test("workers/ tracks the four workers, and no folder there, tracked or not, is a copy of one", () => {
     const trackedWorkers = [...new Set(tracked.filter((f) => f.startsWith("workers/")).map((f) => f.split("/")[1]))].sort();
     expect(trackedWorkers).toEqual(["app-redirect", "identity", "notes-redirect", "vault"]);

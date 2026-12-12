@@ -199,6 +199,16 @@ describe("several vaults: what an AI is told on the one address (5a)", () => {
       await a.call(`/account/vaults/${own}/brief`, { method: "PUT", auth: await vaultBearer(ari.id, own, ["read", "write"], "claude-ai"), body: { for: "x" } }),
     ];
     for (const t of tries) expect([401, 403]).toContain(t.status);
+    // the installed app's read-only sign-in (what a read-only connector holds) reads the line and changes nothing:
+    // 403 on a change, as a box answers (parachute-core contracts/suites/door/several-vaults)
+    const readOnly = await vaultBearer(ari.id, own, ["read"]);
+    const kept = (await a.call(`/account/vaults/${own}/brief`, { auth: ari.auth })).json.for;
+    const refused = await a.call(`/account/vaults/${own}/brief`, { method: "PUT", auth: readOnly, body: { for: "x" } });
+    expect(refused.status).toBe(403);
+    expect(refused.json.error).toBe("insufficient_scope");
+    const readBack = await a.call(`/account/vaults/${own}/brief`, { auth: readOnly });
+    expect(readBack.status).toBe(200);
+    expect(readBack.json.for).toBe(kept);
     // someone with no place in the vault learns nothing of it
     expect((await a.call(`/account/vaults/${own}/brief`, { method: "PUT", auth: yun.auth, body: { for: "mine now" } })).status).toBe(404);
     expect((await a.call(`/account/vaults/${own}/brief`, { auth: ari.auth })).json.for).toBeNull();

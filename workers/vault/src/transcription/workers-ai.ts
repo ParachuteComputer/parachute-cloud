@@ -150,13 +150,20 @@ export class WorkersAiProvider implements TranscriptionProvider {
       });
     }
 
-    if (input.audio.byteLength > this.maxBytes) {
+    // The Cloud door always hands over the bytes (it reads them from R2); a
+    // path-only input is a box shape this runtime has no file system for.
+    const audio = input.audio;
+    if (!audio) {
+      throw new TranscriptionError("no audio bytes to transcribe", { code: "missing_audio", retriable: false });
+    }
+
+    if (audio.byteLength > this.maxBytes) {
       // A retry can't shrink the file — terminal. The DO head-size-gates BEFORE
       // it reads R2 (so an oversized file never reaches this encode, where an
       // OOM would be uncatchable); this is the provider-level backstop for that
       // gate, still BEFORE the allocating encode below.
       throw new TranscriptionError(
-        `audio too large (${input.audio.byteLength} bytes > ${this.maxBytes}-byte ceiling)`,
+        `audio too large (${audio.byteLength} bytes > ${this.maxBytes}-byte ceiling)`,
         { code: "audio_too_large", retriable: false },
       );
     }
@@ -167,7 +174,7 @@ export class WorkersAiProvider implements TranscriptionProvider {
     // base64 string. Only the base64 string is a fresh allocation. See the
     // MAX_TRANSCRIBE_BYTES memory math for why this + the 25 MB ceiling keep the
     // encode safely under the 128 MB isolate cap.
-    const b64 = Buffer.from(input.audio.buffer, input.audio.byteOffset, input.audio.byteLength).toString("base64");
+    const b64 = Buffer.from(audio.buffer, audio.byteOffset, audio.byteLength).toString("base64");
 
     let out: { text?: unknown; transcription_info?: { duration?: unknown; language?: unknown }; segments?: unknown } & Record<string, unknown>;
     try {

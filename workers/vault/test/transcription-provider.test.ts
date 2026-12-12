@@ -771,8 +771,8 @@ describe("T-701 W2: provider model identity & multi-part joinNoteRawTranscript",
   it("exposes actual model id on WorkersAiProvider and configured model (or null) on HttpTranscriptionProvider", () => {
     expect(new WorkersAiProvider(undefined).model).toBe(WHISPER_MODEL);
     expect(new HttpTranscriptionProvider({ url: "https://whisper.example.com", model: "whisper-large-v3" }).model).toBe("whisper-large-v3");
-    expect(new HttpTranscriptionProvider({ url: "https://whisper.example.com", model: "  " }).model).toBeNull();
-    expect(new HttpTranscriptionProvider({ url: "https://whisper.example.com" }).model).toBeNull();
+    expect(new HttpTranscriptionProvider({ url: "https://whisper.example.com", model: "  " }).model).toBeUndefined();
+    expect(new HttpTranscriptionProvider({ url: "https://whisper.example.com" }).model).toBeUndefined();
   });
 
   it("segmentIndex returns 0-based non-negative integer or undefined", () => {

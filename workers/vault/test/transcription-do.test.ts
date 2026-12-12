@@ -513,7 +513,7 @@ async function setupSegmentedVoiceNote(
  *  uploaded equals the part number N), making slot-targeting assertions
  *  independent of completion order + any opportunistic-alarm race. */
 const bytePartStub = stubProvider((input: TranscribeInput) => ({
-  text: `transcript for part ${input.audio[0] ?? 0}`,
+  text: `transcript for part ${input.audio?.[0] ?? 0}`,
   audioSeconds: 60,
 }));
 

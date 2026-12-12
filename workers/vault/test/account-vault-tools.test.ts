@@ -1,6 +1,8 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { base, freshVault, mintToken } from "./helpers.ts";
+import { OLD_TOOL_NAMES as CORE_OLD_TOOL_NAMES } from "@openparachute/core/src/mcp-surface.js";
+import { OLD_TOOL_NAMES as ACCOUNT_DOOR_OLD_NAMES } from "../../identity/src/account-vault-tools.ts";
 import {
   OLD_QUERY_TOOL,
   OLD_WRITE_TOOLS,
@@ -25,6 +27,12 @@ const list = async (v: string, token: string) => {
   });
   return ((await r.json()) as any).result.tools as { name: string; description: string; inputSchema: unknown; annotations: unknown }[];
 };
+
+describe("the account door's old names are the engine's (T-700 K-8)", () => {
+  it("identity's OLD_TOOL_NAMES is core's, name for name", () => {
+    expect(ACCOUNT_DOOR_OLD_NAMES).toEqual(CORE_OLD_TOOL_NAMES);
+  });
+});
 
 describe("the account door's vault tools are the vault's own (T-573)", () => {
   it("each one's words and schema are what a vault lists, and its hints are a vault's at read and at write", async () => {

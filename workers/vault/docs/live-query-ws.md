@@ -33,8 +33,9 @@ frame, so the SSE `event:` name folds into a `type` discriminator:
 | remove | `event: remove\ndata: {"id":"…"}\n\n` | `{"type":"remove","id":"…"}` |
 | snapshot | `event: snapshot\ndata: {"notes":[…]}\n\n` | `{"type":"snapshot","notes":[…],"done":true}` (chunked) |
 
-i.e. the WS message is `{ type: <event>, ...<sse data body> }`. Both transports
-format through one place each (`sseFrame` / `wsFrame` in `live/subscriptions.ts`)
+i.e. the WS message is `{ type: <event>, ...<sse data body> }`. The engine
+(`@openparachute/core/src/live/`, T-700 C-4) builds every WS frame (`wsFrame`);
+SSE re-renders it through `sseFrame` in `live/subscriptions.ts`
 and are pinned against the **shared frame-corpus fixture**
 (`test/fixtures/live-frame-corpus.ts`) by both the SSE and WS parity tests —
 neither transport may reorder or mutate the payload; the `type` fold (and the
@@ -48,11 +49,25 @@ snapshot `done` flag) is the whole of the difference.
   frame (an empty set → a single `done:true` frame). The client concatenates
   `notes` across frames until `done:true`, then **replaces** its set (the SSE
   self-correcting-reconnect semantics). A snapshot is sent once per authenticated
-  (re)connect — **never** on rehydration after an eviction.
+  (re)connect — **never** on rehydration after an eviction. A full snapshot
+  stops at **5,000** records: the last frame then reads `"done":true,"truncated":true`
+  (SSE: one `snapshot` event, `{"notes":[…],"truncated":true}`).
+- **`{"type":"snapshot","mode":"none","notes":[],"done":true}`** — the one frame a
+  `snapshot=none` subscription gets instead (SSE: `{"mode":"none","notes":[]}`).
+  A whole-vault key reads nothing for it; a narrowed one (a typed key's, a pinned
+  pass's) reads only the matching ids, so a later delete still reaches it.
 - **`{"type":"upsert","note":{…}}`** — a note entered the set or an in-set note
   changed.
 - **`{"type":"remove","id":"…"}`** — a note left the set (update-no-longer-matches)
   or was deleted. Idempotent; ignore ids you don't hold.
+- **`{"type":"attachment.transcribed", …}`** — an attachment on a note in the set
+  reached `done` or `failed` (T-701 W5; `source` says whether the worker, the
+  attach-time refusal or a write-back ended it). WebSocket only.
+
+Query flags: `include_body=false` (or `include_content=false`) makes the snapshot
+and every upsert a lean record (no body); it lives in the stored query, so it
+holds across every hibernation wake. `snapshot=full` (the default) or `none`;
+anything else is **400** `INVALID_QUERY` (`field: "snapshot"`).
 
 ## Client → server messages
 
@@ -97,7 +112,9 @@ sweep. A ticket-endpoint is a contract-compatible retrofit if abuse appears.
 - **Rehydration** (`ensureSubscriptionsRehydrated`, once per warm DO, guarded) —
   a hibernated DO loses all in-memory state; `ctx.getWebSockets()` keeps the
   sockets + attachments. On the next wake we rebuild the matcher + sink and
-  re-register with the manager, **without** re-sending a snapshot. Called at the
+  re-register with the manager, **without** re-sending a snapshot: the engine's
+  `snapshot=none` start, so a whole-vault socket reads nothing and a narrowed one
+  seeds its held ids from an ids-only query (no record read whole). Called at the
   top of **every** wake entry point: `fetch`, `webSocketMessage`,
   `webSocketClose`, `webSocketError`, `alarm`. **Single-DO-per-vault** makes
   `write → wake → rehydrate(awaited) → apply-write → post-commit hook → dispatch`

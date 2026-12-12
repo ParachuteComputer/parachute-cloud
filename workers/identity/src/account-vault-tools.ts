@@ -13,8 +13,8 @@
 import { DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA } from "@openparachute/core/src/docs-tool.js";
 import { toolAnnotations, type McpToolAnnotations } from "@openparachute/core/src/mcp-annotations.js";
 import { acceptedParams } from "@openparachute/core/src/mcp-manifest.js";
-import { RECORD_DESCRIPTIONS, noteAliasDescription, noteAliasSchema, recordParamNames, recordSchema } from "@openparachute/core/src/mcp-records.js";
-import { NEW_TOOLS, SHORT_TOOLS } from "@openparachute/core/src/mcp-short.js";
+import { RECORD_DESCRIPTIONS, RECORD_TOOL_NAMES, noteAliasDescription, noteAliasSchema, recordParamNames, recordSchema } from "@openparachute/core/src/mcp-records.js";
+import { NEW_TOOLS, SHORT_TOOLS, TOOL_ALIASES } from "@openparachute/core/src/mcp-short.js";
 
 /** One vault tool as a vault lists it: no `vault` selector yet. */
 export interface ListedVaultTool {
@@ -35,6 +35,13 @@ const noteAlias = (noteTool: string): ListedVaultTool => ({
   description: noteAliasDescription(noteTool),
   inputSchema: noteAliasSchema(SHORT_TOOLS[noteTool]!.inputSchema),
 });
+
+/**
+ * Every name 1.0 removes: core mcp-surface.ts OLD_TOOL_NAMES, made here from the same two engine tables it is made of
+ * (core's module brings the engine's SQLite code, which this worker doesn't build). None is listed on tools/list; each
+ * stays callable until 1.0 (T-700 K-8). workers/vault/test/account-vault-tools.test.ts holds it equal to core's.
+ */
+export const OLD_TOOL_NAMES: Readonly<Record<string, string>> = Object.freeze({ ...TOOL_ALIASES, ...RECORD_TOOL_NAMES });
 
 /** `docs`, as a vault lists it. */
 export const DOCS_TOOL: ListedVaultTool = { name: "docs", description: DOCS_DESCRIPTION, inputSchema: DOCS_INPUT_SCHEMA as unknown as Record<string, unknown> };
