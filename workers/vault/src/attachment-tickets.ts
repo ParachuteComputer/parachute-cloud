@@ -41,6 +41,7 @@ import type { ProviderAvailability } from "@openparachute/core/src/transcription
 import type { Attachment, Store } from "@openparachute/core/src/types.js";
 import {
   bodyWithFailureMarker,
+  diarizeStampFor,
   resolveEffectiveDiarize,
   unavailableMarker,
   type DiarizeHint,
@@ -789,13 +790,15 @@ export async function registerUpload(ticket: CloudAttachmentTicket, relativePath
     providerAvail,
     autoPolicy,
   );
-  const effectiveDiarize = resolveEffectiveDiarize(ticket.transcribeDiarize, autoPolicy?.diarize);
+  // The request's own hint is stamped as a box stamps it ("wanted", "off", "auto"); an omitted one on a vault set to
+  // diarize is stamped "wanted" (T-701 §4.1). A vault "auto" is the worker's to resolve (resolveWorkerDiarize).
+  const diarizeStamp = resolveEffectiveDiarize(ticket.transcribeDiarize, autoPolicy?.diarize) ? "wanted" : diarizeStampFor(ticket.transcribeDiarize);
   const attMeta: Record<string, unknown> = { original_name: ticket.filename, size };
   if (decision.action === "enqueue") {
     attMeta.transcribe_requested_at = new Date().toISOString();
     attMeta.transcribe_origin = decision.origin;
     attMeta.transcribe_status = "pending";
-    if (effectiveDiarize) attMeta.transcribe_diarize = "wanted";
+    if (diarizeStamp) attMeta.transcribe_diarize = diarizeStamp;
     if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
     if (ticket.segmentIndex !== undefined) attMeta.segment_index = ticket.segmentIndex;
   } else if (decision.action === "fail") {
@@ -804,7 +807,7 @@ export async function registerUpload(ticket: CloudAttachmentTicket, relativePath
     attMeta.transcribe_status = "failed";
     attMeta.transcribe_error = decision.reason;
     attMeta.transcribe_error_code = decision.code;
-    if (effectiveDiarize) attMeta.transcribe_diarize = "wanted";
+    if (diarizeStamp) attMeta.transcribe_diarize = diarizeStamp;
     if (ticket.segmentIndex !== undefined) attMeta.segment_index = ticket.segmentIndex;
   }
 

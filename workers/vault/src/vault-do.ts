@@ -187,6 +187,8 @@ import {
   parseDiarizeHint,
   parseTranscriptionHint,
   resolveEffectiveDiarize,
+  resolveWorkerDiarize,
+  diarizeDoneState,
   segmentIndex,
   segmentPart,
   transcriptSegmentsPath,
@@ -246,6 +248,18 @@ function safeDecode(s: string): string | null {
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
+}
+
+/** `PUT …/transcript` onto a row the engine still has queued or running: a box's exact refusal (core rest/notes.ts). */
+function transcriptionPendingResponse(): Response {
+  return json(
+    {
+      error: "this attachment is still being transcribed; write the transcript once it is done or failed",
+      error_type: "transcription_pending",
+      field: "attachmentId",
+    },
+    409,
+  );
 }
 
 /**
@@ -2600,6 +2614,8 @@ export class VaultDO extends DurableObject {
       return json({ error: "Bad request", message: "send {jti, expires_at}" }, 400);
     }
     await this.appKeys.revoke(body.jti, body.expires_at);
+    // The revoked key's open live sockets close now (4401), not at the vault's next write (R3-P2-03).
+    await this.sweepWsSockets();
     return json({ revoked: true });
   }
 
@@ -6021,8 +6037,9 @@ export class VaultDO extends DurableObject {
       return;
     }
     const audio = new Uint8Array(await obj.arrayBuffer());
-    const wantsDiarize = meta.transcribe_diarize === "wanted" || meta.transcribe_diarize === true;
-    const canDiarize = this.engineSupportsDiarize(provider);
+    // Who asks for speakers, decided as a box's worker decides (R3-P2-06): an upload's "auto" diarizes whenever the
+    // engine can, whatever the vault setting; "off" never does.
+    const diarize = resolveWorkerDiarize(meta.transcribe_diarize, this.config?.transcription_diarize, this.engineSupportsDiarize(provider));
 
     let text: string;
     let audioSeconds: number | undefined;
@@ -6035,7 +6052,7 @@ export class VaultDO extends DurableObject {
         audio,
         filename: attachment.path.split("/").pop() ?? "audio",
         mimeType: attachment.mimeType,
-        ...(wantsDiarize && canDiarize ? { diarize: true } : {}),
+        ...(diarize.pass ? { diarize: true } : {}),
       });
       text = result.text;
       audioSeconds = result.audioSeconds ?? result.duration;
@@ -6048,7 +6065,8 @@ export class VaultDO extends DurableObject {
     } catch (err) {
       // An import began while whisper ran: write nothing (T-318, alarmMustYield).
       if (this.alarmMustYield(generation)) return;
-      // A transcript write-back landed while the engine ran (T-701 W5): it wins; leave its result alone.
+      // The row left pending while the engine ran (detached, or written by another path; a write-back is refused 409
+      // while it is pending, R3-P2-07): leave what is there alone.
       if (await this.transcriptSuperseded(attachment.id)) return;
       const durationMs = Math.max(0, Date.now() - startedAt);
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -6103,7 +6121,7 @@ export class VaultDO extends DurableObject {
       return;
     }
     const durationMs = Math.max(0, Date.now() - startedAt);
-    // A transcript write-back landed while the engine ran (T-701 W5): it wins. The engine did the work, so meter it.
+    // The row left pending while the engine ran (see above): what is there wins. The engine did the work, so meter it.
     const yieldToWriteBack = async (): Promise<boolean> => {
       if (!(await this.transcriptSuperseded(attachment.id))) return false;
       if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
@@ -6131,7 +6149,8 @@ export class VaultDO extends DurableObject {
     let cleaned = false;
     let bodyWritten = false;
     if (canPatchBody) {
-      const speakerFormatted = formatSpeakerTurns(segments);
+      // A row uploaded with diarize: false keeps a plain body even if the engine labels speakers (a box, alike).
+      const speakerFormatted = meta.transcribe_diarize === "off" ? null : formatSpeakerTurns(segments);
       if (speakerFormatted !== null) {
         display = speakerFormatted;
         cleaned = false;
@@ -6174,7 +6193,7 @@ export class VaultDO extends DurableObject {
         (noteMeta) => ({ ...noteMeta, raw_transcript: joinedRaw }),
         keepStub,
       );
-      // Say at once which words went into the body, so a write-back that lands before this pass ends can replace them.
+      // Say at once which words went into the body, so a later write-back replaces them even if this pass ends short.
       const written = bodyWritten ? await this.store.getAttachment(attachment.id) : null;
       if (written?.metadata?.transcribe_status === "pending") await this.store.setAttachmentMetadata(attachment.id, { ...(written.metadata ?? {}), transcript_body: display }, { skillAuthority: attSkillAuthority }).catch(() => {});
     }
@@ -6229,11 +6248,9 @@ export class VaultDO extends DurableObject {
       // The exact words put in the note body, so a later write-back replaces them instead of adding a second copy.
       ...(bodyWritten ? { transcript_body: display } : {}),
     };
-    if (hasSpeakers) {
-      doneMeta.transcribe_diarize = "done";
-    } else if (wantsDiarize) {
-      doneMeta.transcribe_diarize = "wanted";
-    }
+    const diarizeState = diarizeDoneState(meta.transcribe_diarize, hasSpeakers, diarize.explicit);
+    if (diarizeState === undefined) delete doneMeta.transcribe_diarize;
+    else doneMeta.transcribe_diarize = diarizeState;
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
     delete doneMeta.transcribe_error_code;
@@ -6376,7 +6393,7 @@ export class VaultDO extends DurableObject {
     };
   }
 
-  /** True when the attachment is no longer pending (a transcript write-back landed while the engine ran). */
+  /** True when the attachment is no longer pending (it was detached or written by another path while the engine ran). */
   private async transcriptSuperseded(attachmentId: string): Promise<boolean> {
     const current = await this.store.getAttachment(attachmentId).catch(() => null);
     return !current || (current.metadata as Record<string, unknown> | undefined)?.transcribe_status !== "pending";
@@ -6430,6 +6447,7 @@ export class VaultDO extends DurableObject {
    *   - 404 on unknown note or attachment (or attachment not belonging to note)
    *   - 403 on out-of-scope note (tag scope, `skills_pin`, or non-admin skill write)
    *   - 400 on invalid JSON / invalid body shape / derived attachment target
+   *   - 409 `transcription_pending` while the engine still has the row queued or running (R3-P2-07, a box alike)
    *   - Writes/replaces `<audio path>.transcript.json` in R2 + SQLite, updates `transcript_segments` pointer,
    *     `metadata.transcript`, `transcribe_engine`, `transcribe_model`, `transcribe_status: "done"`, clears
    *     `transcribe_diarize: "wanted"` → `"done"` when speakers are provided, updates note body (non-skill),
@@ -6589,6 +6607,10 @@ export class VaultDO extends DurableObject {
       );
     }
 
+    // A pending row is still the engine's to transcribe: its run (in flight or after backoff) would overwrite this
+    // write-back, so the caller writes once it is done or failed (R3-P2-07; a box answers the same, core rest/notes.ts).
+    if (attachment.metadata?.transcribe_status === "pending") return transcriptionPendingResponse();
+
     const prevMeta: Record<string, unknown> = { ...(attachment.metadata ?? {}) };
     const duration =
       typeof body.duration === "number"
@@ -6598,12 +6620,9 @@ export class VaultDO extends DurableObject {
           : null;
     const language =
       typeof body.language === "string" && body.language.trim().length > 0 ? body.language.trim() : null;
-    const engine =
-      typeof body.engine === "string" && body.engine.trim().length > 0
-        ? body.engine.trim()
-        : typeof prevMeta.transcribe_engine === "string"
-          ? prevMeta.transcribe_engine
-          : null;
+    // A write-back that names no engine came from outside: "external", never the engine of an earlier run (R3-P2-08,
+    // as a box records it).
+    const engine = typeof body.engine === "string" && body.engine.trim().length > 0 ? body.engine.trim() : "external";
     const model =
       typeof body.model === "string" && body.model.trim().length > 0
         ? body.model.trim()
@@ -6633,10 +6652,15 @@ export class VaultDO extends DurableObject {
     // request's body and file were in flight.
     const live = await this.store.getAttachment(attachment.id);
     if (!live) return json({ error: "Not found", error_type: "not_found" }, 404);
+    // A retry may have queued it again meanwhile.
+    if (live.metadata?.transcribe_status === "pending") return transcriptionPendingResponse();
     const liveMeta: Record<string, unknown> = { ...(live.metadata ?? {}) };
-    // Raw transcript is sacred: the first transcript this attachment had (the engine's) is kept once, beside the new one.
+    // Raw transcript is sacred: the first transcript this attachment had (the engine's) is kept once, beside the new one,
+    // when the write-back changes its words or who it says made them (same words from outside are "external" now).
     const original =
-      liveMeta.transcript_original === undefined && typeof liveMeta.transcript === "string" && liveMeta.transcript !== derivedText
+      liveMeta.transcript_original === undefined &&
+      typeof liveMeta.transcript === "string" &&
+      (liveMeta.transcript !== derivedText || liveMeta.transcribe_engine !== engine)
         ? {
             transcript_original: {
               text: liveMeta.transcript,
@@ -6669,7 +6693,8 @@ export class VaultDO extends DurableObject {
     // replaced in place (`transcript_body`), or a voice-memo stub note (non-auto) gets them as the alarm would. Any
     // other note keeps its body; the transcript lives on the attachment.
     if (!noteIsSkill) {
-      const displayBody = formatSpeakerTurns(segments) ?? derivedText;
+      // A row uploaded with diarize: false keeps a plain body, as the worker does (a box, alike).
+      const displayBody = (liveMeta.transcribe_diarize === "off" ? null : formatSpeakerTurns(segments)) ?? derivedText;
       const priorView = typeof liveMeta.transcript_body === "string" && liveMeta.transcript_body.length > 0 ? liveMeta.transcript_body : null;
       const noteAtts = await this.store.getAttachments(note.id).catch(() => [] as Attachment[]);
       const keepStub = noteAtts.some((a) => {
@@ -6720,10 +6745,10 @@ export class VaultDO extends DurableObject {
 
     await this.store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: callerSkillAuthority });
 
-    // A write-back that lands before the engine finished stops the alarm, which is what applies the vault's audio
-    // retention; apply it here instead.
+    // A write-back onto a failed row ends what the alarm, which applies the vault's audio retention, never finished;
+    // apply it here instead. (A pending row is refused above.)
     const retention = this.config?.audio_retention ?? "keep";
-    const wasQueued = liveMeta.transcribe_status === "pending" || liveMeta.transcribe_status === "failed";
+    const wasQueued = liveMeta.transcribe_status === "failed";
     if (wasQueued && (retention === "until_transcribed" || retention === "never")) {
       try { await this.discardFile(vaultName, attachment); } catch (e) {
         console.warn(`[transcript ${vaultName}] retention delete failed:`, errText(e));

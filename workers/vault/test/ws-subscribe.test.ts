@@ -345,6 +345,39 @@ describe("ws-subscribe — expiry sweep (no standing timer)", () => {
   });
 });
 
+describe("ws-subscribe — key revocation (R3-P2-03)", () => {
+  it("revoking an app key closes its live socket 4401 at once, with no write to the vault after; another key's stays open", async () => {
+    const v = freshVault();
+    const appKey = () =>
+      mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write`, vaultScope: [v], clientId: "parachute-app-key", expiresIn: "365d" });
+    const [key, other] = [await appKey(), await appKey()];
+    const { h } = await openAuthed(v, "?tag=watch", key);
+    const { h: kept } = await openAuthed(v, "?tag=watch", other);
+    const jti = JSON.parse(atob(key.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))).jti;
+    const internal = await mintToken({ vault: v, scopes: `vault:${v}:admin`, vaultScope: [v], clientId: "parachute-console" });
+    // An alarm wake also sweeps sockets: clear it, and stop the embedding backfill re-arming one on each request (a
+    // live vault's is done), so only the revocation itself can close this socket.
+    await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
+      inst.embeddingBackfillDone = true;
+      await inst.ctx.storage.deleteAlarm();
+    });
+    const revoke = await SELF.fetch(`${base(v)}/api/internal/keys/revoke`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${internal}`, "content-type": "application/json" },
+      body: JSON.stringify({ jti, expires_at: new Date(Date.now() + 86400_000).toISOString() }),
+    });
+    expect(revoke.status).toBe(200);
+    // No write follows: the revocation itself must close the socket (before, it stayed open until the next write).
+    const close = await h.waitClose(3000);
+    expect(close.code).toBe(WS_CLOSE.UNAUTHORIZED);
+    expect(close.reason).toBe("token revoked");
+    // The other key's socket is untouched: a matching write still reaches it.
+    await createNote(v, { content: "still live", tags: ["watch"] });
+    expect((await kept.nextMessage()).note.content).toBe("still live");
+    kept.close();
+  });
+});
+
 describe("ws-subscribe — contract parity WS ⇄ SSE (live bytes)", () => {
   it("the WS upsert `note` bytes equal the SSE `data:` note bytes for the same write", async () => {
     const v = freshVault();
