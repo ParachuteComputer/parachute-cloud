@@ -157,7 +157,8 @@ export async function ownParachuteSignIn(
   const clientId = typeof payload.client_id === "string" ? payload.client_id : "";
   if (VAULT_ADMIN_CLIENTS.has(clientId)) {
     // the installed app's reserved client returns to a loopback port any program on the device can hold (cloud #425):
-    // only its write or admin counts here, as only its admin manages keys (vaultAdminCredential)
+    // only its write or admin speaks for the person (ownParachuteSubject); its read is `readOnly`, which a caller may
+    // let read what the person already reads with it (the brief, as a box does) and must refuse every change
     const writes = scopes.some((s) => s === `vault:${vaultName}:write` || s === `vault:${vaultName}:admin`);
     return { sub: payload.sub, readOnly: !writes };
   }
