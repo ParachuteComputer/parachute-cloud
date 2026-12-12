@@ -11,7 +11,7 @@
 #   OPERATOR_EMAIL_FILE=<file> python sealed/cli.py job --payload <payload.json> -- \
 #     bash scripts/release/prod-job.sh <this checkout> <sha> <evidence dir> <staging evidence dir>
 # The staging evidence is a SUMMARY.txt with a PASS line per suite (deploy-staging, health-proof, health-report-d1,
-# t412-rows, smoke-staging, opimport, one-deploy) and "cloud <sha> on staging: ..." (T-413's staging job writes it).
+# t412-rows, smoke-staging, opimport, one-deploy, door-contracts) and "cloud <sha> on staging: ..." (T-413's staging job writes it).
 # Every Cloudflare call gets its own child key through scripts/release/bunx (d1-write for D1, workers-scripts-write
 # for the rest); `wrangler deploy` goes out as versions upload + deploy (the workers key may not re-PUT custom domains;
 # check-triggers.sh refuses a release that changes routes, crons or DO migrations). A rollback is both workers under
@@ -103,8 +103,9 @@ fi
 # smoke scripts and the package version line (nothing that reaches a worker bundle).
 S="$STG/SUMMARY.txt"; [ -f "$S" ] || refuse "no staging SUMMARY.txt in $STG"
 ! grep -qE '^(FAIL|REFUSED)' "$S" || refuse "staging has a FAIL: $(grep -E '^(FAIL|REFUSED)' "$S" | head -1 | cut -c1-80)"
-for suite in deploy-staging health-proof health-report-d1 t412-rows smoke-staging opimport one-deploy; do
-  grep -q "^PASS $suite " "$S" || refuse "staging has no PASS for $suite"
+REQUIRED_SUITES=(deploy-staging health-proof health-report-d1 t412-rows smoke-staging opimport one-deploy door-contracts)
+for suite in "${REQUIRED_SUITES[@]}"; do
+  grep -qE "^PASS ${suite}([[:space:]]|$)" "$S" || refuse "staging has no PASS for $suite"
 done
 STAGED="$(sed -n 's/^cloud \([0-9a-f]\{40\}\) on staging:.*/\1/p' "$S" | tail -1)"
 [ -n "$STAGED" ] && git -C "$CLOUD" cat-file -e "$STAGED^{commit}" 2>/dev/null || refuse "staging SUMMARY.txt names no commit this checkout has"

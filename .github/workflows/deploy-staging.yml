@@ -25,7 +25,7 @@
 # Manual runs: workflow_dispatch is enabled so the first deploy after the
 # secrets land doesn't have to wait for a qualifying push.
 #
-# CI GATE: the `ci-green` job runs first and waits until ci.yml's three jobs
+# CI GATE: the `ci-green` job runs first and waits until ci.yml's four jobs
 # have passed on the commit being deployed; a red or cancelled CI job fails it
 # and nothing deploys. A manual run of a commit CI never ran on is refused.
 
@@ -45,7 +45,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Nothing deploys until ci.yml's three jobs have passed on this exact commit. The same push starts CI, so this
+  # Nothing deploys until ci.yml's four jobs have passed on this exact commit. The same push starts CI, so this
   # waits for it (CI's jobs time out at 20 minutes) and fails at the first red job. A manual run is gated too.
   ci-green:
     name: CI passed on this commit
@@ -64,6 +64,7 @@ jobs:
       REQUIRED: |
         identity worker (typecheck + vitest/workerd)
         vault worker (typecheck + vitest/workerd)
+        door contracts (the same suite a box runs, against both workers under local workerd)
         control plane (root bun test)
     steps:
       - name: wait for CI on this commit to pass

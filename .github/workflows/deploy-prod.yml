@@ -16,7 +16,7 @@
 # missing the workflow warns and skips, exiting green.
 #
 # CI GATE: the `ci-green` job runs before the approval and refuses a commit
-# that lacks a green run of all three ci.yml jobs (they run on every PR and on
+# that lacks a green run of all four ci.yml jobs (they run on every PR and on
 # every push to main, next and door/0.9).
 
 name: Deploy production
@@ -39,7 +39,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # A commit deploys to production only if ci.yml's three jobs passed on it. A commit CI never ran on is refused at
+  # A commit deploys to production only if ci.yml's four jobs passed on it. A commit CI never ran on is refused at
   # once; one whose CI is still running is waited for (up to 30 minutes). The approval is asked only after this.
   ci-green:
     name: CI passed on this commit
@@ -56,6 +56,7 @@ jobs:
       REQUIRED: |
         identity worker (typecheck + vitest/workerd)
         vault worker (typecheck + vitest/workerd)
+        door contracts (the same suite a box runs, against both workers under local workerd)
         control plane (root bun test)
     steps:
       - name: refuse a commit without green CI
