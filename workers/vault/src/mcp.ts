@@ -45,6 +45,7 @@ import { buildVaultProjection, connectionReach, projectionToMarkdown, resolveTag
 import { loadSchemaConfig } from "@openparachute/core/src/schema-defaults.js";
 import { listTagRecords } from "@openparachute/core/src/tag-schemas.js";
 import type { Store } from "@openparachute/core/src/types.js";
+import { SCHEMA_VERSION } from "@openparachute/core/src/schema.js";
 import { appCoordinates, appOrigin, type AppAddress } from "@openparachute/core/src/app-links.js";
 import type { AttachmentTicket, AttachmentTicketProvider } from "@openparachute/core/src/attachment/tickets.js";
 import { declaresFilesExtension, MAX_INLINE_ATTACHMENT_BYTES, schemaForClient } from "@openparachute/core/src/attachment/inline.js";
@@ -54,7 +55,11 @@ import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment
 import { hasScopeForVault, refineMcpVia, type AuthResult, type VaultVerb } from "./auth.js";
 import { publicOrigin } from "./discovery.js";
 import { applyOnBehalf } from "./rest/write-stamp.js";
-import { tagScopeFor, tagVisibleInScope, scopedCountFilterWithSkillsPin, type TagScopeCtx } from "./rest/tag-scope.js";
+import { tagVisibleInScope, scopedCountFilterWithSkillsPin } from "@openparachute/core/src/rest/scope.js";
+import type { TagScopeCtx } from "@openparachute/core/src/rest/host.js";
+import { tagScopeFor } from "./cloud-scope.js";
+import { hiddenTypeNames } from "@openparachute/core/src/tag-kind.js";
+import { isBuiltinTypeName } from "@openparachute/core/src/builtin-types.js";
 import { skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
 import { getVaultMap, getVaultStats } from "@openparachute/core/src/notes.js";
 import { applyScopeWrappers, idVisibility, NARROWED_TOOLS, scopeVisibility } from "./mcp-tag-scope.js";
@@ -317,7 +322,7 @@ export function serverInstruction(
 export function projectionFor(store: Store, auth: AuthResult, docsOrigin: string | null): VaultProjection {
   // Since T-476 the guide pointer is this door's docs URL (none when docs are off), never a record.
   const scope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags) : null;
-  const countScope = scopedCountFilterWithSkillsPin(store, scope?.allowed ?? null, scope?.raw ?? null, auth.skills_pin);
+  const countScope = scopedCountFilterWithSkillsPin(store, scope?.allowed ?? null, auth.skills_pin);
   const projection = buildVaultProjection(store.db as never, {
     includeStats: true,
     docsOrigin,
@@ -344,7 +349,11 @@ export function guideTagsFor(store: Store, auth: AuthResult): VaultProjection["t
   const db = store.db as never;
   const resolved = loadSchemaConfig(db);
   const tags: VaultProjection["tags"] = [];
+  const hiddenTypes = hiddenTypeNames(db);
   for (const r of listTagRecords(db)) {
+    // Schema 34 (T-643 §5.2): hidden types (every built-in parachute/* and a type marked hidden) stay out of the guide,
+    // as buildVaultProjection leaves them out.
+    if (hiddenTypes.has(r.tag) || isBuiltinTypeName(r.tag)) continue;
     const hasOwnSchema = (r.description !== undefined && r.description !== null) || (r.fields != null && Object.keys(r.fields).length > 0);
     if (!hasOwnSchema) continue;
     const { effective_parents, effective_fields } = resolveTagInheritance(resolved, r.tag);
@@ -455,7 +464,7 @@ function overrideVaultInfo(
     const scope = opts.auth.scoped_tags ? tagScopeFor(opts.store, opts.auth.scoped_tags) : null;
     const skillsPin = opts.auth.skills_pin ?? null;
     const hidden = Boolean(skillsPin && skillsHiddenForPin(ctx.db as never, skillsPin));
-    const countScope = scopedCountFilterWithSkillsPin(opts.store, scope?.allowed ?? null, scope?.raw ?? null, skillsPin);
+    const countScope = scopedCountFilterWithSkillsPin(opts.store, scope?.allowed ?? null, skillsPin);
     const projection = buildVaultProjection(ctx.db, {
       includeStats,
       docsOrigin: opts.docsOrigin,
@@ -467,7 +476,13 @@ function overrideVaultInfo(
     const base = opts.origin.replace(/\/$/, "");
     const result: Record<string, unknown> = {
       name: vaultName,
+      schema_version: SCHEMA_VERSION,
       description: opts.description.current,
+      // The record's own keys, as a box's vault-info lists them.
+      record: {
+        system: ["id", "path", "extension", "created_at", "updated_at", "created_by", "updated_by"],
+        built_in: ["types", "tags", "body", "links", "files"],
+      },
       coordinates: {
         name: vaultName,
         base_url: `${base}/vault/${vaultName}`,
@@ -562,10 +577,8 @@ function overrideUpdateVault(
  * `attachmentTickets` is ALWAYS passed (this door always wires a provider —
  * see `VaultDO`'s constructor), so `request-attachment-upload`/`-download`
  * are always present, mirroring bun's "tools omitted only when unwired"
- * posture (D10) staying vacuously true here. `noteVisible` is omitted:
- * cloud v1 has no tag-scoped tokens (`rest/tag-scope.ts` — every caller's
- * `scoped_tags` is `null`), so every note/attachment is visible, same as the
- * OTHER visibility predicates this file never wires either.
+ * posture (D10) staying vacuously true here. `noteVisible` is omitted here:
+ * a typed key's scope is applied around the tools by mcp-tag-scope.ts.
  */
 function visibleTools(
   store: Store,
@@ -816,8 +829,11 @@ async function handleToolCall(
     // over the inline cap, or a size that isn't a whole number, is left to core, whose refusal names it.
     const sizeBytes = name === ATTACHMENT_INLINE_TOOL ? (args.file as { size?: unknown } | undefined)?.size : args.size_bytes;
     const overInline = name === ATTACHMENT_INLINE_TOOL && (!Number.isInteger(sizeBytes) || (sizeBytes as number) > MAX_INLINE_ATTACHMENT_BYTES);
-    if (typeof sizeBytes === "number" && Number.isFinite(sizeBytes) && sizeBytes > 0 && !overInline) {
-      const blocked = attachmentMintGate(sizeBytes);
+    // A ticket minted with no size (core T-684 0.4 made it optional) is gated as a one-byte file: a vault whose plan
+    // has no attachments, a frozen one or a full one hears so at mint, not only when it spends.
+    const noSize = name !== ATTACHMENT_INLINE_TOOL && sizeBytes === undefined;
+    if (noSize || (typeof sizeBytes === "number" && Number.isFinite(sizeBytes) && sizeBytes > 0 && !overInline)) {
+      const blocked = attachmentMintGate(noSize ? 1 : (sizeBytes as number));
       if (blocked) {
         await record(subject, `gate:${blocked.status}`);
         return result(id, refusalResult(await gateRefusal(blocked)));

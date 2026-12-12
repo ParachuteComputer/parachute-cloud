@@ -117,7 +117,8 @@ async function seed(vault: string, size: number): Promise<void> {
       data: { type: "object" },
     }],
   ] as const) {
-    const r = await op(vault, `/api/tags/${tag}`, { method: "PUT", ...json({ fields }) });
+    // A tag with fields is a type since Schema 34 (`PUT /api/tags` with fields is refused, use_types_endpoint).
+    const r = await op(vault, `/api/types/${tag}`, { method: "PUT", ...json({ fields }) });
     expect(r.status, await r.clone().text()).toBeLessThan(300);
   }
   // One real reaction, so the seeded link rows copy exactly what the engine writes for a card reference.
@@ -127,7 +128,9 @@ async function seed(vault: string, size: number): Promise<void> {
   expect(probe.status, await probe.clone().text()).toBe(201);
   await inDo(vault, (_inst: any, state: DurableObjectState) => {
     const sql = state.storage.sql;
-    const link = sql.exec("SELECT relationship, metadata FROM links WHERE source_id = (SELECT id FROM notes WHERE path = 'reactions/probe/r0')").toArray()[0] as { relationship: string; metadata: string } | undefined;
+    // Schema 35: one links table; a reference field's link is a `via = 'field'` row whose words are the field value.
+    const link = sql.exec("SELECT via, relationship, state, metadata FROM links WHERE source_id = (SELECT id FROM notes WHERE path = 'reactions/probe/r0')").toArray()[0] as { via: string; relationship: string; state: string; metadata: string } | undefined;
+    if (link && (link.via !== "field" || link.state !== "bound")) throw new Error(`probe link is ${link.via}/${link.state}, wanted field/bound`);
     // Leave only the two types' notes: drop the welcome notes and the two probes, then seed.
     sql.exec("DELETE FROM notes");
     const now = Date.parse("2026-11-08T00:00:00.000Z");
@@ -140,7 +143,8 @@ async function seed(vault: string, size: number): Promise<void> {
               '2026-11-08T00:00:00.000Z', '2026-11-08T00:00:00.000Z', ${now}, 'md' FROM k`,
       cards,
     );
-    sql.exec("INSERT INTO note_tags (note_id, tag_name) SELECT id, 'taste-card' FROM notes WHERE path LIKE 'cards/%'");
+    // Schema 34: a record's types are rows of record_types (note_tags holds plain tags only).
+    sql.exec("INSERT INTO record_types (note_id, type_name) SELECT id, 'taste-card' FROM notes WHERE path LIKE 'cards/%'");
     const reactions = size - cards;
     if (reactions > 0) {
       sql.exec(
@@ -151,13 +155,14 @@ async function seed(vault: string, size: number): Promise<void> {
                 '2026-11-08T00:00:00.000Z', '2026-11-08T00:00:00.000Z', ${now} + i, 'md' FROM k`,
         reactions,
       );
-      sql.exec("INSERT INTO note_tags (note_id, tag_name) SELECT id, 'reaction' FROM notes WHERE path LIKE 'reactions/%'");
+      sql.exec("INSERT INTO record_types (note_id, type_name) SELECT id, 'reaction' FROM notes WHERE path LIKE 'reactions/%'");
       if (link) {
         sql.exec(
-          `INSERT INTO links (source_id, target_id, relationship, metadata, created_at)
-           SELECT n.id, printf('card%08d', CAST(substr(json_extract(n.metadata, '$.card'), 8) AS INTEGER)), ?, ?, n.created_at
+          `INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, bound_at, metadata, created_at)
+           SELECT n.id, ?, ?, json_extract(n.metadata, '$.card'), lower(json_extract(n.metadata, '$.card')), ?,
+                  printf('card%08d', CAST(substr(json_extract(n.metadata, '$.card'), 8) AS INTEGER)), n.created_at, ?, n.created_at
            FROM notes n WHERE n.path LIKE 'reactions/%'`,
-          link.relationship, link.metadata,
+          link.via, link.relationship, link.state, link.metadata,
         );
       }
     }
@@ -308,7 +313,10 @@ describe("rows a create, a wake and a tagged query cost (T-412)", () => {
     // schema.ts unnumberedStepsDone): a fixed ~150 rows more, the same at any size (T-456 pin bump: 639 at both 240
     // and 2,000 notes). T-476 picks: one more sqlite_master check, for the key_names table (core key-names.ts), with
     // next's merges in that pin: 736 at both 240 and 2,000 notes, still flat with size (the check below).
-    expect(large.wakeRead, "wake reads").toBeLessThan(800);
+    // T-700 C-2 (core b154175f, Schema 35): 1,257 at both sizes. The wake is all sqlite_master lookups (11 table
+    // checks x 88 rows = 968, two index checks 176, the fts trigger 88) plus 18 rows of built-in types: Schema 34/35
+    // add tables, indexes and checks, so each lookup reads a bigger sqlite_master. Fixed per wake, not per note.
+    expect(large.wakeRead, "wake reads").toBeLessThan(1400);
     expect(large.wakeRead - small.wakeRead, "a wake's reads grow with the vault").toBeLessThan(20);
     // A tag filter beside an indexed equality reads per hit, not per note under the tag. (Unfixed: 2,114 rows
     // for 37 hits among 1,800 tagged notes.)

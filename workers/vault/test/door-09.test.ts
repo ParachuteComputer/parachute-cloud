@@ -120,7 +120,8 @@ describe("door/0.9 MCP: the record door", () => {
     expect(withNull.ok).toBe(false);
     expect(withNull.out.error_type).toBe("invalid_query");
     const mt = await call(v, "vault-info", { help: "manage-types" });
-    expect(Object.keys(mt.out.actions)).toEqual(["update", "rename", "merge", "delete", "prune", "migrate"]);
+    // Schema 34 adds `promote` (a plain tag becomes a type).
+    expect(Object.keys(mt.out.actions)).toEqual(["update", "promote", "rename", "merge", "delete", "prune", "migrate"]);
   });
 
   it("initialize's brief speaks record words", async () => {
@@ -232,10 +233,14 @@ describe("door/0.9 REST: /api/records and /api/types", () => {
     expect((Array.isArray(both) ? both : both.records).map((r: any) => r.path)).toEqual(["A/1"]);
     const typed = (await (await op(v, "/api/records?type=task")).json()) as any;
     expect((Array.isArray(typed) ? typed : typed.records).map((r: any) => r.path).sort()).toEqual(["A/1", "A/2"]);
-    // Blank entries are no type; type+tag with a search can't be one query yet, so it says so.
+    // Blank entries are no type. The engine's handler sends ?type= to the query as types, so type+tag+search is one
+    // query now (Cloud's old copy refused it 422).
     const blanks = (await (await op(v, "/api/records?type=task,%20")).json()) as any;
     expect((Array.isArray(blanks) ? blanks : blanks.records).map((r: any) => r.path).sort()).toEqual(["A/1", "A/2"]);
-    expect((await op(v, "/api/records?type=task&tag=urgent&search=a")).status).toBe(422);
+    const searched = await op(v, "/api/records?type=task&tag=urgent&search=a");
+    expect(searched.status).toBe(200);
+    const sBody = (await searched.json()) as any;
+    expect((Array.isArray(sBody) ? sBody : sBody.records).map((r: any) => r.path)).toEqual(["A/1"]);
     expect((await op(v, "/api/records?type=task&tag=urgent&search=")).status).toBe(200); // an empty search is no search
     await op(v, "/api/types/bug", json({ fields: { sev: { type: "string" } } }, "PUT"));
     expect((await op(v, "/api/records?type=task,bug&search=a")).status).toBe(200); // several types: any of them, as search filters

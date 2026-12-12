@@ -33,7 +33,6 @@ import { queryAsksForSkills, skillsHiddenForPin } from "@openparachute/core/src/
 import {
   buildNoteVisibility,
   doctorScopeWithSkillsPin,
-  filterHydratedLinksByVisibility,
   noteVisibleWithSkillsPin,
   projectTagUpdate,
   scrubNoteTagsByScope,
@@ -41,8 +40,9 @@ import {
   scrubValidationStatusByScope,
   tagsWithinScope,
   tagVisibleInScope,
-  type TagScopeCtx,
-} from "./rest/tag-scope.js";
+} from "@openparachute/core/src/rest/scope.js";
+import type { TagScopeCtx } from "@openparachute/core/src/rest/host.js";
+import { filterHydratedLinksByVisibility } from "./cloud-scope.js";
 
 /** The tools a narrowed session lists (note tools and their 0.9 record twins, and the file tools). */
 export const NARROWED_TOOLS: ReadonlySet<string> = new Set([
@@ -72,7 +72,7 @@ export function idVisibility(db: Db, scope: TagScopeCtx): ((noteId: string) => b
   return (noteId: string) =>
     noteVisibleWithSkillsPin(
       db as never,
-      { tags: getNoteTags(db as Parameters<typeof getNoteTags>[0], noteId) },
+      { tags: getNoteTags(db as Parameters<typeof getNoteTags>[0], noteId) } as Note,
       scope.allowed,
       scope.raw,
       scope.skillsPin,

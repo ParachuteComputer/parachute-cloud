@@ -26,6 +26,8 @@ const CALLS: Array<{ tool: string; action?: string; want: Want; args: (id: strin
   { tool: "attachment-url", action: "download", want: "open", args: () => ({ action: "download", path: "nothing/here.txt" }) },
   { tool: "attachment-url", action: "upload", want: "gated", args: (id) => ({ action: "upload", record: id, filename: "a.txt", mime_type: "text/plain", size_bytes: 10 }) },
   { tool: "manage-types", action: "update", want: "gated", args: () => ({ action: "update", tag: "frozen-type", description: "x" }) },
+  // schema 34: promote turns a plain tag into a type (a forward write of the type's definition)
+  { tool: "manage-types", action: "promote", want: "gated", args: () => ({ action: "promote", name: "frozen-tag" }) },
   { tool: "manage-types", action: "rename", want: "gated", args: () => ({ action: "rename", old_name: "a", new_name: "b" }) },
   { tool: "manage-types", action: "merge", want: "gated", args: () => ({ action: "merge", sources: ["a"], target: "b" }) },
   { tool: "manage-types", action: "delete", want: "open", args: () => ({ action: "delete", tag: "nothing" }) },

@@ -14,7 +14,7 @@
  *
  * On every request a token under a grant (`permissions.grant`) is checked against the row here, now
  * ({@link narrowToGrant}): ended, expired, unknown, or another key's → 401 `grant_ended` on this very request; in force
- * → the request is narrowed to the grant's types (its tag scope, rest/tag-scope.ts), its write kept only when the grant
+ * → the request is narrowed to the grant's types (its tag scope, core rest/scope.ts), its write kept only when the grant
  * may write, never admin.
  */
 import { checkDoorGrant, endGrant, fileDoorGrant, getGrant, grantReach, grantState, listGrants, type DoorGrant } from "@openparachute/core/src/grants.js";

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { base, createNote, freshVault, mintToken, op, OP } from "./helpers.ts";
 import { beginImportRun, applyImportedNote, importTargetDigest } from "@openparachute/core/src/history-import.js";
 import { DEFAULT_HISTORY_POLICY, hashContent, readBlobContent } from "@openparachute/core/src/history.js";
-import { initSchema } from "@openparachute/core/src/schema.js";
+import { SCHEMA_VERSION, initSchema } from "@openparachute/core/src/schema.js";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.js";
 
 const json = (body: unknown) => ({ headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -225,8 +225,10 @@ describe("note history on DO SQLite", () => {
       const db = inst.store.db;
       db.exec("DROP TABLE history_compact_state; DROP TABLE history_import_refs; DROP TABLE history_import_receipts; DROP TABLE history_import_runs; DROP TABLE note_versions; DROP TABLE note_blobs; UPDATE schema_version SET version=28");
       initSchema(db);
-      // Schema versions are an append-only migration ledger, not a singleton.
-      expect(db.prepare("SELECT MAX(version) AS version FROM schema_version").get().version).toBe(32);
+      // Schema versions are an append-only migration ledger, not a singleton: the replay runs to the engine's
+      // current schema (35 at the T-700 C-2 pin; 32 before it).
+      expect(SCHEMA_VERSION).toBe(35);
+      expect(db.prepare("SELECT MAX(version) AS version FROM schema_version").get().version).toBe(SCHEMA_VERSION);
       expect((await inst.store.getNote(n.id)).content).toBe("preserved");
       for (let i=0; i<12; i++) await inst.store.updateNote(n.id, { content: "shared prose ".repeat(500) + i, force: true });
       inst.store.compactHistory({ noteId: n.id, budgetMs: 1000, maxNotes: 1 });

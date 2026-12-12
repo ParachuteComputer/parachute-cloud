@@ -17,7 +17,7 @@ import { SELF, env, runInDurableObject, runDurableObjectAlarm } from "cloudflare
 import { describe, expect, it } from "vitest";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
 import { base, freshVault, mintToken, op, OP } from "./helpers.ts";
-import { r2Key } from "../src/rest/notes.ts";
+import { r2Key } from "../src/rest/storage-constants.ts";
 import type { TranscriptionProvider, TranscribeInput, TranscribeResult } from "@openparachute/core/src/transcription/provider.ts";
 import { TranscriptionError } from "@openparachute/core/src/transcription/provider.ts";
 import { MAX_TRANSCRIBE_BYTES, WorkersAiProvider } from "../src/transcription/workers-ai.ts";

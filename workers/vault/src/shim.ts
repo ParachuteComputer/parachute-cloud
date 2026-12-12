@@ -84,6 +84,22 @@ function coreCaller(): string | undefined {
   return undefined;
 }
 
+/**
+ * The engine's scoped full-text search (core notes.ts `searchVisibleOnly`) ranks a typed key's matches in a throwaway
+ * FTS5 table it makes as `temp.visible_search_<n>` and drops in the same synchronous call. Durable Object SQLite
+ * refuses the temp schema (SQLITE_AUTH), so here that one table lives in the main schema under the same name for the
+ * length of the call: the make, fill, rank and drop run with no await between them, so no other request sees it. A
+ * table left behind by a crash mid-call is dropped before the next one is made. Only names of that exact shape are
+ * moved; any other `temp.` stays refused. Remove once the engine ranks without a temp table (T-700 C-2 open item).
+ */
+const SCRATCH_TEMP_RE = /\btemp\.(visible_search_\d+)\b/g;
+const SCRATCH_CREATE_RE = /^\s*CREATE\s+VIRTUAL\s+TABLE\s+temp\.(visible_search_\d+)\b/i;
+
+/** `query` with the engine's scratch search table moved out of the temp schema (see {@link SCRATCH_TEMP_RE}). */
+export function scratchTableSql(query: string): string {
+  return query.includes("temp.visible_search_") ? query.replace(SCRATCH_TEMP_RE, "$1") : query;
+}
+
 class StatementShim {
   constructor(
     private readonly sql: SqlStorage,
@@ -154,7 +170,14 @@ export class DatabaseShim {
   }
 
   prepare(query: string): StatementShim {
-    return new StatementShim(this.sql, query, this);
+    const created = SCRATCH_CREATE_RE.exec(query);
+    if (created) this.sql.exec(`DROP TABLE IF EXISTS ${created[1]}`);
+    return new StatementShim(this.sql, scratchTableSql(query), this);
+  }
+
+  /** bun:sqlite's one-shot `run(sql, ...params)`: core uses it for the scratch FTS table a scoped search builds. */
+  run(query: string, ...params: unknown[]): RunResult {
+    return this.prepare(query).run(...params);
   }
 
   // bun:sqlite exposes `.query` as a caching `prepare`; core uses it once.

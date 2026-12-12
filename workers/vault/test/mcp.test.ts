@@ -793,37 +793,37 @@ describe("MCP — docs for this version (T-476)", () => {
     const writeToken = await mintToken({ vault: v, scopes: `vault:${v}:write` });
     const bad = await call(v, writeToken, "create-record", {
       path: "Applets/bad-access",
-      tags: ["applet"],
+      types: ["parachute/applet"],
       body: "export default function App() { return null; }\n",
-      fields: { applet: { contract: 2, id: "bad-access", name: "Bad", access: [{ path: "Seeds/", verbs: ["read"] }] } },
+      fields: { contract: 2, slug: "bad-access", name: "Bad", access: [{ path: "Seeds/", verbs: ["read"] }] },
     });
     const r = refused(bad, "invalid_applet_access");
-    expect(r.field).toBe("fields.applet.access");
+    expect(r.field).toBe("fields.access");
     expect(r.docs).toBe("http://127.0.0.1:9/docs/v/0.9/build/make-an-applet/#invalid_applet_access");
 
     // Extension inference (.tsx / .html) and .md rename repair
     const inferredTsx = JSON.parse((await call(v, writeToken, "create-record", {
       path: "Applets/infer-tsx",
-      tags: ["applet"],
+      types: ["parachute/applet"],
       body: "export default function App() { return null; }\n",
-      fields: { applet: { contract: 2, id: "infer-tsx", name: "Infer TSX" } },
+      fields: { contract: 2, slug: "infer-tsx", name: "Infer TSX" },
     })).result.content[0].text);
     expect([inferredTsx.path, inferredTsx.extension]).toEqual(["Applets/infer-tsx", "tsx"]);
 
     const inferredHtml = JSON.parse((await call(v, writeToken, "create-record", {
       path: "Applets/infer-html",
-      tags: ["applet"],
+      types: ["parachute/applet"],
       body: "<!DOCTYPE html><html><body>Hi</body></html>\n",
-      fields: { applet: { contract: 2, id: "infer-html", name: "Infer HTML" } },
+      fields: { contract: 2, slug: "infer-html", name: "Infer HTML" },
     })).result.content[0].text);
     expect([inferredHtml.path, inferredHtml.extension]).toEqual(["Applets/infer-html", "html"]);
 
     const mdApplet = JSON.parse((await call(v, writeToken, "create-record", {
       path: "Applets/repair-me",
       extension: "md",
-      tags: ["applet"],
+      types: ["parachute/applet"],
       body: "export default function App() { return null; }\n",
-      fields: { applet: { contract: 2, id: "repair-me", name: "Repair Me" } },
+      fields: { contract: 2, slug: "repair-me", name: "Repair Me" },
     })).result.content[0].text);
     expect(mdApplet.extension).toBe("md");
     const repaired = JSON.parse((await call(v, writeToken, "update-record", {

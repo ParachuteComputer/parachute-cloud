@@ -6,15 +6,14 @@
  * DO-storage-backed provider's single-use/expiry behavior, and byte-shape
  * parity of the spend envelope/refusals against REST's own error taxonomy.
  *
- * No tag-scope coverage here: cloud v1 has no tag-scoped tokens
- * (`rest/tag-scope.ts` — every caller's `scoped_tags` is `null`), so the
- * `noteVisible` predicate the mint tools accept is never wired on this
- * door; bun's suite covers that branch, cloud's doesn't need to.
+ * No tag-scope coverage here: a typed key's scope at the MCP door is
+ * mcp-tag-scope.ts's (test/typed-keys.test.ts), and the `noteVisible`
+ * predicate the mint tools accept is never wired on this door.
  */
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
-import { r2Key } from "../src/rest/notes.ts";
+import { r2Key } from "../src/rest/storage-constants.ts";
 import { base, createNote, freshVault, mintToken, op, OP, refused } from "./helpers.ts";
 
 const BOTH_ACCEPT = "application/json, text/event-stream";
@@ -422,15 +421,38 @@ describe("attachment tickets — the mint-time gate ladder (cloud-only, over bun
     expect(r.cap_bytes).toBe(1024);
   });
 
-  it("size_bytes missing/invalid at mint falls through to core's OWN field-validation error (invalid_query), not the cap gate", async () => {
+  // T-684 0.4 (core): `size_bytes` is optional at mint; left out, the upload is held to the 100 MiB REST ceiling. An
+  // invalid one is still core's own field error, never the cap gate's; and with no declared size the cap still holds:
+  // the spend is checked against the live meter with the bytes that arrive.
+  it("size_bytes invalid at mint is core's OWN field-validation error (invalid_query), not the cap gate; missing, the plan's gate answers at mint and at spend", async () => {
     const v = freshVault("tk");
     const note = await createNote(v, { content: "n" });
     // A vault with NO room at all — if the gate ran on a bogus size it would
     // still refuse, but for the WRONG reason. It must not run at all here.
     await putConfig(v, await firstPartyToken(v), { caps: { notes_bytes: 100 * 1024 * 1024, attachment_bytes: 0 } });
-    const msg = await callTool(v, "request-attachment-upload", { note: note.id, filename: "a.bin" });
-    const r = refused(msg, "invalid_query");
+    const bad = await callTool(v, "request-attachment-upload", { note: note.id, filename: "a.bin", size_bytes: -1 });
+    const r = refused(bad, "invalid_query");
     expect(r.field).toBe("size_bytes");
+
+    // No declared size on a plan with no attachment room: the gate answers at mint, as a one-byte file's would
+    // (mcp.ts), and no ticket is made.
+    refused(await callTool(v, "request-attachment-upload", { note: note.id, filename: "a.bin" }, 2), "attachments_not_included");
+
+    // With room, a size-less ticket mints, held to the 100 MiB REST ceiling, and its spend still meets the live meter.
+    const roomy = freshVault("tk");
+    const n2 = await createNote(roomy, { content: "n" });
+    const mint = toolResult(await callTool(roomy, "request-attachment-upload", { note: n2.id, filename: "a.bin" }, 3));
+    expect(mint.max_bytes).toBe(100 * 1024 * 1024);
+    await putConfig(roomy, await firstPartyToken(roomy), { caps: { notes_bytes: 100 * 1024 * 1024, attachment_bytes: 0 } });
+    const spend = await SELF.fetch(`https://vault.test${new URL(mint.url).pathname}`, {
+      method: "PUT",
+      headers: { "content-length": "4" },
+      body: new Uint8Array(4),
+    });
+    expect(spend.status).toBe(403);
+    expect(((await spend.json()) as any).error_type).toBe("attachments_not_included");
+    expect((await env.ATTACHMENTS.list({ prefix: `vault-${roomy}/` })).objects).toHaveLength(0);
+    expect((await env.ATTACHMENTS.list({ prefix: `vault-${v}/` })).objects).toHaveLength(0);
   });
 
   it("mint→spend TOCTOU: two tickets minted against the SAME near-full budget — the SECOND spend is re-checked against the ACTUAL live meter and refused", async () => {

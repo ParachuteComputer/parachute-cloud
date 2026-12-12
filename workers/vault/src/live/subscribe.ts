@@ -18,8 +18,9 @@
  *    restores ~$0 idle with a tab open is the deferred Phase-4 upgrade.
  */
 import type { Store, QueryOpts } from "@openparachute/core/src/types.js";
-import { parseNotesQueryOpts } from "../rest/parse.js";
-import { type TagScopeCtx, filterNotesByVisibility } from "../rest/tag-scope.js";
+import { parseNotesQueryOpts } from "@openparachute/core/src/rest/parse.js";
+import type { TagScopeCtx } from "@openparachute/core/src/rest/host.js";
+import { filterNotesByVisibility } from "@openparachute/core/src/rest/scope.js";
 import { buildLiveMatcher, unsupportedSubscriptionReason } from "@openparachute/core/src/live-match.js";
 import { snapshotFrame, SseSink, type SubscriptionManager } from "./subscriptions.js";
 

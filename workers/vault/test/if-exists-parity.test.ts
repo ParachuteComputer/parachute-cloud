@@ -60,7 +60,7 @@ async function fixture(extra: any = {}) {
 }
 async function schema(v: string, tag: string, fields: any) {
   const token = await mintToken({ vault: v, scopes: `vault:${v}:admin` });
-  const r = await SELF.fetch(`${base(v)}/api/tags/${tag}`, {
+  const r = await SELF.fetch(`${base(v)}/api/types/${tag}`, {
     method: "PUT",
     headers: {
       Authorization: `Bearer ${token}`,

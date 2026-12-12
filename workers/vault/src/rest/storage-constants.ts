@@ -78,3 +78,8 @@ export function extLower(name: string): string {
   if (dot <= slash + 1) return ""; // no dot, or a dotfile (dot leads the basename)
   return base.slice(dot).toLowerCase();
 }
+
+/** R2 object key for an attachment's vault-relative path (`<date>/<file>`). */
+export function r2Key(vaultName: string, relativePath: string): string {
+  return `vault-${vaultName}/attachments/${relativePath}`;
+}

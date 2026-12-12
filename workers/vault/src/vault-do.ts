@@ -40,23 +40,28 @@ import {
   verbForMethod,
   type AuthResult,
 } from "./auth.js";
-import { NO_TAG_SCOPE } from "./rest/parse.js";
 import { grantInForce, handleGrants, narrowToGrant } from "./grants.js";
+import { NO_TAG_SCOPE, type DoorHost, type EmbeddingCapability, type RestAuth, type RestContext, type TagScopeCtx, type WriteCtx } from "@openparachute/core/src/rest/host.js";
 import {
   buildNoteVisibility,
   filterNotesByVisibility,
   noteVisibleWithSkillsPin,
   noteWithinTagScope,
   scopedCountFilterWithSkillsPin,
-  scopeQueryParams,
-  scrubResponseByScope,
-  tagScopeFor,
   tagScopeForbidden,
   tagScopedVaultWideForbidden,
   tagVisibleInScope,
-  type TagScopeCtx,
-} from "./rest/tag-scope.js";
-import { resolveNote } from "./rest/parse.js";
+} from "@openparachute/core/src/rest/scope.js";
+import { conflictResponse, resolveNote } from "@openparachute/core/src/rest/helpers.js";
+import { handleNotes } from "@openparachute/core/src/rest/notes.js";
+import { handleTags } from "@openparachute/core/src/rest/tags.js";
+import { handleFindPath } from "@openparachute/core/src/rest/find-path.js";
+import { handleVault, descriptionNeedsAdmin } from "@openparachute/core/src/rest/vault.js";
+import { handleRecordsRest } from "@openparachute/core/src/rest/records.js";
+import { notesDeprecationHeaders, recordsRoute, type RecordsRoute } from "@openparachute/core/src/rest-records.js";
+import { scopeQueryParams, tagScopeFor } from "./cloud-scope.js";
+import { createCloudDoorHost } from "./cloud-door-host.js";
+import type { ProviderAvailability as TranscriptionAvailability } from "@openparachute/core/src/transcription/provider.js";
 import { handleView, VIEW_PATH, viewMethodNotAllowed, viewNotFound } from "./view.js";
 import { normalizePath } from "@openparachute/core/src/paths.js";
 import { validateExtension, getVaultStats } from "@openparachute/core/src/notes.js";
@@ -64,12 +69,18 @@ import { withValidators } from "@openparachute/core/src/http-validators.js";
 
 /** One record by id or path, on either REST door: `/vault/<v>/api/notes/<x>` or `/vault/<v>/api/records/<x>`. */
 const ONE_RECORD = /^\/vault\/[^/]+\/api\/(notes|records)\/[^/]+$/;
-import { handleNotes, r2Key, type RestDeps } from "./rest/notes.js";
-import { RECORDS_REQUESTS, TYPES_REQUESTS, recordsDoor, recordsRoute, withNotesDeprecation } from "./rest/records.js";
+
+/** A direct `/api/notes…` answer says it is leaving (SPEC §5.1, the engine's `notesDeprecationHeaders`). */
+function withNotesDeprecation(pathname: string, res: Response): Response {
+  const dep = notesDeprecationHeaders(pathname);
+  if (!dep || res.status === 101 || res.webSocket) return res;
+  const h = new Headers(res.headers);
+  h.set("Deprecation", dep.Deprecation);
+  h.append("Link", dep.Link);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
 import { handleDeletedNotes, handleHistoryCompact, handleWriters } from "./rest/history.js";
-import { handleTags, handleFindPath } from "./rest/tags.js";
 import { handleDoctor } from "./rest/doctor.js";
-import { handleVault, type VaultConfigLike } from "./rest/vault.js";
 import {
   R2_METER_KEY,
   attachmentsNotIncludedResponse,
@@ -79,7 +90,7 @@ import {
   resolveCap,
   usedBytes,
 } from "./caps.js";
-import { MAX_UPLOAD_BYTES, BLOCKED_EXTENSIONS, MIME_TYPES, extLower } from "./rest/storage-constants.js";
+import { MAX_UPLOAD_BYTES, BLOCKED_EXTENSIONS, MIME_TYPES, extLower, r2Key } from "./rest/storage-constants.js";
 import { CLOUD_HYBRID_AUTO_DEFAULT, handleMcp } from "./mcp.js";
 import { cloudDocs } from "./docs.js";
 import { HealthSink, NameCounts, clientOf, errorClass, responseOutcome, routeOf, utcDay, versionLabel } from "./health.js";
@@ -134,7 +145,7 @@ import {
   readCappedBody,
   restoreFromTar,
 } from "./restore.js";
-import type { ExportEngineOptions } from "@openparachute/core/src/portable-md.js";
+import { EXPORT_FORMAT_VERSION, type ExportEngineOptions } from "@openparachute/core/src/portable-md.js";
 import {
   ATTACHMENTS_NDJSON,
   PendingFileRelease,
@@ -160,7 +171,7 @@ import {
   DEFAULT_VAULT_DESCRIPTION,
   IMPORTED_VAULT_DESCRIPTION,
 } from "@openparachute/core/src/seed-packs.js";
-import type { Attachment } from "@openparachute/core/src/types.js";
+import type { Attachment, Note } from "@openparachute/core/src/types.js";
 import {
   TranscriptionError,
   type TranscriptionProvider,
@@ -842,7 +853,7 @@ export class VaultDO extends DurableObject {
         : { embeddingProvider: new LazyEmbeddingProvider(() => this.resolveEmbeddingProvider()) }),
     });
     // T-700 F2: a file no attachment row holds any more is released through one path (file-release.ts).
-    this._store.releaseAttachmentFile = (path, mode, noteId) => this.enqueueFileRelease(path, mode, noteId);
+    this._store.doorReleaseFile = (path, mode, noteId) => this.enqueueFileRelease(path, mode, noteId);
     this._store.noteErased = (noteId) => this.enqueueFileWork("erase", (vaultName) => this.eraseNoteFiles(vaultName, noteId));
     this._store.attachmentFileLinked = (path) => this.fileLinkedAgain(path);
     this._subManager = new SubscriptionManager(this._store.hooks, {
@@ -909,7 +920,7 @@ export class VaultDO extends DurableObject {
       }
     }
     // door/0.9: /api/records and /api/types run as their /api/notes and /api/tags twins, in record words
-    // (rest/records.ts); a direct /api/notes answer says it is leaving.
+    // (the engine's handleRecordsRest, inside the REST dispatch); a direct /api/notes answer says it is leaving.
     const path = new URL(request.url).pathname;
     // 0.9.3 (core http-validators.ts, as a box answers): one record's GET carries an ETag and Last-Modified, and HEAD
     // on it is that GET without the body, on both doors.
@@ -930,13 +941,8 @@ export class VaultDO extends DurableObject {
   }
 
   private async fetchOne(request: Request, path: string): Promise<Response> {
-    const records = recordsRoute(path);
     try {
-      // Counted BEFORE the records door reads the body: the import lock checked above must not see a request that
-      // is already past it but not yet in flight.
-      return records
-        ? await this.counted(() => recordsDoor(request, records, (r) => this.countedFetch(r)))
-        : withNotesDeprecation(path, await this.counted(() => this.countedFetch(request)));
+      return withNotesDeprecation(path, await this.counted(() => this.countedFetch(request)));
     } finally {
       // Also when the handler threw: the 500 the router then answers must not be followed by the pipe failing.
       await dropUnreadBody(request);
@@ -1565,6 +1571,21 @@ export class VaultDO extends DurableObject {
     const auth = await this.authenticate(request, vaultName);
     if ("error" in auth) return auth.error;
     if (closed && !apiPath.startsWith("/internal/")) return accountClosed(request, this.config, auth);
+    // door/0.9: /api/records and /api/types run as their /api/notes and /api/tags twins, in record words (the
+    // engine's handleRecordsRest, as a box runs them). Every gate below runs on the twin, in note words.
+    const records = recordsRoute(apiPath);
+    if (records) {
+      return handleRecordsRest(request, records, `/vault/${vaultName}/api`, { store: this.store, tagScope: this.scopeOf(auth) }, (twin) =>
+        this.restDispatch(twin, records.twin, vaultName, auth, records));
+    }
+    return this.restDispatch(request, apiPath, vaultName, auth, null);
+  }
+
+  /**
+   * The REST routes past sign-in: the write stamp, the typed-key gate, name use, the scope gate, the cap gate, then the
+   * route. `records` says the request is a `/api/records` or `/api/types` twin (its words were already moved).
+   */
+  private async restDispatch(request: Request, apiPath: string, vaultName: string, auth: AuthResult, records: RecordsRoute | null): Promise<Response> {
     // The write stamp, decided once for every route below (core write-stamp.ts, rest/write-stamp.ts): `by` is the
     // token's subject unless the request names who the write is for (Parachute-On-Behalf-Of) and the token holds the
     // owner's on-behalf-of permission. Refused, never ignored, when it doesn't or when the route records no writer;
@@ -1581,11 +1602,11 @@ export class VaultDO extends DurableObject {
       if (gated) request = gated;
     }
     // Name use (T-456), the routes a box counts: /api/notes is the old name, /api/records and /api/types the new.
-    if (TYPES_REQUESTS.has(request)) await this.countNameUse(typesRouteName(request.method, apiPath), "new", request, auth);
+    if (records?.kind === "types") await this.countNameUse(typesRouteName(request.method, apiPath), "new", request, auth);
     else {
       const route = restRouteName(request.method, apiPath);
       if (route) {
-        if (RECORDS_REQUESTS.has(request)) await this.countNameUse(route.replace(" /api/notes", " /api/records"), "new", request, auth);
+        if (records?.kind === "records") await this.countNameUse(route.replace(" /api/notes", " /api/records"), "new", request, auth);
         else await this.countNameUse(route, "old", request, auth);
       }
     }
@@ -1637,7 +1658,7 @@ export class VaultDO extends DurableObject {
     // MCP's manage-types has: an unscoped owner write credential without admin may perform lossless schema evolution
     // (update, rename, merge, migrate, empty delete). The handler judges each change (core type-write.ts).
     // `/api/tags/*` stays admin, as on a box.
-    const typeWriteOnly = TYPES_REQUESTS.has(request) && isTagSchemaMutation(request.method, apiPath) &&
+    const typeWriteOnly = records?.kind === "types" && isTagSchemaMutation(request.method, apiPath) &&
       !hasScopeForVault(auth.scopes, vaultName, "admin") && hasScopeForVault(auth.scopes, vaultName, "write");
     const requiredVerb = typeWriteOnly
       ? "write"
@@ -1653,23 +1674,53 @@ export class VaultDO extends DurableObject {
     const platform = auth.clientId === FIRST_PARTY_CLIENT_ID && hasScopeForVault(auth.scopes, vaultName, "admin");
     if (!apiPath.startsWith("/internal/") && requiredVerb !== "read" && request.method !== "GET" && !platform) await this.markWritten();
 
-    const writeCtx = {
+    const isAdmin = hasScopeForVault(auth.scopes, vaultName, "admin");
+    const isScoped = !!(auth.scoped_tags && auth.scoped_tags.length > 0);
+    const writeVisible = buildNoteVisibility(this.store.db, scope.allowed, scope.raw, scope.skillsPin);
+    const writeCtx: WriteCtx = {
       actor: stamp.by,
       via: auth.via,
       // T-476: only an admin key adds or changes a skill, and never a member (core skills.ts mayWriteSkills), as on
       // a box (routing.ts writeCtx).
-      maySkills: mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member === true }),
+      maySkills: mayWriteSkills({ admin: isAdmin, scoped: isScoped, member: auth.member === true }),
       // T-476: a member may not shape the vault (core type-write.ts), as on a box (routing.ts writeCtx).
       ...(auth.member === true ? { member: true } : {}),
+      ...(typeWriteOnly ? { typeWriteOnly: true } : {}),
+      // Schema 34 (T-643 §6.2): the caller's standing for the built-in record types, as a box passes it. Cloud has no
+      // shell claim and no person claim on a vault token.
+      standing: {
+        admin: isAdmin,
+        scoped: isScoped,
+        member: auth.member === true,
+        shell: false,
+        requireShellClaim: false,
+        actor: stamp.by,
+        via: auth.via,
+        ...(writeVisible ? { isVisible: (n: Note) => writeVisible(n) } : {}),
+      },
     };
-    const deps: RestDeps = {
-      vaultName,
-      // A transcribe:true attachment link arms the DO alarm (fires ~now); the
-      // alarm drains pending transcriptions off the request path (cloud#56).
-      scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
-      transcriptionAvailable: () => this.transcriptionProvider().available(),
-      onTranscriptionUnavailable: (att) => this.handleTranscriptionUnavailable(vaultName, att),
+    const restAuth: RestAuth = {
+      actor: stamp.by,
+      via: auth.via,
+      scopes: auth.scopes,
+      scopedTags: auth.scoped_tags ?? null,
+      skillsPin: auth.skills_pin ?? null,
+      admin: isAdmin,
+      write: hasScopeForVault(auth.scopes, vaultName, "write"),
+      member: auth.member === true,
+      grant: Boolean(auth.grant),
     };
+    const restCtx = (): RestContext => ({
+      store: this.store,
+      host: this.doorHost(vaultName, transcriptionReady),
+      tagScope: scope,
+      writeCtx,
+      auth: restAuth,
+    });
+    // The engine's attach decision is synchronous: read the Worker's transcription engine first, only for an attach.
+    const transcriptionReady = request.method === "POST" && /^\/notes\/[^/]+\/attachments$/.test(apiPath)
+      ? await this.transcriptionProvider().available()
+      : undefined;
 
     // Internal (platform-owned) seams — /api/internal/*. ALL dispatched BEFORE
     // the cap gate ON PURPOSE: a plan upgrade must be able to RAISE the cap of
@@ -1756,7 +1807,16 @@ export class VaultDO extends DurableObject {
     }
 
     if (apiPath.startsWith("/notes")) {
-      return scrubResponseByScope(await handleNotes(request, this.store, apiPath.slice(6), deps, scope, writeCtx), scope);
+      try {
+        const res = await handleNotes(request, apiPath.slice(6), restCtx());
+        return await this.afterNotes(request, apiPath, vaultName, res);
+      } catch (e) {
+        // A create a type's default would publish, for a key that can't see the publish tag: the engine refuses it
+        // (enforceStrictWrite) but its create path doesn't turn the refusal into its answer, so it would leave as a
+        // 500. Answered with the engine's own words (conflictResponse) until core maps it there (T-700 C-2 open item).
+        if ((e as { code?: unknown })?.code === "PUBLISH_OUT_OF_SCOPE") return conflictResponse(e)!;
+        throw e;
+      }
     }
     if (isDeletedList) return handleDeletedNotes(request, this.store, scope);
     if (request.method === "GET" && apiPath === "/writers") return handleWriters(this.store, scope);
@@ -1765,11 +1825,10 @@ export class VaultDO extends DurableObject {
       return handleHistoryCompact(request, this.store);
     }
     if (apiPath.startsWith("/tags")) {
-      return handleTags(request, this.store, apiPath.slice(5), scope, { ...writeCtx, vaultName, ...(typeWriteOnly ? { typeWriteOnly: true } : {}) });
+      // Schema 34: the twin of `/api/types` answers types only (the engine marks its own twin request).
+      return handleTags(request, apiPath.slice(5), restCtx());
     }
-    if (apiPath === "/find-path") {
-      return handleFindPath(request, this.store, scope);
-    }
+    if (apiPath === "/find-path") return handleFindPath(request, { store: this.store, tagScope: scope });
     // Doctor — GET /api/doctor (vault#552; cloud#118 item 3, B4). Read-tier:
     // GET → read via the generic gate above, the same way /find-path is gated.
     // A typed key or skills_pin reader gets the scan through its scope; every other credential's is unscoped.
@@ -1789,45 +1848,25 @@ export class VaultDO extends DurableObject {
       return handleGrants(request, this.store, apiPath.slice(7), vaultName, auth, (id) => this.subManager.closeGrant(id));
     }
     if (apiPath === "/vault") {
-      const cfg: VaultConfigLike = {
-        name: this.config!.name,
-        description: this.config!.description ?? undefined,
-        audio_retention: this.config!.audio_retention,
-        auto_transcribe: this.config!.auto_transcribe,
-        ...(this.config!.search ? { search: this.config!.search } : {}),
-      };
-      const descriptionBefore = cfg.description;
-      const res = await handleVault(
-        request,
-        this.store,
-        cfg,
-        () => {
-          // Write the description back only when this PATCH changed it: a config-only PATCH that overlapped an admin's
-          // description change must not restore the old text (T-419 review).
-          if (cfg.description !== descriptionBefore) this.config!.description = cfg.description ?? null;
-          this.config!.audio_retention = cfg.audio_retention ?? "keep";
-          this.config!.auto_transcribe = { enabled: cfg.auto_transcribe?.enabled ?? false };
-          if (cfg.search) this.config!.search = cfg.search;
-          else delete this.config!.search;
-          void this.ctx.storage.put("config", this.config);
-        },
-        // Cross-door capability parity: the SAME transcription object the bare
-        // landing carries (self-host declares it on /api/vault too — notes-ui
-        // must not need its landing-fallback probe against cloud).
-        await this.transcriptionCapability(),
-        // Same parity for the semantic-search capability (C2, EXPERIMENTAL) —
-        // self-host's routes.ts declares `embeddings` on /api/vault too.
-        await this.embeddingCapability(),
-        hasScopeForVault(auth.scopes, vaultName, "admin") ? { hybridAutoDefault: CLOUD_HYBRID_AUTO_DEFAULT } : undefined,
-        scope,
-      );
-      return res;
+      // A typed key changes nothing vault-wide (its gate above refuses the PATCH before here).
+      const card = await handleVault(request, restCtx(), {
+        descriptionForbidden: isAdmin ? null : (what?: string) => descriptionNeedsAdmin(vaultName, auth.scopes, what, auth.member === true),
+      });
+      // A grant's key sees the vault, not the owner's plan: no settings, no voice minutes left.
+      if (auth.scoped_tags && request.method === "GET" && card.ok) {
+        const body = (await card.json()) as Record<string, unknown>;
+        delete body.config;
+        const t = body.transcription as Record<string, unknown> | undefined;
+        if (t && typeof t === "object") delete t.minutes_remaining;
+        return Response.json(body, { status: card.status, headers: card.headers });
+      }
+      return card;
     }
     if (apiPath.startsWith("/storage")) {
       return this.handleStorage(request, apiPath.slice(8), vaultName, scope);
     }
     if (apiPath.startsWith("/attachments/")) {
-      return this.handleAttachmentsApi(request, apiPath.slice(12), vaultName, auth, scope, writeCtx);
+      return this.handleAttachmentsApi(request, apiPath.slice(12), vaultName, auth, scope, { actor: writeCtx.actor, via: writeCtx.via, maySkills: writeCtx.maySkills === true, member: writeCtx.member });
     }
     if (apiPath === "/health") {
       return json({ status: "ok", vault: vaultName });
@@ -2065,7 +2104,8 @@ export class VaultDO extends DurableObject {
    * The routes a typed key reaches (T-476), each narrowed to its types; null lets the request go on to its handler
    * with the key's scope, a Response answers it here. Everything not named is refused: it acts on the whole vault.
    *
-   *   /notes (list, search, create), /notes/<id> (read, change, delete): the handlers apply the scope (rest/notes.ts).
+   *   /notes (list, search, create), /notes/<id> (read, change, delete), /notes/<id>/attachments[/<id>]: the engine's
+ *     handlers apply the scope (core rest/notes.ts).
    *   /notes/<id>/versions[/<ix>]: no version records the types it had yet, so none is visible under a grant
    *     (core docs/SPEC-1.0-grants.md §4.1); a record the key can't see is the same 404 as a missing one.
    *   GET /tags (the type list), GET /subscribe (live), GET /vault (counts only what the key can see).
@@ -2079,7 +2119,8 @@ export class VaultDO extends DurableObject {
       // re-decides them per record over the key's own records; not ported): neither is for a typed key.
       const wide = ["has_links", "has_broken_links", "has_ambiguous_links"];
       if ([...url.searchParams.keys()].some((k) => k === "aggregate" || k.startsWith("aggregate[") || wide.includes(k))) return tagScopedVaultWideForbidden(raw);
-      return this.scopedQueryRequest(request, url, scope);
+      // The engine rewrites the query's hidden tags itself (core rest/parse.ts parseNotesQueryOpts, scopeQueryTags).
+      return null;
     }
     // Publishing makes a record anyone's to read (the public page): a typed key changes `metadata.published` only
     // when it may see the publish tag, as it may attach that tag only then (the box's mayChangePublished rule).
@@ -2119,6 +2160,12 @@ export class VaultDO extends DurableObject {
     }
     if (apiPath === "/notes") return null;
     if (one) return null;
+    // A record's files (T-684): the engine refuses an out-of-scope record (404), an invalid path (400) and a file the
+    // key may not attach (404), as on a box.
+    if (/^\/notes\/[^/]+\/attachments(?:\/[^/]+)?$/.test(apiPath)) return null;
+    // Its own uploads, and a file's bytes only when a record it can see holds that file (handleStorage), as on a box.
+    if (request.method === "POST" && apiPath === "/storage/upload") return null;
+    if (request.method === "GET" && apiPath.startsWith("/storage/")) return null;
     const history = /^\/notes\/([^/]+)\/versions(?:\/[^/]+)?$/.exec(apiPath);
     if (history && request.method === "GET") {
       let note = null;
@@ -2137,31 +2184,76 @@ export class VaultDO extends DurableObject {
     if (apiPath.startsWith("/attachments/")) return null;
     // Live (SSE): a hidden tag in the subscription's query matches nothing, as on the list.
     if (request.method === "GET" && apiPath === "/subscribe") return this.scopedQueryRequest(request, new URL(request.url), scope);
-    if (request.method === "GET" && apiPath === "/vault") {
-      const res = await handleVault(request, this.store, { name: this.config!.name, description: this.config!.description ?? undefined }, () => {});
-      if (!res.ok) return res;
-      const body = (await res.json()) as Record<string, unknown>;
-      const out: Record<string, unknown> = { name: body.name, description: body.description ?? null };
-      if (body.stats !== undefined) out.stats = await this.scopedStats(scope);
-      return json(out);
-    }
+    // The vault's own card: the engine counts its map and stats through the key's records only, as on a box.
+    if (request.method === "GET" && apiPath === "/vault") return null;
     return tagScopedVaultWideForbidden(raw);
+  }
+
+  /**
+   * This vault's `DoorHost` for the engine's REST handlers (cloud-door-host.ts): its settings, R2, the transcription
+   * alarm and `waitUntil`. `transcriptionReady` is the Worker's engine readiness when the request is an attach.
+   */
+  private doorHost(vaultName: string, transcriptionReady?: TranscriptionAvailability): DoorHost {
+    return createCloudDoorHost({
+      store: this.store,
+      vaultName,
+      settings: () => this.config!,
+      saveSettings: (next) => {
+        this.config = { ...this.config!, ...next, description: next.description ?? null };
+        if (!next.search) delete this.config.search;
+        void this.ctx.storage.put("config", this.config);
+      },
+      hybridAutoDefault: CLOUD_HYBRID_AUTO_DEFAULT,
+      waitUntil: (p) => this.ctx.waitUntil(p),
+      attachments: this.env.ATTACHMENTS,
+      transcriptionReady,
+      scheduleTranscription: () => this.scheduleTranscriptionAlarm(),
+      transcriptionCapability: () => this.transcriptionCapability(),
+      embeddingCapability: () => this.embeddingCapability(),
+    });
+  }
+
+  /**
+   * What Cloud adds to the engine's /api/notes answer. A cursor page also carries its cursor as `X-Next-Cursor`
+   * (Cloud's clients read it; the box answers the body only). An attach the engine refused to transcribe
+   * (`missing_provider`) runs the vault's audio retention on that one new attachment, skill records included, as
+   * Cloud's own handler did: `never` keeps no audio it can't transcribe.
+   */
+  private async afterNotes(request: Request, apiPath: string, vaultName: string, res: Response): Promise<Response> {
+    if (request.method === "GET" && apiPath === "/notes" && res.ok && new URL(request.url).searchParams.has("cursor")) {
+      const body = (await res.clone().json().catch(() => null)) as { next_cursor?: unknown } | null;
+      if (typeof body?.next_cursor === "string") {
+        const out = new Response(res.body, res);
+        out.headers.set("X-Next-Cursor", body.next_cursor);
+        return out;
+      }
+      return res;
+    }
+    const attach = /^\/notes\/([^/]+)\/attachments$/.exec(apiPath);
+    if (attach && request.method === "POST" && res.status === 201) {
+      const made = (await res.clone().json().catch(() => null)) as { id?: unknown; noteId?: unknown; note_id?: unknown; metadata?: Record<string, unknown> } | null;
+      const m = made?.metadata ?? {};
+      if (typeof made?.id === "string" && m.transcribe_status === "failed" && m.transcribe_error_code === "missing_provider") {
+        const noteId = typeof made.noteId === "string" ? made.noteId : typeof made.note_id === "string" ? made.note_id : null;
+        const att = noteId ? (await this.store.getAttachments(noteId)).find((a) => a.id === made.id) : undefined;
+        if (att) await this.handleTranscriptionUnavailable(vaultName, att);
+      }
+    }
+    return res;
   }
 
   /** A typed key's or skills_pin's counts: through visible records only, never vault-wide. */
   private async scopedStats(scope: TagScopeCtx) {
-    const filter = scopedCountFilterWithSkillsPin(this.store, scope.allowed, scope.raw, scope.skillsPin);
+    const filter = scopedCountFilterWithSkillsPin(this.store, scope.allowed, scope.skillsPin);
     return filter ? getVaultStats(this.store.db, filter) : this.store.getVaultStats();
   }
 
-  /** `request` with the query's hidden tags rewritten (rest/tag-scope.ts scopeQueryParams); null when none were. */
+  /** `request` with the query's hidden tags rewritten (cloud-scope.ts scopeQueryParams); null when none were. */
   private scopedQueryRequest(request: Request, url: URL, scope: TagScopeCtx): Request | null {
     const scoped = scopeQueryParams(url.searchParams, scope);
     if (scoped === url.searchParams) return null;
     url.search = scoped.toString();
-    const next = new Request(url.toString(), request);
-    if (RECORDS_REQUESTS.has(request)) RECORDS_REQUESTS.add(next);
-    return next;
+    return new Request(url.toString(), request);
   }
 
   private async authenticate(request: Request, vaultName: string): Promise<{ error: Response } | AuthResult> {
@@ -5002,12 +5094,15 @@ export class VaultDO extends DurableObject {
    * `undefined` `store.embeddingProvider` (the off-switch case) short-
    * circuits before ever touching the provider.
    */
-  private async embeddingCapability(): Promise<{ enabled: boolean; provider?: string; model?: string }> {
+  private async embeddingCapability(): Promise<EmbeddingCapability> {
+    // The box's shape (its embedding/capability.ts, T-418), with `state`. Cloud's provider is unavailable only when the
+    // Worker has no Workers AI binding (embedding/workers-ai.ts `available`): semantic search is not on, so "off".
+    // There is no model to load, so it is never "loading"; an embed that fails is retried by the alarm.
     const provider = this.store.embeddingProvider;
-    if (!provider) return { enabled: false };
+    if (!provider) return { enabled: false, state: "off" };
     const avail = await provider.available();
-    if (!avail.ok) return { enabled: false };
-    return { enabled: true, provider: provider.name, model: provider.model };
+    if (!avail.ok) return { enabled: false, state: "off" };
+    return { enabled: true, state: "ready", provider: provider.name, model: provider.model };
   }
 
   /**
@@ -6070,19 +6165,15 @@ export class VaultDO extends DurableObject {
   /** Engine opts shared by the HTTP handler, the nightly snapshot + the test RPC, so all drive the
    *  SAME core export code path (the byte-identity guarantee).
    *
-   *  A whole-vault export (download or snapshot) is format 2 (T-700 B1). The engine's default, format 1, writes a
-   *  list inside a list as comma-joined text (`[["d","parachute-approval:…"],["t","parachute-approval"]]` came back
-   *  as `["d,parachute-approval:…","t,parachute-approval"]`), which broke every signed applet approval and every
-   *  nested list field on restore. Format 2 keeps them exact, and the import engine reads both.
-   *
-   *  A `?since=` pull stays format 1: the engine refuses format 2 with `since` (a moved record's old file would stay
-   *  behind in the folder it updates), and the box answers `GET /api/export?since=` with 200 (parachute-core's door
-   *  contract, exit.test.ts, holds it), so this door does too rather than turning it into a refusal. A `?since=` pull
-   *  is a piece of the vault, not a backup: it still flattens a list inside a list. */
+   *  Every export (download, `?since=` pull, nightly snapshot) is the format the engine writes by default, the one
+   *  a box exports: `EXPORT_FORMAT_VERSION` (4 at this pin, T-700 C-2): fields flat in the frontmatter, `types:` and
+   *  `tags:` apart, Parachute's own under `parachute:`, a record's own links as a `parachute.links` map. Nested lists
+   *  (signed applet approvals) and link facts come back exact, and a `?since=` pull no longer flattens them (format 1
+   *  did; format 2 refused `since`). The import engine reads formats 1 to 4. */
   private exportOpts(vaultName: string, opts: { since?: string; exportedAt?: string }): ExportEngineOptions {
     return {
       vaultName,
-      format: opts.since ? 1 : 2,
+      format: EXPORT_FORMAT_VERSION,
       ...(this.config?.description ? { vaultDescription: this.config.description } : {}),
       ...(opts.since ? { since: opts.since } : {}),
       ...(opts.exportedAt ? { exportedAt: opts.exportedAt } : {}),

@@ -6,8 +6,9 @@
  * the caller always passes NO_TAG_SCOPE. The scan is inherited from core.
  */
 import type { Store } from "@openparachute/core/src/types.js";
-import { json, type TagScopeCtx, NO_TAG_SCOPE } from "./parse.js";
-import { doctorScopeWithSkillsPin } from "./tag-scope.js";
+import { json } from "@openparachute/core/src/rest/json.js";
+import { NO_TAG_SCOPE, type TagScopeCtx } from "@openparachute/core/src/rest/host.js";
+import { doctorScopeWithSkillsPin } from "@openparachute/core/src/rest/scope.js";
 
 export async function handleDoctor(
   req: Request,

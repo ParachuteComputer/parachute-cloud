@@ -6,7 +6,7 @@
  * src/contract-errors.test.ts:178-218,236-263,269-287,293-316.
  * P4, P6, P9, P10 and P17 are cloud-side; the MCP-door JSON-RPC shape
  * for parent_cycle has no bun test at the pin — its source is mcp-http.ts:394-400.
- * P4's parser contract: routes.ts:335-338 ≡ rest/parse.ts:84-87.
+ * P4's parser contract: routes.ts:335-338 ≡ core rest/parse.ts.
  */
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
@@ -15,11 +15,11 @@ import { base, createNote, freshVault, mintToken, op, refused } from "./helpers.
 async function fixture() {
   const vault = freshVault("integrity");
   const token = await mintToken({ vault, scopes: `vault:${vault}:admin` });
-  const put = (tag: string, body: Record<string, unknown> = {}) => op(vault, `/api/tags/${tag}`, {
+  const put = (tag: string, body: Record<string, unknown> = {}) => op(vault, `/api/types/${tag}`, {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
-  const get = (tag: string) => op(vault, `/api/tags/${tag}`);
-  const del = (tag: string, query = "") => op(vault, `/api/tags/${tag}${query}`, { method: "DELETE" });
+  const get = (tag: string) => op(vault, `/api/types/${tag}`);
+  const del = (tag: string, query = "") => op(vault, `/api/types/${tag}${query}`, { method: "DELETE" });
   const call = async (name: string, args: Record<string, unknown>) => {
     const res = await SELF.fetch(`${base(vault)}/mcp`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, Accept: "application/json, text/event-stream", "Content-Type": "application/json" },
@@ -186,7 +186,7 @@ const UNSET = ["owner", "note", "count", "done", "due"];
 
 async function declare(v: string) {
   const token = await mintToken({ vault: v, scopes: `vault:${v}:admin` });
-  const r = await SELF.fetch(`${base(v)}/api/tags/task`, {
+  const r = await SELF.fetch(`${base(v)}/api/types/task`, {
     method: "PUT",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({ fields: FIELDS }),

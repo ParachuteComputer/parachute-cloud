@@ -14,7 +14,7 @@
  */
 import type { Note, Store } from "@openparachute/core/src/types.js";
 import { resolveVisibleNote } from "@openparachute/core/src/mcp.js";
-import { resolveNote } from "./rest/parse.js";
+import { resolveNote } from "@openparachute/core/src/rest/helpers.js";
 
 /** `/view/<idOrPath>`: a published record's page. */
 export const VIEW_PATH = /^\/view\/(.+)$/;

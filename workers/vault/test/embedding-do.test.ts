@@ -284,9 +284,11 @@ describe("semantic search (C2) — embed-on-write + backfill drain", () => {
   it("embeddings capability parity: bare landing and /api/vault carry the SAME shape", async () => {
     const v = freshVault("sem");
     // Default test env, no stub injected → unavailable → disabled.
+    // The engine's /api/vault says the capability's `state` too (core capability.ts: "off" with no provider); the
+    // landing must carry the same shape.
     const land = await landing(v);
-    expect(land.embeddings).toEqual({ enabled: false });
-    expect((await apiVault(v)).embeddings).toEqual(land.embeddings);
+    expect((await apiVault(v)).embeddings).toEqual({ enabled: false, state: "off" });
+    expect(land.embeddings).toEqual({ enabled: false, state: "off" });
   });
 
   it("bounded per-wake batch: drainEmbeddingsOnce caps at EMBED_NOTES_PER_WAKE (25) notes and reports more:true", async () => {

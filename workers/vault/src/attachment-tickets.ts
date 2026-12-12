@@ -22,7 +22,8 @@
  * placement exactly: the ticket IS the credential, and a bearer-less
  * `curl` must be able to spend it.
  */
-import { noteVisibleWithSkillsPin, tagScopeFor } from "./rest/tag-scope.js";
+import { noteVisibleWithSkillsPin } from "@openparachute/core/src/rest/scope.js";
+import { tagScopeFor } from "./cloud-scope.js";
 import { noteIdHiddenBySkillsPin } from "@openparachute/core/src/skills-rev.js";
 import type {
   AttachmentTicket,
@@ -535,7 +536,7 @@ export function ticketNotFound(): Response {
 
 /**
  * Everything `handleTicketSpend` needs from the DO, bundled the same way
- * `RestDeps` bundles REST's cross-cutting needs (rest/notes.ts). `mintGate`
+ * `RestDeps` bundles REST's cross-cutting needs (core rest/notes.ts, through cloud-door-host.ts). `mintGate`
  * is the SAME attachment gate ladder the mint tool runs (frozen →
  * `plan_required`; Entry `attachment_bytes===0` → `attachments_not_included`;
  * else cap math), RE-RUN here against the ACTUAL upload size — mint only
@@ -717,11 +718,10 @@ export async function registerUpload(ticket: AttachmentTicket, relativePath: str
   const noteId = ticket.noteId!;
   const skillAuthority: SkillAuthority = ticket.skillAuthority ?? "caller-may-not";
 
-  // Mirrors cloud REST's OWN `POST /notes/:id/attachments` transcribe
-  // decision exactly (rest/notes.ts) — explicit `transcribe: true` at mint
-  // is the only opt-in path on cloud (no bun-style auto-infer-from-mime;
-  // cloud's `auto_transcribe` vault config isn't consulted by REST's own
-  // attach route either, so the ticket spend stays in lockstep with it).
+  // The same decision as REST's `POST /notes/:id/attachments` (core rest/notes.ts through
+  // cloud-door-host.ts decideCloudTranscription): explicit `transcribe: true` is the only
+  // opt-in on Cloud; `auto_transcribe` isn't acted on by any upload path until Cloud's
+  // alarm has the box's auto path, so the ticket spend stays in lockstep with REST.
   // When no transcription engine is bound on this Worker (T-701 W1), mark
   // cleanly failed immediately rather than leaving it pending or retrying.
   const explicitOptIn = ticket.transcribe === true;

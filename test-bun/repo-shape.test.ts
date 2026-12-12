@@ -29,6 +29,21 @@ describe("repo shape", () => {
     expect(tsconfig.include).toEqual(["test-bun/**/*"]);
   });
 
+  test("the vault's REST handlers are the engine's: Cloud's old copies stay deleted (T-700 C-2)", () => {
+    // /api/notes, /api/tags, /api/find-path, /api/vault, /api/records and /api/types run through the engine's
+    // core/src/rest/ (the code a box runs) behind workers/vault/src/cloud-door-host.ts. A second copy here is how the
+    // two doors drifted apart; a Cloud-only need goes behind the DoorHost instead.
+    const gone = ["notes", "tags", "vault", "records", "parse", "tag-scope", "find-path", "scope", "json", "helpers"];
+    const rest = tracked.filter((f) => f.startsWith("workers/vault/src/rest/"));
+    expect(rest.filter((f) => gone.some((n) => f === `workers/vault/src/rest/${n}.ts`))).toEqual([]);
+    for (const n of gone) expect(existsSync(join(ROOT, `workers/vault/src/rest/${n}.ts`)), n).toBe(false);
+    // And nothing imports the engine's handlers from anywhere but core/src/rest/.
+    const doDispatch = readFileSync(join(ROOT, "workers/vault/src/vault-do.ts"), "utf8");
+    for (const h of ["handleNotes", "handleTags", "handleFindPath", "handleVault", "handleRecordsRest"]) {
+      expect(doDispatch, h).toMatch(new RegExp(`import \\{[^}]*\\b${h}\\b[^}]*\\} from "@openparachute/core/src/rest/`));
+    }
+  });
+
   test("workers/ tracks the four workers, and no folder there, tracked or not, is a copy of one", () => {
     const trackedWorkers = [...new Set(tracked.filter((f) => f.startsWith("workers/")).map((f) => f.split("/")[1]))].sort();
     expect(trackedWorkers).toEqual(["app-redirect", "identity", "notes-redirect", "vault"]);

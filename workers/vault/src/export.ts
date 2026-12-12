@@ -40,7 +40,7 @@ import {
   type SinkWriteResult,
 } from "@openparachute/core/src/portable-md.js";
 import type { Store } from "@openparachute/core/src/types.js";
-import { r2Key } from "./rest/notes.js";
+import { r2Key } from "./rest/storage-constants.js";
 
 /** A buffered text entry (notes / schemas / sidecars — small by nature). */
 export interface TarEntry {

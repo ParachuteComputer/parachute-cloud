@@ -84,6 +84,26 @@ deploy fetched beside the clone move to the new version's pins by themselves, un
 changed). It refuses a non-0.9 engine pin, a dirty checkout, a
 Parachute Cloud account and any `parachute-*` or `arcade-parachute*` prefix.
 
+**An upgrade that moves the vaults' schema forward is one way.** Some engine versions migrate each vault's database
+the first time it opens on the new worker (T-700 C-2: schema 32 to 35). An older vault worker can't read a migrated
+vault, so deploying the old version again does not undo the upgrade. Before it changes anything, the deploy
+(`schema-guard.sh`) signs in, reads the schema the deployed vault worker reports (`schema_version` on
+`/vault/<name>/api/vault`; a worker that reports none is older) and, when this engine's is newer:
+
+- refuses unless you add `--confirm-schema-upgrade`;
+- with it, exports every vault first into `private/pre-upgrade-exports/<UTC time>/<vault>.tar`, and refuses if any
+  export fails;
+- refuses if those exports are format 1 (a worker from before door/0.9 at 5a69034, which writes a list inside a list
+  as comma-joined text, so a restore from it can lose data). Deploy 5a69034 first (same schema, nothing one way), then
+  upgrade; or add `--allow-format-1-export` to take the format 1 exports as your backup.
+
+```bash
+bash deploy/personal/deploy.sh <profile.env> <evidence dir> --confirm-schema-upgrade
+```
+
+To sign in it uses the file in `UPGRADE_KEY_FILE` (the owner's or an admin's secret key), else `private/admin.key`,
+else `private/owner.key`. Upgrading a door that is already deployed needs one of them; a first deploy asks nothing.
+
 ## Sign in, and point an app at it
 
 ```bash

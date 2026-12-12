@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { createNote, freshVault, op } from "./helpers.ts";
 import { NewerSchemaError, READABLE_SCHEMA_VERSION, SCHEMA_VERSION } from "@openparachute/core/src/schema.js";
 import { DoSqliteStore } from "../src/store-do.ts";
-import { ROLLBACK_ENGINE, ROLLBACK_ENGINE_DDL } from "./fixtures/engine-ddl-f147e34.ts";
+import { ROLLBACK_ENGINE, ROLLBACK_ENGINE_DDL } from "./fixtures/engine-ddl-b154175.ts";
 
 /**
  * Engine upgrade on a LIVE vault DO. A deploy that moves the engine pin does
@@ -86,7 +86,8 @@ describe("engine upgrade on an existing vault DO", () => {
   // existing vaults to something the rollback target may not open.
   it(`a fresh DO has exactly the rollback engine's DDL (${ROLLBACK_ENGINE})`, async () => {
     const v = freshVault("engddl");
-    // The same four notes the fixture was generated with: they create the lazy link tables.
+    // The same four notes the fixture was generated with: an unresolved and an ambiguous wikilink (rows of `links`
+    // since Schema 35; before it they created the lazy unresolved/ambiguous tables).
     await createNote(v, { content: "x [[Nowhere]]" });
     await createNote(v, { content: "a", path: "A/Same" });
     await createNote(v, { content: "b", path: "B/Same" });
@@ -96,54 +97,21 @@ describe("engine upgrade on an existing vault DO", () => {
       expect(SCHEMA_VERSION).toBe(ROLLBACK_ENGINE_DDL.schema_version);
       expect(versions(sql).at(-1)).toEqual({ version: ROLLBACK_ENGINE_DDL.schema_version });
       // Cloud-owned objects and the platform's own tables are not the engine's.
-      const cloudOwned = new Set(["attachment_tickets"]);
+      const cloudOwned = new Set(["attachment_tickets", "pending_file_release"]);
       const engine = master(sql).filter((o: any) => !String(o.name).startsWith("_cf_") && !String(o.name).startsWith("sqlite_") && !cloudOwned.has(String(o.name)));
-      // T-412's rollback story: the current engine adds exactly one index, idx_notes_path_nocase (case-insensitive
-      // path lookups), and keeps SCHEMA_VERSION, so the rollback engine still opens the vault (no NewerSchemaError)
-      // and SQLite keeps the extra index current under its writes. Nothing else may differ.
-      const additive = new Set(["idx_notes_path_nocase"]);
-      // door/0.9, 0.9.3 (core #93, search finds words in field values, no SCHEMA_VERSION bump): one table
-      // (notes_field_text), one view (notes_fts_source), a `fields` column on notes_fts and its three triggers rebuilt
-      // to fill it. Rollback rehearsed (T-456, scripts/engine-rollback-rehearsal.ts): Cloud's 0.8 engine (core
-      // 53f956f) opens a vault this engine wrote, finds, writes, edits and deletes notes through the new triggers, and
-      // SQLite's and FTS5's integrity checks pass; back on this engine, its writes are found by body and field words.
-      const search093 = new Set(["notes_field_text", "notes_fts_source", "notes_fts", "notes_fts_insert", "notes_fts_update", "notes_fts_delete"]);
-      for (const name of search093) {
-        const o = engine.find((x: any) => x.name === name) as any;
-        expect(o, name).toBeTruthy();
-        if (name !== "notes_field_text") expect(String(o.sql), name).toMatch(/\bfields?\b/);
+      // T-700 C-2 moved the pin across Schema 32 -> 35 on purpose, one way (see the fixture's header): the rollback
+      // engine is now the pinned engine itself, so a fresh DO must hold exactly the DDL it writes on a box, with no
+      // carve-outs. The additions the f147e34 comparison allowed (idx_notes_path_nocase, the 0.9.3 search objects,
+      // tags.kind/created_by/created_via, note_versions.via_kind, key_names) are in the fixture as the engine's own.
+      expect(engine).toEqual(ROLLBACK_ENGINE_DDL.objects);
+      // Schema 35's shape, so a regenerated fixture can't quietly drop it: one links table with a state per row,
+      // and types apart from tags.
+      const names = new Set(engine.map((o: any) => String(o.name)));
+      for (const gone of ["unresolved_wikilinks", "ambiguous_wikilinks"]) expect(names.has(gone), gone).toBe(false);
+      for (const kept of ["links", "types", "record_types", "tags", "key_names", "idx_notes_path_nocase", "notes_field_text"]) {
+        expect(names.has(kept), kept).toBe(true);
       }
-      // door/0.9 (T-318 §8a): 0.9's engine adds one column, tags.kind, with no SCHEMA_VERSION bump (core schema.ts
-      // ensureTagKinds). The rollback engines name every column they write, so they still open and write the vault;
-      // a row they add has no kind and is read by the same rule (tag-kind.ts KIND_SQL). Nothing else may differ.
-      // 0.9.1's write stamp adds one more, note_versions.via_kind (core schema.ts ensureRevisionKeyKind), also with no
-      // SCHEMA_VERSION bump: the rollback engines name the columns they read and write, so they ignore it.
-      // T-476 (core #134, write may define a type): two more on tags, created_by and created_via (who made a type, so
-      // write may add fields to a type it made), added by ALTER with no SCHEMA_VERSION bump (core schema.ts): the
-      // rollback engines name the columns they read and write, so they ignore them.
-      const withoutKind = (o: any) =>
-        o.name === "tags" ? { ...o, sql: String(o.sql).replace(/, created_by TEXT, created_via TEXT\)$/, ")").replace(/,\s*(?:--[^\n]*\n\s*)*kind TEXT/, "") }
-          : o.name === "note_versions" ? { ...o, sql: String(o.sql).replace(/\n\s*(?:--[^\n]*\n\s*)*via_kind\s+TEXT,/, "") }
-          : o;
-      const revisions = engine.find((o: any) => o.name === "note_versions") as any;
-      expect(String(revisions.sql)).toMatch(/\bvia_kind\s+TEXT,/);
-      const tags = engine.find((o: any) => o.name === "tags") as any;
-      expect(String(tags.sql)).toMatch(/\bkind TEXT\n, created_by TEXT, created_via TEXT\)$/);
-      // T-476 picks (core key-names.ts, who wrote in words): one table, key_names, created by initSchema with no
-      // SCHEMA_VERSION bump; the rollback engines never read or write it, and a vault keeps its rows across a rollback.
-      const keyNames = engine.find((o: any) => o.name === "key_names") as any;
-      expect(keyNames?.sql).toBe("CREATE TABLE key_names (via TEXT PRIMARY KEY, name TEXT, kind TEXT, seen_at TEXT NOT NULL)");
-      expect(engine.filter((o: any) => !additive.has(String(o.name)) && !search093.has(String(o.name)) && !String(o.name).startsWith("sqlite_autoindex_key_names") && o.name !== "key_names").map(withoutKind)).toEqual(
-        ROLLBACK_ENGINE_DDL.objects.filter((o) => !search093.has(o.name)),
-      );
-      expect(engine.filter((o: any) => additive.has(String(o.name)))).toEqual([
-        {
-          type: "index",
-          name: "idx_notes_path_nocase",
-          tbl_name: "notes",
-          sql: "CREATE INDEX idx_notes_path_nocase ON notes(path COLLATE NOCASE) WHERE path IS NOT NULL",
-        },
-      ]);
+      expect(String((engine.find((o: any) => o.name === "links") as any).sql)).toMatch(/\bstate\s+TEXT NOT NULL\b/);
     });
   });
 });

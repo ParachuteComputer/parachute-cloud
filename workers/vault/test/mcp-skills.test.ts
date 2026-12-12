@@ -69,12 +69,12 @@ async function seedSkills(v: string, notes: { path: string; content: string; des
     for (const n of notes) {
       await inst.store.createNote(n.content, {
         path: n.path,
-        tags: n.tags ?? ["skill"],
+        tags: n.tags ?? ["parachute/skill"],
         ...(n.description ? { metadata: { description: n.description } } : {}),
         skillAuthority: "owner-below-door",
       });
     }
-    markTypes(inst.store.db, ["skill"]); // `skill` is a type, as create-record { types: ["skill"] } makes it
+    markTypes(inst.store.db, ["parachute/skill"]); // a skill is a record of the built-in type `parachute/skill` (schema 34)
   });
 }
 
@@ -140,7 +140,8 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     const live = await file("live-page.md");
     expect(live).toContain("if_updated_at: record.updatedAt");
     expect(live).toMatch(/Refresh button that calls `invalidate`/);
-    expect(await file("applet.md")).toMatch(/send the \*\*whole\*\* `applet` object/);
+    // (since schema 34 an applet's manifest is its `fields`, merged on update; the recipe says how to change one)
+    expect(await file("applet.md")).toContain("`fields` merge at any depth (JSON Merge Patch), so send only what changes");
 
     const got = await modern(v, token, "skills/get", { uri: mine.uri });
     expect(got.result.skill).toEqual(mine);
@@ -251,7 +252,7 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     const g = await op(a, "/api/grants/skills-reader", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ grantee: "key:skills-reader", types: { skill: ["read"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() }),
+      body: JSON.stringify({ grantee: "key:skills-reader", types: { "parachute/skill": ["read"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() }),
     });
     expect(g.status, await g.clone().text()).toBe(201);
     const skillReader = await mintToken({

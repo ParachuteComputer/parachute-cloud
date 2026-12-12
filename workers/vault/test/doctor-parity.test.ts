@@ -25,25 +25,28 @@ async function rpc(v: string, token: string, method: string, params?: unknown) {
 async function brokenFixture() {
   const v = freshVault("doctor");
   const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin` });
-  const put = async (name: string, body: unknown) => {
-    const r = await SELF.fetch(`${base(v)}/api/tags/${name}`, {
+  // Schema 34: parents and fields are a type's (PUT /api/types); a plain tag takes only a description.
+  const put = async (name: string, body: unknown, space: "types" | "tags" = "types") => {
+    const r = await SELF.fetch(`${base(v)}/api/${space}/${name}`, {
       method: "PUT",
       headers: { Authorization: `Bearer ${admin}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    expect(r.status).toBe(200);
+    expect(r.status, await r.clone().text()).toBe(200);
     return r.json();
   };
   await put("orphan-child", { parent_names: ["ghost-parent"] });
   await put("cyc-a", {}); await put("cyc-b", { parent_names: ["cyc-a"] });
   await put("metric", { fields: { n: { type: "integer", indexed: true } } });
-  await put("launch-v2", {});
+  await put("launch-v2", {}, "tags");
   await createNote(v, { content: "current epic", tags: ["launch-v2"], metadata: { epic: "launch-v2" } });
   await createNote(v, { content: "stale epic reference", tags: ["launch-v2"], metadata: { epic: "launch-v1" } });
-  // Guard-bypassing historical states, as contract-taxonomy.test.ts:250-263.
+  // Guard-bypassing historical states, as core's contract-taxonomy.test.ts seeds them: a named parent is a type now,
+  // so a dangling one comes only from data written around the store, and so does a cycle.
   await runInDurableObject<DurableObject, void>(env.VAULT.get(env.VAULT.idFromName(v)), async (inst: any) => {
     const db = inst.store.db;
-    db.prepare("UPDATE tags SET parent_names = ? WHERE name = ?").run(JSON.stringify(["cyc-b"]), "cyc-a");
+    db.prepare("DELETE FROM types WHERE name = 'ghost-parent'").run();
+    db.prepare("UPDATE types SET parents = ? WHERE name = ?").run(JSON.stringify(["cyc-b"]), "cyc-a");
     await inst.store.createNote("bad metric", { tags: ["metric"], metadata: { n: "not-a-number" } });
     declareField(db, "legacy_status", "TEXT", "ghost-declarer");
   });
