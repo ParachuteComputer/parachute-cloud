@@ -34,10 +34,22 @@ async function setProvider(vault: string, provider: TranscriptionProvider): Prom
   });
 }
 
+/**
+ * Run the transcription alarm until nothing is left pending. The vault arms its own alarm on attach, and the two can
+ * overlap (one returns at once while the other is still transcribing), so one call alone can come back too early.
+ */
 async function runAlarm(vault: string): Promise<void> {
-  await runInDurableObject<DurableObject, void>(doStub(vault), async (inst: any) => {
-    await inst.alarm();
-  });
+  for (let i = 0; i < 100; i++) {
+    const pending = await runInDurableObject<DurableObject, number>(doStub(vault), async (inst: any) => {
+      await inst.alarm();
+      return inst.ctx.storage.sql
+        .exec("SELECT count(*) AS n FROM attachments WHERE json_extract(metadata, '$.transcribe_status') = 'pending'")
+        .one().n as number;
+    });
+    if (pending === 0) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error("transcription still pending after 100 alarm runs");
 }
 
 async function pushEntitlement(vault: string, enabled: boolean, minutes_limit: number): Promise<void> {

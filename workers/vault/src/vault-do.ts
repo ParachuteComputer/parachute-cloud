@@ -6177,6 +6177,9 @@ export class VaultDO extends DurableObject {
         (noteMeta) => ({ ...noteMeta, raw_transcript: joinedRaw }),
         keepStub,
       );
+      // Say at once which words went into the body, so a write-back that lands before this pass ends can replace them.
+      const written = bodyWritten ? await this.store.getAttachment(attachment.id) : null;
+      if (written) await this.store.setAttachmentMetadata(attachment.id, { ...(written.metadata ?? {}), transcript_body: display }, { skillAuthority: attSkillAuthority }).catch(() => {});
     }
 
     // Store timed segments as a derived `<audio path>.transcript.json` attachment (T-701 §4.2, K12)
@@ -6203,7 +6206,7 @@ export class VaultDO extends DurableObject {
         );
       } catch (e: any) {
         if (e instanceof SegmentsWriteSuperseded) {
-          await yieldToWriteBack();
+          if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
           return;
         }
         if (e?.code !== "SKILL_NEEDS_ADMIN") {
@@ -6703,7 +6706,7 @@ export class VaultDO extends DurableObject {
     }
 
     // A write-back without segments leaves no older engine's segments beside its words.
-    if (segments.length === 0 && liveMeta.transcript_segments !== undefined) {
+    if (segments.length === 0) {
       delete doneMeta.transcript_segments;
       for (const a of await this.store.getAttachments(note.id)) {
         const am = a.metadata as Record<string, unknown> | undefined;
@@ -6719,7 +6722,7 @@ export class VaultDO extends DurableObject {
     // retention; apply it here instead.
     const retention = this.config?.audio_retention ?? "keep";
     const wasQueued = liveMeta.transcribe_status === "pending" || liveMeta.transcribe_status === "failed";
-    if (wasQueued && attachment.mimeType.startsWith("audio/") && (retention === "until_transcribed" || retention === "never")) {
+    if (wasQueued && (retention === "until_transcribed" || retention === "never")) {
       try { await this.discardFile(vaultName, attachment); } catch (e) {
         console.warn(`[transcript ${vaultName}] retention delete failed:`, errText(e));
       }
