@@ -25,17 +25,38 @@ export interface Env {
   AI?: Ai;
 
   /**
-   * External HTTP transcription endpoint URL (personal deploy `VOICE=http`,
-   * T-701 P1). Rendered into `[vars]` by `deploy/personal/render.sh`; HTTP
-   * engine execution wires into `resolveTranscriptionProvider` in slice P2.
+   * Transcription engine selector (T-701 P2): `"workers-ai" | "http" | "off"`.
+   * When unset, defaults to `"workers-ai"` if `AI` is bound, else `"http"` if
+   * `TRANSCRIPTION_URL` is configured, else `"off"`. Explicit `"off"` disables
+   * transcription even when `AI` or `TRANSCRIPTION_URL` is present.
+   */
+  TRANSCRIPTION_ENGINE?: string;
+
+  /**
+   * External HTTP transcription endpoint URL (T-701 P1/P2, personal deploy
+   * `VOICE=http`). Rendered into `[vars]` by `deploy/personal/render.sh`.
    */
   TRANSCRIPTION_URL?: string;
 
   /**
    * Optional bearer token secret for `TRANSCRIPTION_URL` (`VOICE=http`,
-   * set via `wrangler secret put TRANSCRIPTION_TOKEN`; consumed in slice P2).
+   * set via `wrangler secret put TRANSCRIPTION_TOKEN`). Never written to
+   * `wrangler.toml`, logged, or returned in responses/errors.
    */
   TRANSCRIPTION_TOKEN?: string;
+
+  /**
+   * Optional model name forwarded as the `model` multipart field by the `http`
+   * transcription engine (e.g. `whisper-1` for OpenAI, `whisper-large-v3` for Groq).
+   */
+  TRANSCRIPTION_MODEL?: string;
+
+  /**
+   * Whether the `http` transcription engine sends Parachute extension fields
+   * (`diarize`, `context`). Defaults to `true`; `"false"` disables them for
+   * strict OpenAI-compatible APIs (OpenAI, Groq).
+   */
+  TRANSCRIPTION_HTTP_EXTENSIONS?: string;
 
   /**
    * Where the `docs` MCP tool reads Parachute's docs (T-476, src/docs.ts): an http(s) base URL, or `off`. Unset:

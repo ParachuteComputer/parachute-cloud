@@ -38,52 +38,78 @@ function render(extra: string): { code: number; err: string; out: string; raw?: 
   return { code: 0, err, out, raw, vault };
 }
 
-describe("deploy/personal VOICE setting (T-701 P1)", () => {
-  it("defaults to VOICE=off when unset: no [ai], no [limits], no TRANSCRIPTION_URL (Free plan safe)", () => {
+describe("deploy/personal VOICE setting (T-701 P1/P2)", () => {
+  it("defaults to VOICE=off when unset: TRANSCRIPTION_ENGINE=off, no [ai], no [limits], no TRANSCRIPTION_URL (Free plan safe)", () => {
     const r = render("");
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
     expect(r.vault!.ai).toBeUndefined();
     expect(r.vault!.limits).toBeUndefined();
+    expect(r.vault!.vars.TRANSCRIPTION_ENGINE).toBe("off");
     expect(r.vault!.vars.TRANSCRIPTION_URL).toBeUndefined();
     expect(r.out).toContain("voice off");
   });
 
-  it("VOICE=off binds neither [ai] nor [limits] and omits TRANSCRIPTION_URL even if set in profile", () => {
-    const r = render("VOICE=off\nTRANSCRIPTION_URL=https://whisper.example.com/transcribe");
+  it("VOICE=off sets TRANSCRIPTION_ENGINE=off, binds neither [ai] nor [limits], and omits HTTP vars even if set in profile", () => {
+    const r = render(
+      "VOICE=off\nTRANSCRIPTION_URL=https://whisper.example.com/transcribe\nTRANSCRIPTION_MODEL=whisper-1\nTRANSCRIPTION_HTTP_EXTENSIONS=false",
+    );
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
     expect(r.vault!.ai).toBeUndefined();
     expect(r.vault!.limits).toBeUndefined();
+    expect(r.vault!.vars.TRANSCRIPTION_ENGINE).toBe("off");
     expect(r.vault!.vars.TRANSCRIPTION_URL).toBeUndefined();
+    expect(r.vault!.vars.TRANSCRIPTION_MODEL).toBeUndefined();
+    expect(r.vault!.vars.TRANSCRIPTION_HTTP_EXTENSIONS).toBeUndefined();
   });
 
-  it("VOICE=workers-ai renders [ai] binding and [limits] cpu_ms = 300000", () => {
+  it("VOICE=workers-ai renders TRANSCRIPTION_ENGINE=workers-ai, [ai] binding, and [limits] cpu_ms = 300000", () => {
     const r = render("VOICE=workers-ai");
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
     expect(r.vault!.ai).toEqual({ binding: "AI" });
     expect(r.vault!.limits).toEqual({ cpu_ms: 300000 });
+    expect(r.vault!.vars.TRANSCRIPTION_ENGINE).toBe("workers-ai");
     expect(r.vault!.vars.TRANSCRIPTION_URL).toBeUndefined();
     expect(r.out).toContain("voice workers-ai");
   });
 
-  it("VOICE=http renders TRANSCRIPTION_URL under [vars] with neither [ai] nor [limits]", () => {
+  it("VOICE=http renders TRANSCRIPTION_ENGINE=http and TRANSCRIPTION_URL under [vars] with neither [ai] nor [limits]", () => {
     const url = "https://whisper.example.com/v1/audio/transcriptions";
     const r = render(`VOICE=http\nTRANSCRIPTION_URL=${url}`);
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
     expect(r.vault!.ai).toBeUndefined();
     expect(r.vault!.limits).toBeUndefined();
+    expect(r.vault!.vars.TRANSCRIPTION_ENGINE).toBe("http");
     expect(r.vault!.vars.TRANSCRIPTION_URL).toBe(url);
-    expect(r.raw).toContain("TRANSCRIPTION_TOKEN");
+    expect(r.vault!.vars.TRANSCRIPTION_MODEL).toBeUndefined();
+    expect(r.vault!.vars.TRANSCRIPTION_HTTP_EXTENSIONS).toBeUndefined();
+    expect(r.raw).toContain("wrangler secret put TRANSCRIPTION_TOKEN");
     expect(r.out).toContain("voice http");
+  });
+
+  it("VOICE=http renders optional TRANSCRIPTION_MODEL and TRANSCRIPTION_HTTP_EXTENSIONS and never writes TRANSCRIPTION_TOKEN to wrangler.toml", () => {
+    const secret = "sk-must-stay-secret-999";
+    const r = render(
+      `VOICE=http\nTRANSCRIPTION_URL=https://api.openai.com/v1\nTRANSCRIPTION_MODEL=whisper-1\nTRANSCRIPTION_HTTP_EXTENSIONS=false\nTRANSCRIPTION_TOKEN=${secret}`,
+    );
+    expect(r.code).toBe(0);
+    expect(r.err).toBe("");
+    expect(r.vault!.vars.TRANSCRIPTION_ENGINE).toBe("http");
+    expect(r.vault!.vars.TRANSCRIPTION_URL).toBe("https://api.openai.com/v1");
+    expect(r.vault!.vars.TRANSCRIPTION_MODEL).toBe("whisper-1");
+    expect(r.vault!.vars.TRANSCRIPTION_HTTP_EXTENSIONS).toBe("false");
+    expect(r.vault!.vars.TRANSCRIPTION_TOKEN).toBeUndefined();
+    expect(r.raw).not.toContain(secret);
   });
 
   it("VOICE=http keeps a query string (an endpoint that takes its model as a parameter)", () => {
     const url = "https://whisper.example.com/v1/audio?model=large-v3&lang=en";
     const r = render(`VOICE=http\nTRANSCRIPTION_URL='${url}'`);
     expect(r.code).toBe(0);
+    expect(r.vault!.vars.TRANSCRIPTION_ENGINE).toBe("http");
     expect(r.vault!.vars.TRANSCRIPTION_URL).toBe(url);
   });
 
@@ -96,7 +122,7 @@ describe("deploy/personal VOICE setting (T-701 P1)", () => {
     }
   });
 
-  it("VOICE=http refuses non-http(s) or malformed TRANSCRIPTION_URL values", () => {
+  it("VOICE=http refuses non-http(s) or malformed TRANSCRIPTION_URL, model, or extensions values", () => {
     for (const bad of [
       "ftp://whisper.example.com/transcribe",
       "whisper.example.com/transcribe",
@@ -107,6 +133,14 @@ describe("deploy/personal VOICE setting (T-701 P1)", () => {
       expect(r.code, bad).not.toBe(0);
       expect(r.err, bad).toContain("refused");
     }
+
+    const badModel = render(`VOICE=http\nTRANSCRIPTION_URL=https://api.openai.com\nTRANSCRIPTION_MODEL='bad"model'`);
+    expect(badModel.code).not.toBe(0);
+    expect(badModel.err).toContain("TRANSCRIPTION_MODEL");
+
+    const badExt = render(`VOICE=http\nTRANSCRIPTION_URL=https://api.openai.com\nTRANSCRIPTION_HTTP_EXTENSIONS=maybe`);
+    expect(badExt.code).not.toBe(0);
+    expect(badExt.err).toContain("TRANSCRIPTION_HTTP_EXTENSIONS");
   });
 
   it("rejects unknown VOICE values loudly with a non-zero exit", () => {
@@ -115,5 +149,17 @@ describe("deploy/personal VOICE setting (T-701 P1)", () => {
     expect(r.err).toContain("refused");
     expect(r.err).toContain("VOICE");
     expect(r.err).toContain("bogus");
+  });
+});
+
+describe("hosted Cloud keeps Workers AI (T-701 P2)", () => {
+  // The http engine skips the plan's voice entitlement and the minute meter (the owner runs the endpoint), so a
+  // hosted config that selected it would give every tenant unmetered voice. Production and staging stay on [ai].
+  it("neither production nor staging selects the http engine or sets a transcription URL", () => {
+    const toml = Bun.TOML.parse(readFileSync(join(ROOT, "workers/vault/wrangler.toml"), "utf8")) as any;
+    for (const [scope, cfg] of [["production", toml], ["staging", toml.env.staging]] as const) {
+      expect(cfg.ai?.binding, scope).toBe("AI");
+      for (const key of ["TRANSCRIPTION_URL", "TRANSCRIPTION_ENGINE"]) expect(cfg.vars?.[key], `${scope} ${key}`).toBeUndefined();
+    }
   });
 });

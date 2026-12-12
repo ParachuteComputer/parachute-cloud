@@ -14,13 +14,14 @@
  * and `until_transcribed` retention (R2 audio dropped + storage meter freed).
  */
 import { SELF, env, runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
 import { base, freshVault, mintToken, op, OP } from "./helpers.ts";
 import { r2Key } from "../src/rest/storage-constants.ts";
 import type { TranscriptionProvider, TranscribeInput, TranscribeResult } from "@openparachute/core/src/transcription/provider.ts";
 import { TranscriptionError } from "@openparachute/core/src/transcription/provider.ts";
 import { MAX_TRANSCRIBE_BYTES, WorkersAiProvider } from "../src/transcription/workers-ai.ts";
+import { HttpTranscriptionProvider } from "../src/transcription/http.ts";
 import type { TextGeneratorLike } from "../src/transcription/cleanup.ts";
 import { WorkersAiEmbeddingProvider } from "../src/embedding/workers-ai.ts";
 
@@ -1029,5 +1030,171 @@ describe("T-701 W1: voice capability checks engine availability alongside plan e
     const body = await noteBody(v, noteId);
     expect(body).toContain("_Transcription unavailable._");
     expect(body).not.toContain("_Transcript pending._");
+  });
+});
+
+describe("T-701 P2: HTTP transcription engine in VaultDO", () => {
+  /** The pool may deliver the armed alarm itself; then `runDurableObjectAlarm` returns at once while that run is
+   *  still transcribing, so wait for the attachment's outcome rather than assume the drive finished it. */
+  async function settled(vault: string, noteId: string, ok: (meta: any) => boolean): Promise<any> {
+    return vi.waitFor(async () => {
+      const att = (await attachments(vault, noteId))[0];
+      if (!ok(att.metadata)) throw new Error(`not settled: ${att.metadata.transcribe_status}`);
+      return att;
+    }, { timeout: 5_000, interval: 50 });
+  }
+  async function apiVault(vault: string): Promise<any> {
+    return (await op(vault, "/api/vault")).json();
+  }
+
+  async function setProvider(vault: string, provider: TranscriptionProvider): Promise<void> {
+    await runInDurableObject<DurableObject, void>(doStub(vault), async (inst: any) => {
+      inst.__setTestProvider(provider);
+    });
+  }
+
+  it("capability probe reports http ready with valid TRANSCRIPTION_URL (even without a Workers AI plan entitlement) and off when URL is missing/invalid", async () => {
+    const vReady = freshVault("http-cap-ok");
+    // Deliberately NO pushEntitlement: personal VOICE=http runs against the owner's own endpoint.
+    await setProvider(vReady, new HttpTranscriptionProvider({ url: "https://whisper.example.com" }));
+
+    expect((await landing(vReady)).transcription).toEqual({ enabled: true, provider: "http" });
+    expect((await apiVault(vReady)).transcription).toEqual({ enabled: true, provider: "http" });
+
+    // Missing URL → unavailable on both landing and /api/vault, and REST attach refuses at once.
+    const vMissing = freshVault("http-cap-miss");
+    await pushEntitlement(vMissing, true, 1200);
+    await setProvider(vMissing, new HttpTranscriptionProvider({ url: "" }));
+    expect((await landing(vMissing)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+    expect((await apiVault(vMissing)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+
+    // Invalid URL → unavailable on both landing and /api/vault.
+    const vInvalid = freshVault("http-cap-bad");
+    await pushEntitlement(vInvalid, true, 1200);
+    await setProvider(vInvalid, new HttpTranscriptionProvider({ url: "ftp://bad.example" }));
+    expect((await landing(vInvalid)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+    expect((await apiVault(vInvalid)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+  });
+
+  it("end-to-end DO alarm with HttpTranscriptionProvider: posts multipart audio, lands transcript, preserves verbose_json metadata, skips Workers AI metering", async () => {
+    const v = freshVault("http-e2e");
+    // No Workers AI plan entitlement is pushed: the http engine passes without one and isn't metered.
+    const audioPayload = new Uint8Array([11, 22, 33, 44, 55, 66]);
+    const calls: Array<{ url: string; auth: string | null; fileBytes: number[]; responseFormat: string | File | null; model: string | File | null }> = [];
+    const fetchImpl = async (url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init?.body as FormData;
+      const file = form.get("file") as File;
+      calls.push({
+        url: String(url),
+        auth: (init?.headers as Record<string, string>)["Authorization"] ?? null,
+        fileBytes: [...new Uint8Array(await file.arrayBuffer())],
+        responseFormat: form.get("response_format"),
+        model: form.get("model"),
+      });
+      return new Response(
+        JSON.stringify({
+          text: "transcribed over external HTTP",
+          duration: 180,
+          language: "en",
+          segments: [{ start: 0, end: 180, text: "transcribed over external HTTP", speaker: "SPEAKER_00" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const provider = new HttpTranscriptionProvider({
+      url: "https://whisper.example.com/v1",
+      token: "tok-personal-secret",
+      model: "whisper-large-v3",
+      fetchImpl,
+    });
+    // Set up before injecting testProvider so the pool's opportunistic alarm guard
+    // (vault-do.ts line 5281, cloud#171) holds transcription until runAlarmWith drives it.
+    const { noteId } = await setupVoiceNote(v, audioPayload);
+
+    await runAlarmWith(v, provider);
+    await settled(v, noteId, (m) => m.transcribe_status === "done");
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: "https://whisper.example.com/v1/audio/transcriptions",
+      auth: "Bearer tok-personal-secret",
+      fileBytes: [...audioPayload],
+      responseFormat: "verbose_json",
+      model: "whisper-large-v3",
+    });
+
+    const body = await noteBody(v, noteId);
+    expect(body).toContain("transcribed over external HTTP");
+    expect(body).not.toContain("_Transcript pending._");
+
+    const att = (await attachments(v, noteId))[0];
+    expect(att.metadata.transcribe_status).toBe("done");
+    expect(att.metadata.raw_transcript).toBe("transcribed over external HTTP");
+    expect(att.metadata.transcribe_audio_seconds).toBe(180);
+
+    // Workers AI monthly minute meter MUST NOT be incremented by external HTTP transcription.
+    let usedMinutes = -1;
+    await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
+      usedMinutes = inst.usedMinutesThisMonth();
+    });
+    expect(usedMinutes).toBe(0);
+  });
+
+  it("DO alarm handles HTTP provider errors cleanly: 401 is terminal provider_auth (no secret leak), 429 backs off as retriable", async () => {
+    const vAuth = freshVault("http-401");
+    const secret = "sk-never-leak-this-token";
+    const authProvider = new HttpTranscriptionProvider({
+      url: "https://whisper.example.com",
+      token: secret,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ error: { message: `unauthorized: ${secret}` } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const { noteId: authNoteId } = await setupVoiceNote(vAuth);
+    await runAlarmWith(vAuth, authProvider);
+    await settled(vAuth, authNoteId, (m) => m.transcribe_status === "failed");
+
+    const authAtt = (await attachments(vAuth, authNoteId))[0];
+    expect(authAtt.metadata.transcribe_status).toBe("failed");
+    expect(authAtt.metadata.transcribe_error_code).toBe("provider_auth");
+    expect(authAtt.metadata.transcribe_attempts).toBe(1); // terminal immediately, no retry burn
+    expect(String(authAtt.metadata.transcribe_error)).not.toContain(secret);
+    expect(await noteBody(vAuth, authNoteId)).toContain("_Transcription unavailable._");
+
+    // 429 rate limit is retriable: stays pending with backoff on first attempt, then recovers.
+    const vRate = freshVault("http-429");
+    let attempt = 0;
+    const rateProvider = new HttpTranscriptionProvider({
+      url: "https://whisper.example.com",
+      fetchImpl: async () => {
+        attempt++;
+        if (attempt === 1) {
+          return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+            status: 429,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ text: "recovered after 429" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const { noteId: rateNoteId } = await setupVoiceNote(vRate);
+    await runAlarmWith(vRate, rateProvider);
+    await settled(vRate, rateNoteId, (m) => m.transcribe_attempts === 1);
+
+    const afterFirst = (await attachments(vRate, rateNoteId))[0];
+    expect(afterFirst.metadata.transcribe_status).toBe("pending");
+    expect(afterFirst.metadata.transcribe_attempts).toBe(1);
+    expect(afterFirst.metadata.transcribe_backoff_until).toBeTruthy();
+
+    await clearBackoff(vRate, afterFirst.id);
+    await runAlarmWith(vRate, rateProvider);
+    await settled(vRate, rateNoteId, (m) => m.transcribe_status === "done");
+    expect(await noteBody(vRate, rateNoteId)).toContain("recovered after 429");
   });
 });

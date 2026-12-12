@@ -5014,19 +5014,30 @@ export class VaultDO extends DurableObject {
   }
 
   /**
-   * The voice capability for the landing and `/api/vault` (T-701 W1): `enabled`
-   * is true ONLY when BOTH the plan entitlement permits voice AND the
-   * configured transcription engine reports itself available
-   * (`provider.available().ok`). An unbound personal deploy (`VOICE=off`)
-   * therefore reports `{ enabled: false, minutes_remaining: 0 }` even when
-   * `OWNER_PLAN` entitles voice. `minutes_remaining` = limit − used-this-month
-   * (0 when disabled).
+   * The voice capability for the landing and `/api/vault` (T-701 W1/P2):
+   * - `http` engine (e.g. personal deploy `VOICE=http`): the operator runs or
+   *   pays for their own external transcription endpoint, so readiness depends
+   *   purely on `provider.available().ok` (valid `TRANSCRIPTION_URL`) and is
+   *   unmetered (`{ enabled: true, provider: "http" }` when ready, `{ enabled:
+   *   false, minutes_remaining: 0 }` when missing/invalid).
+   * - `workers-ai` (hosted Cloud + personal `VOICE=workers-ai`): `enabled` is
+   *   true ONLY when BOTH the plan entitlement permits voice AND the engine
+   *   reports itself available (`provider.available().ok`). `minutes_remaining`
+   *   = limit − used-this-month (0 when disabled).
    */
-  private async transcriptionCapability(): Promise<{ enabled: boolean; minutes_remaining: number }> {
+  private async transcriptionCapability(): Promise<{
+    enabled: boolean;
+    provider?: string;
+    minutes_remaining?: number;
+  }> {
+    const provider = this.transcriptionProvider();
+    const avail = await provider.available();
+    if (provider.name === "http") {
+      if (!avail.ok) return { enabled: false, minutes_remaining: 0 };
+      return { enabled: true, provider: "http" };
+    }
     const ent = this.config?.transcription;
-    if (!ent?.enabled) return { enabled: false, minutes_remaining: 0 };
-    const avail = await this.transcriptionProvider().available();
-    if (!avail.ok) return { enabled: false, minutes_remaining: 0 };
+    if (!ent?.enabled || !avail.ok) return { enabled: false, minutes_remaining: 0 };
     return {
       enabled: true,
       minutes_remaining: Math.max(0, ent.minutes_limit - this.usedMinutesThisMonth()),
@@ -5611,22 +5622,32 @@ export class VaultDO extends DurableObject {
     const part = segmentPart(meta);
     const unavailable = unavailableMarker(part);
 
-    // --- Entitlement gate: no plan voice → honest terminal, no eternal spinner.
-    const ent = this.config?.transcription;
-    if (!ent?.enabled) {
-      await this.markTerminal(vaultName, attachment, meta, "voice not enabled for this plan", unavailable, attSkillAuthority);
-      return;
-    }
-    // --- Soft cap: out of monthly minutes → limit marker, never touch text.
-    if (ent.minutes_limit - this.usedMinutesThisMonth() <= 0) {
-      await this.markTerminal(vaultName, attachment, meta, "monthly voice limit reached", TRANSCRIPT_LIMIT_REACHED, attSkillAuthority);
-      return;
+    // Resolve the active transcription engine (T-701 W1/P2). External `http`
+    // endpoints (personal deploy `VOICE=http`) are operated/billed directly by
+    // the vault owner, so they skip Workers AI plan gating and minute metering.
+    // Workers AI (`workers-ai`, hosted Cloud + personal `VOICE=workers-ai`)
+    // preserves full plan entitlement + monthly soft-cap metering.
+    const provider = this.transcriptionProvider();
+    const metered = provider.name !== "http";
+
+    if (metered) {
+      // --- Entitlement gate: no plan voice → honest terminal, no eternal spinner.
+      const ent = this.config?.transcription;
+      if (!ent?.enabled) {
+        await this.markTerminal(vaultName, attachment, meta, "voice not enabled for this plan", unavailable, attSkillAuthority);
+        return;
+      }
+      // --- Soft cap: out of monthly minutes → limit marker, never touch text.
+      if (ent.minutes_limit - this.usedMinutesThisMonth() <= 0) {
+        await this.markTerminal(vaultName, attachment, meta, "monthly voice limit reached", TRANSCRIPT_LIMIT_REACHED, attSkillAuthority);
+        return;
+      }
     }
 
-    // --- Engine gate (T-701 W1): no bound transcription engine (e.g. personal
-    // deploy with `VOICE=off`, or a pending row left over from before a
-    // redeploy) → honest terminal at once, before reading R2 or retrying.
-    const provider = this.transcriptionProvider();
+    // --- Engine gate (T-701 W1/P2): no bound/valid transcription engine (e.g.
+    // personal deploy with `VOICE=off`, `VOICE=http` with missing/invalid URL,
+    // or a pending row left over from before a redeploy) → honest terminal at
+    // once, before reading R2 or retrying.
     const avail = await provider.available();
     if (!avail.ok) {
       await this.markTerminal(
@@ -5680,7 +5701,7 @@ export class VaultDO extends DurableObject {
         mimeType: attachment.mimeType,
       });
       text = result.text;
-      audioSeconds = result.audioSeconds;
+      audioSeconds = result.audioSeconds ?? result.duration;
       // An import or a destroy began while whisper ran: the transcript must
       // not go on to the cleanup model either.
       if (this.alarmMustYield(generation)) return;
@@ -5746,6 +5767,7 @@ export class VaultDO extends DurableObject {
     let display = text;
     let cleaned = false;
     try {
+      // Cleanup runs on the `[ai]` binding whichever engine transcribed; `VOICE=http` binds none, so it keeps raw.
       const result = await cleanupTranscript(this.cleanupGenerator(), text);
       display = result.text;
       cleaned = result.cleaned;
@@ -5795,16 +5817,15 @@ export class VaultDO extends DurableObject {
       if (e?.code === "SKILL_NEEDS_ADMIN") {
         const { transcribe_done_at: _done, ...kept } = doneMeta;
         await this.markSkillRefused(attachment, kept);
-        if (typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
+        if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
         return;
       }
       throw e;
     }
 
-    // --- Meter the audio duration (the plan concern), once the status write took (a failed write leaves the
-    // attachment pending and the alarm runs it again). No duration reported → don't meter (a follow-on could fall
-    // back to a byte-rate estimate).
-    if (typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
+    // --- Meter the audio duration (the plan concern, Workers AI only), once the status write took (a failed write
+    // leaves the attachment pending and the alarm runs it again). External `http` endpoints skip Workers AI metering.
+    if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
 
     // --- Retention: drop the R2 audio (+ decrement the storage meter) on
     // "until_transcribed"/"never"; keep the attachment row so the transcript

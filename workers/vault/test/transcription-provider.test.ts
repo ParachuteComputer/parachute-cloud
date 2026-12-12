@@ -7,14 +7,25 @@
  * 25 MB ceiling incl. its exact boundary (cloud#67), the 4002/too-long
  * terminal mapping) and the "never destroy content" marker policy.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   WorkersAiProvider,
   WHISPER_MODEL,
   MAX_TRANSCRIBE_BYTES,
+  resolveTranscriptionEngine,
   resolveTranscriptionProvider,
   type WorkersAiLike,
 } from "../src/transcription/workers-ai.ts";
+import {
+  HttpTranscriptionProvider,
+  MIN_HTTP_TIMEOUT_MS,
+  MAX_HTTP_TIMEOUT_MS,
+  computeHttpTimeoutMs,
+  resolveHttpTranscriptionEndpoint,
+  resolveTranscriptionHttpExtensions,
+  parseVerboseJsonResponse,
+  type FetchLike,
+} from "../src/transcription/http.ts";
 import {
   bodyWithTranscript,
   bodyWithFailureMarker,
@@ -159,12 +170,384 @@ describe("WorkersAiProvider", () => {
     });
   });
 
-  it("resolveTranscriptionProvider reports available iff env.AI is bound (T-701 W1)", async () => {
+  it("resolveTranscriptionProvider selects workers-ai, http, or off cleanly (T-701 W1/P2)", async () => {
     const ai = stubAi(() => ({ text: "ok" }));
-    expect(await resolveTranscriptionProvider({ AI: ai }).available()).toEqual({ ok: true });
-    expect((await resolveTranscriptionProvider({}).available()).ok).toBe(false);
-    // VOICE=http config var without P2 HTTP engine execution still reports unavailable honestly.
-    expect((await resolveTranscriptionProvider({ TRANSCRIPTION_URL: "https://whisper.example.com/transcribe" }).available()).ok).toBe(false);
+
+    // Hosted Cloud default: AI bound, no explicit TRANSCRIPTION_ENGINE → workers-ai.
+    expect(resolveTranscriptionEngine({ AI: ai })).toBe("workers-ai");
+    const wai = resolveTranscriptionProvider({ AI: ai });
+    expect(wai.name).toBe("workers-ai");
+    expect(await wai.available()).toEqual({ ok: true });
+
+    // Personal VOICE=off default: neither AI nor TRANSCRIPTION_URL → off.
+    expect(resolveTranscriptionEngine({})).toBe("off");
+    const off = resolveTranscriptionProvider({});
+    expect(off.name).toBe("off");
+    expect((await off.available()).ok).toBe(false);
+
+    // Auto-selected http when TRANSCRIPTION_URL is configured and AI is unbound.
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_URL: "https://whisper.example.com" })).toBe("http");
+    const autoHttp = resolveTranscriptionProvider({ TRANSCRIPTION_URL: "https://whisper.example.com" });
+    expect(autoHttp.name).toBe("http");
+    expect(await autoHttp.available()).toEqual({ ok: true });
+
+    // Explicit TRANSCRIPTION_ENGINE=http overrides a bound AI binding.
+    const explicitHttp = resolveTranscriptionProvider({
+      AI: ai,
+      TRANSCRIPTION_ENGINE: "http",
+      TRANSCRIPTION_URL: "https://api.openai.com/v1",
+    });
+    expect(explicitHttp.name).toBe("http");
+    expect(await explicitHttp.available()).toEqual({ ok: true });
+
+    // Explicit TRANSCRIPTION_ENGINE=http without URL (or with invalid URL) reports unavailable honestly.
+    expect((await resolveTranscriptionProvider({ TRANSCRIPTION_ENGINE: "http" }).available()).ok).toBe(false);
+    expect(
+      (await resolveTranscriptionProvider({ TRANSCRIPTION_ENGINE: "http", TRANSCRIPTION_URL: "ftp://bad.example" }).available()).ok,
+    ).toBe(false);
+
+    // Explicit TRANSCRIPTION_ENGINE=off disables even when AI and TRANSCRIPTION_URL are present.
+    const forcedOff = resolveTranscriptionProvider({
+      AI: ai,
+      TRANSCRIPTION_ENGINE: "off",
+      TRANSCRIPTION_URL: "https://whisper.example.com",
+    });
+    expect(forcedOff.name).toBe("off");
+    expect((await forcedOff.available()).ok).toBe(false);
+
+    // Unknown TRANSCRIPTION_ENGINE fails closed.
+    const bogus = resolveTranscriptionProvider({ AI: ai, TRANSCRIPTION_ENGINE: "bogus" });
+    expect(bogus.name).toBe("off");
+    const bogusAvail = await bogus.available();
+    expect(bogusAvail.ok).toBe(false);
+    expect(bogusAvail.reason).toContain("bogus");
+  });
+});
+
+describe("HttpTranscriptionProvider (T-701 P2)", () => {
+  function jsonResp(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  function recordingFetch(
+    handler: Response | ((url: string, init?: RequestInit) => Response | Promise<Response>),
+  ): { fetchImpl: FetchLike; calls: Array<{ url: string; init: RequestInit | undefined }> } {
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      const s = String(url);
+      calls.push({ url: s, init });
+      return typeof handler === "function" ? await handler(s, init) : handler;
+    };
+    return { fetchImpl, calls };
+  }
+
+  it("validates and normalizes URLs (bare origin, /v1, full endpoint, query string, rejects non-http)", () => {
+    expect(resolveHttpTranscriptionEndpoint("https://api.openai.com")).toBe(
+      "https://api.openai.com/v1/audio/transcriptions",
+    );
+    expect(resolveHttpTranscriptionEndpoint("https://api.openai.com/v1/")).toBe(
+      "https://api.openai.com/v1/audio/transcriptions",
+    );
+    expect(resolveHttpTranscriptionEndpoint("https://api.groq.com/openai/v1")).toBe(
+      "https://api.groq.com/openai/v1/audio/transcriptions",
+    );
+    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com/v1/audio/transcriptions")).toBe(
+      "https://whisper.example.com/v1/audio/transcriptions",
+    );
+    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com/v1/audio/transcriptions?lang=en")).toBe(
+      "https://whisper.example.com/v1/audio/transcriptions?lang=en",
+    );
+    // Any other path is the endpoint itself, used as given.
+    expect(resolveHttpTranscriptionEndpoint("http://127.0.0.1:8080/asr")).toBe("http://127.0.0.1:8080/asr");
+    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com/transcribe/")).toBe(
+      "https://whisper.example.com/transcribe/",
+    );
+    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com/v1/audio?model=large-v3&lang=en")).toBe(
+      "https://whisper.example.com/v1/audio?model=large-v3&lang=en",
+    );
+    expect(resolveHttpTranscriptionEndpoint(undefined)).toBeUndefined();
+    expect(resolveHttpTranscriptionEndpoint("   ")).toBeUndefined();
+    expect(resolveHttpTranscriptionEndpoint("ftp://whisper.example.com")).toBeUndefined();
+    expect(resolveHttpTranscriptionEndpoint("not-a-url")).toBeUndefined();
+  });
+
+  it("resolveTranscriptionHttpExtensions defaults true and disables on false/0/no/off", () => {
+    expect(resolveTranscriptionHttpExtensions({})).toBe(true);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "true" })).toBe(true);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "false" })).toBe(false);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "FALSE" })).toBe(false);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "0" })).toBe(false);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "no" })).toBe(false);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "off" })).toBe(false);
+  });
+
+  it("computeHttpTimeoutMs scales with duration and caps at MAX_HTTP_TIMEOUT_MS", () => {
+    expect(computeHttpTimeoutMs(undefined)).toBe(MIN_HTTP_TIMEOUT_MS);
+    expect(computeHttpTimeoutMs(30)).toBe(MIN_HTTP_TIMEOUT_MS);
+    expect(computeHttpTimeoutMs(120)).toBe(240_000);
+    expect(computeHttpTimeoutMs(10_000)).toBe(MAX_HTTP_TIMEOUT_MS);
+  });
+
+  it("sends raw multipart audio (exact subarray bytes, no base64), bearer token, verbose_json, and parses full response", async () => {
+    const backing = new Uint8Array([9, 9, 10, 20, 30, 40, 99, 99]);
+    const view = backing.subarray(2, 6); // [10, 20, 30, 40]
+    const { fetchImpl, calls } = recordingFetch(
+      jsonResp({
+        text: "Hello from HTTP whisper.",
+        duration: 12.5,
+        language: "en",
+        segments: [
+          { start: 0, end: 6.2, text: "Hello from", speaker: "SPEAKER_00" },
+          { start: 6.2, end: 12.5, text: " HTTP whisper.", speaker: "SPEAKER_01" },
+          { start: "bad", end: 1, text: "ignored" },
+        ],
+        speakers: ["SPEAKER_00", "SPEAKER_01"],
+      }),
+    );
+
+    const provider = new HttpTranscriptionProvider({
+      url: "https://whisper.example.com/v1",
+      token: "sk-secret-token-123",
+      model: "whisper-large-v3",
+      fetchImpl,
+    });
+    expect(await provider.available()).toEqual({ ok: true });
+
+    const res = await provider.transcribe({
+      audio: view,
+      filename: "memo.webm",
+      mimeType: "audio/webm",
+      language: "en",
+      prompt: "Parachute",
+      diarize: true,
+      context: { entries: [{ name: "Aaron", summary: "founder" }] },
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://whisper.example.com/v1/audio/transcriptions");
+    expect(calls[0]!.init?.method).toBe("POST");
+    expect((calls[0]!.init?.headers as Record<string, string>)["Authorization"]).toBe("Bearer sk-secret-token-123");
+
+    const form = calls[0]!.init?.body as FormData;
+    const file = form.get("file") as File;
+    expect(file).toBeInstanceOf(File);
+    expect(file.name).toBe("memo.webm");
+    expect(file.type).toBe("audio/webm");
+    expect([...new Uint8Array(await file.arrayBuffer())]).toEqual([10, 20, 30, 40]);
+    expect(form.get("response_format")).toBe("verbose_json");
+    expect(form.get("model")).toBe("whisper-large-v3");
+    expect(form.get("language")).toBe("en");
+    expect(form.get("prompt")).toBe("Parachute");
+    expect(form.get("diarize")).toBe("true");
+    expect(form.get("context")).toBeInstanceOf(Blob);
+
+    expect(res).toEqual({
+      text: "Hello from HTTP whisper.",
+      duration: 12.5,
+      audioSeconds: 12.5,
+      language: "en",
+      segments: [
+        { start: 0, end: 6.2, text: "Hello from", speaker: "SPEAKER_00" },
+        { start: 6.2, end: 12.5, text: " HTTP whisper.", speaker: "SPEAKER_01" },
+      ],
+      speakers: ["SPEAKER_00", "SPEAKER_01"],
+    });
+  });
+
+  it("falls back gracefully to plain { text } and omits Authorization when token is unset", async () => {
+    const { fetchImpl, calls } = recordingFetch(jsonResp({ text: "just plain text" }));
+    const provider = new HttpTranscriptionProvider({ url: "https://whisper.example.com", fetchImpl });
+    const res = await provider.transcribe({
+      audio: new Uint8Array([1, 2, 3]),
+      filename: "a.webm",
+      mimeType: "audio/webm",
+    });
+    expect(res).toEqual({ text: "just plain text" });
+    expect("duration" in res).toBe(false);
+    expect("segments" in res).toBe(false);
+    expect((calls[0]!.init?.headers as Record<string, string>)["Authorization"]).toBeUndefined();
+    expect((calls[0]!.init?.body as FormData).get("model")).toBeNull();
+  });
+
+  it("omits diarize and context when TRANSCRIPTION_HTTP_EXTENSIONS=false (strict OpenAI/Groq APIs)", async () => {
+    const { fetchImpl, calls } = recordingFetch(jsonResp({ text: "openai ok" }));
+    const provider = resolveTranscriptionProvider(
+      {
+        TRANSCRIPTION_ENGINE: "http",
+        TRANSCRIPTION_URL: "https://api.openai.com/v1",
+        TRANSCRIPTION_MODEL: "whisper-1",
+        TRANSCRIPTION_HTTP_EXTENSIONS: "false",
+      },
+      { fetchImpl },
+    );
+
+    const res = await provider.transcribe({
+      audio: new Uint8Array([1, 2, 3]),
+      filename: "memo.webm",
+      mimeType: "audio/webm",
+      diarize: true,
+      context: { entries: [{ name: "Aaron" }] },
+    });
+    expect(res).toEqual({ text: "openai ok" });
+    const form = calls[0]!.init?.body as FormData;
+    expect(form.get("model")).toBe("whisper-1");
+    expect(form.get("response_format")).toBe("verbose_json");
+    expect(form.get("diarize")).toBeNull();
+    expect(form.get("context")).toBeNull();
+  });
+
+  it("maps 401/403 → provider_auth (non-retriable), 429 → provider_rate_limit (retriable), 5xx → provider_error (retriable)", async () => {
+    for (const status of [401, 403]) {
+      const { fetchImpl } = recordingFetch(jsonResp({ error: { message: "bad key" } }, status));
+      const p = new HttpTranscriptionProvider({ url: "https://asr.example", fetchImpl });
+      await expect(
+        p.transcribe({ audio: new Uint8Array([1]), filename: "a.webm", mimeType: "audio/webm" }),
+      ).rejects.toMatchObject({
+        name: "TranscriptionError",
+        code: "provider_auth",
+        httpStatus: status,
+        retriable: false,
+      });
+    }
+
+    const rate = recordingFetch(jsonResp({ error: { message: "slow down" } }, 429));
+    await expect(
+      new HttpTranscriptionProvider({ url: "https://asr.example", fetchImpl: rate.fetchImpl }).transcribe({
+        audio: new Uint8Array([1]),
+        filename: "a.webm",
+        mimeType: "audio/webm",
+      }),
+    ).rejects.toMatchObject({
+      name: "TranscriptionError",
+      code: "provider_rate_limit",
+      httpStatus: 429,
+      retriable: true,
+    });
+
+    // A busy proxy's 408 and a 425 are worth another try; any other 4xx is not.
+    for (const [status, retriable] of [[408, true], [425, true], [400, false], [404, false]] as const) {
+      const r = recordingFetch(new Response("nope", { status }));
+      await expect(
+        new HttpTranscriptionProvider({ url: "https://asr.example", fetchImpl: r.fetchImpl }).transcribe({
+          audio: new Uint8Array([1]),
+          filename: "a.webm",
+          mimeType: "audio/webm",
+        }),
+      ).rejects.toMatchObject({ code: "provider_error", httpStatus: status, retriable });
+    }
+
+    const srv = recordingFetch(new Response("upstream unavailable", { status: 503 }));
+    await expect(
+      new HttpTranscriptionProvider({ url: "https://asr.example", fetchImpl: srv.fetchImpl }).transcribe({
+        audio: new Uint8Array([1]),
+        filename: "a.webm",
+        mimeType: "audio/webm",
+      }),
+    ).rejects.toMatchObject({
+      name: "TranscriptionError",
+      code: "provider_error",
+      httpStatus: 503,
+      retriable: true,
+    });
+  });
+
+  it("maps timeout and external AbortSignal to retriable provider_timeout", async () => {
+    const hangingFetch: FetchLike = (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const e = new Error("The operation was aborted");
+          e.name = "AbortError";
+          reject(e);
+        });
+      });
+
+    const timedOut = new HttpTranscriptionProvider({
+      url: "https://asr.example",
+      timeoutMs: 25,
+      fetchImpl: hangingFetch,
+    });
+    await expect(
+      timedOut.transcribe({ audio: new Uint8Array([1]), filename: "a.webm", mimeType: "audio/webm" }),
+    ).rejects.toMatchObject({
+      name: "TranscriptionError",
+      code: "provider_timeout",
+      retriable: true,
+    });
+
+    const ext = new AbortController();
+    const aborted = new HttpTranscriptionProvider({
+      url: "https://asr.example",
+      timeoutMs: 60_000,
+      signal: ext.signal,
+      fetchImpl: hangingFetch,
+    });
+    setTimeout(() => ext.abort(), 15);
+    await expect(
+      aborted.transcribe({ audio: new Uint8Array([1]), filename: "a.webm", mimeType: "audio/webm" }),
+    ).rejects.toMatchObject({
+      name: "TranscriptionError",
+      code: "provider_timeout",
+      retriable: true,
+    });
+  });
+
+  it("never leaks TRANSCRIPTION_TOKEN in error messages (even if upstream echoes it)", async () => {
+    const secret = "sk-super-secret-bearer-token-xyz";
+    const echoed = recordingFetch(
+      jsonResp({ error: { message: `Invalid API key provided: ${secret}` } }, 401),
+    );
+    const p1 = new HttpTranscriptionProvider({
+      url: "https://asr.example",
+      token: secret,
+      fetchImpl: echoed.fetchImpl,
+    });
+    const err1 = await p1
+      .transcribe({ audio: new Uint8Array([1]), filename: "a.webm", mimeType: "audio/webm" })
+      .catch((e) => e);
+    expect(err1).toBeInstanceOf(TranscriptionError);
+    expect(err1.code).toBe("provider_auth");
+    expect(err1.message).not.toContain(secret);
+    expect(err1.message).toContain("[redacted]");
+
+    const networkLeak: FetchLike = async () => {
+      throw new Error(`request failed with token=${secret}`);
+    };
+    const p2 = new HttpTranscriptionProvider({
+      url: "https://asr.example",
+      token: secret,
+      fetchImpl: networkLeak,
+    });
+    const err2 = await p2
+      .transcribe({ audio: new Uint8Array([1]), filename: "a.webm", mimeType: "audio/webm" })
+      .catch((e) => e);
+    expect(err2).toBeInstanceOf(TranscriptionError);
+    expect(err2.code).toBe("provider_error");
+    expect(err2.message).not.toContain(secret);
+    expect(err2.message).toContain("[redacted]");
+  });
+
+  it("rejects missing/invalid URL without fetching and rejects malformed 200 JSON as provider_error", async () => {
+    const { fetchImpl, calls } = recordingFetch(jsonResp({ text: "never" }));
+    const missing = new HttpTranscriptionProvider({ url: undefined, fetchImpl });
+    expect((await missing.available()).ok).toBe(false);
+    await expect(
+      missing.transcribe({ audio: new Uint8Array([1]), filename: "a.webm", mimeType: "audio/webm" }),
+    ).rejects.toMatchObject({ code: "missing_provider", retriable: false });
+    expect(calls).toHaveLength(0);
+
+    const badJson = recordingFetch(new Response("not json", { status: 200 }));
+    await expect(
+      new HttpTranscriptionProvider({ url: "https://asr.example", fetchImpl: badJson.fetchImpl }).transcribe({
+        audio: new Uint8Array([1]),
+        filename: "a.webm",
+        mimeType: "audio/webm",
+      }),
+    ).rejects.toMatchObject({ code: "provider_error", retriable: true });
+
+    expect(() => parseVerboseJsonResponse({ nope: true })).toThrow(TranscriptionError);
   });
 });
 
@@ -333,5 +716,33 @@ describe("per-segment slots (voice W2 — byte-exact cross-door markers)", () =>
   it("a segment success appends (never destroys) when its slot marker is gone", () => {
     const body = "# memo\n\nuser rewrote everything\n";
     expect(bodyWithTranscript(body, "part two text", 2)).toBe(`${body}\n\npart two text`);
+  });
+});
+
+describe("T-701 P2: the vault's http engine waits for a long recording", () => {
+  it("doesn't abort at the 120 s floor: the DO never knows the duration, so the engine waits up to its fixed timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      const provider = resolveTranscriptionProvider(
+        { TRANSCRIPTION_ENGINE: "http", TRANSCRIPTION_URL: "https://whisper.example.com" },
+        {
+          fetchImpl: (_url, init) =>
+            new Promise<Response>((resolve, reject) => {
+              signal = init?.signal ?? undefined;
+              signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+            }),
+        },
+      );
+      const pending = provider.transcribe({ audio: new Uint8Array([1, 2, 3]), filename: "memo.webm", mimeType: "audio/webm" });
+      pending.catch(() => {});
+      await vi.advanceTimersByTimeAsync(MIN_HTTP_TIMEOUT_MS + 60_000);
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(signal?.aborted).toBe(true);
+      await expect(pending).rejects.toMatchObject({ code: "provider_timeout" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
