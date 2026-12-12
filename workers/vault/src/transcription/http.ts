@@ -21,9 +21,9 @@ import {
   type TranscriptionProvider,
   type TranscribeInput,
   type TranscribeResult,
-  type TranscriptSegment,
   type ProviderAvailability,
 } from "@openparachute/core/src/transcription/provider.js";
+import { normalizeTranscriptSegments } from "./pipeline.js";
 
 /** Minimum request timeout (120 s) when audio duration is short or unknown. */
 export const MIN_HTTP_TIMEOUT_MS = 120_000;
@@ -132,26 +132,7 @@ export function parseVerboseJsonResponse(raw: unknown): TranscribeResult {
   }
 
   if (Array.isArray(body.segments)) {
-    const segments: TranscriptSegment[] = [];
-    for (const item of body.segments) {
-      if (!item || typeof item !== "object") continue;
-      const seg = item as { start?: unknown; end?: unknown; text?: unknown; speaker?: unknown };
-      if (
-        typeof seg.start !== "number" ||
-        !Number.isFinite(seg.start) ||
-        typeof seg.end !== "number" ||
-        !Number.isFinite(seg.end) ||
-        typeof seg.text !== "string"
-      ) {
-        continue;
-      }
-      const entry: TranscriptSegment = { start: seg.start, end: seg.end, text: seg.text };
-      if (typeof seg.speaker === "string" && seg.speaker.trim().length > 0) {
-        entry.speaker = seg.speaker.trim();
-      }
-      segments.push(entry);
-    }
-    result.segments = segments;
+    result.segments = normalizeTranscriptSegments(body.segments);
   }
 
   if (Array.isArray(body.speakers)) {
@@ -215,6 +196,11 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
     this.maxTimeoutMs = opts.maxTimeoutMs;
     this.signal = opts.signal;
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+  }
+
+  /** Whether Parachute extension parts (`diarize`, `context`) are enabled on this provider. */
+  get supportsDiarize(): boolean {
+    return this.httpExtensions;
   }
 
   /**

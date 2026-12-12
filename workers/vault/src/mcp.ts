@@ -50,7 +50,8 @@ import { appCoordinates, appOrigin, type AppAddress } from "@openparachute/core/
 import type { AttachmentTicket, AttachmentTicketProvider } from "@openparachute/core/src/attachment/tickets.js";
 import { declaresFilesExtension, MAX_INLINE_ATTACHMENT_BYTES, schemaForClient } from "@openparachute/core/src/attachment/inline.js";
 import type { Attachment } from "@openparachute/core/src/types.js";
-import { UploadRefused } from "./attachment-tickets.js";
+import { UploadRefused, type CloudAttachmentTicket } from "./attachment-tickets.js";
+import { parseTranscriptionHint, type DiarizeHint } from "./transcription/pipeline.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
 import { hasScopeForVault, refineMcpVia, type AuthResult, type VaultVerb } from "./auth.js";
 import { publicOrigin } from "./discovery.js";
@@ -617,14 +618,23 @@ function visibleTools(
   // The shared slot is safe: these tools are built per request and a request's JSON-RPC messages run in turn.
   // A bridge until core's tools keep the three answers apart themselves (core follow-up); then delete this wrapper.
   let currentTranscribe: boolean | undefined;
+  let currentDiarize: DiarizeHint | undefined;
   let transcribeOverrideActive = false;
-  const withTriState = (ticket: AttachmentTicket): AttachmentTicket => {
-    if (!transcribeOverrideActive) return ticket;
-    if (currentTranscribe === undefined) {
-      const { transcribe: _drop, ...rest } = ticket;
-      return rest;
+  let diarizeOverrideActive = false;
+  const withTriState = (ticket: AttachmentTicket): CloudAttachmentTicket => {
+    let out: CloudAttachmentTicket = ticket;
+    if (transcribeOverrideActive) {
+      if (currentTranscribe === undefined) {
+        const { transcribe: _drop, ...rest } = out;
+        out = rest;
+      } else {
+        out = { ...out, transcribe: currentTranscribe };
+      }
     }
-    return { ...ticket, transcribe: currentTranscribe };
+    if (diarizeOverrideActive && currentDiarize !== undefined) {
+      out = { ...out, transcribeDiarize: currentDiarize };
+    }
+    return out;
   };
   const wrappedTicketProvider: AttachmentTicketProvider = {
     put: (ticket) => attachmentTickets.provider.put(withTriState(ticket)),
@@ -710,8 +720,20 @@ function visibleTools(
     const searchOnly = generateMcpTools(store, { ...toolOpts, searchVisibility: undefined }).find((t) => t.name === "query-notes");
     applyScopeWrappers(tools, store, effectiveScope, !!auth.grant, searchOnly ? (p) => Promise.resolve(searchOnly.execute(p)) : undefined);
   }
+  diarizeBinders.set(tools, (diarize, fn) => {
+    const prevActive = diarizeOverrideActive;
+    const prevVal = currentDiarize;
+    diarizeOverrideActive = true;
+    currentDiarize = diarize;
+    return Promise.resolve().then(fn).finally(() => {
+      diarizeOverrideActive = prevActive;
+      currentDiarize = prevVal;
+    });
+  });
   return tools;
 }
+
+const diarizeBinders = new WeakMap<McpToolDef[], <T>(diarize: DiarizeHint | undefined, fn: () => Promise<T>) => Promise<T>>();
 
 /**
  * Scope gap 6 on the underlying tag-mutation tools (T-581, T-576 C2): the engine's one tag-change guard with this
@@ -792,13 +814,36 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
   });
   const tagScoped = auth.scoped_tags != null;
   const isMember = auth.member === true;
-  return shaped.filter((t) => {
+  const bindDiarize = diarizeBinders.get(tools);
+  const finalTools = shaped.filter((t) => {
     if (!hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t))) return false;
     if (auth.scoped_tags && !NARROWED_TOOLS.has(t.name)) return false;
     // T-573: update-vault is unscoped, non-member admin only (never listed for read, write, tag-scoped, or members).
     if (t.name === "update-vault" && (tagScoped || isMember)) return false;
     return true;
   });
+  // T-701 W5 (§4.1): accept optional `transcription: { diarize?: boolean | "auto" }` on upload-ticket & inline
+  // attachment tools without altering the advertised MCP tool schemas (preserves door-parity fingerprints).
+  if (bindDiarize) {
+    for (const tool of finalTools) {
+      if (tool.name !== "attachment-url" && tool.name !== ATTACHMENT_UPLOAD_MINT_TOOL && tool.name !== ATTACHMENT_INLINE_TOOL) continue;
+      const orig = tool.execute;
+      tool.execute = async (params) => {
+        if (!params || !("transcription" in params)) return orig(params);
+        const parsed = parseTranscriptionHint(params.transcription);
+        if (!parsed.ok) {
+          throw Object.assign(new Error(parsed.message), {
+            error_type: "invalid_request",
+            field: parsed.field,
+            hint: 'pass true, false, or "auto"',
+          });
+        }
+        const { transcription: _drop, ...rest } = params;
+        return bindDiarize(parsed.diarize, async () => orig(rest));
+      };
+    }
+  }
+  return finalTools;
 }
 
 /**

@@ -30,7 +30,10 @@ import {
   bodyWithTranscript,
   bodyWithFailureMarker,
   bodyWithPendingRestored,
+  collectSpeakers,
+  formatSpeakerTurns,
   joinNoteRawTranscript,
+  resolveEffectiveDiarize,
   segmentIndex,
   segmentPart,
   pendingMarker,
@@ -793,4 +796,84 @@ describe("T-701 W2: provider model identity & multi-part joinNoteRawTranscript",
       "part one\n\npart two\n\npart three",
     );
   });
+});
+
+describe("T-701 W5: Workers AI K12 segments, speaker-turn formatting, and diarize resolution", () => {
+  it("WorkersAiProvider preserves timed segments, duration, and language from whisper-large-v3-turbo (K12)", async () => {
+    const ai = stubAi(() => ({
+      text: "Hello world. Second line.",
+      transcription_info: { duration: 6.4, language: "en" },
+      segments: [
+        { start: 0, end: 2.5, text: "Hello world." },
+        { start: 2.5, end: 6.4, text: "Second line." },
+        { start: "bad", end: 7, text: "ignored malformed" },
+      ],
+    }));
+    const out = await new WorkersAiProvider(ai).transcribe({
+      audio: new Uint8Array([1, 2, 3, 4]),
+      filename: "memo.webm",
+      mimeType: "audio/webm",
+    });
+    expect(out.text).toBe("Hello world. Second line.");
+    expect(out.audioSeconds).toBe(6.4);
+    expect(out.language).toBe("en");
+    expect(out.segments).toEqual([
+      { start: 0, end: 2.5, text: "Hello world." },
+      { start: 2.5, end: 6.4, text: "Second line." },
+    ]);
+  });
+
+  it("formatSpeakerTurns merges consecutive same-speaker segments and labels unnamed/0-indexed speakers as Speaker 1/2", () => {
+    // Plain segments without speaker labels → null (fall back to plain/cleanup path)
+    expect(formatSpeakerTurns([{ start: 0, end: 1, text: "just me" }])).toBeNull();
+
+    // Named speakers with consecutive segments merged into one paragraph per turn
+    expect(
+      formatSpeakerTurns([
+        { start: 0, end: 2, text: "Hey Bob.", speaker: "Alice" },
+        { start: 2, end: 4, text: "How is the launch?", speaker: "Alice" },
+        { start: 4, end: 6, text: "Going well!", speaker: "Bob" },
+      ]),
+    ).toBe("**Alice:** Hey Bob. How is the launch?\n\n**Bob:** Going well!");
+
+    // Generic 0-indexed pyannote labels → Speaker 1, Speaker 2
+    expect(
+      formatSpeakerTurns([
+        { start: 0, end: 1, text: "First.", speaker: "SPEAKER_00" },
+        { start: 1, end: 2, text: "Second.", speaker: "SPEAKER_01" },
+      ]),
+    ).toBe("**Speaker 1:** First.\n\n**Speaker 2:** Second.");
+
+    // Mixed named + unnamed segment → unnamed defaults to Speaker 1
+    expect(
+      formatSpeakerTurns([
+        { start: 0, end: 1, text: "Unnamed turn." },
+        { start: 1, end: 2, text: "Named turn.", speaker: "Alice" },
+      ]),
+    ).toBe("**Speaker 1:** Unnamed turn.\n\n**Alice:** Named turn.");
+  });
+
+  it("collectSpeakers deduplicates speakers across explicit list and segments", () => {
+    expect(
+      collectSpeakers(
+        [
+          { start: 0, end: 1, text: "a", speaker: "Alice" },
+          { start: 1, end: 2, text: "b", speaker: "Bob" },
+          { start: 2, end: 3, text: "c", speaker: "Alice" },
+        ],
+        ["Alice"],
+      ),
+    ).toEqual(["Alice", "Bob"]);
+  });
+
+  it("resolveEffectiveDiarize applies request override over vault default", () => {
+    expect(resolveEffectiveDiarize(true, false)).toBe(true);
+    expect(resolveEffectiveDiarize(false, true)).toBe(false);
+    expect(resolveEffectiveDiarize("auto", true)).toBe(true);
+    expect(resolveEffectiveDiarize("auto", false)).toBe(false);
+    expect(resolveEffectiveDiarize(undefined, true)).toBe(true);
+    expect(resolveEffectiveDiarize(undefined, "auto")).toBe(false);
+    expect(resolveEffectiveDiarize(undefined, undefined)).toBe(false);
+  });
+
 });

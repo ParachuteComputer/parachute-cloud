@@ -520,7 +520,7 @@ describe("vault landing + config", () => {
     const v = freshVault();
     const apiVault = (await (await op(v, "/api/vault")).json()) as any;
     const landing = (await (await op(v, "")).json()) as any;
-    expect(apiVault.transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+    expect(apiVault.transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
     expect(apiVault.transcription).toEqual(landing.transcription);
   });
 
@@ -536,7 +536,7 @@ describe("vault landing + config", () => {
 
     const apiVault = (await (await op(v, "/api/vault")).json()) as any;
     const landing = (await (await op(v, "")).json()) as any;
-    expect(apiVault.transcription).toEqual({ enabled: true, minutes_remaining: 600 });
+    expect(apiVault.transcription).toEqual({ enabled: true, diarize: false, minutes_remaining: 600 });
     expect(apiVault.transcription).toEqual(landing.transcription);
   });
 

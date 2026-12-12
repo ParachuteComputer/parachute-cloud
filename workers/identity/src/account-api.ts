@@ -693,6 +693,25 @@ export async function handleAccountVaultTokenMint(db: D1Database, req: Request, 
   }
 
   const body = await readJsonBody(req);
+  // R2-P2-13: refuse `scoped_tags` (top-level or under `permissions.scoped_tags`) openly with 400
+  // instead of silently ignoring it and returning an unscoped token that can read the whole vault.
+  const hasNonEmptyScopedTags = (v: unknown): boolean => {
+    if (v === undefined || v === null) return false;
+    if (Array.isArray(v)) return v.length > 0;
+    if (typeof v === "string") return v.trim().length > 0;
+    return true;
+  };
+  const permsScopedTags =
+    body.permissions && typeof body.permissions === "object" && !Array.isArray(body.permissions)
+      ? (body.permissions as Record<string, unknown>).scoped_tags
+      : undefined;
+  if (hasNonEmptyScopedTags(body.scoped_tags) || hasNonEmptyScopedTags(permsScopedTags)) {
+    return restError(
+      400,
+      "scoped_tags_unsupported",
+      "Tag-scoped vault keys are not yet supported on Cloud; remove scoped_tags or mint a key on a self-hosted box.",
+    );
+  }
   const scopeResult = validateVaultScopes(body.scopes, name);
   if (!scopeResult.ok) {
     // Map the shared canon's two rejection reasons onto cloud's PRE-EXISTING

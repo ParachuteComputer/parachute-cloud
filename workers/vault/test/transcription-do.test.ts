@@ -207,7 +207,7 @@ describe("voice transcription pipeline (cloud#56)", () => {
     expect(body).not.toContain("_Transcript pending._"); // spinner is GONE
     // Metered by the audio duration → 120s = 2 minutes; 600 − 2 = 598 left.
     const land = await landing(v);
-    expect(land.transcription).toEqual({ enabled: true, minutes_remaining: 598 });
+    expect(land.transcription).toEqual({ enabled: true, diarize: false, minutes_remaining: 598 });
   });
 
   it("free (no entitlement): resolves to an honest 'unavailable' marker, never eternal pending", async () => {
@@ -220,7 +220,7 @@ describe("voice transcription pipeline (cloud#56)", () => {
     const body = await noteBody(v, noteId);
     expect(body).toContain("_Transcription unavailable._");
     expect(body).not.toContain("_Transcript pending._");
-    expect((await landing(v)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+    expect((await landing(v)).transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
   });
 
   it("monthly soft cap: over-budget transcriptions get the limit marker, text is never blocked", async () => {
@@ -915,8 +915,8 @@ describe("T-701 W1: voice capability checks engine availability alongside plan e
 
     const land = await landing(v);
     const av = await apiVault(v);
-    expect(land.transcription).toEqual({ enabled: true, minutes_remaining: 600 });
-    expect(av.transcription).toEqual({ enabled: true, minutes_remaining: 600 });
+    expect(land.transcription).toEqual({ enabled: true, diarize: false, minutes_remaining: 600 });
+    expect(av.transcription).toEqual({ enabled: true, diarize: false, minutes_remaining: 600 });
   });
 
   it("without a bound engine (even when plan allows voice, as on personal VOICE=off): capability reports disabled", async () => {
@@ -926,8 +926,8 @@ describe("T-701 W1: voice capability checks engine availability alongside plan e
 
     const land = await landing(v);
     const av = await apiVault(v);
-    expect(land.transcription).toEqual({ enabled: false, minutes_remaining: 0 });
-    expect(av.transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+    expect(land.transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
+    expect(av.transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
   });
 
   it("without a bound engine: REST transcribe:true upload marks unavailable at once (never sticks pending or burns retries)", async () => {
@@ -1058,22 +1058,22 @@ describe("T-701 P2: HTTP transcription engine in VaultDO", () => {
     // Deliberately NO pushEntitlement: personal VOICE=http runs against the owner's own endpoint.
     await setProvider(vReady, new HttpTranscriptionProvider({ url: "https://whisper.example.com" }));
 
-    expect((await landing(vReady)).transcription).toEqual({ enabled: true, provider: "http" });
-    expect((await apiVault(vReady)).transcription).toEqual({ enabled: true, provider: "http" });
+    expect((await landing(vReady)).transcription).toEqual({ enabled: true, provider: "http", diarize: true });
+    expect((await apiVault(vReady)).transcription).toEqual({ enabled: true, provider: "http", diarize: true });
 
     // Missing URL → unavailable on both landing and /api/vault, and REST attach refuses at once.
     const vMissing = freshVault("http-cap-miss");
     await pushEntitlement(vMissing, true, 1200);
     await setProvider(vMissing, new HttpTranscriptionProvider({ url: "" }));
-    expect((await landing(vMissing)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
-    expect((await apiVault(vMissing)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+    expect((await landing(vMissing)).transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
+    expect((await apiVault(vMissing)).transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
 
     // Invalid URL → unavailable on both landing and /api/vault.
     const vInvalid = freshVault("http-cap-bad");
     await pushEntitlement(vInvalid, true, 1200);
     await setProvider(vInvalid, new HttpTranscriptionProvider({ url: "ftp://bad.example" }));
-    expect((await landing(vInvalid)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
-    expect((await apiVault(vInvalid)).transcription).toEqual({ enabled: false, minutes_remaining: 0 });
+    expect((await landing(vInvalid)).transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
+    expect((await apiVault(vInvalid)).transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
   });
 
   it("end-to-end DO alarm with HttpTranscriptionProvider: posts multipart audio, lands transcript, preserves verbose_json metadata, skips Workers AI metering", async () => {

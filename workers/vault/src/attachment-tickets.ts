@@ -39,8 +39,30 @@ import {
 import { isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import type { ProviderAvailability } from "@openparachute/core/src/transcription/provider.js";
 import type { Attachment, Store } from "@openparachute/core/src/types.js";
-import { bodyWithFailureMarker, unavailableMarker } from "./transcription/pipeline.js";
+import {
+  bodyWithFailureMarker,
+  resolveEffectiveDiarize,
+  unavailableMarker,
+  type DiarizeHint,
+} from "./transcription/pipeline.js";
 import { decideCloudTranscription } from "./cloud-door-host.js";
+
+/** Cloud extension of core's `AttachmentTicket` carrying the optional per-upload diarize hint (T-701 §4.1). */
+export type CloudAttachmentTicket = AttachmentTicket & { transcribeDiarize?: DiarizeHint };
+
+function encodeDiarizeCol(v: DiarizeHint | undefined): string | null {
+  if (v === true) return "true";
+  if (v === false) return "false";
+  if (v === "auto") return "auto";
+  return null;
+}
+
+function decodeDiarizeCol(v: string | null | undefined): DiarizeHint | undefined {
+  if (v === "true") return true;
+  if (v === "false") return false;
+  if (v === "auto") return "auto";
+  return undefined;
+}
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
@@ -75,6 +97,8 @@ interface TicketRow extends Record<string, SqlStorageValue> {
   skills_pin: string | null;
   /** T-701 W2 (K7): the part of a multi-part recording (`segment_index`), null when not one. */
   segment_index: number | null;
+  /** T-701 W5 (§4.1): optional per-upload diarize hint ("true" | "false" | "auto"), null when omitted. */
+  transcribe_diarize: string | null;
 }
 
 /** How long past expiry a staged row stays while a finalize holds it (pruneExpiredStagedRows). */
@@ -94,6 +118,7 @@ export interface StagedUploadRow extends Record<string, SqlStorageValue> {
   r2_key: string | null;
   relative_path: string | null;
   transcribe: number;
+  transcribe_diarize: string | null;
   grant_id: string | null;
   scoped_tags: string | null;
   skill_authority: string;
@@ -115,6 +140,7 @@ export interface StagedUploadRecord {
   r2Key: string | null;
   relativePath: string | null;
   transcribe: boolean | undefined;
+  transcribeDiarize: DiarizeHint | undefined;
   grantId: string | null;
   scopedTags: string[] | null;
   skillAuthority: SkillAuthority;
@@ -140,6 +166,7 @@ function rowToStaged(r: StagedUploadRow): StagedUploadRecord {
     // Tri-state in a NOT NULL INTEGER column: 1 = true, 0 = false, 2 = omitted (T-701 W2). A row written before the
     // tri-state used 0 for both false and omitted, so it still reads as false, as it did then.
     transcribe: r.transcribe === 1 ? true : r.transcribe === 2 ? undefined : false,
+    transcribeDiarize: decodeDiarizeCol(r.transcribe_diarize),
     grantId: r.grant_id,
     scopedTags: r.scoped_tags ? (JSON.parse(r.scoped_tags) as string[]) : null,
     skillAuthority: r.skill_authority === "caller-may" ? "caller-may" : "caller-may-not",
@@ -150,11 +177,12 @@ function rowToStaged(r: StagedUploadRow): StagedUploadRecord {
   };
 }
 
-function rowToTicket(r: TicketRow): AttachmentTicket {
+function rowToTicket(r: TicketRow): CloudAttachmentTicket {
   const skillAuthority: SkillAuthority | undefined =
     r.skill_authority === "caller-may" || r.skill_authority === "caller-may-not"
       ? r.skill_authority
       : undefined;
+  const transcribeDiarize = decodeDiarizeCol(r.transcribe_diarize);
   return {
     id: r.id,
     kind: r.kind as AttachmentTicket["kind"],
@@ -172,6 +200,7 @@ function rowToTicket(r: TicketRow): AttachmentTicket {
     ...(skillAuthority ? { skillAuthority } : {}),
     ...(r.skills_pin ? { skillsPin: r.skills_pin } : {}),
     ...(typeof r.segment_index === "number" ? { segmentIndex: r.segment_index } : {}),
+    ...(transcribeDiarize !== undefined ? { transcribeDiarize } : {}),
   };
 }
 
@@ -217,6 +246,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     // T-701 W2 (K7): a minted ticket keeps its part number, so a multi-part recording uploaded by ticket lands in its
     // own `(part N)` slot and the note's raw_transcript joins every part instead of keeping only the last.
     if (!cols.has("segment_index")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN segment_index INTEGER");
+    if (!cols.has("transcribe_diarize")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN transcribe_diarize TEXT");
     this.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS staged_uploads (
         ticket_id TEXT PRIMARY KEY,
@@ -239,6 +269,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         expires_at INTEGER NOT NULL
       )
     `);
+    const stagedCols = new Set(this.storage.sql.exec<{ name: string }>("PRAGMA table_info(staged_uploads)").toArray().map((c) => c.name));
+    if (!stagedCols.has("transcribe_diarize")) this.storage.sql.exec("ALTER TABLE staged_uploads ADD COLUMN transcribe_diarize TEXT");
     this.ready = true;
   }
 
@@ -257,13 +289,13 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
    * ≤30-minute TTL. A vault that mints tickets rarely also grows this table
    * rarely.
    */
-  async put(ticket: AttachmentTicket): Promise<void> {
+  async put(ticket: CloudAttachmentTicket): Promise<void> {
     this.ensureTable();
     this.storage.sql.exec(`DELETE FROM attachment_tickets WHERE expires_at < ?`, Date.now());
     this.storage.sql.exec(
       `INSERT INTO attachment_tickets
-         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin, segment_index)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin, segment_index, transcribe_diarize)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ticket.id,
       ticket.kind,
       ticket.vaultName,
@@ -282,6 +314,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       typeof ticket.segmentIndex === "number" && Number.isInteger(ticket.segmentIndex) && ticket.segmentIndex >= 0
         ? ticket.segmentIndex
         : null,
+      encodeDiarizeCol(ticket.transcribeDiarize),
     );
   }
 
@@ -295,7 +328,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
    * CONSTRUCTION on this door (core's `take` doc comment's promise) rather
    * than merely "true because bun has no concurrent-request model."
    */
-  async take(id: string): Promise<AttachmentTicket | null> {
+  async take(id: string): Promise<CloudAttachmentTicket | null> {
     this.ensureTable();
     return this.storage.transactionSync(() => {
       const rows = this.storage.sql.exec<TicketRow>(`SELECT * FROM attachment_tickets WHERE id = ?`, id).toArray();
@@ -321,6 +354,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     expectedSize: number;
     expectedDigest: string | null;
     transcribe?: boolean;
+    transcribeDiarize?: DiarizeHint;
     grantId: string | null;
     scopedTags: string[] | null;
     skillAuthority: SkillAuthority;
@@ -355,8 +389,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       );
       this.storage.sql.exec(
         `INSERT INTO staged_uploads
-           (ticket_id, vault_name, note_id, filename, mime_type, expected_size, actual_size, expected_digest, r2_key, relative_path, transcribe, grant_id, scoped_tags, skill_authority, state, attachment_json, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+           (ticket_id, vault_name, note_id, filename, mime_type, expected_size, actual_size, expected_digest, r2_key, relative_path, transcribe, transcribe_diarize, grant_id, scoped_tags, skill_authority, state, attachment_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
         rec.ticketId,
         rec.vaultName,
         rec.noteId,
@@ -365,6 +399,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.expectedSize,
         rec.expectedDigest,
         rec.transcribe === true ? 1 : rec.transcribe === false ? 0 : 2,
+        encodeDiarizeCol(rec.transcribeDiarize),
         rec.grantId,
         rec.scopedTags ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
@@ -571,8 +606,8 @@ export interface TicketSpendDeps {
   scheduleTranscription: () => Promise<void>;
   /** Cheap check of whether a transcription engine is bound on this Worker (T-701 W1). */
   transcriptionAvailable?: () => Promise<ProviderAvailability>;
-  /** Vault auto-transcribe switch + plan readiness for the §2.1 decision ladder (T-701 W2 K4). */
-  autoTranscribePolicy?: () => { enabled: boolean; planReady: boolean };
+  /** Vault auto-transcribe switch + plan readiness + diarize default for the §2.1/§4.1 decision ladder. */
+  autoTranscribePolicy?: () => { enabled: boolean; planReady: boolean; diarize?: DiarizeHint };
   /** Retention hook when `transcribe: true` is immediately marked unavailable (e.g. `audio_retention: "never"`). */
   onTranscriptionUnavailable?: (attachment: Attachment) => Promise<void>;
   /** The DO's written-since-import flag (T-379). Only a good ticket sets it: a
@@ -728,7 +763,7 @@ export type UploadStoreDeps = Omit<TicketSpendDeps, "provider" | "markWritten">;
  * `skillAuthority`), meter the bytes, and arm transcription if requested. The one tail for a spent upload ticket and
  * for `add-attachment` (T-476), so the two can't diverge.
  */
-export async function registerUpload(ticket: AttachmentTicket, relativePath: string, size: number, key: string, deps: UploadStoreDeps): Promise<Attachment> {
+export async function registerUpload(ticket: CloudAttachmentTicket, relativePath: string, size: number, key: string, deps: UploadStoreDeps): Promise<Attachment> {
   const noteId = ticket.noteId!;
   const skillAuthority: SkillAuthority = ticket.skillAuthority ?? "caller-may-not";
 
@@ -754,11 +789,13 @@ export async function registerUpload(ticket: AttachmentTicket, relativePath: str
     providerAvail,
     autoPolicy,
   );
+  const effectiveDiarize = resolveEffectiveDiarize(ticket.transcribeDiarize, autoPolicy?.diarize);
   const attMeta: Record<string, unknown> = { original_name: ticket.filename, size };
   if (decision.action === "enqueue") {
     attMeta.transcribe_requested_at = new Date().toISOString();
     attMeta.transcribe_origin = decision.origin;
     attMeta.transcribe_status = "pending";
+    if (effectiveDiarize) attMeta.transcribe_diarize = "wanted";
     if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
     if (ticket.segmentIndex !== undefined) attMeta.segment_index = ticket.segmentIndex;
   } else if (decision.action === "fail") {
@@ -767,6 +804,7 @@ export async function registerUpload(ticket: AttachmentTicket, relativePath: str
     attMeta.transcribe_status = "failed";
     attMeta.transcribe_error = decision.reason;
     attMeta.transcribe_error_code = decision.code;
+    if (effectiveDiarize) attMeta.transcribe_diarize = "wanted";
     if (ticket.segmentIndex !== undefined) attMeta.segment_index = ticket.segmentIndex;
   }
 
@@ -842,7 +880,7 @@ async function refusalError(res: Response): Promise<UploadRefused> {
  * ladder runs again on the actual size, then the R2 write, the late-write check and `registerUpload`. The core tool
  * has already checked the size, the SHA-256, the cap, the record and the extension.
  */
-export async function storeTicketUpload(ticket: AttachmentTicket, bytes: Uint8Array, deps: UploadStoreDeps): Promise<Attachment> {
+export async function storeTicketUpload(ticket: CloudAttachmentTicket, bytes: Uint8Array, deps: UploadStoreDeps): Promise<Attachment> {
   const gated = deps.mintGate(bytes.length);
   if (gated) throw await refusalError(gated);
   const ext = sanitizeAttachmentExtension(ticket.filename ?? "");

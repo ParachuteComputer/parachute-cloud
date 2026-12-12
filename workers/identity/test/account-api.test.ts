@@ -1034,6 +1034,57 @@ describe("C3 — POST /account/vaults/<name>/token", () => {
     expect(res.status).toBe(403);
     expect(((await res.json()) as { error: string }).error).toBe("not_owner");
   });
+
+  test("R2-P2-13: 400 scoped_tags_unsupported — refuses top-level scoped_tags instead of minting an unscoped token", async () => {
+    const { userId, token } = await seedOwnerWithPlan("scoped-top@example.com");
+    await seedVault("scoped1", userId);
+    const res = await handleAccountVaultTokenMint(
+      db(),
+      accountReq("POST", "/account/vaults/scoped1/token", {
+        token,
+        body: { scopes: ["vault:scoped1:read"], scoped_tags: ["work"] },
+      }),
+      accountDeps(),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string; message: string; vault_token?: string };
+    expect(body.error).toBe("scoped_tags_unsupported");
+    expect(body.message).toBe(
+      "Tag-scoped vault keys are not yet supported on Cloud; remove scoped_tags or mint a key on a self-hosted box.",
+    );
+    expect(body.vault_token).toBeUndefined();
+  });
+
+  test("R2-P2-13: 400 scoped_tags_unsupported — refuses permissions.scoped_tags and allows empty/absent scoped_tags", async () => {
+    const { userId, token } = await seedOwnerWithPlan("scoped-perm@example.com");
+    await seedVault("scoped2", userId);
+
+    const refused = await handleAccountVaultTokenMint(
+      db(),
+      accountReq("POST", "/account/vaults/scoped2/token", {
+        token,
+        body: { permissions: { scoped_tags: ["personal", "work"] } },
+      }),
+      accountDeps(),
+    );
+    expect(refused.status).toBe(400);
+    const refusedBody = (await refused.json()) as { error: string; message: string };
+    expect(refusedBody.error).toBe("scoped_tags_unsupported");
+    expect(refusedBody.message).toContain("Tag-scoped vault keys are not yet supported on Cloud");
+
+    // Empty array / null / omitted scoped_tags continues to mint normally.
+    const allowedEmpty = await handleAccountVaultTokenMint(
+      db(),
+      accountReq("POST", "/account/vaults/scoped2/token", {
+        token,
+        body: { scoped_tags: [], permissions: { scoped_tags: [] } },
+      }),
+      accountDeps(),
+    );
+    expect(allowedEmpty.status).toBe(200);
+    const okBody = (await allowedEmpty.json()) as { vault_token: string };
+    expect(typeof okBody.vault_token).toBe("string");
+  });
 });
 
 // --- the read-time suspend chokepoint ----------------------------------------

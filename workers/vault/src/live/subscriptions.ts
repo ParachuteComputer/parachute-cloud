@@ -144,6 +144,18 @@ export class WsSink implements SubscriptionSink {
   }
 }
 
+export interface AttachmentTranscribedEvent {
+  vault: string;
+  note_id: string;
+  note_path: string | null;
+  attachment_id: string;
+  path: string;
+  mime_type: string;
+  status: "done" | "failed";
+  transcribe_diarize: "wanted" | "done" | null;
+  audio_seconds: number | null;
+}
+
 export interface SubscriptionHandle {
   flushed: () => void;
   close: () => void;
@@ -317,6 +329,30 @@ export class SubscriptionManager {
         sub.held?.delete(note.id);
         this.emit(sub, "remove", { id: note.id });
       }
+    }
+  }
+
+  /**
+   * Broadcast an `attachment.transcribed` event (T-701 §4.3) to matching live WebSocket subscribers,
+   * enforcing grant validity, tag scope, `skills_pin`, and the subscription's query matcher so
+   * out-of-scope subscribers never see it.
+   */
+  broadcastAttachmentTranscribed(store: Store, note: Note, payload: AttachmentTranscribedEvent): void {
+    const vaultName = this.resolveVault(store);
+    if (!vaultName || this.subs.size === 0) return;
+
+    for (const sub of this.subs) {
+      if (sub.closed) continue;
+      if (sub.vaultName !== vaultName) continue;
+      if (!(sub.sink instanceof WsSink)) continue;
+      if (sub.grant && !sub.grant.inForce()) {
+        this.remove(sub);
+        continue;
+      }
+      const allowed = sub.tagScopeRaw === null ? sub.tagScopeAllowed : tagScopeFor(store, sub.tagScopeRaw).allowed;
+      const inScope = noteVisibleWithSkillsPin(store.db as never, note, allowed, sub.tagScopeRaw, sub.skillsPin);
+      if (!inScope || !sub.matcher.match(note)) continue;
+      this.emit(sub, "attachment.transcribed", payload);
     }
   }
 

@@ -35,6 +35,193 @@
  * unit-test without a DO/R2/AI binding.
  */
 
+import type { TranscriptSegment } from "@openparachute/core/src/transcription/provider.js";
+
+/** Per-request or per-vault diarization hint (T-701 §4.1). */
+export type DiarizeHint = boolean | "auto";
+
+/** Parse an untrusted `diarize` JSON field (`boolean | "auto" | undefined`). */
+export function parseDiarizeHint(raw: unknown): { ok: true; value: DiarizeHint | undefined } | { ok: false } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (raw === true || raw === false || raw === "auto") return { ok: true, value: raw };
+  return { ok: false };
+}
+
+/** Parse an optional `transcription` request body object (`{ diarize?: boolean | "auto" }`). */
+export function parseTranscriptionHint(
+  raw: unknown,
+): { ok: true; diarize: DiarizeHint | undefined } | { ok: false; field: string; message: string } {
+  if (raw === undefined) return { ok: true, diarize: undefined };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      field: "transcription",
+      message: 'transcription must be an object (e.g. { "diarize": true | false | "auto" })',
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const parsed = parseDiarizeHint(obj.diarize);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      field: "transcription.diarize",
+      message: 'transcription.diarize must be a boolean or "auto"',
+    };
+  }
+  return { ok: true, diarize: parsed.value };
+}
+
+/** Parse the `X-Parachute-Transcribe-Diarize` stream upload header. */
+export function parseDiarizeHeader(raw: string | null): { ok: true; value: DiarizeHint | undefined } | { ok: false } {
+  if (raw === null) return { ok: true, value: undefined };
+  const norm = raw.trim().toLowerCase();
+  if (norm === "") return { ok: true, value: undefined };
+  if (norm === "true") return { ok: true, value: true };
+  if (norm === "false") return { ok: true, value: false };
+  if (norm === "auto") return { ok: true, value: "auto" };
+  return { ok: false };
+}
+
+/**
+ * Resolve effective diarization from a per-request hint and the vault setting (T-701 §4.1):
+ *   - explicit `true`  → true
+ *   - explicit `false` → false
+ *   - `"auto"` or omitted → follows vault setting (`true` iff vault setting is `true`, default false)
+ */
+export function resolveEffectiveDiarize(
+  requestHint: DiarizeHint | undefined,
+  vaultDefault: DiarizeHint | undefined,
+): boolean {
+  if (requestHint === true) return true;
+  if (requestHint === false) return false;
+  return vaultDefault === true;
+}
+
+/** Canonical storage path for the derived segments attachment beside an audio attachment (T-701 §4.2). */
+export function transcriptSegmentsPath(audioPath: string): string {
+  return `${audioPath}.transcript.json`;
+}
+
+/** Payload stored in `<audio path>.transcript.json` (T-701 §4.2). */
+export interface TranscriptSegmentsDocument {
+  version: 1;
+  engine: string | null;
+  model: string | null;
+  text: string;
+  duration: number | null;
+  language: string | null;
+  segments: TranscriptSegment[];
+  speakers: string[];
+}
+
+/** Compact pointer stored on the audio attachment's metadata (`metadata.transcript_segments`). */
+export interface TranscriptSegmentsPointer {
+  path: string;
+  count: number;
+  speakers: string[];
+}
+
+/** Normalize an untrusted array of segments (tolerant parser for provider responses). */
+export function normalizeTranscriptSegments(raw: unknown): TranscriptSegment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TranscriptSegment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const seg = item as { start?: unknown; end?: unknown; text?: unknown; speaker?: unknown };
+    if (
+      typeof seg.start !== "number" ||
+      !Number.isFinite(seg.start) ||
+      typeof seg.end !== "number" ||
+      !Number.isFinite(seg.end) ||
+      typeof seg.text !== "string"
+    ) {
+      continue;
+    }
+    const entry: TranscriptSegment = { start: seg.start, end: seg.end, text: seg.text };
+    if (typeof seg.speaker === "string" && seg.speaker.trim().length > 0) {
+      entry.speaker = seg.speaker.trim();
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+/** Collect distinct non-empty speaker labels across `explicitSpeakers` and `segments`, preserving first-seen order. */
+export function collectSpeakers(
+  segments: readonly TranscriptSegment[],
+  explicitSpeakers?: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (label: string | undefined) => {
+    const trimmed = label?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  if (explicitSpeakers) {
+    for (const s of explicitSpeakers) add(s);
+  }
+  for (const seg of segments) add(seg.speaker);
+  return out;
+}
+
+const GENERIC_SPEAKER_RE = /^speaker[_\s-]*(\d+)$/i;
+
+/**
+ * Format diarized transcript segments into one Markdown paragraph per speaker turn
+ * (`**Speaker:** text`), merging consecutive segments from the same speaker (T-701 §4.2).
+ *
+ * Returns `null` when no segment carries a speaker label so callers fall back to plain
+ * text / cleanup. Generic 0-indexed diarizer labels (`SPEAKER_00`, `SPEAKER_01`) are
+ * rendered as `Speaker 1`, `Speaker 2`, etc.; named speakers (`Alice`) and already
+ * 1-indexed labels (`Speaker 1`) keep their name; unnamed segments within a diarized
+ * transcript default to `Speaker 1`.
+ */
+export function formatSpeakerTurns(segments: readonly TranscriptSegment[]): string | null {
+  const hasAnySpeaker = segments.some((s) => typeof s.speaker === "string" && s.speaker.trim().length > 0);
+  if (!hasAnySpeaker) return null;
+
+  // Detect whether generic `SPEAKER_N` labels are 0-based (e.g. pyannote `SPEAKER_00`).
+  let minGenericIndex: number | null = null;
+  for (const seg of segments) {
+    const raw = seg.speaker?.trim();
+    if (!raw) continue;
+    const m = GENERIC_SPEAKER_RE.exec(raw);
+    if (m) {
+      const n = Number(m[1]);
+      if (minGenericIndex === null || n < minGenericIndex) minGenericIndex = n;
+    }
+  }
+  const zeroIndexed = minGenericIndex === 0;
+
+  const displaySpeaker = (raw: string | undefined): string => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return "Speaker 1";
+    const m = GENERIC_SPEAKER_RE.exec(trimmed);
+    if (m) {
+      const n = Number(m[1]);
+      return `Speaker ${zeroIndexed ? n + 1 : n}`;
+    }
+    return trimmed;
+  };
+
+  const turns: Array<{ speaker: string; parts: string[] }> = [];
+  for (const seg of segments) {
+    const text = seg.text.trim();
+    if (text.length === 0) continue;
+    const speaker = displaySpeaker(seg.speaker);
+    const last = turns[turns.length - 1];
+    if (last && last.speaker === speaker) {
+      last.parts.push(text);
+    } else {
+      turns.push({ speaker, parts: [text] });
+    }
+  }
+  if (turns.length === 0) return null;
+  return turns.map((t) => `**${t.speaker}:** ${t.parts.join(" ")}`).join("\n\n");
+}
+
 /** Placeholder Notes seeds at capture time (`_Transcript pending._`). */
 export const TRANSCRIPT_PLACEHOLDER = /_Transcript pending\._/;
 
