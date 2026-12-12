@@ -968,5 +968,31 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
     earlyRows = (await (await op(v, `/api/notes/${early.id}/attachments?include=derived`)).json()) as any[];
     expect(earlyRows).toHaveLength(1);
     expect(earlyRows[0].metadata.transcript).toBe("After the engine.");
+
+    // 7. A write-back onto a row the engine failed applies the vault's audio retention, which the alarm never did.
+    await setProvider(v, {
+      name: "workers-ai",
+      async available() {
+        return { ok: false, code: "missing_provider", reason: "no engine" };
+      },
+      async transcribe() {
+        throw new Error("never called");
+      },
+    } as TranscriptionProvider);
+    const failed = await createNote(v, { content: "f", path: "failed" });
+    const failedAtt = await attach(failed.id);
+    await runAlarm(v);
+    expect(((await (await op(v, `/api/notes/${failed.id}/attachments`)).json()) as any[])[0].metadata.transcribe_status).toBe("failed");
+    expect(await env.ATTACHMENTS.head(r2Key(v, failedAtt.path))).not.toBeNull();
+    expect((await put(failed.id, failedAtt.id, { text: "Written by hand." })).status).toBe(200);
+    expect(await env.ATTACHMENTS.head(r2Key(v, failedAtt.path))).toBeNull();
+
+    // 8. An upload that said diarize: false stays "off", and plain, when a write-back brings speakers (a box, alike).
+    const plainOff = await createNote(v, { content: "_Transcript pending._", path: "off", metadata: { transcribe_stub: true } });
+    const offAtt = await attach(plainOff.id, { transcription: { diarize: false } });
+    await runAlarm(v);
+    const offMeta = ((await (await put(plainOff.id, offAtt.id, diarized)).json()) as any).metadata;
+    expect(offMeta.transcribe_diarize).toBe("off");
+    expect(((await (await op(v, `/api/notes/${plainOff.id}`)).json()) as any).content).not.toContain("**Ann:**");
   });
 });
