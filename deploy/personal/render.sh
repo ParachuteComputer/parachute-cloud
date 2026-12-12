@@ -38,22 +38,39 @@ if [ -n "${TRUSTED_ISSUERS:-}" ]; then
   TRUSTED="TRUSTED_ISSUERS = \"${TRUSTED_ISSUERS//,/ }\""
 fi
 PLAN="${OWNER_PLAN:-power}"; case "$PLAN" in entry|standard|plus|power) ;; *) echo "refused: OWNER_PLAN" >&2; exit 2 ;; esac
-# Voice transcription (T-701 P1): off (default, Free plan safe) | workers-ai ([ai] + [limits], Workers Paid plan) | http (external TRANSCRIPTION_URL).
+# Voice transcription (T-701 P1/P2): off (default, Free plan safe) | workers-ai ([ai] + [limits], Workers Paid plan) | http (external TRANSCRIPTION_URL, Free plan safe).
 VOICE="${VOICE:-off}"
 case "$VOICE" in
   off)
-    VOICE_VARS='# VOICE=off: no transcription engine bound (Free plan safe)'
+    VOICE_VARS=$'# VOICE=off: no transcription engine bound (Free plan safe)\nTRANSCRIPTION_ENGINE = "off"'
     VOICE_BLOCKS='# VOICE=off: no [ai] binding and no [limits]'
     ;;
   workers-ai)
-    VOICE_VARS='# VOICE=workers-ai: Workers AI binding below (requires Cloudflare Workers Paid plan until H5 is measured)'
+    VOICE_VARS=$'# VOICE=workers-ai: Workers AI binding below (requires Cloudflare Workers Paid plan until H5 is measured)\nTRANSCRIPTION_ENGINE = "workers-ai"'
     VOICE_BLOCKS=$'[ai]\nbinding = "AI"\n\n[limits]\ncpu_ms = 300000'
     ;;
   http)
     TURL="${TRANSCRIPTION_URL:-}"
-    [ -n "$TURL" ] || { echo "refused: VOICE=http requires TRANSCRIPTION_URL (an http:// or https:// URL)" >&2; exit 2; }
-    [[ "$TURL" =~ ^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/%+-]*)?(\?[A-Za-z0-9._~/%+=\&-]*)?$ ]] || { echo "refused: TRANSCRIPTION_URL must be a plain http:// or https:// URL" >&2; exit 2; }
-    VOICE_VARS=$'# VOICE=http: external HTTP transcription endpoint (secret: wrangler secret put TRANSCRIPTION_TOKEN; engine execution lands in slice P2)\n'"TRANSCRIPTION_URL = \"$TURL\""
+    [ -n "$TURL" ] || { echo "refused: VOICE=http requires TRANSCRIPTION_URL (a base http:// or https:// URL, e.g. https://whisper.example.com)" >&2; exit 2; }
+    # A base URL, as on a box: the engine appends /v1/audio/transcriptions, so no query, no full endpoint (it would be
+    # doubled) and no backslash (TOML reads it as an escape).
+    [[ "$TURL" =~ ^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/%+-]*)?$ ]] || { echo "refused: TRANSCRIPTION_URL must be a plain base http:// or https:// URL, without a query" >&2; exit 2; }
+    [[ "${TURL%/}" == */audio/transcriptions ]] && { echo "refused: TRANSCRIPTION_URL is a base URL (e.g. https://whisper.example.com); the engine adds /v1/audio/transcriptions itself" >&2; exit 2; }
+    VOICE_VARS=$'# VOICE=http: external HTTP transcription endpoint (optional bearer token: wrangler secret put TRANSCRIPTION_TOKEN -c workers/vault/wrangler.personal.gen.toml)\nTRANSCRIPTION_ENGINE = "http"\n'"TRANSCRIPTION_URL = \"$TURL\""
+    if [ -n "${TRANSCRIPTION_MODEL:-}" ]; then
+      [[ "$TRANSCRIPTION_MODEL" =~ ^[A-Za-z0-9._:/@-]+$ ]] || { echo "refused: TRANSCRIPTION_MODEL contains invalid characters" >&2; exit 2; }
+      VOICE_VARS="${VOICE_VARS}"$'\n'"TRANSCRIPTION_MODEL = \"$TRANSCRIPTION_MODEL\""
+    fi
+    if [ -n "${TRANSCRIPTION_HTTP_EXTENSIONS:-}" ]; then
+      case "$TRANSCRIPTION_HTTP_EXTENSIONS" in
+        true|false)
+          VOICE_VARS="${VOICE_VARS}"$'\n'"TRANSCRIPTION_HTTP_EXTENSIONS = \"$TRANSCRIPTION_HTTP_EXTENSIONS\""
+          ;;
+        *)
+          echo "refused: TRANSCRIPTION_HTTP_EXTENSIONS must be true or false (got: $TRANSCRIPTION_HTTP_EXTENSIONS)" >&2; exit 2
+          ;;
+      esac
+    fi
     VOICE_BLOCKS='# VOICE=http: no [ai] binding and no [limits] (Free plan safe)'
     ;;
   *)
@@ -68,14 +85,15 @@ if [ -n "$PD" ]; then
   ID_ROUTES="routes = [{ pattern = \"$PD\", custom_domain = true }]"; PUBLIC_ORIGIN="https://$PD"; BOUND="BOUND_ORIGINS = \"$PUBLIC_ORIGIN\""
 fi
 sub() {
-  VOICE_VARS="$VOICE_VARS" VOICE_BLOCKS="$VOICE_BLOCKS" awk '
+  sed -e "s|@PREFIX@|$PREFIX|g" -e "s|@D1_ID@|$D1_ID|g" -e "s|@VAULT_HOST@|$VAULT_HOST|g" \
+      -e "s|@VAULT_ORIGIN@|https://$VAULT_HOST|g" -e "s|@IDENTITY_ORIGIN@|$ID_ORIGIN|g" -e "s|@PUBLIC_ORIGIN@|$PUBLIC_ORIGIN|g" \
+      -e "s|@OWNER_PUBKEY@|$OWNER_PUBKEY|g" -e "s|@ADMIN_PUBKEYS@|${ADMIN_PUBKEYS:-}|g" -e "s|@OWNER_PLAN@|$PLAN|g" \
+      -e "s|@IDENTITY_ROUTES@|$ID_ROUTES|" -e "s|@BOUND_ORIGINS@|$BOUND|" -e "s|@TRUSTED_ISSUERS@|$TRUSTED|" "$1" \
+  | VOICE_VARS="$VOICE_VARS" VOICE_BLOCKS="$VOICE_BLOCKS" awk '
     $0 == "@VOICE_VARS@" { print ENVIRON["VOICE_VARS"]; next }
     $0 == "@VOICE_BLOCKS@" { print ENVIRON["VOICE_BLOCKS"]; next }
     { print }
-  ' "$1" | sed -e "s|@PREFIX@|$PREFIX|g" -e "s|@D1_ID@|$D1_ID|g" -e "s|@VAULT_HOST@|$VAULT_HOST|g" \
-      -e "s|@VAULT_ORIGIN@|https://$VAULT_HOST|g" -e "s|@IDENTITY_ORIGIN@|$ID_ORIGIN|g" -e "s|@PUBLIC_ORIGIN@|$PUBLIC_ORIGIN|g" \
-      -e "s|@OWNER_PUBKEY@|$OWNER_PUBKEY|g" -e "s|@ADMIN_PUBKEYS@|${ADMIN_PUBKEYS:-}|g" -e "s|@OWNER_PLAN@|$PLAN|g" \
-      -e "s|@IDENTITY_ROUTES@|$ID_ROUTES|" -e "s|@BOUND_ORIGINS@|$BOUND|" -e "s|@TRUSTED_ISSUERS@|$TRUSTED|"
+  '
 }
 sub "$HERE/vault.toml.tmpl" > "$ROOT/workers/vault/wrangler.personal.gen.toml"
 sub "$HERE/identity.toml.tmpl" > "$ROOT/workers/identity/wrangler.personal.gen.toml"

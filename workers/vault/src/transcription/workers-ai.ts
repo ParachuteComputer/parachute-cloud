@@ -54,6 +54,7 @@ import {
   type TranscribeResult,
   type ProviderAvailability,
 } from "@openparachute/core/src/transcription/provider.js";
+import { HttpTranscriptionProvider, resolveTranscriptionHttpExtensions, type FetchLike } from "./http.js";
 
 /** The Workers AI transcription model (spike-validated). */
 export const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
@@ -210,16 +211,89 @@ export class WorkersAiProvider implements TranscriptionProvider {
 }
 
 /**
- * Resolve the Worker's configured transcription engine from `env` (T-701 W1).
- *
- * Today the sole cloud execution engine is Workers AI (`env.AI`); slice P2 will
- * add the external HTTP provider (`env.TRANSCRIPTION_URL`) here so capability
- * reporting (`transcriptionCapability`) and execution (`transcribeOne`) stay in
- * structural lockstep.
+ * The `http` engine's request timeout in the vault worker. The DO doesn't know a recording's length before it is
+ * transcribed, so the duration-scaled default would always be its 120 s floor and a long memo on a slow self-hosted
+ * whisper would time out on every try. Ten minutes stays under a Durable Object alarm's 15-minute wall-clock limit.
  */
-export function resolveTranscriptionProvider(env: {
+export const HTTP_TRANSCRIBE_TIMEOUT_MS = 10 * 60_000;
+
+export const TRANSCRIPTION_ENGINES = ["workers-ai", "http", "off"] as const;
+export type TranscriptionEngineName = (typeof TRANSCRIPTION_ENGINES)[number];
+
+export interface TranscriptionEnvLike {
   AI?: WorkersAiLike;
+  TRANSCRIPTION_ENGINE?: string;
   TRANSCRIPTION_URL?: string;
-}): TranscriptionProvider {
+  TRANSCRIPTION_TOKEN?: string;
+  TRANSCRIPTION_MODEL?: string;
+  TRANSCRIPTION_HTTP_EXTENSIONS?: string;
+}
+
+function offProvider(reason: string): TranscriptionProvider {
+  return {
+    name: "off",
+    async available() {
+      return { ok: false, code: "missing_provider", reason };
+    },
+    async transcribe() {
+      throw new TranscriptionError(reason, { code: "missing_provider", retriable: false });
+    },
+  };
+}
+
+/**
+ * Resolve the active transcription engine from Worker `env` (T-701 P2).
+ *
+ * Precedence:
+ *   1. Explicit `TRANSCRIPTION_ENGINE` (`"workers-ai" | "http" | "off"`).
+ *      Any unknown non-empty value fails closed as `"off"`.
+ *   2. Default when unset: `"workers-ai"` if `env.AI` is bound, else `"http"` if
+ *      `env.TRANSCRIPTION_URL` is non-empty, else `"off"`.
+ */
+export function resolveTranscriptionEngine(env: TranscriptionEnvLike): TranscriptionEngineName {
+  const explicit = env.TRANSCRIPTION_ENGINE?.trim().toLowerCase();
+  if (explicit) {
+    if (explicit === "workers-ai" || explicit === "http" || explicit === "off") return explicit;
+    return "off";
+  }
+  if (env.AI) return "workers-ai";
+  if (env.TRANSCRIPTION_URL?.trim()) return "http";
+  return "off";
+}
+
+/**
+ * Resolve the Worker's configured transcription provider from `env` (T-701 W1/P2).
+ *
+ * Used by both capability reporting (`transcriptionCapability`) and execution
+ * (`transcribeOne`) so readiness advertisement and execution stay in lockstep.
+ */
+export function resolveTranscriptionProvider(
+  env: TranscriptionEnvLike,
+  opts: { fetchImpl?: FetchLike } = {},
+): TranscriptionProvider {
+  const explicit = env.TRANSCRIPTION_ENGINE?.trim().toLowerCase();
+  if (explicit && explicit !== "workers-ai" && explicit !== "http" && explicit !== "off") {
+    return offProvider(
+      `unknown TRANSCRIPTION_ENGINE "${env.TRANSCRIPTION_ENGINE?.trim()}" (expected workers-ai, http, or off)`,
+    );
+  }
+  const engine = resolveTranscriptionEngine(env);
+  if (engine === "off") {
+    return offProvider(
+      explicit === "off"
+        ? "transcription is disabled (TRANSCRIPTION_ENGINE=off)"
+        : "no transcription engine configured",
+    );
+  }
+  if (engine === "http") {
+    return new HttpTranscriptionProvider({
+      url: env.TRANSCRIPTION_URL,
+      token: env.TRANSCRIPTION_TOKEN,
+      model: env.TRANSCRIPTION_MODEL,
+      httpExtensions: resolveTranscriptionHttpExtensions(env),
+      timeoutMs: HTTP_TRANSCRIBE_TIMEOUT_MS,
+      fetchImpl: opts.fetchImpl,
+    });
+  }
   return new WorkersAiProvider(env.AI, { maxBytes: MAX_TRANSCRIBE_BYTES });
 }
