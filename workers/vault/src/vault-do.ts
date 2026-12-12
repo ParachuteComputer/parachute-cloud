@@ -6745,7 +6745,8 @@ export class VaultDO extends DurableObject {
     // A write-back onto a failed row ends what the alarm, which applies the vault's audio retention, never finished;
     // apply it here instead. (A pending row is refused above.)
     const retention = this.config?.audio_retention ?? "keep";
-    const wasQueued = liveMeta.transcribe_status === "failed";
+    // As first read: a retry may have queued it again while this request ran, and this write-back still ends it.
+    const wasQueued = prevMeta.transcribe_status === "failed" || liveMeta.transcribe_status === "failed";
     if (wasQueued && (retention === "until_transcribed" || retention === "never")) {
       try { await this.discardFile(vaultName, attachment); } catch (e) {
         console.warn(`[transcript ${vaultName}] retention delete failed:`, errText(e));
