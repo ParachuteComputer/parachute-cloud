@@ -54,22 +54,26 @@ export function computeHttpTimeoutMs(
  * `TRANSCRIPTION_URL` → the POST endpoint, by the box's own rule (parachute-core
  * `transcription/providers/http.ts`): the URL is a base; a trailing `/` and a trailing `/v1` (the OpenAI SDK
  * `base_url` convention) are dropped, and `/v1/audio/transcriptions` is always appended. The same setting reaches the
- * same endpoint on a box and on a door.
+ * same endpoint on a box and on a door. (The door strips `/v1` from the path only, so a host named `v1` survives.)
  *
- * Returns `undefined` when missing, not http(s), or malformed.
+ * Refused (`undefined`, so the engine reports itself unavailable instead of failing every memo): missing, not
+ * http(s), malformed, any `?` or `#` (the appended path can't follow one), and a full endpoint ending in
+ * `/audio/transcriptions` (it would be doubled).
  */
 export function resolveHttpTranscriptionEndpoint(raw: string | undefined): string | undefined {
-  const base = (raw ?? "").trim().replace(/\/+$/, "").replace(/\/v1$/, "");
-  if (!base) return undefined;
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || /[?#]/.test(trimmed)) return undefined;
   let parsed: URL;
   try {
-    parsed = new URL(base);
+    parsed = new URL(trimmed);
   } catch {
     return undefined;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-  if (!parsed.hostname || parsed.search || parsed.hash) return undefined;
-  return `${base}/v1/audio/transcriptions`;
+  if (!parsed.hostname) return undefined;
+  const path = parsed.pathname.replace(/\/+$/, "").replace(/\/v1$/, "");
+  if (path.endsWith("/audio/transcriptions")) return undefined;
+  return `${parsed.origin}${path}/v1/audio/transcriptions`;
 }
 
 /**
@@ -228,7 +232,7 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
       return {
         ok: false,
         code: "missing_provider",
-        reason: "invalid TRANSCRIPTION_URL (must be an http:// or https:// base URL, without a query)",
+        reason: "invalid TRANSCRIPTION_URL (must be an http:// or https:// base URL such as https://whisper.example.com, without a query or the /audio/transcriptions path)",
       };
     }
     return { ok: true };
@@ -381,11 +385,11 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
       try {
         raw = await resp.json();
       } catch {
-        if (timedOut) {
-          throw new TranscriptionError(`transcription request timed out after ${effectiveTimeoutMs}ms`, {
-            code: "provider_timeout",
-            retriable: true,
-          });
+        if (timedOut || controller.signal.aborted) {
+          throw new TranscriptionError(
+            timedOut ? `transcription request timed out after ${effectiveTimeoutMs}ms` : "transcription request aborted",
+            { code: "provider_timeout", retriable: true },
+          );
         }
         throw new TranscriptionError("transcription server returned invalid JSON", {
           code: "provider_error",

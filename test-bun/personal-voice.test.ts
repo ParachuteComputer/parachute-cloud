@@ -76,7 +76,7 @@ describe("deploy/personal VOICE setting (T-701 P1/P2)", () => {
   });
 
   it("VOICE=http renders TRANSCRIPTION_ENGINE=http and TRANSCRIPTION_URL under [vars] with neither [ai] nor [limits]", () => {
-    const url = "https://whisper.example.com/v1/audio/transcriptions";
+    const url = "https://whisper.example.com";
     const r = render(`VOICE=http\nTRANSCRIPTION_URL=${url}`);
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
@@ -106,7 +106,11 @@ describe("deploy/personal VOICE setting (T-701 P1/P2)", () => {
   });
 
   it("VOICE=http takes a base URL, as a box does: a query or a backslash is refused (the model goes in TRANSCRIPTION_MODEL)", () => {
-    for (const url of ["https://whisper.example.com/v1/audio?model=large-v3&lang=en", "https://h.example/x\\u0041"]) {
+    for (const url of [
+      "https://whisper.example.com/v1/audio?model=large-v3&lang=en",
+      "https://h.example/x\\u0041",
+      "https://whisper.example.com/v1/audio/transcriptions",
+    ]) {
       const r = render(`VOICE=http\nTRANSCRIPTION_URL='${url}'`);
       expect(r.code, url).not.toBe(0);
       expect(r.err).toContain("refused: TRANSCRIPTION_URL");

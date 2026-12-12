@@ -244,7 +244,7 @@ describe("HttpTranscriptionProvider (T-701 P2)", () => {
     return { fetchImpl, calls };
   }
 
-  it("validates and normalizes URLs (bare origin, /v1, full endpoint, query string, rejects non-http)", () => {
+  it("normalizes a base URL by the box's rule (trailing / and /v1 dropped; query, fragment and full endpoint refused; non-http refused)", () => {
     // The box's rule: a base URL; a trailing "/" or "/v1" is dropped, "/v1/audio/transcriptions" always appended.
     const cases: [string, string][] = [
       ["https://api.openai.com", "https://api.openai.com/v1/audio/transcriptions"],
@@ -254,8 +254,18 @@ describe("HttpTranscriptionProvider (T-701 P2)", () => {
       ["http://127.0.0.1:8080/asr/", "http://127.0.0.1:8080/asr/v1/audio/transcriptions"],
     ];
     for (const [given, endpoint] of cases) expect(resolveHttpTranscriptionEndpoint(given), given).toBe(endpoint);
-    // A query can't survive the box's appended path: refused, not silently mangled.
-    expect(resolveHttpTranscriptionEndpoint("https://whisper.example.com?lang=en")).toBeUndefined();
+    expect(resolveHttpTranscriptionEndpoint("http://v1/")).toBe("http://v1/v1/audio/transcriptions");
+    // Refused, never mangled: a query or fragment (even empty) can't take the appended path, and a full endpoint
+    // would be doubled.
+    for (const bad of [
+      "https://whisper.example.com?lang=en",
+      "https://scribe.example.com/scribe?",
+      "https://h.example#",
+      "https://whisper.example.com/v1/audio/transcriptions",
+      "https://whisper.example.com/audio/transcriptions/",
+    ]) {
+      expect(resolveHttpTranscriptionEndpoint(bad), bad).toBeUndefined();
+    }
     expect(resolveHttpTranscriptionEndpoint(undefined)).toBeUndefined();
     expect(resolveHttpTranscriptionEndpoint("   ")).toBeUndefined();
     expect(resolveHttpTranscriptionEndpoint("ftp://whisper.example.com")).toBeUndefined();
@@ -440,6 +450,23 @@ describe("HttpTranscriptionProvider (T-701 P2)", () => {
       httpStatus: 503,
       retriable: true,
     });
+  });
+
+  it("a timeout while the body is still arriving is provider_timeout, not invalid JSON", async () => {
+    const slowBody: FetchLike = async (_url, init) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('{"text":"par'));
+            init?.signal?.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const p = new HttpTranscriptionProvider({ url: "https://asr.example", timeoutMs: 30, fetchImpl: slowBody });
+    await expect(
+      p.transcribe({ audio: new Uint8Array([1]), filename: "a.webm", mimeType: "audio/webm" }),
+    ).rejects.toMatchObject({ code: "provider_timeout", retriable: true });
   });
 
   it("maps timeout and external AbortSignal to retriable provider_timeout", async () => {
