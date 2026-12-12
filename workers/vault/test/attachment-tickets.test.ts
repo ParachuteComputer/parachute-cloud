@@ -7,7 +7,7 @@
  * parity of the spend envelope/refusals against REST's own error taxonomy.
  *
  * No tag-scope coverage here: a typed key's scope at the MCP door is
- * mcp-tag-scope.ts's (test/typed-keys.test.ts), and the `noteVisible`
+ * the engine's `mcp-scope.ts` (test/typed-keys.test.ts), and the `noteVisible`
  * predicate the mint tools accept is never wired on this door.
  */
 import { SELF, env, runInDurableObject } from "cloudflare:test";

@@ -234,7 +234,8 @@ describe("T-701 W5 §4.1: transcription.diarize hint, vault setting & capability
     });
     expect(a2Res.status).toBe(201);
     const a2 = (await a2Res.json()) as any;
-    expect((a2.fields ?? a2.metadata)?.transcribe_diarize).toBeUndefined();
+    // The engine records an explicit decline as "off" (core 17cc92b, rest/notes.ts), so the vault setting cannot turn it on.
+    expect((a2.fields ?? a2.metadata)?.transcribe_diarize).toBe("off");
 
     // 3. Invalid REST transcription.diarize → 400
     const badAttach = await op(v, `/api/notes/${note.id}/attachments`, {
@@ -560,6 +561,7 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
         status: "done",
         transcribe_diarize: "wanted",
         audio_seconds: 12,
+        source: "worker",
       });
       // Tag-scoped `work` socket MUST NEVER receive events for `private` note!
       await wsWork.expectSilence(150);
@@ -697,6 +699,7 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
           status: "done",
           transcribe_diarize: "done",
           audio_seconds: 15.5,
+          source: "writeback",
         });
       }
 

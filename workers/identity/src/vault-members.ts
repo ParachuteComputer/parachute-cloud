@@ -124,6 +124,20 @@ const readableDate = (iso: string) =>
  * address was proven. Its subject, or null. Never an app the person connected, never an app key.
  */
 export async function ownParachuteSubject(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<string | null> {
+  const got = await ownParachuteSignIn(db, req, deps, vaultName);
+  return got && !got.readOnly ? got.sub : null;
+}
+
+/**
+ * {@link ownParachuteSubject}, and also a read-only sign-in of the installed app (`readOnly: true`), which may read what
+ * concerns the person (their vault's brief) but changes nothing: a caller that takes it refuses every change with 403.
+ */
+export async function ownParachuteSignIn(
+  db: D1Database,
+  req: Request,
+  deps: OAuthDeps,
+  vaultName: string,
+): Promise<{ sub: string; readOnly: boolean } | null> {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
   if (!m) return null;
   let payload: Record<string, unknown>;
@@ -144,13 +158,13 @@ export async function ownParachuteSubject(db: D1Database, req: Request, deps: OA
   if (VAULT_ADMIN_CLIENTS.has(clientId)) {
     // the installed app's reserved client returns to a loopback port any program on the device can hold (cloud #425):
     // only its write or admin counts here, as only its admin manages keys (vaultAdminCredential)
-    if (!scopes.some((s) => s === `vault:${vaultName}:write` || s === `vault:${vaultName}:admin`)) return null;
-    return payload.sub;
+    const writes = scopes.some((s) => s === `vault:${vaultName}:write` || s === `vault:${vaultName}:admin`);
+    return { sub: payload.sub, readOnly: !writes };
   }
   // Parachute's own web app: its code lands only on Cloud's own page, so any level it holds is the person's own
   const client = await getClient(db, clientId);
   if (!client || !isOwnWebClient(client)) return null;
-  return payload.sub;
+  return { sub: payload.sub, readOnly: false };
 }
 
 /**

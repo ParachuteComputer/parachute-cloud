@@ -44,7 +44,6 @@ import { grantInForce, handleGrants, narrowToGrant } from "./grants.js";
 import { NO_TAG_SCOPE, type DoorHost, type EmbeddingCapability, type RestAuth, type RestContext, type TagScopeCtx, type WriteCtx } from "@openparachute/core/src/rest/host.js";
 import {
   buildNoteVisibility,
-  filterNotesByVisibility,
   noteVisibleWithSkillsPin,
   noteWithinTagScope,
   scopedCountFilterWithSkillsPin,
@@ -59,7 +58,7 @@ import { handleFindPath } from "@openparachute/core/src/rest/find-path.js";
 import { handleVault, descriptionNeedsAdmin } from "@openparachute/core/src/rest/vault.js";
 import { handleRecordsRest } from "@openparachute/core/src/rest/records.js";
 import { notesDeprecationHeaders, recordsRoute, type RecordsRoute } from "@openparachute/core/src/rest-records.js";
-import { scopeQueryParams, tagScopeFor } from "./cloud-scope.js";
+import { NO_PRIVATE_TAGS, scopeQueryParams, tagScopeFor } from "./cloud-scope.js";
 import { createCloudDoorHost } from "./cloud-door-host.js";
 import type { ProviderAvailability as TranscriptionAvailability } from "@openparachute/core/src/transcription/provider.js";
 import { handleView, VIEW_PATH, viewMethodNotAllowed, viewNotFound } from "./view.js";
@@ -98,22 +97,20 @@ import { restRouteName, typesRouteName } from "@openparachute/core/src/name-rout
 import { logServerError } from "./error-log.js";
 import { mcpWwwAuthenticate } from "./discovery.js";
 import { handleSubscribe } from "./live/subscribe.js";
-import { SubscriptionManager, WsSink, type SubscriptionHandle } from "./live/subscriptions.js";
-import { buildLiveMatcher, type LiveMatcher } from "@openparachute/core/src/live-match.js";
+import { SubscriptionManager, type SubscriptionHandle } from "./live/subscriptions.js";
 import {
   MAX_WS_SUBSCRIPTIONS,
   WS_AUTH_DEADLINE_MS,
-  WS_CLOSE,
-  RevocationTracker,
-  buildPendingAttachment,
-  buildSnapshotFrames,
-  parseAttachment,
+  createWsLiveSink,
   parseClientMessage,
+  prepareLiveSubscription,
+  sendLiveFrame,
   subscriptionCapResponse,
   urlFromQuery,
   validateWsSubscribeQuery,
-  type WsAttachment,
-} from "./live/ws-subscribe.js";
+  type PreparedLiveSubscription,
+} from "@openparachute/core/src/live/index.js";
+import { WS_CLOSE, RevocationTracker, buildPendingAttachment, parseAttachment, type WsAttachment } from "./live/ws-subscribe.js";
 import {
   buildAttachmentIndex,
   collectExportEntries,
@@ -886,9 +883,7 @@ export class VaultDO extends DurableObject {
     this._store.doorReleaseFile = (path, mode, noteId) => this.enqueueFileRelease(path, mode, noteId);
     this._store.noteErased = (noteId) => this.enqueueFileWork("erase", (vaultName) => this.eraseNoteFiles(vaultName, noteId));
     this._store.attachmentFileLinked = (path) => this.fileLinkedAgain(path);
-    this._subManager = new SubscriptionManager(this._store.hooks, {
-      resolveVault: () => this.config?.name ?? "",
-    });
+    this._subManager = new SubscriptionManager(this._store.hooks, { resolveVault: () => this.config?.name ?? "" });
     // Embedding-on-write arm (semantic search MVP, C2): any note create/
     // update arms the embedding alarm — cheap (just maybe-setAlarm, see
     // scheduleEmbeddingAlarm), so it costs nothing extra on the hot write
@@ -1803,7 +1798,7 @@ export class VaultDO extends DurableObject {
     // snapshot → upsert/remove over text/event-stream; the DO's own subscription
     // manager fans out from the post-commit hook (design §3.1).
     if (apiPath === "/subscribe") {
-      return handleSubscribe(request, this.store, vaultName, scope, this.subManager, this.liveGrant(auth.grant, auth.keyName));
+      return handleSubscribe(request, this.store, scope, this.subManager, auth.grant ? { id: auth.grant, keyName: auth.keyName ?? null } : undefined);
     }
 
     // Portable-markdown export — GET /api/export. Read-scoped; streams core's
@@ -2527,12 +2522,6 @@ export class VaultDO extends DurableObject {
     const noHistory = Boolean(auth.grant || skillsPin);
     if (!skillsPin && !noHistory) return base;
     return { ...base, skillsPin, noHistory };
-  }
-
-  /** A typed key's grant, for a live subscription: it closes once the grant is no longer in force. */
-  private liveGrant(grant: string | null | undefined, keyName: string | null | undefined): { id: string; inForce: () => boolean } | undefined {
-    if (!grant) return undefined;
-    return { id: grant, inForce: () => grantInForce(this.store, grant, keyName) !== null };
   }
 
   /**
@@ -4842,26 +4831,23 @@ export class VaultDO extends DurableObject {
       }
       if (att.state !== "ready") continue; // pending: registers on auth
 
-      const matcher = await this.buildMatcherFromQuery(att.q);
-      if (!matcher) {
+      // No snapshot on a wake (the client keeps its set): the engine's snapshot=none path builds the matcher and, for a
+      // narrowed socket (a typed key's, or a pinned pass's, T-641), seeds the ids it holds from an ids-only query (no
+      // record is read whole). A narrowed socket is told of a delete only for a record it holds.
+      const prepared = await this.prepareSocket(att, { wake: true });
+      if (prepared === "invalid") {
         this.closeWs(ws, WS_CLOSE.PROTOCOL, "invalid subscription query");
         continue;
       }
-      // A narrowed socket (a typed key's, or a pinned pass's, T-641) is told of a delete only for a record it holds. The
-      // held set isn't kept across hibernation (an attachment is too small for it), so it is read again: the records
-      // the query matches that this socket may see now, which is what the events since its snapshot left it holding.
-      let heldIds: string[] | undefined;
-      if (att.scoped || att.skillsPin) {
-        try {
-          const scope = att.scoped ? tagScopeFor(this.store, att.scoped) : NO_TAG_SCOPE;
-          const raw = await this.store.queryNotes({ ...matcher.opts, limit: Number.MAX_SAFE_INTEGER, offset: undefined });
-          heldIds = filterNotesByVisibility(this.store.db as never, raw, scope.allowed, scope.raw, att.skillsPin ?? null).map((n) => n.id);
-        } catch {
-          this.closeWs(ws, WS_CLOSE.PROTOCOL, "snapshot query failed");
-          continue;
-        }
+      if (prepared === "failed") {
+        this.closeWs(ws, WS_CLOSE.PROTOCOL, "snapshot query failed");
+        continue;
       }
-      const handle = this.registerWsSub(ws, matcher, att, heldIds);
+      if (prepared === "empty-scope") {
+        this.closeWs(ws, WS_CLOSE.FORBIDDEN, "scope names no type");
+        continue;
+      }
+      const handle = this.registerWsSub(ws, prepared, att);
       if (handle) this.wsSubs.set(ws, handle);
       else this.closeWs(ws, WS_CLOSE.PROTOCOL, "could not register subscription");
     }
@@ -5036,23 +5022,21 @@ export class VaultDO extends DurableObject {
     })();
     att = { ...att, q: scopedQ };
 
-    const matcher = await this.buildMatcherFromQuery(att.q);
-    if (!matcher) {
+    // Snapshot FIRST (await), from the engine: the scoped matching set, at most 5,000 records (`truncated: true`
+    // past that), the lean shape for `include_body=false`, and nothing read whole for `snapshot=none`.
+    const prepared = await this.prepareSocket({ ...att, scoped: auth.scoped_tags, skillsPin: auth.skills_pin ?? null }, { wake: false });
+    if (prepared === "invalid") {
       this.closeWs(ws, WS_CLOSE.PROTOCOL, "invalid subscription query");
       return;
     }
-
-    // Snapshot FIRST (await) — the complete scoped matching set, paging stripped
-    // (snapshot ⊇ live), mirroring the SSE route.
-    let snapshotNotes;
-    try {
-      const raw = await this.store.queryNotes({ ...matcher.opts, limit: Number.MAX_SAFE_INTEGER, offset: undefined });
-      snapshotNotes = filterNotesByVisibility(this.store.db as never, raw, scope.allowed, scope.raw, scope.skillsPin);
-    } catch {
+    if (prepared === "failed") {
       this.closeWs(ws, WS_CLOSE.PROTOCOL, "snapshot query failed");
       return;
     }
-    const frames = buildSnapshotFrames(snapshotNotes);
+    if (prepared === "empty-scope") {
+      this.closeWs(ws, WS_CLOSE.FORBIDDEN, "scope names no type");
+      return;
+    }
 
     // --- SYNCHRONOUS from here (no await) so no write interleaves between
     //     register and the snapshot flush.
@@ -5073,15 +5057,15 @@ export class VaultDO extends DurableObject {
     };
     ws.serializeAttachment(ready);
 
-    const handle = this.registerWsSub(ws, matcher, ready, snapshotNotes.map((n) => n.id));
+    const handle = this.registerWsSub(ws, prepared, ready);
     if (!handle) {
       this.closeWs(ws, WS_CLOSE.PROTOCOL, "could not register subscription");
       return;
     }
     this.wsSubs.set(ws, handle);
 
-    const sink = new WsSink(ws);
-    for (const frame of frames) if (!sink.sendRaw(frame)) break;
+    const sink = createWsLiveSink(ws);
+    for (const frame of prepared.frames) if (!sendLiveFrame(sink, frame)) break;
   }
 
   /**
@@ -5144,42 +5128,57 @@ export class VaultDO extends DurableObject {
     ws.serializeAttachment(updated);
   }
 
-  /** Register a WS subscription with the manager (no manager-cap accounting — the
-   *  WS cap is enforced at upgrade via getWebSockets; no flush tracking — the
-   *  runtime bounds the socket's outgoing buffer). */
-  private registerWsSub(ws: WebSocket, matcher: LiveMatcher, att: WsAttachment, heldIds?: string[]): SubscriptionHandle | null {
-    // A typed key's socket (T-476): the types it is held to, and its grant, kept on the attachment across hibernation.
-    const scope = att.scoped ? tagScopeFor(this.store, att.scoped) : NO_TAG_SCOPE;
-    const grant = this.liveGrant(att.grant, att.keyName);
+  /** Register a WS subscription with the manager (no manager-cap accounting — the WS cap is enforced at upgrade via
+   *  getWebSockets; no flush tracking — the runtime bounds the socket's outgoing buffer). A typed key's socket (T-476)
+   *  keeps its types, its grant and the key's name on the attachment across hibernation. */
+  private registerWsSub(ws: WebSocket, prepared: PreparedLiveSubscription, att: WsAttachment): SubscriptionHandle | null {
     return this.subManager.register({
-      vaultName: this.config!.name,
-      matcher,
-      tagScopeAllowed: scope.allowed,
-      tagScopeRaw: scope.raw,
+      matcher: prepared.matcher,
+      tagScopeAllowed: prepared.tagScopeAllowed,
+      tagScopeRaw: att.scoped ?? null,
       skillsPin: att.skillsPin ?? null,
-      ...(heldIds ? { heldIds } : {}),
-      ...(grant ? { grant } : {}),
-      sink: new WsSink(ws),
+      heldIds: prepared.heldIds,
+      lean: prepared.lean,
+      ...(att.grant ? { grant: att.grant, keyName: att.keyName ?? null } : {}),
+      sink: createWsLiveSink(ws),
       tracksFlush: false,
       countsTowardCap: false,
     });
+  }
+
+  /**
+   * The engine's start of a live subscription for a socket's stored query (`prepareLiveSubscription`). At auth it is
+   * the query's own snapshot mode; on a wake it is always `snapshot=none` (no snapshot is re-sent; a whole-vault socket
+   * reads nothing, a narrowed one seeds its held ids from an ids-only query).
+   */
+  private async prepareSocket(
+    att: WsAttachment,
+    opts: { wake: boolean },
+  ): Promise<PreparedLiveSubscription | "invalid" | "failed" | "empty-scope"> {
+    const validated = validateWsSubscribeQuery(urlFromQuery(att.q));
+    if ("error" in validated) return "invalid";
+    const scoped = att.scoped ?? null;
+    // A scope that names nothing sees nothing; the engine reads an empty list as the whole vault.
+    if (scoped !== null && scoped.length === 0) return "empty-scope";
+    try {
+      return await prepareLiveSubscription({
+        store: this.store,
+        queryOpts: validated.queryOpts,
+        includeContent: validated.includeContent,
+        snapshotNone: opts.wake || validated.snapshotNone,
+        tagScopeRaw: scoped,
+        skillsPin: att.skillsPin ?? null,
+        privateTags: NO_PRIVATE_TAGS,
+      });
+    } catch (e) {
+      return e instanceof Error && e.name === "QueryError" ? "invalid" : "failed";
+    }
   }
 
   /** Deserialize + version-check a socket's attachment (null on absent/bad). */
   private readAttachment(ws: WebSocket): WsAttachment | null {
     try {
       return parseAttachment(ws.deserializeAttachment());
-    } catch {
-      return null;
-    }
-  }
-
-  /** Build a LiveMatcher from a stored raw query string (null on invalid). */
-  private async buildMatcherFromQuery(q: string): Promise<LiveMatcher | null> {
-    const validated = validateWsSubscribeQuery(urlFromQuery(q));
-    if ("error" in validated) return null;
-    try {
-      return await buildLiveMatcher(this.store, validated.queryOpts);
     } catch {
       return null;
     }
@@ -5256,9 +5255,7 @@ export class VaultDO extends DurableObject {
     // lost). `shutdown()` would close every sink → close the client sockets,
     // which an eviction never does.
     this.subManager.detachHooks();
-    this.subManager = new SubscriptionManager(this.store.hooks, {
-      resolveVault: () => this.config?.name ?? "",
-    });
+    this.subManager = new SubscriptionManager(this.store.hooks, { resolveVault: () => this.config?.name ?? "" });
     this.wsSubs = new Map();
     this.subsRehydrated = false;
   }
@@ -5353,7 +5350,7 @@ export class VaultDO extends DurableObject {
    *  `transcribe: true` request is immediately marked unavailable (no engine bound, T-701 W1/W5). */
   private async handleTranscriptionUnavailable(vaultName: string, attachment: Attachment): Promise<void> {
     const meta = (attachment.metadata as Record<string, unknown> | undefined) ?? {};
-    await this.broadcastAttachmentTranscribed(vaultName, attachment, meta, "failed");
+    await this.broadcastAttachmentTranscribed(vaultName, attachment, meta, "failed", "attach");
     if ((this.config?.audio_retention ?? "keep") === "never") {
       try { await this.discardFile(vaultName, attachment); } catch { /* best-effort */ }
     }
@@ -6261,7 +6258,7 @@ export class VaultDO extends DurableObject {
     if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
 
     // --- Live WS notification (T-701 §4.3): broadcast `attachment.transcribed` to in-scope subscribers.
-    await this.broadcastAttachmentTranscribed(vaultName, attachment, doneMeta, "done");
+    await this.broadcastAttachmentTranscribed(vaultName, attachment, doneMeta, "done", "worker");
 
     // --- Retention: drop the R2 audio (+ decrement the storage meter) on
     // "until_transcribed"/"never"; keep the attachment row so the transcript
@@ -6387,17 +6384,16 @@ export class VaultDO extends DurableObject {
 
   /**
    * Broadcast `attachment.transcribed` over live WebSockets when an attachment reaches terminal `done` or `failed`
-   * (T-701 §4.3). Enforces tag-scope, `skills_pin`, grant validity, and query matching via `SubscriptionManager`.
+   * (T-701 §4.3). Grant, tag scope, `skills_pin` and the query are checked by the engine (`LiveHub.dispatchAttachmentTranscribed`).
    */
   private async broadcastAttachmentTranscribed(
     vaultName: string,
     attachment: Attachment,
     meta: Record<string, unknown>,
     status: "done" | "failed",
+    source: "worker" | "attach" | "writeback",
   ): Promise<void> {
     if (this.subManager.size === 0) return;
-    const note = await this.store.getNote(attachment.noteId).catch(() => null);
-    if (!note) return;
     const diarize =
       meta.transcribe_diarize === "wanted" || meta.transcribe_diarize === "done"
         ? meta.transcribe_diarize
@@ -6406,17 +6402,23 @@ export class VaultDO extends DurableObject {
       typeof meta.transcribe_audio_seconds === "number" && Number.isFinite(meta.transcribe_audio_seconds)
         ? meta.transcribe_audio_seconds
         : null;
-    this.subManager.broadcastAttachmentTranscribed(this.store, note, {
-      vault: vaultName,
-      note_id: note.id,
-      note_path: note.path ?? null,
-      attachment_id: attachment.id,
-      path: attachment.path,
-      mime_type: attachment.mimeType,
-      status,
-      transcribe_diarize: diarize,
-      audio_seconds: audioSeconds,
-    });
+    const note = await this.store.getNote(attachment.noteId).catch(() => null);
+    if (!note) return;
+    await this.subManager.dispatchAttachmentTranscribed(
+      {
+        vault: vaultName,
+        note_id: note.id,
+        note_path: note.path ?? null,
+        attachment_id: attachment.id,
+        path: attachment.path,
+        mime_type: attachment.mimeType,
+        status,
+        transcribe_diarize: diarize,
+        audio_seconds: audioSeconds,
+        source,
+      },
+      this.store,
+    );
   }
 
   /**
@@ -6728,7 +6730,7 @@ export class VaultDO extends DurableObject {
       }
     }
 
-    await this.broadcastAttachmentTranscribed(vaultName, attachment, doneMeta, "done");
+    await this.broadcastAttachmentTranscribed(vaultName, attachment, doneMeta, "done", "writeback");
 
     const updated = (await this.store.getAttachment(attachment.id)) ?? { ...attachment, metadata: doneMeta };
     return json(updated, 200);
@@ -6753,7 +6755,7 @@ export class VaultDO extends DurableObject {
       { skillAuthority: "owner-below-door" },
     );
     if (this.config?.name) {
-      await this.broadcastAttachmentTranscribed(this.config.name, attachment, failedMeta, "failed");
+      await this.broadcastAttachmentTranscribed(this.config.name, attachment, failedMeta, "failed", "worker");
     }
   }
 
@@ -6807,7 +6809,7 @@ export class VaultDO extends DurableObject {
         keepStub,
       );
     }
-    await this.broadcastAttachmentTranscribed(vaultName, attachment, failedMeta, "failed");
+    await this.broadcastAttachmentTranscribed(vaultName, attachment, failedMeta, "failed", "worker");
     if ((this.config?.audio_retention ?? "keep") === "never") {
       try { await this.discardFile(vaultName, attachment); } catch { /* best-effort */ }
     }

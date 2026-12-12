@@ -63,6 +63,25 @@ describe("repo shape", () => {
     }
   });
 
+  test("live queries are the engine's: Cloud keeps no copy of the query check, snapshot framing or fan-out (T-700 C-4)", () => {
+    // core live/ (validateWsSubscribeQuery, prepareLiveSubscription, buildSnapshotFrames, LiveHub / decideNoteEvent)
+    // decides what a subscriber is sent; Cloud's live/ only wires the DO and renders SSE.
+    const live = tracked.filter((f) => /^workers\/vault\/src\/(live\/.*|vault-do)\.ts$/.test(f));
+    for (const f of live) {
+      const text = readFileSync(join(ROOT, f), "utf8");
+      expect(
+        /\bfunction (validateWsSubscribeQuery|buildSnapshotFrames|parseClientMessage|decideNoteEvent|urlFromQuery)\b|\bclass (WsSink|SseSink)\b/.test(text),
+        f,
+      ).toBe(false);
+    }
+    const manager = readFileSync(join(ROOT, "workers/vault/src/live/subscriptions.ts"), "utf8");
+    expect(manager).toMatch(/import \{[^}]*\bLiveHub\b[^}]*\} from "@openparachute\/core\/src\/live\/index\.js"/);
+    const sse = readFileSync(join(ROOT, "workers/vault/src/live/subscribe.ts"), "utf8");
+    expect(sse).toMatch(/import \{[^}]*\bprepareLiveSubscription\b[^}]*\} from "@openparachute\/core\/src\/live\/index\.js"/);
+    const vaultDo = readFileSync(join(ROOT, "workers/vault/src/vault-do.ts"), "utf8");
+    expect(vaultDo).toMatch(/\bprepareLiveSubscription\b[^;]*from "@openparachute\/core\/src\/live\/index\.js"/s);
+  });
+
   test("workers/ tracks the four workers, and no folder there, tracked or not, is a copy of one", () => {
     const trackedWorkers = [...new Set(tracked.filter((f) => f.startsWith("workers/")).map((f) => f.split("/")[1]))].sort();
     expect(trackedWorkers).toEqual(["app-redirect", "identity", "notes-redirect", "vault"]);

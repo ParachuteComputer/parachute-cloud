@@ -72,7 +72,7 @@ export interface AuthResult {
   /**
    * null = unscoped. A token's own `permissions.scoped_tags` claim is parsed (cloud#278) and refused; a scope reaches
    * a handler only from the key's grant (T-476 typed keys, grants.ts), and the engine's REST handlers enforce it
-   * (core `rest/scope.ts`), as do MCP (mcp-tag-scope.ts), live queries and storage.
+   * (core `rest/scope.ts`), as do MCP (core `mcp-scope.ts`), live queries (core `live/`) and storage.
    */
   scoped_tags: string[] | null;
   actor: string | null;

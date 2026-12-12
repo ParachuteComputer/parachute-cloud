@@ -7,7 +7,7 @@
  *
  *   GET|PUT /account/vaults/<vault>/brief   {for?: string|null, main?: boolean, follow?: string|null, from?: string}
  *       The person's own line on what a vault is for, their main vault, and their working-rules opt-in (`follow`).
- *       Said by the person: a token their own Parachute holds for that vault (vault-members.ts ownParachuteSubject),
+ *       Said by the person: a token their own Parachute holds for that vault (vault-members.ts ownParachuteSignIn),
  *       or their own account token. Never an app they connected, never the account door's own connection (what an AI
  *       holds), so an AI can't rewrite what it is told or opt itself into working rules. Owner or member in force;
  *       each person's words and consent record are their own.
@@ -79,7 +79,7 @@ import { frontDoorOrigin, htmlResponse, isSameOriginRequest, jsonResponse, resol
 import { sessionUser } from "./session-user.ts";
 import { esc, page } from "./ui.ts";
 import { callVaultApi } from "./vault-call.ts";
-import { endMember, membersOf, namesFor, ownParachuteSubject, type MemberRow } from "./vault-members.ts";
+import { endMember, membersOf, namesFor, ownParachuteSignIn, type MemberRow } from "./vault-members.ts";
 import { getVault, memberLevel, type Vault } from "./vaults.ts";
 
 type Can = "read" | "write";
@@ -824,7 +824,12 @@ function briefSkillsPayload(follows: FollowsRecord | null, live: SkillsSnapshot 
 export async function handleVaultWords(db: D1Database, req: Request, deps: OAuthDeps, vaultName: string): Promise<Response> {
   if (req.method !== "GET" && req.method !== "PUT") return err(405, "method_not_allowed", "use GET or PUT");
   // The person: a token their own Parachute holds for this vault, else their own account token (never an app's).
-  let sub = await ownParachuteSubject(db, req, deps, vaultName);
+  // A read-only sign-in of the installed app reads the brief and changes nothing (the box's answer: 403 on a change).
+  const signIn = await ownParachuteSignIn(db, req, deps, vaultName);
+  if (signIn?.readOnly && req.method !== "GET") {
+    return err(403, "insufficient_scope", "a read-only sign-in can read what an AI is told about this vault, not change it");
+  }
+  let sub = signIn?.sub ?? null;
   if (!sub) {
     const auth = await requireAccount(db, req, deps, "admin");
     if (!auth.ok) return withAnyOrigin(auth.response);

@@ -11,7 +11,8 @@
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 import { base, createNote, freshVault, mintToken, op, OP } from "./helpers.ts";
-import { MAX_WS_SUBSCRIPTIONS, WS_CLOSE } from "../src/live/ws-subscribe.ts";
+import { MAX_WS_SUBSCRIPTIONS } from "@openparachute/core/src/live/index.js";
+import { WS_CLOSE } from "../src/live/ws-subscribe.ts";
 import { SubscriptionManager } from "../src/live/subscriptions.ts";
 
 // ---------------------------------------------------------------------------
@@ -247,14 +248,13 @@ describe("ws-subscribe — per-vault cap", () => {
 });
 
 describe("ws-subscribe — error-body parity WS ⇄ SSE (drift guard)", () => {
-  // The search/near 400 bodies + the 503 cap body are DUPLICATED between the SSE
-  // route (subscribe.ts) and the WS binding (ws-subscribe.ts) — byte-identical
-  // today, but only `.code` was asserted, so a future edit to one copy would go
-  // uncaught. These diff the FULL bodies across both real transports.
+  // Both routes take the engine's query check and cap answer (core live/query.ts, T-700 C-4). These diff the
+  // FULL bodies across both real transports, so a route that grew its own copy again is caught.
 
   for (const { name, query } of [
     { name: "search", query: "?search=foo" },
     { name: "near", query: "?near[note_id]=abc" },
+    { name: "snapshot", query: "?snapshot=bogus" },
   ]) {
     it(`${name} 400: WS body === SSE body (byte-for-byte)`, async () => {
       const v = freshVault();
@@ -468,4 +468,109 @@ describe("ws-subscribe — simulated eviction (the hibernation gate, local)", ()
     });
     h.close();
   });
+});
+
+/** Write `n` records tagged `tag` straight into the vault's store (fast; for the snapshot ceiling). */
+async function seedRecords(v: string, n: number, tag: string): Promise<void> {
+  await createNote(v, { content: "first", tags: [tag] }); // makes the vault
+  await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
+    for (let i = 1; i < n; i++) await inst.store.createNote(`record ${i}`, { tags: [tag] });
+  });
+}
+
+describe("ws-subscribe — the engine's live start (T-700 C-4)", () => {
+  it("include_body=false holds across a wake: the snapshot and every later upsert are lean", async () => {
+    const v = freshVault();
+    await createNote(v, { content: "body before", tags: ["watch"] });
+    const { h, snapshot } = await openAuthed(v, "?tag=watch&include_body=false");
+    expect(snapshot).toHaveLength(1);
+    expect(snapshot[0].content).toBeUndefined();
+
+    await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
+      await inst.__simulateEviction();
+    });
+    await createNote(v, { content: "body after", tags: ["watch"] });
+    const ev = await h.nextMessage();
+    expect(ev.type).toBe("upsert");
+    expect(ev.note.id).toBeTruthy();
+    expect(ev.note.content).toBeUndefined();
+
+    // The same query with bodies on carries the body (the lean shape is the flag's doing).
+    const full = await openAuthed(v, "?tag=watch");
+    expect(full.snapshot.find((n: any) => n.content === "body after")).toBeTruthy();
+    full.h.close();
+    h.close();
+  });
+
+  it("snapshot=none sends the one empty frame, then live changes", async () => {
+    const v = freshVault();
+    await createNote(v, { content: "already here", tags: ["watch"] });
+    const res = await openWs(v, "?tag=watch&snapshot=none");
+    const h = attach(res);
+    h.send({ type: "auth", token: OP });
+    expect(await h.nextMessage()).toEqual({ type: "snapshot", mode: "none", notes: [], done: true });
+    await createNote(v, { content: "new one", tags: ["watch"] });
+    const ev = await h.nextMessage();
+    expect(ev).toMatchObject({ type: "upsert", note: { content: "new one" } });
+    h.close();
+  });
+
+  it("a narrowed snapshot=none socket holds the matching ids: told of a delete it never saw in a snapshot", async () => {
+    const v = freshVault();
+    const kept = await createNote(v, { content: "never snapshotted", tags: ["watch"] });
+    const token = await mintToken({ vault: v, scopes: `vault:${v}:read`, permissions: { skills_pin: "none" } });
+    const res = await openWs(v, "?tag=watch&snapshot=none");
+    const h = attach(res);
+    h.send({ type: "auth", token });
+    expect(await h.nextMessage()).toEqual({ type: "snapshot", mode: "none", notes: [], done: true });
+    expect((await op(v, `/api/notes/${kept.id}`, { method: "DELETE" })).status).toBe(200);
+    expect(await h.nextMessage()).toMatchObject({ type: "remove", id: kept.id });
+    h.close();
+  });
+
+  it("a wake reads no record whole: a narrowed socket's held ids come from an ids-only query", async () => {
+    const v = freshVault();
+    const kept = await createNote(v, { content: "held", tags: ["watch"] });
+    const token = await mintToken({ vault: v, scopes: `vault:${v}:read`, permissions: { skills_pin: "none" } });
+    const { h } = await openAuthed(v, "?tag=watch", token);
+
+    await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
+      await inst.__simulateEviction();
+      const store = inst.store;
+      const reads: string[] = [];
+      const orig = { queryNotes: store.queryNotes, getNotes: store.getNotes, getNote: store.getNote };
+      store.queryNotes = (...a: any[]) => (reads.push("queryNotes"), orig.queryNotes.apply(store, a));
+      store.getNotes = (...a: any[]) => (reads.push("getNotes"), orig.getNotes.apply(store, a));
+      store.getNote = (...a: any[]) => (reads.push("getNote"), orig.getNote.apply(store, a));
+      try {
+        await inst.ensureSubscriptionsRehydrated();
+      } finally {
+        Object.assign(store, orig);
+      }
+      expect(reads).toEqual([]);
+      expect(await inst.__wsSubCount()).toBe(1);
+    });
+
+    expect((await op(v, `/api/notes/${kept.id}`, { method: "DELETE" })).status).toBe(200);
+    expect(await h.nextMessage()).toMatchObject({ type: "remove", id: kept.id });
+    h.close();
+  });
+
+  it("a full snapshot stops at 5,000 records and says so (truncated: true)", async () => {
+    const v = freshVault();
+    await seedRecords(v, 5_001, "bulk");
+    const res = await openWs(v, "?tag=bulk&include_body=false");
+    const h = attach(res);
+    h.send({ type: "auth", token: OP });
+    const frames: any[] = [];
+    for (;;) {
+      const m = await h.nextMessage(60_000);
+      frames.push(m);
+      if (m.done) break;
+    }
+    expect(frames.reduce((n, f) => n + f.notes.length, 0)).toBe(5_000);
+    expect(frames.at(-1).truncated).toBe(true);
+    expect(frames.slice(0, -1).every((f) => f.truncated === undefined)).toBe(true);
+    h.close();
+  }, 120_000);
 });
