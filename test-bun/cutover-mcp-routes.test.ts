@@ -118,6 +118,8 @@ function makeRehearsal(name: string, opts: {
   failSmokeProd?: boolean;
   /** The normal release (no route cutover): the new commit changes no trigger, and the real deploy-prod.sh runs. */
   normal?: boolean;
+  /** Override the lines written to staging SUMMARY.txt (default: all required suites PASS for wantSha). */
+  stagingSummary?: (wantSha: string) => string[];
   routes?: Array<{ id: string; pattern: string; script: string }>;
 } = {}) {
   const root = join(tmp, `rehearsal-${name}`);
@@ -230,18 +232,20 @@ function makeRehearsal(name: string, opts: {
   runGit(cloud, ["fetch", "-q", "origin"]);
 
   // Staging SUMMARY.txt matching prod-job.sh's requirements.
+  const defaultSummary = [
+    `cloud ${wantSha} on staging: ok`,
+    "PASS deploy-staging ok",
+    "PASS health-proof ok",
+    "PASS health-report-d1 ok",
+    "PASS t412-rows ok",
+    "PASS smoke-staging ok",
+    "PASS opimport ok",
+    "PASS one-deploy ok",
+    "PASS door-contracts ok",
+  ];
   writeFileSync(
     join(stg, "SUMMARY.txt"),
-    [
-      `cloud ${wantSha} on staging: ok`,
-      "PASS deploy-staging ok",
-      "PASS health-proof ok",
-      "PASS health-report-d1 ok",
-      "PASS t412-rows ok",
-      "PASS smoke-staging ok",
-      "PASS opimport ok",
-      "PASS one-deploy ok",
-    ].join("\n") + "\n",
+    (opts.stagingSummary ? opts.stagingSummary(wantSha) : defaultSummary).join("\n") + "\n",
   );
 
   // Operator email file (non-example.com).
@@ -705,7 +709,7 @@ describe("T-573 full cutover rehearsal through prod-job.sh", () => {
     });
     expect(r.exitCode).toBe(2);
     expect(fx.routes()).toHaveLength(3);
-  });
+  }, 60_000);
 
   it("executes exact zero-downtime order: identity deploy -> delete 2 /mcp* routes -> vault deploy -> EXPECT_MY_MCP=account smoke-prod", () => {
     const fx = makeRehearsal("happy-path");
@@ -736,7 +740,7 @@ describe("T-573 full cutover rehearsal through prod-job.sh", () => {
     // Sealed workers-routes-write child key was used, and secret never appeared in argv.
     expect(ev).toContain("SEALED:workers-routes-write");
     expect(fx.curlArgv()).not.toContain(fx.secretToken);
-  });
+  }, 60_000);
 
   it("on vault deploy failure after route deletion, restores both deleted routes FIRST before rolling back workers", () => {
     const fx = makeRehearsal("rollback-vault-fail", { failVaultDeploy: true });
@@ -768,7 +772,7 @@ describe("T-573 full cutover rehearsal through prod-job.sh", () => {
       [ROUTE_1, "parachute-vault-do"],
       [KEEP_ROUTE, "parachute-vault-do"],
     ]);
-  });
+  }, 60_000);
 
   it("on smoke-prod failure after full deploy, restores both deleted routes FIRST before rolling back workers", () => {
     const fx = makeRehearsal("rollback-smoke-fail", { failSmokeProd: true });
@@ -796,7 +800,7 @@ describe("T-573 full cutover rehearsal through prod-job.sh", () => {
       [ROUTE_1, "parachute-vault-do"],
       [KEEP_ROUTE, "parachute-vault-do"],
     ]);
-  });
+  }, 60_000);
 });
 
 // The normal release (no route cutover): prod-job.sh runs the real deploy-prod.sh, which runs D1 migrations, then
@@ -857,5 +861,84 @@ describe("prod-job.sh normal release through the real deploy-prod.sh", () => {
     expect(ev.some((e) => e.includes("parachute-identity") && e.startsWith("WRANGLER:versions"))).toBe(false);
     expect(ev.some((e) => e.startsWith("WRANGLER:rollback"))).toBe(false);
     expect(readFileSync(join(fx.evid, "log.txt"), "utf8")).toContain("failed before any worker changed");
+  }, 60_000);
+});
+
+describe("prod-job.sh staging evidence gate (door-contracts)", () => {
+  const baseSuites = (sha: string) => [
+    `cloud ${sha} on staging: ok`,
+    "PASS deploy-staging ok",
+    "PASS health-proof ok",
+    "PASS health-report-d1 ok",
+    "PASS t412-rows ok",
+    "PASS smoke-staging ok",
+    "PASS opimport ok",
+    "PASS one-deploy ok",
+  ];
+  const runJob = (fx: ReturnType<typeof makeRehearsal>) =>
+    Bun.spawnSync(["bash", join(fx.cloud, "scripts/release/prod-job.sh"), fx.cloud, fx.wantSha, fx.evid, fx.stg], {
+      env: fx.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+  it("refuses (exit 2) before any Cloudflare call when door-contracts PASS line is absent", () => {
+    const fx = makeRehearsal("door-contracts-missing", {
+      normal: true,
+      stagingSummary: (sha) => baseSuites(sha),
+    });
+    const r = runJob(fx);
+    expect(r.exitCode).toBe(2);
+    expect(r.stderr.toString()).toContain("staging has no PASS for door-contracts");
+    expect(readFileSync(join(fx.evid, "exit-code.txt"), "utf8").trim()).toBe("2");
+    expect(fx.events()).toEqual([]);
+  }, 60_000);
+
+  for (const failLine of ["FAIL door-contracts diff on cloud", "FAILED door-contracts diff on cloud"]) {
+    it(`refuses (exit 2) before any Cloudflare call on "${failLine}"`, () => {
+      const tag = failLine.startsWith("FAILED") ? "failed" : "fail";
+      const fx = makeRehearsal(`door-contracts-${tag}`, {
+        normal: true,
+        stagingSummary: (sha) => [...baseSuites(sha), failLine],
+      });
+      const r = runJob(fx);
+      expect(r.exitCode).toBe(2);
+      expect(r.stderr.toString()).toContain("staging has a FAIL:");
+      expect(readFileSync(join(fx.evid, "exit-code.txt"), "utf8").trim()).toBe("2");
+      expect(fx.events()).toEqual([]);
+    }, 60_000);
+  }
+
+  it("refuses (exit 2) before any Cloudflare call when a FAIL line accompanies PASS door-contracts", () => {
+    const fx = makeRehearsal("door-contracts-mixed", {
+      normal: true,
+      stagingSummary: (sha) => [...baseSuites(sha), "PASS door-contracts ok", "FAIL door-contracts retry"],
+    });
+    const r = runJob(fx);
+    expect(r.exitCode).toBe(2);
+    expect(r.stderr.toString()).toContain("staging has a FAIL:");
+    expect(fx.events()).toEqual([]);
+  }, 60_000);
+
+  it("refuses (exit 2) when only a prefix-matching suite name is present", () => {
+    const fx = makeRehearsal("door-contracts-prefix", {
+      normal: true,
+      stagingSummary: (sha) => [...baseSuites(sha), "PASS door-contracts-extra ok"],
+    });
+    const r = runJob(fx);
+    expect(r.exitCode).toBe(2);
+    expect(r.stderr.toString()).toContain("staging has no PASS for door-contracts");
+    expect(fx.events()).toEqual([]);
+  }, 60_000);
+
+  it("accepts PASS door-contracts and ships cleanly (exit 0)", () => {
+    const fx = makeRehearsal("door-contracts-pass", {
+      normal: true,
+      stagingSummary: (sha) => [...baseSuites(sha), "PASS door-contracts (cloud, personal)"],
+    });
+    const r = runJob(fx);
+    expect(r.exitCode, `stdout:\n${r.stdout.toString()}\nstderr:\n${r.stderr.toString()}`).toBe(0);
+    expect(fx.events()).toContain(`WRANGLER:versions-deploy:parachute-vault-do:${NEW_VAULT}`);
+    expect(fx.events()).toContain(`WRANGLER:versions-deploy:parachute-identity:${NEW_ID}`);
   }, 60_000);
 });

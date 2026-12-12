@@ -18,7 +18,9 @@ is on its own account (Parachute Staging, `scripts/staging-account.env`), so the
 window with no card of its own; production keeps one card per deploy.
 
 - **Staging job and suites:** `staging-train-job.sh` in the T-478 worktree (`~/Code/wt/cloud09-deploy/tools/`, copied
-  from T-413's `~/Code/wt/cloud-train`). It writes the `SUMMARY.txt` that `prod-job.sh` requires.
+  from T-413's `~/Code/wt/cloud-train`). It writes the `SUMMARY.txt` that `prod-job.sh` requires. Since T-700 C-0
+  `prod-job.sh` also requires a `PASS door-contracts` line (`scripts/door-parity.sh` passing on the staged commit):
+  the staging job must run it and write that line, or every production release refuses.
 - **Card line and payload:** `~/Code/wt/cloud09-deploy/CARD.md`, `tools/prod-09-job.sh` (the env inputs) and
   `tools/job-prod-09.json`.
 - **Harness:** `tools/test/prod-job.test.sh` in the same worktree. It runs the real `deploy-prod.sh` with fake
