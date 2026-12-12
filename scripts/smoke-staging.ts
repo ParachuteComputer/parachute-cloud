@@ -3118,7 +3118,7 @@ async function workingRulesFlow(o: {
     body: JSON.stringify({
       content: `Write in short sentences. ${RULE_V1}`,
       metadata: { description: "How we work here" },
-      tags: { add: ["skill"] },
+      tags: { add: ["parachute/skill"] },
       if_updated_at: note.updatedAt ?? note.createdAt,
       if_skills_rev: s0.body.rev,
     }),
@@ -3140,8 +3140,8 @@ async function workingRulesFlow(o: {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      // `tag`, not `type`: in a fresh vault `skill` is a plain tag ("not a type" refuses a type filter)
-      params: { name: "query-records", arguments: { vault: v, tag: "skill", include_body: true } },
+      // Schema 34: the working rules are the built-in type `parachute/skill` (a bare `skill` is refused, old_platform_name)
+      params: { name: "query-records", arguments: { vault: v, type: "parachute/skill", include_body: true } },
     }, "/mcp");
     const j = (await r.json().catch(() => ({}))) as any;
     const text: string = j.result?.content?.[0]?.text ?? "";

@@ -17,6 +17,7 @@
 #   - a deployed schema NEWER than this checkout's: refused (it would put an older vault worker over migrated vaults).
 # Exit 0 go on, 2 refused (nothing deployed). Nothing secret printed: tokens live in a temp dir, removed on exit.
 set -uo pipefail
+command -v python3 >/dev/null 2>&1 || { echo "schema guard: python3 is needed to read the vaults' answers and exports; install it, then deploy again" >&2; exit 2; }
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ID="${1:?identity origin}"; ID="${ID%/}"; V="${2:?vault origin}"; V="${V%/}"
 TARGET="${3:?target schema}"; PRIVATE="${4:?private dir}"

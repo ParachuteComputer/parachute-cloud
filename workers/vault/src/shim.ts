@@ -88,8 +88,9 @@ function coreCaller(): string | undefined {
  * The engine's scoped full-text search (core notes.ts `searchVisibleOnly`) ranks a typed key's matches in a throwaway
  * FTS5 table it makes as `temp.visible_search_<n>` and drops in the same synchronous call. Durable Object SQLite
  * refuses the temp schema (SQLITE_AUTH), so here that one table lives in the main schema under the same name for the
- * length of the call: the make, fill, rank and drop run with no await between them, so no other request sees it. A
- * table left behind by a crash mid-call is dropped before the next one is made. Only names of that exact shape are
+ * length of the call: the make, fill, rank and drop run with no await between them, so no other request sees it. It
+ * costs real writes (every visible match is copied in), and a table left behind by a crash mid-call is dropped only
+ * when its own number comes round again (the engine numbers them per isolate). Only names of that exact shape are
  * moved; any other `temp.` stays refused. Remove once the engine ranks without a temp table (T-700 C-2 open item).
  */
 const SCRATCH_TEMP_RE = /\btemp\.(visible_search_\d+)\b/g;
