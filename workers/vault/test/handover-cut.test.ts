@@ -98,12 +98,14 @@ describe("a handover's owner cut at the vault", () => {
     expect((await call(v, "/api/notes?limit=1", await person(v, BAKERY))).status).toBe(401);
   });
 
-  it("ends a live stream the old owner opened before the handover", async () => {
+  it("ends a live stream the old owner opened before the handover, and only theirs (R4-P2-04)", async () => {
     const v = freshVault("handed");
     const stream = await call(v, "/api/subscribe", await person(v, MARA));
     expect(stream.status).toBe(200);
     const reader = stream.body!.getReader();
     await reader.read(); // the snapshot: the stream is open
+    const other = (await call(v, "/api/subscribe", await person(v, "user-cy"))).body!.getReader();
+    await other.read();
     expect((await cut(v, MARA)).status).toBe(200);
     // The bakery writes; Mara's stream must have ended, not carry the write.
     await call(v, "/api/notes", await person(v, BAKERY), { method: "POST", body: JSON.stringify({ content: "Fernhill rye (made up)" }) });
@@ -116,6 +118,14 @@ describe("a handover's owner cut at the vault", () => {
       seen.push(new TextDecoder().decode(r.value));
     }
     expect(seen.join("")).not.toContain("Fernhill rye");
+    // Another account's stream on the vault stayed open and carries the write.
+    let kept = "";
+    while (!kept.includes("Fernhill rye")) {
+      const r = await Promise.race([other.read(), new Promise<null>((res) => setTimeout(() => res(null), 5000))]);
+      if (r === null || r.done) throw new Error("another account's stream was ended by the handover");
+      kept += new TextDecoder().decode(r.value);
+    }
+    await other.cancel().catch(() => {});
   });
 
   it("a stale or repeated push leaves the current owner's stream open", async () => {

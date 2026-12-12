@@ -1812,7 +1812,7 @@ export class VaultDO extends DurableObject {
     // snapshot → upsert/remove over text/event-stream; the DO's own subscription
     // manager fans out from the post-commit hook (design §3.1).
     if (apiPath === "/subscribe") {
-      return handleSubscribe(request, this.store, scope, this.subManager, auth.grant ? { id: auth.grant, keyName: auth.keyName ?? null } : undefined);
+      return handleSubscribe(request, this.store, scope, this.subManager, auth.grant ? { id: auth.grant, keyName: auth.keyName ?? null } : undefined, auth.actor);
     }
 
     // Portable-markdown export — GET /api/export. Read-scoped; streams core's
@@ -2569,10 +2569,10 @@ export class VaultDO extends DurableObject {
     if (!subject(body.from) || !subject(body.to) || body.from === body.to || Number.isNaN(at)) {
       return json({ error: "Bad request", message: "send {from, to, at}" }, 400);
     }
-    // Streams authenticate once, at open: end them all so each reconnects through the door that now bars `from`
-    // (a hibernated WebSocket is swept against the bar when the DO wakes). Only when this push changed who is barred:
-    // a stale or replayed push must not become a way to drop the current owner's streams.
-    if (await this.appKeys.handover(body.from, body.to, at)) this._subManager?.closeAll(); // (never builds the engine, T-576)
+    // Streams authenticate once, at open: end `from`'s now (4401), so each reconnects through the door that bars it;
+    // everyone else's stay open (R4-P2-04). Only when this push changed who is barred: a stale or replayed push must
+    // not become a way to drop anyone's streams.
+    if (await this.appKeys.handover(body.from, body.to, at)) await this.closeBarredStreams(body.from);
     return json({ cut: true });
   }
 
@@ -2596,9 +2596,20 @@ export class VaultDO extends DurableObject {
     if (typeof subject !== "string" || subject.length === 0 || subject === "operator" || subject === pushedFor || typeof body.barred !== "boolean" || Number.isNaN(at)) {
       return json({ error: "Bad request", message: "send {subject, barred, at}" }, 400);
     }
-    // A barred person's open streams end now (each reconnects through the door that refuses them); only on a change.
-    if ((await this.appKeys.member(subject, body.barred, at)) && body.barred) this._subManager?.closeAll();
+    // A barred person's open streams end now, theirs alone (4401, R4-P2-04); only on a change.
+    if ((await this.appKeys.member(subject, body.barred, at)) && body.barred) await this.closeBarredStreams(subject);
     return json({ cut: true });
+  }
+
+  /**
+   * End the live streams of an account this vault now bars, and only theirs: each WebSocket whose token the bar refuses
+   * closes 4401 (the same sweep a key's revocation runs, R3-P2-03), and each SSE stream opened for the account ends.
+   * The owner's, other members' and other keys' streams stay open. Never builds the engine (T-576): a vault with no
+   * manager yet has no SSE stream.
+   */
+  private async closeBarredStreams(subject: string): Promise<void> {
+    await this.sweepWsSockets();
+    this._subManager?.closeActor(subject, "access ended");
   }
 
   /** POST /api/internal/keys/revoke {jti, expires_at} — identity's push when the owner revokes an app key (T-414). */

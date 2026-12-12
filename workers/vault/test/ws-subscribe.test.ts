@@ -378,6 +378,57 @@ describe("ws-subscribe — key revocation (R3-P2-03)", () => {
   });
 });
 
+describe("ws-subscribe — a member's cut (R4-P2-04)", () => {
+  it("cutting member A closes only A's live socket and stream (4401); the owner's, member B's and a key's stay open and keep receiving writes", async () => {
+    const v = freshVault();
+    const person = (sub: string) => mintToken({ vault: v, sub, scopes: `vault:${v}:read vault:${v}:write`, vaultScope: [v], clientId: "parachute-app" });
+    const [owner, memberA, memberB] = [await person("user-owner"), await person("user-member-a"), await person("user-member-b")];
+    const appKey = await mintToken({ vault: v, sub: "user-owner", scopes: `vault:${v}:read`, vaultScope: [v], clientId: "parachute-app-key", expiresIn: "365d" });
+    const { h: a } = await openAuthed(v, "?tag=watch", memberA);
+    const { h: o } = await openAuthed(v, "?tag=watch", owner);
+    const { h: b } = await openAuthed(v, "?tag=watch", memberB);
+    const { h: k } = await openAuthed(v, "?tag=watch", appKey);
+    const sse = (token: string) => SELF.fetch(`${base(v)}/api/subscribe?tag=watch`, { headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" } });
+    const aSse = (await sse(memberA)).body!.getReader();
+    const oSse = (await sse(owner)).body!.getReader();
+    await aSse.read(); // each stream's snapshot: both are open
+    await oSse.read();
+    // Only the cut itself may close A's socket: no alarm wake sweeps in between.
+    await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
+      inst.embeddingBackfillDone = true;
+      await inst.ctx.storage.deleteAlarm();
+    });
+    const internal = await mintToken({ vault: v, sub: "user-owner", scopes: `vault:${v}:admin`, vaultScope: [v], clientId: "parachute-console" });
+    const cut = await SELF.fetch(`${base(v)}/api/internal/member-cut`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${internal}`, "content-type": "application/json" },
+      body: JSON.stringify({ subject: "user-member-a", barred: true, at: new Date().toISOString() }),
+    });
+    expect(cut.status).toBe(200);
+    const closed = await a.waitClose(3000);
+    expect(closed.code).toBe(WS_CLOSE.UNAUTHORIZED);
+    // A's SSE stream ends too, before any write.
+    const until = (r: ReadableStreamDefaultReader<Uint8Array>, ms: number) =>
+      Promise.race([r.read(), new Promise<null>((res) => setTimeout(() => res(null), ms))]);
+    for (;;) {
+      const r = await until(aSse, 3000);
+      if (r === null) throw new Error("member A's SSE stream still open after the cut");
+      if (r.done) break;
+    }
+    // Everyone else is untouched: the next write reaches each of them.
+    await createNote(v, { content: "after the cut", tags: ["watch"] });
+    for (const h of [o, b, k]) expect((await h.nextMessage()).note.content).toBe("after the cut");
+    let seen = "";
+    while (!seen.includes("after the cut")) {
+      const r = await until(oSse, 5000);
+      if (r === null || r.done) throw new Error("the owner's SSE stream lost the write after member A's cut");
+      seen += new TextDecoder().decode(r.value);
+    }
+    await oSse.cancel().catch(() => {});
+    for (const h of [o, b, k]) h.close();
+  });
+});
+
 describe("ws-subscribe — contract parity WS ⇄ SSE (live bytes)", () => {
   it("the WS upsert `note` bytes equal the SSE `data:` note bytes for the same write", async () => {
     const v = freshVault();

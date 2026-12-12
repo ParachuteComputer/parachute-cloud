@@ -52,6 +52,8 @@ export async function handleSubscribe(
   manager: SubscriptionManager,
   /** A typed key's grant (T-476) and the key's name: the stream closes once the grant is no longer that key's in force. */
   grant?: { id: string; keyName: string | null },
+  /** The account the stream is opened for: the vault closes it when that account is barred (a member's cut, a handover). */
+  actor?: string | null,
 ): Promise<Response> {
   if (req.method !== "GET") {
     return json({ error: "Method not allowed", message: "subscribe is GET-only" }, 405);
@@ -158,6 +160,7 @@ export async function handleSubscribe(
         heldIds: prepared.heldIds,
         lean: prepared.lean,
         ...(grant ? { grant: grant.id, keyName: grant.keyName } : {}),
+        actor: actor ?? null,
         sink,
       });
       if (!handle) {
