@@ -72,8 +72,8 @@ export interface CloudDoorHostDeps {
   transcriptionPlanReady?: boolean;
   /** Arm the DO alarm that drains pending transcriptions. */
   scheduleTranscription: () => Promise<void>;
-  /** `GET /api/vault`'s `transcription` (with Cloud's `minutes_remaining`). */
-  transcriptionCapability: () => Promise<TranscriptionCapability & { minutes_remaining?: number }>;
+  /** `GET /api/vault`'s `transcription` (with Cloud's `diarize` + `minutes_remaining`). */
+  transcriptionCapability: () => Promise<TranscriptionCapability & { diarize?: boolean; minutes_remaining?: number }>;
   /** `GET /api/vault`'s `embeddings` (the box's shape, with `state`; the landing carries the same). */
   embeddingCapability: () => Promise<EmbeddingCapability>;
 }

@@ -174,17 +174,29 @@ import {
 import type { Attachment, Note } from "@openparachute/core/src/types.js";
 import {
   TranscriptionError,
+  type TranscriptSegment,
   type TranscriptionProvider,
 } from "@openparachute/core/src/transcription/provider.js";
 import { MAX_TRANSCRIBE_BYTES, resolveTranscriptionProvider } from "./transcription/workers-ai.js";
+import { resolveTranscriptionHttpExtensions } from "./transcription/http.js";
 import {
   TRANSCRIPT_LIMIT_REACHED,
   bodyWithFailureMarker,
   bodyWithTranscript,
+  collectSpeakers,
+  formatSpeakerTurns,
   joinNoteRawTranscript,
+  parseDiarizeHeader,
+  parseDiarizeHint,
+  parseTranscriptionHint,
+  resolveEffectiveDiarize,
   segmentIndex,
   segmentPart,
+  transcriptSegmentsPath,
   unavailableMarker,
+  type DiarizeHint,
+  type TranscriptSegmentsDocument,
+  type TranscriptSegmentsPointer,
 } from "./transcription/pipeline.js";
 import { cleanupTranscript, type TextGeneratorLike } from "./transcription/cleanup.js";
 import type { EmbeddingProvider, EmbedInput, EmbedResult, ProviderAvailability } from "@openparachute/core/src/embedding/provider.js";
@@ -211,6 +223,7 @@ import {
   ticketNotFound,
   validateAttachmentNameAndMime,
   verifyR2ObjectDigest,
+  type CloudAttachmentTicket,
   type TicketSpendDeps,
 } from "./attachment-tickets.js";
 import {
@@ -301,6 +314,8 @@ type VaultConfigState = {
   /** 0.9.3: the vault's own choice for auto hybrid search (PATCH /api/vault config.search); absent follows
    *  CLOUD_HYBRID_AUTO_DEFAULT. */
   search?: { auto_hybrid: boolean };
+  /** T-701 W5 (§4.1): vault-level default diarization preference (`PATCH /api/vault config.transcription.diarize`). */
+  transcription_diarize?: DiarizeHint;
   /** Legacy single summed cap (pre-two-meter). Kept for back-compat: applies
    *  only when `caps` is absent. */
   cap_bytes?: number;
@@ -628,6 +643,17 @@ function importInProgressResponse(): Response {
   return res;
 }
 
+/** A segments file written after the vault was destroyed, closed or deleted (T-701 W5): dropped, never counted. */
+class SegmentsWriteRefused extends Error {
+  constructor() {
+    super("vault no longer takes writes");
+    this.name = "SegmentsWriteRefused";
+  }
+}
+
+/** The alarm's segments write gave way to a transcript write-back that landed first (T-701 W5). */
+class SegmentsWriteSuperseded extends Error {}
+
 export class VaultDO extends DurableObject {
   private shim: DatabaseShim;
   /**
@@ -779,6 +805,8 @@ export class VaultDO extends DurableObject {
   private readonly attachmentTickets: DoAttachmentTicketProvider;
   /** Released files snapshots may still need (T-700 F2, file-release.ts). */
   private readonly pendingFiles: PendingFileRelease;
+  /** Serialises `.transcript.json` writes (T-701 W5, writeTranscriptSegmentsAttachment). */
+  private segmentsWrites: Promise<unknown> = Promise.resolve();
   /** The tail of the file-release queue: each release runs in order, and a request's answer waits for its own. */
   private fileReleases: Promise<void> = Promise.resolve();
 
@@ -1813,9 +1841,43 @@ export class VaultDO extends DurableObject {
     }
 
     if (apiPath.startsWith("/notes")) {
+      // T-701 W5 (§4.3): explicit transcript write-back `PUT /api/notes/:id/attachments/:attachmentId/transcript`
+      // (and `/api/records/:id/attachments/:attachmentId/transcript` via `handleRecordsRest`).
+      const transcriptWriteMatch = /^\/notes\/([^/]+)\/attachments\/([^/]+)\/transcript$/.exec(apiPath);
+      if (transcriptWriteMatch) {
+        return this.handleTranscriptWriteBack(
+          request,
+          transcriptWriteMatch[1]!,
+          transcriptWriteMatch[2]!,
+          vaultName,
+          scope,
+          writeCtx,
+        );
+      }
+      // T-701 W5 (§4.1): validate & capture optional `transcription: { diarize?: boolean | "auto" }` on REST attach.
+      let attachDiarizeHint: DiarizeHint | undefined;
+      if (isAttachPost) {
+        const cloned = await request.clone().json().catch(() => null);
+        if (cloned && typeof cloned === "object" && !Array.isArray(cloned) && "transcription" in cloned) {
+          const parsedHint = parseTranscriptionHint((cloned as Record<string, unknown>).transcription);
+          if (!parsedHint.ok) {
+            return json(
+              {
+                error: parsedHint.message,
+                error_type: "invalid_query",
+                field: parsedHint.field,
+                hint: 'pass true, false, or "auto"',
+              },
+              400,
+            );
+          }
+          attachDiarizeHint = parsedHint.diarize;
+        }
+      }
       try {
         const res = await handleNotes(request, apiPath.slice(6), restCtx());
-        return await this.afterNotes(request, apiPath, vaultName, res);
+        const callerSkillAuthority: SkillAuthority = writeCtx.maySkills ? "caller-may" : "caller-may-not";
+        return await this.afterNotes(request, apiPath, vaultName, res, attachDiarizeHint, callerSkillAuthority);
       } catch (e) {
         // A create a type's default would publish, for a key that can't see the publish tag: the engine refuses it
         // (enforceStrictWrite) but its create path doesn't turn the refusal into its answer, so it would leave as a
@@ -1854,16 +1916,67 @@ export class VaultDO extends DurableObject {
       return handleGrants(request, this.store, apiPath.slice(7), vaultName, auth, (id) => this.subManager.closeGrant(id));
     }
     if (apiPath === "/vault") {
+      // T-701 W5 (§4.1): accept & validate `config.transcription.diarize` (`boolean | "auto"`) on PATCH /api/vault.
+      let diarizePatch: DiarizeHint | undefined;
+      if (request.method === "PATCH") {
+        const cloned = await request.clone().json().catch(() => null);
+        if (cloned && typeof cloned === "object" && !Array.isArray(cloned)) {
+          const cfg = (cloned as { config?: unknown }).config;
+          if (cfg && typeof cfg === "object" && !Array.isArray(cfg) && "transcription" in cfg) {
+            const tr = (cfg as { transcription?: unknown }).transcription;
+            if (!tr || typeof tr !== "object" || Array.isArray(tr)) {
+              return json(
+                {
+                  error: "invalid_transcription_diarize",
+                  error_type: "invalid_transcription_diarize",
+                  field: "config.transcription.diarize",
+                  got: tr,
+                  message: 'transcription must be an object with diarize set to a boolean or "auto"',
+                  hint: 'pass { "diarize": true | false | "auto" }',
+                },
+                400,
+              );
+            }
+            const rawDiarize = (tr as Record<string, unknown>).diarize;
+            const parsedDiarize = parseDiarizeHint(rawDiarize);
+            if (!parsedDiarize.ok || parsedDiarize.value === undefined) {
+              return json(
+                {
+                  error: "invalid_transcription_diarize",
+                  error_type: "invalid_transcription_diarize",
+                  field: "config.transcription.diarize",
+                  got: rawDiarize,
+                  message: 'transcription.diarize must be a boolean or "auto"',
+                  hint: 'pass true, false, or "auto"',
+                },
+                400,
+              );
+            }
+            diarizePatch = parsedDiarize.value;
+          }
+        }
+      }
       // A typed key changes nothing vault-wide (its gate above refuses the PATCH before here).
       const card = await handleVault(request, restCtx(), {
         descriptionForbidden: isAdmin ? null : (what?: string) => descriptionNeedsAdmin(vaultName, auth.scopes, what, auth.member === true),
       });
+      if (request.method === "PATCH" && card.ok && diarizePatch !== undefined) {
+        this.config = { ...this.config!, transcription_diarize: diarizePatch };
+        await this.ctx.storage.put("config", this.config);
+      }
       // A grant's key sees the vault, not the owner's plan: no settings, no voice minutes left.
       if (auth.scoped_tags && request.method === "GET" && card.ok) {
         const body = (await card.json()) as Record<string, unknown>;
         delete body.config;
         const t = body.transcription as Record<string, unknown> | undefined;
         if (t && typeof t === "object") delete t.minutes_remaining;
+        return Response.json(body, { status: card.status, headers: card.headers });
+      }
+      if (!auth.scoped_tags && card.ok && this.config?.transcription_diarize !== undefined) {
+        const body = (await card.json()) as Record<string, unknown>;
+        if (body.config && typeof body.config === "object" && !Array.isArray(body.config)) {
+          (body.config as Record<string, unknown>).transcription = { diarize: this.config.transcription_diarize };
+        }
         return Response.json(body, { status: card.status, headers: card.headers });
       }
       return card;
@@ -2166,9 +2279,9 @@ export class VaultDO extends DurableObject {
     }
     if (apiPath === "/notes") return null;
     if (one) return null;
-    // A record's files (T-684): the engine refuses an out-of-scope record (404), an invalid path (400) and a file the
-    // key may not attach (404), as on a box.
-    if (/^\/notes\/[^/]+\/attachments(?:\/[^/]+)?$/.test(apiPath)) return null;
+    // A record's files (T-684, T-701 W5): the engine refuses an out-of-scope record (404), an invalid path (400) and a
+    // file the key may not attach (404), as on a box; `PUT .../transcript` checks tag-scope on the target note (403).
+    if (/^\/notes\/[^/]+\/attachments(?:\/[^/]+(?:\/transcript)?)?$/.test(apiPath)) return null;
     // Its own uploads, and a file's bytes only when a record it can see holds that file (handleStorage), as on a box.
     if (request.method === "POST" && apiPath === "/storage/upload") return null;
     if (request.method === "GET" && apiPath.startsWith("/storage/")) return null;
@@ -2225,18 +2338,123 @@ export class VaultDO extends DurableObject {
   }
 
   /**
-   * What Cloud adds to the engine's /api/notes answer. A cursor page also carries its cursor as `X-Next-Cursor`
-   * (Cloud's clients read it; the box answers the body only). An attach the engine refused to transcribe
-   * (`missing_provider`) runs the vault's audio retention on that one new attachment, skill records included, as
-   * Cloud's own handler did: `never` keeps no audio it can't transcribe.
+   * What Cloud adds to the engine's /api/notes answer:
+   * - A cursor page carries its cursor as `X-Next-Cursor`.
+   * - `POST /notes/:id/attachments`: stamps `transcribe_diarize: "wanted"` when effective diarization is on (T-701 §4.1),
+   *   and runs audio retention + `attachment.transcribed` broadcast when attach-time transcription failed (`missing_provider`).
+   * - `GET /notes/:id/attachments` and `GET /notes[/:id|/by-path]?include_attachments=true`: hides derived attachment
+   *   rows (carrying `metadata.role`) by default unless `?include=derived` is passed (T-701 §4.2).
    */
-  private async afterNotes(request: Request, apiPath: string, vaultName: string, res: Response): Promise<Response> {
-    if (request.method === "GET" && apiPath === "/notes" && res.ok && new URL(request.url).searchParams.has("cursor")) {
-      const body = (await res.clone().json().catch(() => null)) as { next_cursor?: unknown } | null;
-      if (typeof body?.next_cursor === "string") {
-        const out = new Response(res.body, res);
-        out.headers.set("X-Next-Cursor", body.next_cursor);
-        return out;
+  private async afterNotes(
+    request: Request,
+    apiPath: string,
+    vaultName: string,
+    res: Response,
+    attachDiarizeHint?: DiarizeHint,
+    callerSkillAuthority: SkillAuthority = "caller-may-not",
+  ): Promise<Response> {
+    const url = new URL(request.url);
+    const wantsDerived = url.searchParams
+      .getAll("include")
+      .flatMap((v) => v.split(","))
+      .some((tok) => tok.trim().toLowerCase() === "derived");
+    const isDerived = (att: unknown): boolean => {
+      if (!att || typeof att !== "object") return false;
+      const meta = (att as { metadata?: unknown }).metadata;
+      if (!meta || typeof meta !== "object") return false;
+      const role = (meta as Record<string, unknown>).role;
+      return typeof role === "string" && role.length > 0;
+    };
+
+    if (request.method === "GET" && res.ok) {
+      // 1. GET /notes/:id/attachments — filter derived rows unless ?include=derived
+      if (/^\/notes\/[^/]+\/attachments$/.test(apiPath)) {
+        if (!wantsDerived) {
+          const body = (await res.clone().json().catch(() => null)) as unknown;
+          if (Array.isArray(body) && body.some(isDerived)) {
+            const filtered = body.filter((item) => !isDerived(item));
+            const h = new Headers(res.headers);
+            h.delete("content-length");
+            return new Response(JSON.stringify(filtered), { status: res.status, statusText: res.statusText, headers: h });
+          }
+        }
+        return res;
+      }
+
+      // 2. GET /notes[/:id|/by-path] — handle X-Next-Cursor and/or ?include_attachments=true derived hiding
+      const includeAttsRaw = url.searchParams.get("include_attachments")?.trim().toLowerCase();
+      const includeAtts = includeAttsRaw === "true" || includeAttsRaw === "1";
+      const hasCursor = apiPath === "/notes" && url.searchParams.has("cursor");
+      if (hasCursor || (includeAtts && !wantsDerived)) {
+        const parsed = (await res.clone().json().catch(() => null)) as unknown;
+        // The plain list (no cursor) is a bare array of notes; filter it as a page's `notes`.
+        if (Array.isArray(parsed) && includeAtts && !wantsDerived) {
+          let mutated = false;
+          for (const n of parsed) {
+            const arr = n && typeof n === "object" ? (n as { attachments?: unknown }).attachments : undefined;
+            if (Array.isArray(arr) && arr.some(isDerived)) {
+              (n as { attachments: unknown[] }).attachments = arr.filter((item) => !isDerived(item));
+              mutated = true;
+            }
+          }
+          if (!mutated) return res;
+          const h = new Headers(res.headers);
+          h.delete("content-length");
+          h.delete("etag");
+          return new Response(JSON.stringify(parsed), { status: res.status, statusText: res.statusText, headers: h });
+        }
+        const body = parsed as Record<string, unknown> | null;
+        if (body && typeof body === "object" && !Array.isArray(body)) {
+          let mutated = false;
+          if (includeAtts && !wantsDerived) {
+            if (Array.isArray(body.attachments) && body.attachments.some(isDerived)) {
+              body.attachments = body.attachments.filter((item) => !isDerived(item));
+              mutated = true;
+            }
+            if (Array.isArray(body.notes)) {
+              for (const n of body.notes) {
+                if (n && typeof n === "object" && Array.isArray((n as { attachments?: unknown }).attachments)) {
+                  const arr = (n as { attachments: unknown[] }).attachments;
+                  if (arr.some(isDerived)) {
+                    (n as { attachments: unknown[] }).attachments = arr.filter((item) => !isDerived(item));
+                    mutated = true;
+                  }
+                }
+              }
+            }
+          }
+          const nextCursor = hasCursor && typeof body.next_cursor === "string" ? body.next_cursor : null;
+          if (mutated) {
+            const h = new Headers(res.headers);
+            h.delete("content-length");
+            h.delete("etag");
+            if (nextCursor) h.set("X-Next-Cursor", nextCursor);
+            const rebuilt = new Response(JSON.stringify(body), { status: res.status, statusText: res.statusText, headers: h });
+            return /^\/notes\/[^/]+$/.test(apiPath) && apiPath !== "/notes/by-path" ? withValidators(rebuilt) : rebuilt;
+          }
+          if (nextCursor) {
+            const out = new Response(res.body, res);
+            out.headers.set("X-Next-Cursor", nextCursor);
+            return out;
+          }
+        }
+      }
+      return res;
+    }
+
+    // Deleting a file deletes what was derived from it (its `.transcript.json`, T-701 W5): hidden from the default
+    // list, it would otherwise stay behind, counted against the cap, with no one able to see it to remove it.
+    const detach = /^\/notes\/([^/]+)\/attachments\/([^/]+)$/.exec(apiPath);
+    if (detach && request.method === "DELETE" && res.ok) {
+      const attId = safeDecode(detach[2]!);
+      const note = attId ? await resolveNote(this.store, safeDecode(detach[1]!) ?? "") : null;
+      if (note && attId) {
+        for (const a of await this.store.getAttachments(note.id)) {
+          if ((a.metadata as Record<string, unknown> | undefined)?.transcript_of !== attId) continue;
+          await this.store.deleteAttachment(note.id, a.id, { skillAuthority: callerSkillAuthority }).catch((e) => {
+            console.warn(`[detach ${vaultName}] derived ${a.id} left:`, errText(e));
+          });
+        }
       }
       return res;
     }
@@ -2244,11 +2462,27 @@ export class VaultDO extends DurableObject {
     if (attach && request.method === "POST" && res.status === 201) {
       const made = (await res.clone().json().catch(() => null)) as { id?: unknown; noteId?: unknown; note_id?: unknown; metadata?: Record<string, unknown> } | null;
       const m = made?.metadata ?? {};
+      const effectiveDiarize = resolveEffectiveDiarize(attachDiarizeHint, this.config?.transcription_diarize);
+      let updatedResponse: Response = res;
+      if (
+        typeof made?.id === "string" &&
+        effectiveDiarize &&
+        (m.transcribe_status === "pending" || m.transcribe_status === "failed") &&
+        m.transcribe_diarize !== "wanted"
+      ) {
+        const nextMeta = { ...m, transcribe_diarize: "wanted" as const };
+        await this.store.setAttachmentMetadata(made.id, nextMeta, { skillAuthority: callerSkillAuthority });
+        made.metadata = nextMeta;
+        const h = new Headers(res.headers);
+        h.delete("content-length");
+        updatedResponse = new Response(JSON.stringify(made), { status: res.status, statusText: res.statusText, headers: h });
+      }
       if (typeof made?.id === "string" && m.transcribe_status === "failed" && typeof m.transcribe_error_code === "string") {
         const noteId = typeof made.noteId === "string" ? made.noteId : typeof made.note_id === "string" ? made.note_id : null;
         const att = noteId ? (await this.store.getAttachments(noteId)).find((a) => a.id === made.id) : undefined;
         if (att) await this.handleTranscriptionUnavailable(vaultName, att);
       }
+      return updatedResponse;
     }
     return res;
   }
@@ -3861,6 +4095,19 @@ export class VaultDO extends DurableObject {
         );
       }
 
+      const parsedStagedHint = parseTranscriptionHint(body.transcription);
+      if (!parsedStagedHint.ok) {
+        return json(
+          {
+            error: parsedStagedHint.message,
+            error_type: "invalid_query",
+            field: parsedStagedHint.field,
+            hint: 'pass true, false, or "auto"',
+          },
+          400,
+        );
+      }
+
       const now = Date.now();
       const uploadExpiresAt = now + computeTicketTtlMs(sizeBytes);
       // Give requestState 5 extra minutes past uploadExpiresAt so a transfer started near expiry can complete Call 2.
@@ -3875,6 +4122,7 @@ export class VaultDO extends DurableObject {
         expectedSize: sizeBytes,
         expectedDigest,
         transcribe: body.transcribe === true ? true : body.transcribe === false ? false : undefined,
+        ...(parsedStagedHint.diarize !== undefined ? { transcribeDiarize: parsedStagedHint.diarize } : {}),
         grantId: auth.grant ?? null,
         scopedTags: auth.scoped_tags ? [...auth.scoped_tags] : null,
         skillAuthority: callerSkillAuthority,
@@ -4024,7 +4272,7 @@ export class VaultDO extends DurableObject {
         throw e;
       }
 
-      const ticket: AttachmentTicket = {
+      const ticket: CloudAttachmentTicket = {
         id: staged.ticketId,
         kind: "upload",
         vaultName,
@@ -4035,6 +4283,7 @@ export class VaultDO extends DurableObject {
         mimeType: staged.mimeType,
         sizeBytes: size,
         ...(staged.transcribe !== undefined ? { transcribe: staged.transcribe } : {}),
+        ...(staged.transcribeDiarize !== undefined ? { transcribeDiarize: staged.transcribeDiarize } : {}),
         ...(staged.scopedTags ? { scopedTags: staged.scopedTags } : {}),
         ...(staged.grantId ? { grant: staged.grantId } : {}),
         skillAuthority: effectiveSkillAuthority,
@@ -4140,6 +4389,18 @@ export class VaultDO extends DurableObject {
       const rawTranscribeHeader = request.headers.get("x-parachute-transcribe")?.trim().toLowerCase();
       const transcribe: boolean | undefined =
         rawTranscribeHeader === "true" ? true : rawTranscribeHeader === "false" ? false : undefined;
+      const parsedDiarizeHeader = parseDiarizeHeader(request.headers.get("x-parachute-transcribe-diarize"));
+      if (!parsedDiarizeHeader.ok) {
+        return json(
+          {
+            error: 'X-Parachute-Transcribe-Diarize must be "true", "false", or "auto"',
+            error_type: "invalid_query",
+            field: "X-Parachute-Transcribe-Diarize",
+          },
+          400,
+        );
+      }
+      const transcribeDiarize = parsedDiarizeHeader.value;
 
       const note = await resolveScopedNote(recordRef);
       if (!note) {
@@ -4248,7 +4509,7 @@ export class VaultDO extends DurableObject {
       }
 
       const now = Date.now();
-      const ticket: AttachmentTicket = {
+      const ticket: CloudAttachmentTicket = {
         id: generateTicketId(),
         kind: "upload",
         vaultName,
@@ -4259,6 +4520,7 @@ export class VaultDO extends DurableObject {
         mimeType: validated.mimeType,
         sizeBytes: actualSize,
         ...(transcribe !== undefined ? { transcribe } : {}),
+        ...(transcribeDiarize !== undefined ? { transcribeDiarize } : {}),
         ...(auth.scoped_tags ? { scopedTags: [...auth.scoped_tags] } : {}),
         ...(auth.grant ? { grant: auth.grant } : {}),
         skillAuthority: callerSkillAuthority,
@@ -5039,21 +5301,33 @@ export class VaultDO extends DurableObject {
    *   reports itself available (`provider.available().ok`). `minutes_remaining`
    *   = limit − used-this-month (0 when disabled).
    */
+  /** Whether the active transcription provider supports speaker diarization (`http` with extensions enabled). */
+  private engineSupportsDiarize(provider: TranscriptionProvider): boolean {
+    if (provider.name !== "http") return false;
+    if ("supportsDiarize" in provider && typeof (provider as { supportsDiarize?: unknown }).supportsDiarize === "boolean") {
+      return (provider as { supportsDiarize: boolean }).supportsDiarize;
+    }
+    return resolveTranscriptionHttpExtensions(this.env);
+  }
+
   private async transcriptionCapability(): Promise<{
     enabled: boolean;
     provider?: string;
+    diarize: boolean;
     minutes_remaining?: number;
   }> {
     const provider = this.transcriptionProvider();
     const avail = await provider.available();
+    const diarize = avail.ok && this.engineSupportsDiarize(provider);
     if (provider.name === "http") {
-      if (!avail.ok) return { enabled: false, minutes_remaining: 0 };
-      return { enabled: true, provider: "http" };
+      if (!avail.ok) return { enabled: false, diarize: false, minutes_remaining: 0 };
+      return { enabled: true, provider: "http", diarize };
     }
     const ent = this.config?.transcription;
-    if (!ent?.enabled || !avail.ok) return { enabled: false, minutes_remaining: 0 };
+    if (!ent?.enabled || !avail.ok) return { enabled: false, diarize: false, minutes_remaining: 0 };
     return {
       enabled: true,
+      diarize: false,
       minutes_remaining: Math.max(0, ent.minutes_limit - this.usedMinutesThisMonth()),
     };
   }
@@ -5066,17 +5340,20 @@ export class VaultDO extends DurableObject {
     return Boolean(ent?.enabled) && ent!.minutes_limit - this.usedMinutesThisMonth() > 0;
   }
 
-  /** Vault auto-transcribe switch + plan readiness for the §2.1 attach decision ladder (T-701 W2 K4). */
-  private autoTranscribePolicy(): { enabled: boolean; planReady: boolean } {
+  /** Vault auto-transcribe switch + plan readiness + diarize default for the §2.1/§4.1 attach decision ladder. */
+  private autoTranscribePolicy(): { enabled: boolean; planReady: boolean; diarize?: DiarizeHint } {
     return {
       enabled: this.config?.auto_transcribe?.enabled === true,
       planReady: this.transcriptionPlanReady(),
+      ...(this.config?.transcription_diarize !== undefined ? { diarize: this.config.transcription_diarize } : {}),
     };
   }
 
-  /** Honor `audio_retention: "never"` when an upload's `transcribe: true`
-   *  request is immediately marked unavailable (no engine bound, T-701 W1). */
+  /** Honor `audio_retention: "never"` and broadcast `attachment.transcribed` (`failed`) when an upload's
+   *  `transcribe: true` request is immediately marked unavailable (no engine bound, T-701 W1/W5). */
   private async handleTranscriptionUnavailable(vaultName: string, attachment: Attachment): Promise<void> {
+    const meta = (attachment.metadata as Record<string, unknown> | undefined) ?? {};
+    await this.broadcastAttachmentTranscribed(vaultName, attachment, meta, "failed");
     if ((this.config?.audio_retention ?? "keep") === "never") {
       try { await this.discardFile(vaultName, attachment); } catch { /* best-effort */ }
     }
@@ -5747,24 +6024,35 @@ export class VaultDO extends DurableObject {
       return;
     }
     const audio = new Uint8Array(await obj.arrayBuffer());
+    const wantsDiarize = meta.transcribe_diarize === "wanted" || meta.transcribe_diarize === true;
+    const canDiarize = this.engineSupportsDiarize(provider);
 
     let text: string;
     let audioSeconds: number | undefined;
+    let language: string | null = null;
+    let segments: TranscriptSegment[] = [];
+    let speakers: string[] = [];
     const startedAt = Date.now();
     try {
       const result = await provider.transcribe({
         audio,
         filename: attachment.path.split("/").pop() ?? "audio",
         mimeType: attachment.mimeType,
+        ...(wantsDiarize && canDiarize ? { diarize: true } : {}),
       });
       text = result.text;
       audioSeconds = result.audioSeconds ?? result.duration;
+      language = typeof result.language === "string" && result.language.trim().length > 0 ? result.language.trim() : null;
+      segments = Array.isArray(result.segments) ? result.segments : [];
+      speakers = collectSpeakers(segments, result.speakers);
       // An import or a destroy began while whisper ran: the transcript must
       // not go on to the cleanup model either.
       if (this.alarmMustYield(generation)) return;
     } catch (err) {
       // An import began while whisper ran: write nothing (T-318, alarmMustYield).
       if (this.alarmMustYield(generation)) return;
+      // A transcript write-back landed while the engine ran (T-701 W5): it wins; leave its result alone.
+      if (await this.transcriptSuperseded(attachment.id)) return;
       const durationMs = Math.max(0, Date.now() - startedAt);
       const errMsg = err instanceof Error ? err.message : String(err);
       const apiErr = err instanceof TranscriptionError ? err : null;
@@ -5818,42 +6106,57 @@ export class VaultDO extends DurableObject {
       return;
     }
     const durationMs = Math.max(0, Date.now() - startedAt);
+    // A transcript write-back landed while the engine ran (T-701 W5): it wins. The engine did the work, so meter it.
+    const yieldToWriteBack = async (): Promise<boolean> => {
+      if (!(await this.transcriptSuperseded(attachment.id))) return false;
+      if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
+      return true;
+    };
+    if (await yieldToWriteBack()) return;
+    const hasSpeakers = speakers.length > 0 || segments.some((s) => typeof s.speaker === "string" && s.speaker.trim().length > 0);
 
-    // --- Cleanup pass & note body patch (T-701 W2 K7/K8):
+    // --- Cleanup pass & note body patch (T-701 W2 K7/K8, W5 §4.2):
     // Only legacy stub notes (`transcribe_origin !== "auto"` and note has
-    // `transcribe_stub: true` and is not a skill) write a cleaned view to the
-    // note body. Auto-transcribed attachments leave the note body untouched and
-    // store their canonical transcript on the attachment metadata (`transcribe_cleaned: false`).
+    // `transcribe_stub: true` and is not a skill) write a view to the note body.
+    // When segments carry speakers, format one paragraph per turn prefixed by speaker name;
+    // otherwise run the faithful cleanup pass. Auto-transcribed attachments leave the note body
+    // untouched and store their canonical transcript on the attachment metadata.
     const isAutoOrigin = meta.transcribe_origin === "auto";
     let canPatchBody = !isAutoOrigin;
+    const ownerForWrite = await this.store.getNote(attachment.noteId);
+    const ownerIsSkill = Boolean(ownerForWrite && isSkillTags(ownerForWrite.tags, skillTypeNames(this.store.db)));
     if (canPatchBody) {
-      const owner = await this.store.getNote(attachment.noteId);
-      const ownerMeta = (owner?.metadata as Record<string, unknown> | undefined) ?? {};
-      canPatchBody = Boolean(
-        owner && !isSkillTags(owner.tags, skillTypeNames(this.store.db)) && ownerMeta.transcribe_stub === true,
-      );
+      const ownerMeta = (ownerForWrite?.metadata as Record<string, unknown> | undefined) ?? {};
+      canPatchBody = Boolean(ownerForWrite && !ownerIsSkill && ownerMeta.transcribe_stub === true);
     }
 
     let display = text;
     let cleaned = false;
     let bodyWritten = false;
     if (canPatchBody) {
-      try {
-        // Cleanup runs on the `[ai]` binding whichever engine transcribed; `VOICE=http` binds none, so it keeps raw.
-        const result = await cleanupTranscript(this.cleanupGenerator(), text);
-        display = result.text;
-        cleaned = result.cleaned;
-      } catch (e) {
-        console.warn(`[transcribe ${vaultName}] cleanup threw, keeping raw:`, errText(e));
-        display = text;
+      const speakerFormatted = formatSpeakerTurns(segments);
+      if (speakerFormatted !== null) {
+        display = speakerFormatted;
         cleaned = false;
+      } else {
+        try {
+          // Cleanup runs on the `[ai]` binding whichever engine transcribed; `VOICE=http` binds none, so it keeps raw.
+          const result = await cleanupTranscript(this.cleanupGenerator(), text);
+          display = result.text;
+          cleaned = result.cleaned;
+        } catch (e) {
+          console.warn(`[transcribe ${vaultName}] cleanup threw, keeping raw:`, errText(e));
+          display = text;
+          cleaned = false;
+        }
       }
       // An import began while the models ran: write nothing; the attachment
       // stays pending and is transcribed after the import (T-318).
       if (this.alarmMustYield(generation)) return;
+      if (await yieldToWriteBack()) return;
 
       // --- Success. Surgically patch the note (legacy voice-memo stub path):
-      // the body shows the cleaned view; note-level `raw_transcript` joins all
+      // the body shows the formatted/cleaned view; note-level `raw_transcript` joins all
       // completed parts in ascending `segment_index` order (K7 — never clobber
       // earlier parts). Keep `transcribe_stub` alive while sibling segments are
       // still pending.
@@ -5874,6 +6177,42 @@ export class VaultDO extends DurableObject {
         (noteMeta) => ({ ...noteMeta, raw_transcript: joinedRaw }),
         keepStub,
       );
+      // Say at once which words went into the body, so a write-back that lands before this pass ends can replace them.
+      const written = bodyWritten ? await this.store.getAttachment(attachment.id) : null;
+      if (written?.metadata?.transcribe_status === "pending") await this.store.setAttachmentMetadata(attachment.id, { ...(written.metadata ?? {}), transcript_body: display }, { skillAuthority: attSkillAuthority }).catch(() => {});
+    }
+
+    // Store timed segments as a derived `<audio path>.transcript.json` attachment (T-701 §4.2, K12)
+    // whenever segments are present and the caller has standing to write attachments on the note.
+    if (await yieldToWriteBack()) return;
+    let segmentsPointer: TranscriptSegmentsPointer | undefined;
+    if (segments.length > 0 && (!ownerIsSkill || attSkillAuthority === "caller-may")) {
+      try {
+        segmentsPointer = await this.writeTranscriptSegmentsAttachment(
+          vaultName,
+          attachment,
+          {
+            version: 1,
+            engine: provider.name,
+            model: providerModel,
+            text,
+            duration: typeof audioSeconds === "number" && Number.isFinite(audioSeconds) ? audioSeconds : null,
+            language,
+            segments,
+            speakers,
+          },
+          attSkillAuthority,
+          () => this.transcriptSuperseded(attachment.id),
+        );
+      } catch (e: any) {
+        if (e instanceof SegmentsWriteSuperseded) {
+          if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
+          return;
+        }
+        if (e?.code !== "SKILL_NEEDS_ADMIN") {
+          console.warn(`[transcribe ${vaultName}] failed writing segments attachment for ${attachment.id}:`, errText(e));
+        }
+      }
     }
 
     const doneMeta: Record<string, unknown> = {
@@ -5889,10 +6228,19 @@ export class VaultDO extends DurableObject {
       transcribe_duration_ms: durationMs,
       transcribe_engine: provider.name,
       transcribe_model: providerModel,
+      ...(segmentsPointer ? { transcript_segments: segmentsPointer } : {}),
+      // The exact words put in the note body, so a later write-back replaces them instead of adding a second copy.
+      ...(bodyWritten ? { transcript_body: display } : {}),
     };
+    if (hasSpeakers) {
+      doneMeta.transcribe_diarize = "done";
+    } else if (wantsDiarize) {
+      doneMeta.transcribe_diarize = "wanted";
+    }
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
     delete doneMeta.transcribe_error_code;
+    if (await yieldToWriteBack()) return;
     try {
       await this.store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: attSkillAuthority });
     } catch (e: any) {
@@ -5912,6 +6260,9 @@ export class VaultDO extends DurableObject {
     // leaves the attachment pending and the alarm runs it again). External `http` endpoints skip Workers AI metering.
     if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
 
+    // --- Live WS notification (T-701 §4.3): broadcast `attachment.transcribed` to in-scope subscribers.
+    await this.broadcastAttachmentTranscribed(vaultName, attachment, doneMeta, "done");
+
     // --- Retention: drop the R2 audio (+ decrement the storage meter) on
     // "until_transcribed"/"never"; keep the attachment row so the transcript
     // stays addressable.
@@ -5924,22 +6275,486 @@ export class VaultDO extends DurableObject {
   }
 
   /**
+   * Create or replace the derived `<audio path>.transcript.json` attachment in R2 + SQLite (T-701 §4.2, §4.3).
+   * Updates the R2 storage meter accurately and removes any stale duplicate rows cleanly without triggering
+   * a spurious file release on the freshly written path.
+   */
+  private async writeTranscriptSegmentsAttachment(
+    vaultName: string,
+    audioAttachment: Attachment,
+    doc: TranscriptSegmentsDocument,
+    skillAuthority: SkillAuthority,
+    superseded?: () => Promise<boolean>,
+  ): Promise<TranscriptSegmentsPointer> {
+    // One write of a segments file at a time: the R2 calls below let the alarm and a write-back interleave, and two
+    // writers of the same key would each meter its full size.
+    const run = this.segmentsWrites.then(() => this.writeTranscriptSegmentsFile(vaultName, audioAttachment, doc, skillAuthority, superseded));
+    this.segmentsWrites = run.catch(() => {});
+    return run;
+  }
+
+  private async writeTranscriptSegmentsFile(
+    vaultName: string,
+    audioAttachment: Attachment,
+    doc: TranscriptSegmentsDocument,
+    skillAuthority: SkillAuthority,
+    superseded?: () => Promise<boolean>,
+  ): Promise<TranscriptSegmentsPointer> {
+    const segPath = transcriptSegmentsPath(audioAttachment.path);
+    const segKey = r2Key(vaultName, segPath);
+    const bytes = new TextEncoder().encode(JSON.stringify(doc));
+
+    const wasPending = this.pendingFiles.has(segKey);
+    const prevHead = wasPending ? null : await this.env.ATTACHMENTS.head(segKey);
+    const prevSize = prevHead?.size ?? 0;
+    // The alarm's write gives way if a write-back finished while it waited its turn (its file must not be replaced).
+    if (superseded && (await superseded())) throw new SegmentsWriteSuperseded();
+
+    await this.env.ATTACHMENTS.put(segKey, bytes, {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+    });
+    // The vault was destroyed, closed or deleted while this ran: drop the file before it is counted or held by a row.
+    if (this.destroyed || this.config?.closed === true || this.config?.deleted === true) {
+      await this.env.ATTACHMENTS.delete(segKey);
+      throw new SegmentsWriteRefused();
+    }
+    if (wasPending) this.pendingFiles.remove([segKey]);
+    const delta = bytes.byteLength - prevSize;
+    if (delta > 0) await this.meterAdd(delta);
+    else if (delta < 0) await this.meterSub(-delta);
+    try {
+      return await this.upsertTranscriptSegmentsRow(audioAttachment, segPath, doc, bytes.byteLength, skillAuthority);
+    } catch (e) {
+      // No row holds a file this call made: take it back out, bytes and meter both (an overwritten one keeps its row).
+      if (!prevHead) {
+        await this.env.ATTACHMENTS.delete(segKey).catch(() => {});
+        await this.meterSub(bytes.byteLength);
+      }
+      throw e;
+    }
+  }
+
+  private async upsertTranscriptSegmentsRow(
+    audioAttachment: Attachment,
+    segPath: string,
+    doc: TranscriptSegmentsDocument,
+    size: number,
+    skillAuthority: SkillAuthority,
+  ): Promise<TranscriptSegmentsPointer> {
+    const existingAtts = await this.store.getAttachments(audioAttachment.noteId);
+    const matchingRows = existingAtts.filter(
+      (a) =>
+        a.id !== audioAttachment.id &&
+        a.metadata?.role === "transcript-segments" &&
+        (a.path === segPath || a.metadata?.transcript_of === audioAttachment.id),
+    );
+    const segMeta: Record<string, unknown> = {
+      role: "transcript-segments",
+      transcript_of: audioAttachment.id,
+      size,
+    };
+
+    // Update or insert the canonical row BEFORE deleting duplicates so `releaseUnreferencedAttachmentFiles`
+    // sees `segPath` still held and never schedules a release for the file we just wrote.
+    const exactExisting = matchingRows.find((a) => a.path === segPath && a.mimeType === "application/json");
+    let keptId: string;
+    if (exactExisting) {
+      await this.store.setAttachmentMetadata(exactExisting.id, segMeta, { skillAuthority });
+      keptId = exactExisting.id;
+    } else {
+      const added = await this.store.addAttachment(audioAttachment.noteId, segPath, "application/json", segMeta, {
+        skillAuthority,
+      });
+      keptId = added.id;
+    }
+    for (const stale of matchingRows) {
+      if (stale.id === keptId) continue;
+      await this.store.deleteAttachment(audioAttachment.noteId, stale.id, { skillAuthority });
+    }
+
+    return {
+      path: segPath,
+      count: doc.segments.length,
+      speakers: doc.speakers,
+    };
+  }
+
+  /** True when the attachment is no longer pending (a transcript write-back landed while the engine ran). */
+  private async transcriptSuperseded(attachmentId: string): Promise<boolean> {
+    const current = await this.store.getAttachment(attachmentId).catch(() => null);
+    return !current || (current.metadata as Record<string, unknown> | undefined)?.transcribe_status !== "pending";
+  }
+
+  /**
+   * Broadcast `attachment.transcribed` over live WebSockets when an attachment reaches terminal `done` or `failed`
+   * (T-701 §4.3). Enforces tag-scope, `skills_pin`, grant validity, and query matching via `SubscriptionManager`.
+   */
+  private async broadcastAttachmentTranscribed(
+    vaultName: string,
+    attachment: Attachment,
+    meta: Record<string, unknown>,
+    status: "done" | "failed",
+  ): Promise<void> {
+    if (this.subManager.size === 0) return;
+    const note = await this.store.getNote(attachment.noteId).catch(() => null);
+    if (!note) return;
+    const diarize =
+      meta.transcribe_diarize === "wanted" || meta.transcribe_diarize === "done"
+        ? meta.transcribe_diarize
+        : null;
+    const audioSeconds =
+      typeof meta.transcribe_audio_seconds === "number" && Number.isFinite(meta.transcribe_audio_seconds)
+        ? meta.transcribe_audio_seconds
+        : null;
+    this.subManager.broadcastAttachmentTranscribed(this.store, note, {
+      vault: vaultName,
+      note_id: note.id,
+      note_path: note.path ?? null,
+      attachment_id: attachment.id,
+      path: attachment.path,
+      mime_type: attachment.mimeType,
+      status,
+      transcribe_diarize: diarize,
+      audio_seconds: audioSeconds,
+    });
+  }
+
+  /**
+   * `PUT /api/notes/:id/attachments/:attachmentId/transcript` (and `/api/records/:id/attachments/:attachmentId/transcript`)
+   * — explicit transcript write-back seam for after-the-fact enrichers (T-701 §4.3).
+   *
+   * Accepts `{ text?, duration?, language?, segments?, speakers?, engine?, model? }`:
+   *   - 405 for non-PUT
+   *   - 404 on unknown note or attachment (or attachment not belonging to note)
+   *   - 403 on out-of-scope note (tag scope, `skills_pin`, or non-admin skill write)
+   *   - 400 on invalid JSON / invalid body shape / derived attachment target
+   *   - Writes/replaces `<audio path>.transcript.json` in R2 + SQLite, updates `transcript_segments` pointer,
+   *     `metadata.transcript`, `transcribe_engine`, `transcribe_model`, `transcribe_status: "done"`, clears
+   *     `transcribe_diarize: "wanted"` → `"done"` when speakers are provided, updates note body (non-skill),
+   *     and broadcasts `attachment.transcribed`.
+   */
+  private async handleTranscriptWriteBack(
+    request: Request,
+    rawNoteRef: string,
+    rawAttachmentId: string,
+    vaultName: string,
+    scope: TagScopeCtx,
+    writeCtx: WriteCtx,
+  ): Promise<Response> {
+    if (request.method !== "PUT") {
+      return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    }
+    const idOrPath = safeDecode(rawNoteRef);
+    const attachmentId = safeDecode(rawAttachmentId);
+    if (!idOrPath || !attachmentId) {
+      return json({ error: "Invalid path encoding", error_type: "invalid_query" }, 400);
+    }
+
+    const note = await resolveNote(this.store, idOrPath);
+    if (!note) {
+      return json({ error: "Not found", error_type: "not_found" }, 404);
+    }
+    // A note this key can't see (outside its tag scope, or a skill withheld by skills_pin) answers exactly as one
+    // that doesn't exist, as the engine's attachment routes do: a 403 here would tell a typed key the path exists.
+    if (
+      (scope.raw !== null && !noteWithinTagScope(note, scope.allowed, scope.raw)) ||
+      !noteVisibleWithSkillsPin(this.store.db as never, note, scope.allowed, scope.raw, scope.skillsPin)
+    ) {
+      return json({ error: "Not found", error_type: "not_found" }, 404);
+    }
+    const callerSkillAuthority: SkillAuthority = writeCtx.maySkills ? "caller-may" : "caller-may-not";
+    const noteIsSkill = isSkillTags(note.tags, skillTypeNames(this.store.db));
+    if (noteIsSkill && !allowsSkillWrite(callerSkillAuthority)) {
+      return json(
+        {
+          error: "Forbidden",
+          error_type: "skill_needs_admin",
+          message: "Writing a transcript on a skill requires admin permission on this vault.",
+        },
+        403,
+      );
+    }
+
+    const attachment = await this.store.getAttachment(attachmentId);
+    if (!attachment || attachment.noteId !== note.id) {
+      return json({ error: "Not found", error_type: "not_found" }, 404);
+    }
+    if (typeof attachment.metadata?.role === "string" && attachment.metadata.role.length > 0) {
+      return json(
+        {
+          error: "Cannot write transcript onto a derived attachment",
+          error_type: "invalid_attachment",
+          field: "attachmentId",
+        },
+        400,
+      );
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await request.json();
+    } catch {
+      return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    }
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return json({ error: "Request body must be a JSON object", error_type: "invalid_query" }, 400);
+    }
+    const body = rawBody as Record<string, unknown>;
+
+    if (body.text !== undefined && typeof body.text !== "string") {
+      return json({ error: "`text` must be a string", error_type: "invalid_query", field: "text" }, 400);
+    }
+    if (
+      body.duration !== undefined &&
+      body.duration !== null &&
+      (typeof body.duration !== "number" || !Number.isFinite(body.duration) || body.duration < 0)
+    ) {
+      return json({ error: "`duration` must be a non-negative number", error_type: "invalid_query", field: "duration" }, 400);
+    }
+    if (body.language !== undefined && body.language !== null && typeof body.language !== "string") {
+      return json({ error: "`language` must be a string", error_type: "invalid_query", field: "language" }, 400);
+    }
+    if (body.engine !== undefined && body.engine !== null && typeof body.engine !== "string") {
+      return json({ error: "`engine` must be a string", error_type: "invalid_query", field: "engine" }, 400);
+    }
+    if (body.model !== undefined && body.model !== null && typeof body.model !== "string") {
+      return json({ error: "`model` must be a string", error_type: "invalid_query", field: "model" }, 400);
+    }
+
+    let explicitSpeakers: string[] | undefined;
+    if (body.speakers !== undefined && body.speakers !== null) {
+      if (!Array.isArray(body.speakers) || !body.speakers.every((s) => typeof s === "string")) {
+        return json({ error: "`speakers` must be an array of strings", error_type: "invalid_query", field: "speakers" }, 400);
+      }
+      explicitSpeakers = body.speakers.map((s) => s.trim()).filter((s) => s.length > 0);
+    }
+
+    let segments: TranscriptSegment[] = [];
+    if (body.segments !== undefined && body.segments !== null) {
+      if (!Array.isArray(body.segments)) {
+        return json({ error: "`segments` must be an array", error_type: "invalid_query", field: "segments" }, 400);
+      }
+      for (let i = 0; i < body.segments.length; i++) {
+        const item = body.segments[i];
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          return json({ error: `segments[${i}] must be an object`, error_type: "invalid_query", field: "segments" }, 400);
+        }
+        const seg = item as Record<string, unknown>;
+        if (
+          typeof seg.start !== "number" ||
+          !Number.isFinite(seg.start) ||
+          typeof seg.end !== "number" ||
+          !Number.isFinite(seg.end) ||
+          typeof seg.text !== "string"
+        ) {
+          return json(
+            {
+              error: `segments[${i}] must carry finite numeric start, end and string text`,
+              error_type: "invalid_query",
+              field: "segments",
+            },
+            400,
+          );
+        }
+        if (seg.speaker !== undefined && seg.speaker !== null && typeof seg.speaker !== "string") {
+          return json(
+            { error: `segments[${i}].speaker must be a string`, error_type: "invalid_query", field: "segments" },
+            400,
+          );
+        }
+        const entry: TranscriptSegment = { start: seg.start, end: seg.end, text: seg.text };
+        if (typeof seg.speaker === "string" && seg.speaker.trim().length > 0) {
+          entry.speaker = seg.speaker.trim();
+        }
+        segments.push(entry);
+      }
+    }
+
+    const derivedText =
+      typeof body.text === "string"
+        ? body.text
+        : segments.length > 0
+          ? segments.map((s) => s.text.trim()).filter(Boolean).join(" ")
+          : null;
+    if (derivedText === null || derivedText.trim().length === 0) {
+      return json(
+        {
+          error: "Body must include `text` or non-empty `segments`",
+          error_type: "missing_required_field",
+          field: "text",
+        },
+        400,
+      );
+    }
+
+    const prevMeta: Record<string, unknown> = { ...(attachment.metadata ?? {}) };
+    const duration =
+      typeof body.duration === "number"
+        ? body.duration
+        : typeof prevMeta.transcribe_audio_seconds === "number"
+          ? prevMeta.transcribe_audio_seconds
+          : null;
+    const language =
+      typeof body.language === "string" && body.language.trim().length > 0 ? body.language.trim() : null;
+    const engine =
+      typeof body.engine === "string" && body.engine.trim().length > 0
+        ? body.engine.trim()
+        : typeof prevMeta.transcribe_engine === "string"
+          ? prevMeta.transcribe_engine
+          : null;
+    const model =
+      typeof body.model === "string" && body.model.trim().length > 0
+        ? body.model.trim()
+        : typeof prevMeta.transcribe_model === "string"
+          ? prevMeta.transcribe_model
+          : null;
+    const speakers = collectSpeakers(segments, explicitSpeakers);
+    const hasSpeakers = speakers.length > 0 || segments.some((s) => typeof s.speaker === "string" && s.speaker.trim().length > 0);
+
+    let segmentsPointer: TranscriptSegmentsPointer | undefined;
+    if (segments.length > 0) {
+      const segPath = transcriptSegmentsPath(attachment.path);
+      try {
+        segmentsPointer = await this.writeTranscriptSegmentsAttachment(
+          vaultName,
+          attachment,
+          { version: 1, engine, model, text: derivedText, duration, language, segments, speakers },
+          callerSkillAuthority,
+        );
+      } catch (e) {
+        if (!(e instanceof SegmentsWriteRefused)) throw e;
+        return (await this.refuseLateWrite(vaultName, r2Key(vaultName, segPath))) ?? lockedResponse(this.config, true);
+      }
+    }
+
+    // Compose from the attachment as it is now: the alarm (or another write-back) may have finished while this
+    // request's body and file were in flight.
+    const live = await this.store.getAttachment(attachment.id);
+    if (!live) return json({ error: "Not found", error_type: "not_found" }, 404);
+    const liveMeta: Record<string, unknown> = { ...(live.metadata ?? {}) };
+    // Raw transcript is sacred: the first transcript this attachment had (the engine's) is kept once, beside the new one.
+    const original =
+      liveMeta.transcript_original === undefined && typeof liveMeta.transcript === "string" && liveMeta.transcript !== derivedText
+        ? {
+            transcript_original: {
+              text: liveMeta.transcript,
+              engine: typeof liveMeta.transcribe_engine === "string" ? liveMeta.transcribe_engine : null,
+              model: typeof liveMeta.transcribe_model === "string" ? liveMeta.transcribe_model : null,
+            },
+          }
+        : {};
+    const doneMeta: Record<string, unknown> = {
+      ...liveMeta,
+      ...original,
+      transcribe_status: "done",
+      transcribe_done_at: new Date().toISOString(),
+      transcript: derivedText,
+      raw_transcript: derivedText,
+      transcribe_cleaned: false,
+      transcribe_audio_seconds: duration,
+      transcribe_engine: engine,
+      transcribe_model: model,
+      ...(segmentsPointer ? { transcript_segments: segmentsPointer } : {}),
+    };
+    if (hasSpeakers) {
+      doneMeta.transcribe_diarize = "done";
+    }
+    delete doneMeta.transcribe_backoff_until;
+    delete doneMeta.transcribe_error;
+    delete doneMeta.transcribe_error_code;
+
+    // The note body changes only where transcription already writes it: the words an earlier pass put there are
+    // replaced in place (`transcript_body`), or a voice-memo stub note (non-auto) gets them as the alarm would. Any
+    // other note keeps its body; the transcript lives on the attachment.
+    if (!noteIsSkill) {
+      const displayBody = formatSpeakerTurns(segments) ?? derivedText;
+      const priorView = typeof liveMeta.transcript_body === "string" && liveMeta.transcript_body.length > 0 ? liveMeta.transcript_body : null;
+      const noteAtts = await this.store.getAttachments(note.id).catch(() => [] as Attachment[]);
+      const keepStub = noteAtts.some((a) => {
+        const am = a.metadata as Record<string, unknown> | undefined;
+        return a.id !== attachment.id && am?.transcribe_status === "pending" && am?.transcribe_origin !== "auto";
+      });
+      const joinedRaw = joinNoteRawTranscript(noteAtts, { id: attachment.id, text: derivedText, segmentIndex: segmentIndex(liveMeta) });
+      const freshNote = await this.store.getNote(note.id);
+      if (freshNote && !isSkillTags(freshNote.tags, skillTypeNames(this.store.db))) {
+        const freshMeta = (freshNote.metadata as Record<string, unknown> | undefined) ?? {};
+        const isStub = freshMeta.transcribe_stub === true && liveMeta.transcribe_origin !== "auto";
+        const nextContent =
+          priorView !== null && freshNote.content.includes(priorView)
+            ? freshNote.content.replace(priorView, () => displayBody)
+            : isStub
+              ? bodyWithTranscript(freshNote.content, displayBody, segmentPart(liveMeta))
+              : null;
+        if (nextContent !== null) {
+          const { transcribe_stub: _drop, ...restNoteMeta } = freshMeta;
+          const stubStays = freshMeta.transcribe_stub === true && (!isStub || keepStub);
+          try {
+            await this.store.updateNote(freshNote.id, {
+              content: nextContent,
+              metadata: { ...(stubStays ? { ...restNoteMeta, transcribe_stub: true } : restNoteMeta), raw_transcript: joinedRaw },
+              skipUpdatedAt: true,
+              if_updated_at: freshNote.updatedAt,
+              skillAuthority: "caller-may-not",
+            });
+            doneMeta.transcript_body = displayBody;
+          } catch (e: any) {
+            // A person's edit landed in between: theirs stands; the transcript is still on the attachment.
+            if (e?.code !== "CONFLICT") throw e;
+          }
+        }
+      }
+    }
+
+    // A write-back without segments leaves no older engine's segments beside its words.
+    if (segments.length === 0) {
+      delete doneMeta.transcript_segments;
+      for (const a of await this.store.getAttachments(note.id)) {
+        const am = a.metadata as Record<string, unknown> | undefined;
+        if (am?.role === "transcript-segments" && am.transcript_of === attachment.id) {
+          await this.store.deleteAttachment(note.id, a.id, { skillAuthority: callerSkillAuthority });
+        }
+      }
+    }
+
+    await this.store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: callerSkillAuthority });
+
+    // A write-back that lands before the engine finished stops the alarm, which is what applies the vault's audio
+    // retention; apply it here instead.
+    const retention = this.config?.audio_retention ?? "keep";
+    const wasQueued = liveMeta.transcribe_status === "pending" || liveMeta.transcribe_status === "failed";
+    if (wasQueued && (retention === "until_transcribed" || retention === "never")) {
+      try { await this.discardFile(vaultName, attachment); } catch (e) {
+        console.warn(`[transcript ${vaultName}] retention delete failed:`, errText(e));
+      }
+    }
+
+    await this.broadcastAttachmentTranscribed(vaultName, attachment, doneMeta, "done");
+
+    const updated = (await this.store.getAttachment(attachment.id)) ?? { ...attachment, metadata: doneMeta };
+    return json(updated, 200);
+  }
+
+  /**
    * T-641: mark a pending attachment on a skill whose uploader lacked skill standing as cleanly failed
    * (`skill_needs_admin`) so it leaves the pending queue without infinite retries. This one status write is the
    * server recording its own refusal, so it goes below the door; an admin's retry re-arms it with admin standing.
    */
   private async markSkillRefused(attachment: Attachment, meta: Record<string, unknown>): Promise<void> {
     const why = "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)";
+    const failedMeta: Record<string, unknown> = {
+      ...meta,
+      transcribe_status: "failed",
+      transcribe_error: why,
+      transcribe_error_code: "skill_needs_admin",
+    };
     await this.store.setAttachmentMetadata(
       attachment.id,
-      {
-        ...meta,
-        transcribe_status: "failed",
-        transcribe_error: why,
-        transcribe_error_code: "skill_needs_admin",
-      },
+      failedMeta,
       { skillAuthority: "owner-below-door" },
     );
+    if (this.config?.name) {
+      await this.broadcastAttachmentTranscribed(this.config.name, attachment, failedMeta, "failed");
+    }
   }
 
   /**
@@ -5957,14 +6772,15 @@ export class VaultDO extends DurableObject {
     marker: string,
     skillAuthority: SkillAuthority,
   ): Promise<void> {
+    const failedMeta: Record<string, unknown> = {
+      ...meta,
+      transcribe_status: "failed",
+      transcribe_error: error,
+    };
     try {
       await this.store.setAttachmentMetadata(
         attachment.id,
-        {
-          ...meta,
-          transcribe_status: "failed",
-          transcribe_error: error,
-        },
+        failedMeta,
         { skillAuthority },
       );
     } catch (e: any) {
@@ -5991,6 +6807,7 @@ export class VaultDO extends DurableObject {
         keepStub,
       );
     }
+    await this.broadcastAttachmentTranscribed(vaultName, attachment, failedMeta, "failed");
     if ((this.config?.audio_retention ?? "keep") === "never") {
       try { await this.discardFile(vaultName, attachment); } catch { /* best-effort */ }
     }

@@ -55,6 +55,7 @@ import {
   type ProviderAvailability,
 } from "@openparachute/core/src/transcription/provider.js";
 import { HttpTranscriptionProvider, resolveTranscriptionHttpExtensions, type FetchLike } from "./http.js";
+import { normalizeTranscriptSegments } from "./pipeline.js";
 
 /** The Workers AI transcription model (spike-validated). */
 export const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
@@ -110,7 +111,7 @@ export interface WorkersAiLike {
     model: string,
     inputs: { audio: string } & Record<string, unknown>,
     options?: Record<string, unknown>,
-  ): Promise<{ text?: unknown; transcription_info?: { duration?: unknown } } & Record<string, unknown>>;
+  ): Promise<{ text?: unknown; transcription_info?: { duration?: unknown; language?: unknown }; segments?: unknown } & Record<string, unknown>>;
 }
 
 export interface WorkersAiProviderOpts {
@@ -168,7 +169,7 @@ export class WorkersAiProvider implements TranscriptionProvider {
     // encode safely under the 128 MB isolate cap.
     const b64 = Buffer.from(input.audio.buffer, input.audio.byteOffset, input.audio.byteLength).toString("base64");
 
-    let out: { text?: unknown; transcription_info?: { duration?: unknown } } & Record<string, unknown>;
+    let out: { text?: unknown; transcription_info?: { duration?: unknown; language?: unknown }; segments?: unknown } & Record<string, unknown>;
     try {
       out = await this.ai.run(WHISPER_MODEL, { audio: b64 });
     } catch (err) {
@@ -204,9 +205,21 @@ export class WorkersAiProvider implements TranscriptionProvider {
     }
 
     const duration = out.transcription_info?.duration;
+    const rawLang =
+      typeof out.transcription_info?.language === "string"
+        ? out.transcription_info.language
+        : typeof out.language === "string"
+          ? out.language
+          : undefined;
+    const language = rawLang && rawLang.trim().length > 0 ? rawLang.trim() : undefined;
+    const segments = normalizeTranscriptSegments(out.segments);
     return {
       text: out.text,
-      ...(typeof duration === "number" && Number.isFinite(duration) ? { audioSeconds: duration } : {}),
+      ...(typeof duration === "number" && Number.isFinite(duration) && duration >= 0
+        ? { audioSeconds: duration }
+        : {}),
+      ...(language ? { language } : {}),
+      ...(segments.length > 0 ? { segments } : {}),
     };
   }
 }
