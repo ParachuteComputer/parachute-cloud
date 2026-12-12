@@ -1154,6 +1154,34 @@ describe("console — the import door (POST /console/vaults/import)", () => {
     expect(row?.importPendingAt).not.toBeNull();
   });
 
+  test("a file the vault can't read shows the vault's reason and what to do (T-700 F7), and keeps the name", async () => {
+    const { id: userId } = await seedUser("import-format3@example.com");
+    const sessionId = await seedSession(userId);
+    const boundDeps = {
+      ...deps(),
+      vaultFetch: async () =>
+        new Response(
+          JSON.stringify({
+            error_type: "import_unreadable",
+            reason: "unsupported_format",
+            message: "This export is export format 3, newer than this vault reads (formats 1 and 2).",
+            hint: "On your Parachute, export again in format 2 (`parachute-vault export <folder> --format 2`), pack the folder as a .tar (`tar -cf export.tar -C <folder> .`) and upload that; or wait until Parachute Cloud reads the newer format.",
+            detail: "engine words, never shown",
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+    };
+    const res = await handleImportPost(env.DB, importReq("from-box", TAR, sessionCookie(sessionId)), boundDeps);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("export format 3, newer than this vault reads");
+    expect(html).toContain("--format 2");
+    expect(html).toContain("parachute-vault export &lt;folder&gt;");
+    expect(html).toContain("The vault name &quot;from-box&quot; stays yours");
+    expect(html).not.toContain("engine words");
+    expect((await getVault(env.DB, "from-box"))?.importPendingAt).not.toBeNull();
+  });
+
   test("a forward-unreachable failure (vaultFetch throws) also KEEPS the row (never 500s)", async () => {
     const { id: userId } = await seedUser("import-unreachable@example.com");
     const sessionId = await seedSession(userId);

@@ -197,6 +197,43 @@ describe("POST /account/vaults/import", () => {
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([502, "import_failed"]);
   });
 
+  // T-700 F7. The body is the vault's own answer to a format 3 export (workers/vault/test/export-format2.test.ts holds
+  // the vault to it).
+  const FORMAT_3_REFUSAL = {
+    error: "Not a readable Parachute export",
+    error_type: "import_unreadable",
+    reason: "unsupported_format",
+    message: "This export is export format 3, newer than this vault reads (formats 1 and 2).",
+    hint: "On your Parachute, export again in format 2 (`parachute-vault export <folder> --format 2`), pack the folder as a .tar (`tar -cf export.tar -C <folder> .`) and upload that; or wait until Parachute Cloud reads the newer format.",
+    detail: "this export is format 3; this program reads 1 and 2. Update Parachute, or export it again with an older program.",
+  };
+
+  test("a file the vault can't read says why and what to do, in the vault's words; the name stays the caller's", async () => {
+    const u = await seedUser("newer@example.com");
+    const v = fakeVault({ import: () => j(FORMAT_3_REFUSAL, 400) });
+    const res = await handleAccountVaultImport(db(), await importReq(await accountToken(u.id), "from-box"), withVault(v));
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toEqual({
+      error: "import_unreadable",
+      message: FORMAT_3_REFUSAL.message,
+      name: "from-box",
+      reason: "unsupported_format",
+      hint: FORMAT_3_REFUSAL.hint,
+    });
+    expect(isImportPending((await getVault(db(), "from-box"))!)).toBe(true);
+  });
+
+  test("a vault refusal without words for a person keeps the plain message and never passes on the engine's detail", async () => {
+    const u = await seedUser("raw@example.com");
+    const v = fakeVault({ import: () => j({ error: "Not a readable Parachute export", error_type: "import_unreadable", detail: "internal: at Store.x (core.ts:12)" }, 400) });
+    const res = await handleAccountVaultImport(db(), await importReq(await accountToken(u.id), "raw-refused"), withVault(v));
+    expect(res.status).toBe(400);
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({ error: "import_unreadable", message: "That file isn't a Parachute export this door can read.", name: "raw-refused" });
+    expect(text).not.toContain("core.ts");
+  });
+
   test("the route is the account door's: a real request through the worker reaches it", async () => {
     const res = await app.fetch(new Request(`${ISSUER}/account/vaults/import`, { method: "POST", body: new FormData() }), env);
     expect(res.status).toBe(401);

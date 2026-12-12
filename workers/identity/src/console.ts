@@ -114,6 +114,7 @@ import {
 } from "./vault-call.ts";
 import {
   callVaultRestore,
+  FORMAT_1_RESTORE_NOTE,
   isKnownSnapshot,
   listSnapshotsForVaults,
   restoredVaultName,
@@ -577,7 +578,8 @@ export async function handleConsoleGet(db: D1Database, req: Request, deps: OAuth
         : "") +
       (restoredFiles !== null && restoredMissing > 0
         ? ` ${restoredMissing} ${restoredMissing === 1 ? "file wasn't" : "files weren't"} there any more; ${restoredMissing === 1 ? "its note keeps its reference" : "their notes keep their references"}.`
-        : "")
+        : "") +
+      (params.get("format") === "1" ? ` ${FORMAT_1_RESTORE_NOTE}` : "")
     : null;
   // Import success notice — only for a vault this user actually owns (the param
   // is user-editable; same rule as restored/pack_added). The note count + any
@@ -982,6 +984,10 @@ export async function handleImportPost(db: D1Database, req: Request, deps: OAuth
   }
   if (result.kind === "vault_limit") return consoleError(db, req, deps, user, result.message);
   if (result.kind === "too_large") return importFailureResponse(db, req, deps, user, importTooLargeMessage());
+  if (result.kind === "refused" && result.said) {
+    // The vault said why it can't read this file and what to do (T-700 F7): a newer export format, or not an export.
+    return importFailureResponse(db, req, deps, user, `${result.said.message} ${result.said.hint} The vault name "${result.vaultName}" stays yours.`);
+  }
   if (result.kind !== "landed") return importFailureResponse(db, req, deps, user, importFailedMessage(result.vaultName));
   const { vaultName, notes, skipped } = result;
   return redirectResponse(
@@ -1086,7 +1092,8 @@ export async function handleRestorePost(db: D1Database, req: Request, deps: OAut
   const r = await restoreSnapshotCore(db, deps, user, vaultName, key, vaultLimit);
   if (!r.ok) return consoleError(db, req, deps, user, r.message);
   const files = r.files ? `&files=${r.files.copied}&files_missing=${r.files.missing}` : "";
-  return redirectResponse(`/console?restored=${encodeURIComponent(r.target)}${files}`);
+  const format = r.format === 1 ? "&format=1" : "";
+  return redirectResponse(`/console?restored=${encodeURIComponent(r.target)}${files}${format}`);
 }
 
 /**
@@ -1101,7 +1108,7 @@ export async function restoreSnapshotCore(
   vaultName: string,
   key: string,
   vaultLimit: number,
-): Promise<{ ok: true; target: string; files?: RestoreFiles } | { ok: false; status: number; error: string; message: string }> {
+): Promise<{ ok: true; target: string; format: number | null; files?: RestoreFiles } | { ok: false; status: number; error: string; message: string }> {
   const now = deps.now?.() ?? new Date();
   let targetName = "";
   let reuse = false;
@@ -1153,9 +1160,10 @@ export async function restoreSnapshotCore(
     await pushVaultCap(db, deps, user.id, targetName, planEntitlement(entitlementPlanFor(user.plan, user.pendingPlan, billingModeOf(deps))));
   }
 
+  let format: number | null = null;
   let files: RestoreFiles | undefined;
   try {
-    files = await callVaultRestore(db, deps, user.id, targetName, vaultName, key);
+    ({ format, files } = await callVaultRestore(db, deps, user.id, targetName, vaultName, key));
   } catch (err) {
     console.warn(
       `event=restore_failed vault=${vaultName} target=${targetName} error=${err instanceof Error ? err.message : String(err)}`,
@@ -1176,7 +1184,7 @@ export async function restoreSnapshotCore(
     `event=restore_completed vault=${vaultName} target=${targetName}` +
       (files ? ` files_copied=${files.copied} files_released=${files.released} files_missing=${files.missing}` : ""),
   );
-  return { ok: true, target: targetName, ...(files ? { files } : {}) };
+  return { ok: true, target: targetName, format, ...(files ? { files } : {}) };
 }
 
 // --- the getting-started checklist ------------------------------------------

@@ -23,6 +23,7 @@ import worker from "../src/index.ts";
 import app from "../src/index.ts";
 import { SNAPSHOT_CRON, handleScheduled, routeCron } from "../src/ops.ts";
 import {
+  FORMAT_1_RESTORE_NOTE,
   SNAPSHOT_RUN_CAP,
   countStaleSnapshots,
   listSnapshotsForVaults,
@@ -87,6 +88,7 @@ function interceptRestoreFlow(
   target: string,
   opts: {
     restoreStatus?: number;
+    format?: number;
     captureRestoreBody?: (b: string) => void;
     captureAuth?: (a: string | undefined) => void;
     /** The vault's `files` counts (T-700 F2); absent = a vault worker from before file restore. */
@@ -114,7 +116,12 @@ function interceptRestoreFlow(
     })
     .reply(
       opts.restoreStatus ?? 200,
-      { restored: true, stats: { notes_created: 3 }, ...(opts.files ? { files: opts.files } : {}) },
+      {
+        restored: true,
+        ...(opts.format !== undefined ? { export_format_version: opts.format } : {}),
+        stats: { notes_created: 3 },
+        ...(opts.files ? { files: opts.files } : {}),
+      },
       { headers: { "content-type": "application/json" } },
     );
 }
@@ -796,6 +803,28 @@ describe("restore POST", () => {
     expect(quiet).not.toContain("came back");
   });
 
+  test("console: a format 1 snapshot's restore lands with a notice that its lists inside lists came back as text (T-700)", async () => {
+    const { id: userId } = await seedUser("rp-f1@example.com");
+    await env.DB.prepare("UPDATE users SET plan = 'standard' WHERE id = ?").bind(userId).run();
+    await seedVault("rp-f1", userId);
+    const entry = wireEntry("rp-f1", "2026-07-02T04:00:00.000Z");
+    await seedMirrorRow("rp-f1", entry);
+    const target = restoredVaultName("rp-f1", new Date());
+    interceptRestoreFlow(target, { format: 1, files: { copied: 2, released: 0, missing: 0 } });
+    const res = await quietly(async () =>
+      app.fetch(restoreReq({ vault: "rp-f1", key: entry.key }, sessionCookie(await seedSession(userId))), env),
+    );
+    expect(res.status).toBe(302);
+    const location = res.headers.get("location")!;
+    expect(location).toBe(`/console?restored=${encodeURIComponent(target)}&files=2&files_missing=0&format=1`);
+    const html = await (
+      await worker.fetch(new Request(`${ISSUER}${location}`, { headers: { cookie: sessionCookie(await seedSession(userId)) } }), env)
+    ).text();
+    expect(html).toContain(`Snapshot restored into &quot;${target}&quot;`);
+    expect(html).toContain("2 attachment files came back.");
+    expect(html).toContain("came back as comma-joined text");
+  });
+
   test("a second same-day restore after one that SUCCEEDED makes <target>-2 and never replays into the first", async () => {
     // The first restored vault is the owner's now: they may have written to
     // it since. Replaying (blow-away) into it again would wipe that.
@@ -1222,6 +1251,30 @@ describe("GET /account/vaults/<name>/snapshots and POST …/restore", () => {
     expect(JSON.parse(restoreBody)).toEqual({ source_vault: "acct-rp", snapshot_key: newer.key });
     const row = await env.DB.prepare("SELECT owner_user_id FROM vaults WHERE name = ?").bind(target).first<{ owner_user_id: string }>();
     expect(row?.owner_user_id).toBe(userId);
+  });
+
+  test("a format 1 snapshot's restore says its lists inside lists came back as text; a format 2 one says nothing (T-700)", async () => {
+    const { id: userId } = await seedUser("acct-rp-f1@example.com");
+    await seedVault("acct-rp-f1", userId);
+    const entry = wireEntry("acct-rp-f1", "2026-07-02T04:00:00.000Z");
+    await seedMirrorRow("acct-rp-f1", entry);
+    const admin = await accountToken(userId, "admin");
+
+    interceptRestoreFlow(restoredVaultName("acct-rp-f1", new Date()), { format: 1, files: { copied: 1, released: 0, missing: 0 } });
+    const old = await quietly(async () => accountCall("/account/vaults/acct-rp-f1/restore", admin, "POST", {}));
+    expect(old.status, await old.clone().text()).toBe(201);
+    const oldBody = (await old.json()) as Record<string, unknown>;
+    expect(oldBody.export_format_version).toBe(1);
+    expect(oldBody.notice).toBe(FORMAT_1_RESTORE_NOTE);
+    expect(oldBody.files).toEqual({ copied: 1, released: 0, missing: 0 });
+
+    interceptRestoreFlow(restoredVaultName("acct-rp-f1", new Date(), 2), { format: 2, files: { copied: 3, released: 1, missing: 0 } });
+    const fresh = await quietly(async () => accountCall("/account/vaults/acct-rp-f1/restore", admin, "POST", {}));
+    expect(fresh.status, await fresh.clone().text()).toBe(201);
+    const freshBody = (await fresh.json()) as Record<string, unknown>;
+    expect(freshBody.export_format_version).toBe(2);
+    expect(freshBody.files).toEqual({ copied: 3, released: 1, missing: 0 });
+    expect(freshBody).not.toHaveProperty("notice");
   });
 
   test("a named key restores that one; someone else's vault, an unknown key, a read token or an OAuth app's token is refused", async () => {
