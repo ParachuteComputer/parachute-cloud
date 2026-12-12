@@ -1200,3 +1200,469 @@ describe("T-701 P2: HTTP transcription engine in VaultDO", () => {
     expect(await noteBody(vRate, rateNoteId)).toContain("recovered after 429");
   });
 });
+
+describe("T-701 W2: canonical attachment metadata (K8), multi-part raw_transcript (K7), and auto_transcribe (K4)", () => {
+  async function setProvider(vault: string, provider: TranscriptionProvider): Promise<void> {
+    await runInDurableObject<DurableObject, void>(doStub(vault), async (inst: any) => {
+      inst.__setTestProvider(provider);
+    });
+  }
+
+  async function enableAutoTranscribe(vault: string, enabled = true): Promise<void> {
+    const res = await op(vault, "/api/vault", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ config: { auto_transcribe: { enabled } } }),
+    });
+    expect(res.status).toBe(200);
+  }
+
+  async function settled(vault: string, noteId: string, ok: (meta: any) => boolean): Promise<any> {
+    return vi.waitFor(async () => {
+      const att = (await attachments(vault, noteId))[0];
+      if (!att || !ok(att.metadata)) throw new Error(`not settled: ${att?.metadata?.transcribe_status}`);
+      return att;
+    }, { timeout: 5_000, interval: 50 });
+  }
+
+  it("K8: workers-ai writes all canonical metadata fields (with duration and without duration -> null)", async () => {
+    const v1 = freshVault("k8-wai");
+    await pushEntitlement(v1, true, 600);
+    const { noteId: n1 } = await setupVoiceNote(v1);
+    const aiWithDuration = new WorkersAiProvider({
+      async run() {
+        return { text: "um workers ai raw words", transcription_info: { duration: 42.5 } };
+      },
+    });
+    await runAlarmWithCleanup(v1, aiWithDuration, stubCleanup(() => ({ response: "Workers AI raw words." })));
+    const att1 = await settled(v1, n1, (m) => m.transcribe_status === "done");
+    expect(att1.metadata.transcript).toBe("um workers ai raw words");
+    expect(att1.metadata.raw_transcript).toBe("um workers ai raw words");
+    expect(att1.metadata.transcribe_cleaned).toBe(true);
+    expect(att1.metadata.transcribe_audio_seconds).toBe(42.5);
+    expect(typeof att1.metadata.transcribe_duration_ms).toBe("number");
+    expect(att1.metadata.transcribe_duration_ms).toBeGreaterThanOrEqual(0);
+    expect(att1.metadata.transcribe_engine).toBe("workers-ai");
+    expect(att1.metadata.transcribe_model).toBe("@cf/openai/whisper-large-v3-turbo");
+    expect(att1.metadata.transcribe_error_code).toBeUndefined();
+
+    // When duration is absent, transcribe_audio_seconds is explicitly null (not undefined).
+    const v2 = freshVault("k8-wai-nodur");
+    await pushEntitlement(v2, true, 600);
+    const { noteId: n2 } = await setupVoiceNote(v2);
+    const aiNoDuration = new WorkersAiProvider({
+      async run() {
+        return { text: "no duration reported" };
+      },
+    });
+    await runAlarmWith(v2, aiNoDuration);
+    const att2 = await settled(v2, n2, (m) => m.transcribe_status === "done");
+    expect(att2.metadata.transcript).toBe("no duration reported");
+    expect(att2.metadata.transcribe_cleaned).toBe(false);
+    expect(att2.metadata.transcribe_audio_seconds).toBeNull();
+    expect(typeof att2.metadata.transcribe_duration_ms).toBe("number");
+    expect(att2.metadata.transcribe_engine).toBe("workers-ai");
+    expect(att2.metadata.transcribe_model).toBe("@cf/openai/whisper-large-v3-turbo");
+  });
+
+  it("K8: http engine writes all canonical metadata fields (configured model vs null model, duration vs null)", async () => {
+    const v1 = freshVault("k8-http-mod");
+    const { noteId: n1 } = await setupVoiceNote(v1);
+    const httpWithModel = new HttpTranscriptionProvider({
+      url: "https://whisper.example.com",
+      model: "whisper-large-v3",
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ text: "http with model", duration: 95 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    await runAlarmWith(v1, httpWithModel);
+    const att1 = await settled(v1, n1, (m) => m.transcribe_status === "done");
+    expect(att1.metadata.transcript).toBe("http with model");
+    expect(att1.metadata.transcribe_cleaned).toBe(false);
+    expect(att1.metadata.transcribe_audio_seconds).toBe(95);
+    expect(typeof att1.metadata.transcribe_duration_ms).toBe("number");
+    expect(att1.metadata.transcribe_duration_ms).toBeGreaterThanOrEqual(0);
+    expect(att1.metadata.transcribe_engine).toBe("http");
+    expect(att1.metadata.transcribe_model).toBe("whisper-large-v3");
+    expect(att1.metadata.transcribe_error_code).toBeUndefined();
+
+    // No model configured + plain { text } response (no duration) → both null.
+    const v2 = freshVault("k8-http-nomod");
+    const { noteId: n2 } = await setupVoiceNote(v2);
+    const httpPlain = new HttpTranscriptionProvider({
+      url: "https://whisper.example.com",
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ text: "plain http text" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    await runAlarmWith(v2, httpPlain);
+    const att2 = await settled(v2, n2, (m) => m.transcribe_status === "done");
+    expect(att2.metadata.transcript).toBe("plain http text");
+    expect(att2.metadata.transcribe_cleaned).toBe(false);
+    expect(att2.metadata.transcribe_audio_seconds).toBeNull();
+    expect(typeof att2.metadata.transcribe_duration_ms).toBe("number");
+    expect(att2.metadata.transcribe_engine).toBe("http");
+    expect(att2.metadata.transcribe_model).toBeNull();
+  });
+
+  it("K8: terminal failures always record a machine-readable transcribe_error_code", async () => {
+    // Free plan (no entitlement)
+    const vFree = freshVault("k8-err-free");
+    const { noteId: nFree } = await setupVoiceNote(vFree);
+    await runAlarmWith(vFree, stubProvider(() => ({ text: "unused", audioSeconds: 5 })));
+    const aFree = await settled(vFree, nFree, (m) => m.transcribe_status === "failed");
+    expect(aFree.metadata.transcribe_error_code).toBe("voice_not_enabled");
+
+    // Monthly limit reached
+    const vCap = freshVault("k8-err-cap");
+    await pushEntitlement(vCap, true, 1);
+    const { noteId: nCap1 } = await setupVoiceNote(vCap);
+    await runAlarmWith(vCap, stubProvider(() => ({ text: "first", audioSeconds: 120 })));
+    await settled(vCap, nCap1, (m) => m.transcribe_status === "done");
+    const { noteId: nCap2 } = await setupVoiceNote(vCap);
+    await runAlarmWith(vCap, stubProvider(() => ({ text: "nope", audioSeconds: 1 })));
+    const aCap = await settled(vCap, nCap2, (m) => m.transcribe_status === "failed");
+    expect(aCap.metadata.transcribe_error_code).toBe("monthly_limit_reached");
+
+    // Missing audio bytes in R2
+    const vMiss = freshVault("k8-err-miss");
+    await pushEntitlement(vMiss, true, 600);
+    const { noteId: nMiss, audioPath: pMiss } = await setupVoiceNote(vMiss);
+    await env.ATTACHMENTS.delete(r2Key(vMiss, pMiss));
+    await runAlarmWith(vMiss, stubProvider(() => ({ text: "unused", audioSeconds: 1 })));
+    const aMiss = await settled(vMiss, nMiss, (m) => m.transcribe_status === "failed");
+    expect(aMiss.metadata.transcribe_error_code).toBe("audio_not_found");
+
+    // Exhausted generic provider error
+    const vGen = freshVault("k8-err-gen");
+    await pushEntitlement(vGen, true, 600);
+    const { noteId: nGen } = await setupVoiceNote(vGen);
+    const failer = stubProvider(() => {
+      throw new Error("boom 502");
+    });
+    await runAlarmWith(vGen, failer);
+    const a1 = await settled(vGen, nGen, (m) => m.transcribe_attempts === 1);
+    await clearBackoff(vGen, a1.id);
+    await runAlarmWith(vGen, failer);
+    await settled(vGen, nGen, (m) => m.transcribe_attempts === 2);
+    await clearBackoff(vGen, a1.id);
+    await runAlarmWith(vGen, failer);
+    const aGen = await settled(vGen, nGen, (m) => m.transcribe_status === "failed");
+    expect(aGen.metadata.transcribe_error_code).toBe("provider_error");
+  });
+
+  it("K7: multi-part out-of-order transcription preserves every part's raw transcript and joins note-level raw_transcript in segment_index order", async () => {
+    const v = freshVault("k7-multi");
+    await pushEntitlement(v, true, 600);
+    const { noteId, attIds } = await setupSegmentedVoiceNote(v, 3);
+    const [p1, p2, p3] = attIds as [string, string, string];
+    const waitDone = (attId: string) =>
+      vi.waitFor(async () => {
+        const a = (await attachments(v, noteId)).find((x) => x.id === attId);
+        if (a?.metadata?.transcribe_status !== "done") throw new Error(`part ${attId} not done yet`);
+      }, { timeout: 5_000, interval: 50 });
+
+    // Complete out of order: part 3 (index 2), then part 1 (index 0), then part 2 (index 1).
+    await setBackoffFuture(v, p1);
+    await setBackoffFuture(v, p2);
+    await runAlarmWith(v, bytePartStub); // part 3
+    await waitDone(p3);
+    expect((await noteMetaViaStore(v, noteId)).raw_transcript).toBe("transcript for part 3");
+
+    await clearBackoff(v, p1);
+    await runAlarmWith(v, bytePartStub); // part 1
+    await waitDone(p1);
+    expect((await noteMetaViaStore(v, noteId)).raw_transcript).toBe("transcript for part 1\n\ntranscript for part 3");
+
+    await clearBackoff(v, p2);
+    await runAlarmWith(v, bytePartStub); // part 2 (last to finish, middle index!)
+    await waitDone(p2);
+    expect((await noteMetaViaStore(v, noteId)).raw_transcript).toBe(
+      "transcript for part 1\n\ntranscript for part 2\n\ntranscript for part 3",
+    );
+
+    // Every individual attachment kept its own raw transcript too.
+    const atts = await attachments(v, noteId);
+    const byIdx = new Map(atts.map((a) => [a.metadata.segment_index, a.metadata.transcript]));
+    expect(byIdx.get(0)).toBe("transcript for part 1");
+    expect(byIdx.get(1)).toBe("transcript for part 2");
+    expect(byIdx.get(2)).toBe("transcript for part 3");
+  });
+
+  it("K7: a ticket minted with segment_index keeps its part through the spend", async () => {
+    const v = freshVault("k7-ticket");
+    await pushEntitlement(v, true, 600);
+    const note = (await (await op(v, "/api/notes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "ticket parts" }),
+    })).json()) as { id: string };
+    const spent: Array<Record<string, unknown>> = [];
+    for (const idx of [1, 0]) {
+      const minted = (await (await SELF.fetch(`${base(v)}/mcp`, {
+        method: "POST",
+        headers: { Accept: "application/json, text/event-stream", "Content-Type": "application/json", Authorization: `Bearer ${OP}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "request-attachment-upload", arguments: { note: note.id, filename: `p${idx}.webm`, size_bytes: 4, mime_type: "audio/webm", transcribe: true, segment_index: idx } },
+        }),
+      })).json()) as any;
+      const url = JSON.parse(minted.result.content[0].text).url as string;
+      const res = await SELF.fetch(`https://vault.test${new URL(url).pathname}`, {
+        method: "PUT",
+        headers: { "content-length": "4" },
+        body: new Uint8Array([1, 2, 3, 4]),
+      });
+      expect(res.status).toBe(201);
+      spent.push(((await res.json()) as any).metadata);
+    }
+    expect(spent.map((m) => m.segment_index)).toEqual([1, 0]);
+    expect(spent.every((m) => m.transcribe_status === "pending")).toBe(true);
+  });
+
+  it("K4: REST attach honors auto_transcribe decision ladder (omitted -> auto enqueue, transcribe:false -> skip, off/unavailable -> quiet save)", async () => {
+    const v = freshVault("k4-rest");
+    await pushEntitlement(v, true, 600);
+    await enableAutoTranscribe(v, true);
+
+    // 1. Omitted transcribe + audio MIME + auto_transcribe:true + engine & plan ready -> enqueued with origin "auto"
+    const note = (await (await op(v, "/api/notes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "# Meeting notes\n\nExisting user text." }),
+    })).json()) as { id: string };
+    const audioPath = await uploadAudio(v, new Uint8Array([1, 2, 3, 4]));
+    const linkAuto = await op(v, `/api/notes/${note.id}/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: audioPath, mimeType: "audio/webm" }),
+    });
+    expect(linkAuto.status).toBe(201);
+    const attAuto = (await linkAuto.json()) as any;
+    expect(attAuto.metadata.transcribe_status).toBe("pending");
+    expect(attAuto.metadata.transcribe_origin).toBe("auto");
+    // Auto origin does NOT stamp transcribe_stub onto a normal note.
+    expect((await noteMetaViaStore(v, note.id)).transcribe_stub).toBeUndefined();
+
+    // Alarm transcribes the auto attachment onto canonical attachment metadata without clobbering the note body!
+    const aiProvider = new WorkersAiProvider({
+      async run() {
+        return { text: "auto transcribed meeting audio", transcription_info: { duration: 15 } };
+      },
+    });
+    await runAlarmWithCleanup(v, aiProvider, stubCleanup(() => ({ response: "Auto transcribed meeting audio." })));
+    const doneAuto = await settled(v, note.id, (m) => m.transcribe_status === "done");
+    expect(doneAuto.metadata.transcript).toBe("auto transcribed meeting audio");
+    expect(doneAuto.metadata.transcribe_cleaned).toBe(false); // not written to note body
+    expect(doneAuto.metadata.transcribe_engine).toBe("workers-ai");
+    expect(doneAuto.metadata.transcribe_model).toBe("@cf/openai/whisper-large-v3-turbo");
+    expect(doneAuto.metadata.transcribe_audio_seconds).toBe(15);
+    expect(typeof doneAuto.metadata.transcribe_duration_ms).toBe("number");
+    expect(await noteBody(v, note.id)).toBe("# Meeting notes\n\nExisting user text.");
+
+    // 2. Explicit transcribe:false -> NEVER transcribes even with auto_transcribe:true
+    const audioPath2 = await uploadAudio(v, new Uint8Array([5, 6, 7]));
+    const linkOptOut = await op(v, `/api/notes/${note.id}/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: audioPath2, mimeType: "audio/webm", transcribe: false }),
+    });
+    expect(linkOptOut.status).toBe(201);
+    expect(((await linkOptOut.json()) as any).metadata?.transcribe_status).toBeUndefined();
+
+    // 3. Non-audio MIME -> skipped quietly even with auto_transcribe:true
+    const imgForm = new FormData();
+    imgForm.set("file", new File([new Uint8Array([1, 2])], "pic.png", { type: "image/png" }));
+    const imgPath = ((await (await op(v, "/api/storage/upload", { method: "POST", body: imgForm })).json()) as any).path;
+    const linkImg = await op(v, `/api/notes/${note.id}/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: imgPath, mimeType: "image/png" }),
+    });
+    expect(linkImg.status).toBe(201);
+    expect(((await linkImg.json()) as any).metadata?.transcribe_status).toBeUndefined();
+
+    // 4. Engine unavailable -> quiet save with NO error when transcribe is omitted
+    await setProvider(v, new WorkersAiProvider(undefined));
+    const audioPath3 = await uploadAudio(v, new Uint8Array([8, 9]));
+    const linkUnavail = await op(v, `/api/notes/${note.id}/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: audioPath3, mimeType: "audio/webm" }),
+    });
+    expect(linkUnavail.status).toBe(201);
+    expect(((await linkUnavail.json()) as any).metadata?.transcribe_status).toBeUndefined();
+
+    // 5. auto_transcribe:false (default) -> quiet save with NO error even when engine & plan are ready
+    const vDefault = freshVault("k4-rest-off");
+    await pushEntitlement(vDefault, true, 600);
+    const nDef = (await (await op(vDefault, "/api/notes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "default off" }),
+    })).json()) as { id: string };
+    const pDef = await uploadAudio(vDefault, new Uint8Array([1, 2]));
+    const linkOff = await op(vDefault, `/api/notes/${nDef.id}/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: pDef, mimeType: "audio/webm" }),
+    });
+    expect(linkOff.status).toBe(201);
+    expect(((await linkOff.json()) as any).metadata?.transcribe_status).toBeUndefined();
+
+    // 6. HTTP engine with auto_transcribe:true needs NO Workers AI plan entitlement
+    const vHttp = freshVault("k4-rest-http");
+    await enableAutoTranscribe(vHttp, true);
+    const nHttp = (await (await op(vHttp, "/api/notes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "http auto" }),
+    })).json()) as { id: string };
+    const pHttp = await uploadAudio(vHttp, new Uint8Array([3, 4]));
+    await setProvider(
+      vHttp,
+      new HttpTranscriptionProvider({
+        url: "https://whisper.example.com",
+        fetchImpl: async () => new Response(JSON.stringify({ text: "http auto ok", duration: 7 }), { status: 200 }),
+      }),
+    );
+    const linkHttp = await op(vHttp, `/api/notes/${nHttp.id}/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: pHttp, mimeType: "audio/webm" }),
+    });
+    expect(linkHttp.status).toBe(201);
+    const attHttp = (await linkHttp.json()) as any;
+    expect(attHttp.metadata.transcribe_status).toBe("pending");
+    expect(attHttp.metadata.transcribe_origin).toBe("auto");
+  });
+
+  it("K4: upload ticket, inline add-attachment, staged upload, and stream upload all honor auto_transcribe and respect transcribe:false", async () => {
+    const v = freshVault("k4-paths");
+    await pushEntitlement(v, true, 600);
+    await enableAutoTranscribe(v, true);
+
+    const note = (await (await op(v, "/api/notes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "multi-path auto note" }),
+    })).json()) as { id: string };
+
+    const mcp = (name: string, args: Record<string, unknown>) =>
+      SELF.fetch(`${base(v)}/mcp`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json, text/event-stream",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${OP}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+
+    // 1. Upload ticket with transcribe omitted -> auto enqueued
+    const mintAuto = JSON.parse(
+      ((await (await mcp("request-attachment-upload", { note: note.id, filename: "t1.webm", size_bytes: 4, mime_type: "audio/webm" })).json()) as any)
+        .result.content[0].text,
+    );
+    const spendAuto = await SELF.fetch(`https://vault.test${new URL(mintAuto.url).pathname}`, {
+      method: "PUT",
+      headers: { "content-length": "4" },
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(spendAuto.status).toBe(201);
+    const tAuto = (await spendAuto.json()) as any;
+    expect(tAuto.metadata.transcribe_status).toBe("pending");
+    expect(tAuto.metadata.transcribe_origin).toBe("auto");
+
+    // 2. Upload ticket with explicit transcribe:false -> skipped
+    const mintOptOut = JSON.parse(
+      ((await (await mcp("request-attachment-upload", { note: note.id, filename: "t2.webm", size_bytes: 4, mime_type: "audio/webm", transcribe: false })).json()) as any)
+        .result.content[0].text,
+    );
+    const spendOptOut = await SELF.fetch(`https://vault.test${new URL(mintOptOut.url).pathname}`, {
+      method: "PUT",
+      headers: { "content-length": "4" },
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(spendOptOut.status).toBe(201);
+    expect(((await spendOptOut.json()) as any).metadata?.transcribe_status).toBeUndefined();
+
+    // 2b. Inline MCP add-attachment with transcribe omitted -> auto enqueued; transcribe:false -> skipped
+    const inlineBytes = new Uint8Array([10, 20, 30, 40]);
+    const inlineB64 = btoa(String.fromCharCode(...inlineBytes));
+    const digestBuf = new Uint8Array(await crypto.subtle.digest("SHA-256", inlineBytes));
+    const inlineDigest = btoa(String.fromCharCode(...digestBuf)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const addAutoRes = (await (await mcp("add-attachment", {
+      record: note.id,
+      file: { id: "f1", name: "i1.webm", mimeType: "audio/webm", size: inlineBytes.byteLength, digest: { algorithm: "sha-256", value: inlineDigest }, data: inlineB64 },
+    })).json()) as any;
+    expect(addAutoRes.result.isError).toBeFalsy();
+    const addAuto = JSON.parse(addAutoRes.result.content[0].text);
+
+    const addOptOutRes = (await (await mcp("add-attachment", {
+      record: note.id,
+      file: { id: "f2", name: "i2.webm", mimeType: "audio/webm", size: inlineBytes.byteLength, digest: { algorithm: "sha-256", value: inlineDigest }, data: inlineB64 },
+      transcribe: false,
+    })).json()) as any;
+    expect(addOptOutRes.result.isError).toBeFalsy();
+    const addOptOut = JSON.parse(addOptOutRes.result.content[0].text);
+
+    // 3. Staged upload with transcribe omitted -> auto enqueued; transcribe:false -> skipped
+    const stageAuto = (await (await op(v, "/api/attachments/staged", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ record: note.id, filename: "s1.webm", mime_type: "audio/webm", size_bytes: 4 }),
+    })).json()) as { ticket_id: string; upload_path: string };
+    expect((await SELF.fetch(`https://vault.test${stageAuto.upload_path}`, { method: "PUT", headers: { "content-length": "4" }, body: new Uint8Array([1, 2, 3, 4]) })).status).toBe(200);
+    const finAuto = (await (await op(v, `/api/attachments/staged/${stageAuto.ticket_id}/finalize`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json()) as any;
+
+    const stageOptOut = (await (await op(v, "/api/attachments/staged", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ record: note.id, filename: "s2.webm", mime_type: "audio/webm", size_bytes: 4, transcribe: false }),
+    })).json()) as { ticket_id: string; upload_path: string };
+    expect((await SELF.fetch(`https://vault.test${stageOptOut.upload_path}`, { method: "PUT", headers: { "content-length": "4" }, body: new Uint8Array([1, 2, 3, 4]) })).status).toBe(200);
+    const finOptOut = (await (await op(v, `/api/attachments/staged/${stageOptOut.ticket_id}/finalize`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json()) as any;
+
+    // 4. Stream upload with header omitted -> auto enqueued; x-parachute-transcribe:false -> skipped
+    const streamAutoRes = await op(v, "/api/attachments/stream", {
+      method: "POST",
+      headers: {
+        "x-parachute-record": encodeURIComponent(note.id),
+        "x-parachute-filename": encodeURIComponent("st1.mp3"),
+        "x-parachute-mime-type": "audio/mpeg",
+        "content-length": "4",
+      },
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(streamAutoRes.status).toBe(201);
+    const streamAuto = (await streamAutoRes.json()) as any;
+
+    const streamOptOutRes = await op(v, "/api/attachments/stream", {
+      method: "POST",
+      headers: {
+        "x-parachute-record": encodeURIComponent(note.id),
+        "x-parachute-filename": encodeURIComponent("st2.mp3"),
+        "x-parachute-mime-type": "audio/mpeg",
+        "x-parachute-transcribe": "false",
+        "content-length": "4",
+      },
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(streamOptOutRes.status).toBe(201);
+    const streamOptOut = (await streamOptOutRes.json()) as any;
+
+    const all = await attachments(v, note.id);
+    const byId = new Map(all.map((a) => [a.id, a.metadata]));
+    expect(byId.get(addAuto.attachment.id)).toMatchObject({ transcribe_status: "pending", transcribe_origin: "auto" });
+    expect(byId.get(addOptOut.attachment.id)?.transcribe_status).toBeUndefined();
+    expect(byId.get(finAuto.attachment.id)).toMatchObject({ transcribe_status: "pending", transcribe_origin: "auto" });
+    expect(byId.get(finOptOut.attachment.id)?.transcribe_status).toBeUndefined();
+    expect(byId.get(streamAuto.attachment.id)).toMatchObject({ transcribe_status: "pending", transcribe_origin: "auto" });
+    expect(byId.get(streamOptOut.attachment.id)?.transcribe_status).toBeUndefined();
+  });
+});

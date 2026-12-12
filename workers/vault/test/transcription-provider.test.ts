@@ -30,6 +30,8 @@ import {
   bodyWithTranscript,
   bodyWithFailureMarker,
   bodyWithPendingRestored,
+  joinNoteRawTranscript,
+  segmentIndex,
   segmentPart,
   pendingMarker,
   unavailableMarker,
@@ -759,5 +761,36 @@ describe("T-701 P2: the vault's http engine waits for a long recording", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("T-701 W2: provider model identity & multi-part joinNoteRawTranscript", () => {
+  it("exposes actual model id on WorkersAiProvider and configured model (or null) on HttpTranscriptionProvider", () => {
+    expect(new WorkersAiProvider(undefined).model).toBe(WHISPER_MODEL);
+    expect(new HttpTranscriptionProvider({ url: "https://whisper.example.com", model: "whisper-large-v3" }).model).toBe("whisper-large-v3");
+    expect(new HttpTranscriptionProvider({ url: "https://whisper.example.com", model: "  " }).model).toBeNull();
+    expect(new HttpTranscriptionProvider({ url: "https://whisper.example.com" }).model).toBeNull();
+  });
+
+  it("segmentIndex returns 0-based non-negative integer or undefined", () => {
+    expect(segmentIndex({ segment_index: 0 })).toBe(0);
+    expect(segmentIndex({ segment_index: 2 })).toBe(2);
+    expect(segmentIndex({ segment_index: -1 })).toBeUndefined();
+    expect(segmentIndex({ segment_index: "1" })).toBeUndefined();
+    expect(segmentIndex({})).toBeUndefined();
+  });
+
+  it("joinNoteRawTranscript returns single text for un-segmented attachments and joins multi-part recordings in segment_index order", () => {
+    expect(joinNoteRawTranscript([], { id: "a1", text: "solo memo" })).toBe("solo memo");
+
+    const atts = [
+      { id: "a3", createdAt: "2026-12-12T00:00:03Z", metadata: { segment_index: 2, transcribe_status: "done", transcript: "part three" } },
+      { id: "a1", createdAt: "2026-12-12T00:00:01Z", metadata: { segment_index: 0, transcribe_status: "done", transcript: "part one" } },
+      { id: "a2", createdAt: "2026-12-12T00:00:02Z", metadata: { segment_index: 1, transcribe_status: "pending" } },
+      { id: "a-other", createdAt: "2026-12-12T00:00:04Z", metadata: { transcribe_status: "done", transcript: "unrelated unsegmented" } },
+    ];
+    expect(joinNoteRawTranscript(atts, { id: "a2", text: "part two", segmentIndex: 1 })).toBe(
+      "part one\n\npart two\n\npart three",
+    );
   });
 });

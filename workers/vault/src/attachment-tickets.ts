@@ -39,7 +39,8 @@ import {
 import { isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import type { ProviderAvailability } from "@openparachute/core/src/transcription/provider.js";
 import type { Attachment, Store } from "@openparachute/core/src/types.js";
-import { bodyWithFailureMarker, TRANSCRIPT_UNAVAILABLE } from "./transcription/pipeline.js";
+import { bodyWithFailureMarker, unavailableMarker } from "./transcription/pipeline.js";
+import { decideCloudTranscription } from "./cloud-door-host.js";
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
@@ -72,6 +73,8 @@ interface TicketRow extends Record<string, SqlStorageValue> {
   skill_authority: string | null;
   /** T-641 C3: minting session's `permissions.skills_pin`, re-checked at spend time. */
   skills_pin: string | null;
+  /** T-701 W2 (K7): the part of a multi-part recording (`segment_index`), null when not one. */
+  segment_index: number | null;
 }
 
 /** How long past expiry a staged row stays while a finalize holds it (pruneExpiredStagedRows). */
@@ -111,7 +114,7 @@ export interface StagedUploadRecord {
   expectedDigest: string | null;
   r2Key: string | null;
   relativePath: string | null;
-  transcribe: boolean;
+  transcribe: boolean | undefined;
   grantId: string | null;
   scopedTags: string[] | null;
   skillAuthority: SkillAuthority;
@@ -134,7 +137,9 @@ function rowToStaged(r: StagedUploadRow): StagedUploadRecord {
     expectedDigest: r.expected_digest,
     r2Key: r.r2_key,
     relativePath: r.relative_path,
-    transcribe: r.transcribe === 1,
+    // Tri-state in a NOT NULL INTEGER column: 1 = true, 0 = false, 2 = omitted (T-701 W2). A row written before the
+    // tri-state used 0 for both false and omitted, so it still reads as false, as it did then.
+    transcribe: r.transcribe === 1 ? true : r.transcribe === 2 ? undefined : false,
     grantId: r.grant_id,
     scopedTags: r.scoped_tags ? (JSON.parse(r.scoped_tags) as string[]) : null,
     skillAuthority: r.skill_authority === "caller-may" ? "caller-may" : "caller-may-not",
@@ -166,6 +171,7 @@ function rowToTicket(r: TicketRow): AttachmentTicket {
     ...(r.scoped_tags ? { scopedTags: JSON.parse(r.scoped_tags) as string[] } : {}),
     ...(skillAuthority ? { skillAuthority } : {}),
     ...(r.skills_pin ? { skillsPin: r.skills_pin } : {}),
+    ...(typeof r.segment_index === "number" ? { segmentIndex: r.segment_index } : {}),
   };
 }
 
@@ -208,6 +214,9 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     if (!cols.has("scoped_tags")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN scoped_tags TEXT");
     if (!cols.has("skill_authority")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN skill_authority TEXT");
     if (!cols.has("skills_pin")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN skills_pin TEXT");
+    // T-701 W2 (K7): a minted ticket keeps its part number, so a multi-part recording uploaded by ticket lands in its
+    // own `(part N)` slot and the note's raw_transcript joins every part instead of keeping only the last.
+    if (!cols.has("segment_index")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN segment_index INTEGER");
     this.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS staged_uploads (
         ticket_id TEXT PRIMARY KEY,
@@ -253,8 +262,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     this.storage.sql.exec(`DELETE FROM attachment_tickets WHERE expires_at < ?`, Date.now());
     this.storage.sql.exec(
       `INSERT INTO attachment_tickets
-         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin, segment_index)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ticket.id,
       ticket.kind,
       ticket.vaultName,
@@ -270,6 +279,9 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       ticket.scopedTags ? JSON.stringify(ticket.scopedTags) : null,
       ticket.skillAuthority ?? null,
       ticket.skillsPin ?? null,
+      typeof ticket.segmentIndex === "number" && Number.isInteger(ticket.segmentIndex) && ticket.segmentIndex >= 0
+        ? ticket.segmentIndex
+        : null,
     );
   }
 
@@ -308,7 +320,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     mimeType: string;
     expectedSize: number;
     expectedDigest: string | null;
-    transcribe: boolean;
+    transcribe?: boolean;
     grantId: string | null;
     scopedTags: string[] | null;
     skillAuthority: SkillAuthority;
@@ -335,7 +347,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.expectedSize,
         rec.noteId,
         rec.filename,
-        rec.transcribe ? 1 : 0,
+        rec.transcribe === undefined ? null : rec.transcribe ? 1 : 0,
         rec.grantId,
         rec.scopedTags ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
@@ -352,7 +364,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.mimeType,
         rec.expectedSize,
         rec.expectedDigest,
-        rec.transcribe ? 1 : 0,
+        rec.transcribe === true ? 1 : rec.transcribe === false ? 0 : 2,
         rec.grantId,
         rec.scopedTags ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
@@ -559,6 +571,8 @@ export interface TicketSpendDeps {
   scheduleTranscription: () => Promise<void>;
   /** Cheap check of whether a transcription engine is bound on this Worker (T-701 W1). */
   transcriptionAvailable?: () => Promise<ProviderAvailability>;
+  /** Vault auto-transcribe switch + plan readiness for the §2.1 decision ladder (T-701 W2 K4). */
+  autoTranscribePolicy?: () => { enabled: boolean; planReady: boolean };
   /** Retention hook when `transcribe: true` is immediately marked unavailable (e.g. `audio_retention: "never"`). */
   onTranscriptionUnavailable?: (attachment: Attachment) => Promise<void>;
   /** The DO's written-since-import flag (T-379). Only a good ticket sets it: a
@@ -718,30 +732,42 @@ export async function registerUpload(ticket: AttachmentTicket, relativePath: str
   const noteId = ticket.noteId!;
   const skillAuthority: SkillAuthority = ticket.skillAuthority ?? "caller-may-not";
 
-  // The same decision as REST's `POST /notes/:id/attachments` (core rest/notes.ts through
-  // cloud-door-host.ts decideCloudTranscription): explicit `transcribe: true` is the only
-  // opt-in on Cloud; `auto_transcribe` isn't acted on by any upload path until Cloud's
-  // alarm has the box's auto path, so the ticket spend stays in lockstep with REST.
-  // When no transcription engine is bound on this Worker (T-701 W1), mark
-  // cleanly failed immediately rather than leaving it pending or retrying.
-  const explicitOptIn = ticket.transcribe === true;
-  const providerAvail: ProviderAvailability =
-    explicitOptIn && deps.transcriptionAvailable ? await deps.transcriptionAvailable() : { ok: true };
-  const missingEngineReason =
-    explicitOptIn && !providerAvail.ok ? (providerAvail.reason ?? "transcription provider unavailable") : null;
-  const missingEngine = missingEngineReason !== null;
+  // Shared §2.1 decision ladder with REST's `POST /notes/:id/attachments` (cloud-door-host.ts):
+  // - `transcribe: false` → skip.
+  // - `transcribe: true`  → enqueue ("legacy") if engine ready, else fail ("missing_provider").
+  // - omitted             → enqueue ("auto") if vault `auto_transcribe.enabled` + `audio/*` + engine & plan ready,
+  //                         else save quietly with no error.
+  const autoPolicy = deps.autoTranscribePolicy?.();
+  const mightTranscribe =
+    ticket.transcribe === true ||
+    (ticket.transcribe === undefined &&
+      Boolean(autoPolicy?.enabled) &&
+      typeof ticket.mimeType === "string" &&
+      ticket.mimeType.trim().toLowerCase().startsWith("audio/"));
+  const providerAvail: ProviderAvailability | undefined = mightTranscribe
+    ? deps.transcriptionAvailable
+      ? await deps.transcriptionAvailable()
+      : { ok: true }
+    : undefined;
+  const decision = decideCloudTranscription(
+    { mimeType: ticket.mimeType!, transcribe: ticket.transcribe },
+    providerAvail,
+    autoPolicy,
+  );
   const attMeta: Record<string, unknown> = { original_name: ticket.filename, size };
-  if (explicitOptIn) {
+  if (decision.action === "enqueue") {
     attMeta.transcribe_requested_at = new Date().toISOString();
-    attMeta.transcribe_origin = "legacy";
-    if (missingEngineReason !== null) {
-      attMeta.transcribe_status = "failed";
-      attMeta.transcribe_error = missingEngineReason;
-      attMeta.transcribe_error_code = "missing_provider";
-    } else {
-      attMeta.transcribe_status = "pending";
-      if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
-    }
+    attMeta.transcribe_origin = decision.origin;
+    attMeta.transcribe_status = "pending";
+    if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
+    if (ticket.segmentIndex !== undefined) attMeta.segment_index = ticket.segmentIndex;
+  } else if (decision.action === "fail") {
+    attMeta.transcribe_requested_at = new Date().toISOString();
+    attMeta.transcribe_origin = decision.origin;
+    attMeta.transcribe_status = "failed";
+    attMeta.transcribe_error = decision.reason;
+    attMeta.transcribe_error_code = decision.code;
+    if (ticket.segmentIndex !== undefined) attMeta.segment_index = ticket.segmentIndex;
   }
 
   // Ticket mint + register in one shot (vs REST's two-step upload-then-
@@ -755,21 +781,12 @@ export async function registerUpload(ticket: AttachmentTicket, relativePath: str
   }
   await deps.meterAdd(size);
 
-  if (explicitOptIn) {
-    const note = await deps.store.getNote(noteId);
-    // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
-    // so never stamp `transcribe_stub` or write a failure marker on a skill record.
-    if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db))) {
-      if (missingEngine) {
-        const nextContent = bodyWithFailureMarker(note.content, TRANSCRIPT_UNAVAILABLE);
-        if (nextContent !== note.content) {
-          await deps.store.updateNote(noteId, {
-            content: nextContent,
-            skipUpdatedAt: true,
-            skillAuthority,
-          });
-        }
-      } else {
+  if (decision.action === "enqueue") {
+    if (decision.origin === "legacy") {
+      const note = await deps.store.getNote(noteId);
+      // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
+      // so never stamp `transcribe_stub` on a skill record.
+      if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db))) {
         const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
         if (noteMeta.transcribe_stub !== true) {
           await deps.store.updateNote(noteId, {
@@ -780,8 +797,23 @@ export async function registerUpload(ticket: AttachmentTicket, relativePath: str
         }
       }
     }
-    if (!missingEngine) await deps.scheduleTranscription();
-    else if (deps.onTranscriptionUnavailable) await deps.onTranscriptionUnavailable(attachment);
+    await deps.scheduleTranscription();
+  } else if (decision.action === "fail") {
+    if (decision.origin === "legacy") {
+      const note = await deps.store.getNote(noteId);
+      if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db))) {
+        const part = ticket.segmentIndex !== undefined ? ticket.segmentIndex + 1 : undefined;
+        const nextContent = bodyWithFailureMarker(note.content, unavailableMarker(part), part);
+        if (nextContent !== note.content) {
+          await deps.store.updateNote(noteId, {
+            content: nextContent,
+            skipUpdatedAt: true,
+            skillAuthority,
+          });
+        }
+      }
+    }
+    if (deps.onTranscriptionUnavailable) await deps.onTranscriptionUnavailable(attachment);
   }
 
   return attachment;

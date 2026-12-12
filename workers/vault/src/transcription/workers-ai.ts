@@ -120,6 +120,7 @@ export interface WorkersAiProviderOpts {
 
 export class WorkersAiProvider implements TranscriptionProvider {
   readonly name = "workers-ai";
+  readonly model: string = WHISPER_MODEL;
 
   private readonly ai: WorkersAiLike | undefined;
   private readonly maxBytes: number;

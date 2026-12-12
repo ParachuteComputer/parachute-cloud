@@ -69,20 +69,24 @@ export async function handleRetryTranscription(store: Store, note: Note, schedul
     delete m.transcribe_error;
     delete m.transcribe_error_code;
     delete m.transcribe_done_at;
+    delete m.transcribe_duration_ms;
+    delete m.transcribe_engine;
+    delete m.transcribe_model;
     await store.setAttachmentMetadata(att.id, m, { skillAuthority });
   }
 
-  // Restore each retried part's pending marker in the note body (replacing the
+  // Restore each retried legacy part's pending marker in the note body (replacing the
   // terminal marker it shows) and RE-STAMP `transcribe_stub` — the terminal
   // write cleared it, and the pipeline's success path gates on it. One read +
   // all restorations + one write, OC-guarded with a single conflict-retry;
   // best-effort (the attachments are already reset, so a lost body write only
   // costs the restored spinner, never the re-transcription itself).
-  // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
-  // so its stub is not re-armed.
+  // Auto-origin attachments never patch the note body, so retrying them leaves
+  // the note untouched; skills never take transcripts in their body either (T-641).
   const isSkill = isSkillTags(note.tags, skillTypeNames(store.db));
-  const parts = retriable.map((a) => segmentPart(attMeta(a)));
-  if (!isSkill) for (let attempt = 0; attempt < 2; attempt++) {
+  const legacyRetriable = retriable.filter((a) => attMeta(a).transcribe_origin !== "auto");
+  const parts = legacyRetriable.map((a) => segmentPart(attMeta(a)));
+  if (!isSkill && legacyRetriable.length > 0) for (let attempt = 0; attempt < 2; attempt++) {
     const fresh = await store.getNote(note.id);
     if (!fresh) break;
     const meta = (fresh.metadata as Record<string, unknown> | undefined) ?? {};

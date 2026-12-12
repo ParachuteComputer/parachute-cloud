@@ -612,6 +612,27 @@ function visibleTools(
       : null;
   const vis = effectiveScope ? scopeVisibility(store.db as never, effectiveScope) : undefined;
   const idVis = effectiveScope ? idVisibility(store.db as never, effectiveScope) : undefined;
+  // T-701 W2 (K4): preserve tri-state `transcribe` (`true | false | undefined`) across core's MCP attachment tools
+  // (core mcp.ts currently coerces `params.transcribe === true`, collapsing omitted and explicit `false`).
+  // The shared slot is safe: these tools are built per request and a request's JSON-RPC messages run in turn.
+  // A bridge until core's tools keep the three answers apart themselves (core follow-up); then delete this wrapper.
+  let currentTranscribe: boolean | undefined;
+  let transcribeOverrideActive = false;
+  const withTriState = (ticket: AttachmentTicket): AttachmentTicket => {
+    if (!transcribeOverrideActive) return ticket;
+    if (currentTranscribe === undefined) {
+      const { transcribe: _drop, ...rest } = ticket;
+      return rest;
+    }
+    return { ...ticket, transcribe: currentTranscribe };
+  };
+  const wrappedTicketProvider: AttachmentTicketProvider = {
+    put: (ticket) => attachmentTickets.provider.put(withTriState(ticket)),
+    take: (id) => attachmentTickets.provider.take(id),
+  };
+  const wrappedStoreUpload = attachmentTickets.storeUpload
+    ? (ticket: AttachmentTicket, bytes: Uint8Array) => attachmentTickets.storeUpload!(withTriState(ticket), bytes)
+    : undefined;
   const toolOpts: Parameters<typeof generateMcpTools>[1] = {
     writeContext,
     // T-476: a write's reply carries the record's (or applet's) ready address in the person's Parachute app, and the
@@ -648,11 +669,11 @@ function visibleTools(
     // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
     ...(auth.member === true ? { member: true } : {}),
     attachmentTickets: {
-      provider: attachmentTickets.provider,
+      provider: wrappedTicketProvider,
       vaultName,
       urlBase: attachmentTickets.urlBase,
       // add-attachment (T-476): bytes sent in the call, stored by the ticket spend's own writer (R2, meter, row).
-      ...(attachmentTickets.storeUpload ? { storeUpload: attachmentTickets.storeUpload } : {}),
+      ...(wrappedStoreUpload ? { storeUpload: wrappedStoreUpload } : {}),
       // A typed key's or skills_pin ticket names its grant/scope/pin, and is spent only while all still hold.
       ...(vis ? { noteVisible: vis } : {}),
       ...(tagScope ? { scopedTags: auth.scoped_tags! } : {}),
@@ -667,6 +688,24 @@ function visibleTools(
     ...(hasScopeForVault(auth.scopes, vaultName, "admin") ? { eraseHistory: "all" as const } : {}),
   };
   const tools = generateMcpTools(store, toolOpts);
+  for (const toolName of [ATTACHMENT_UPLOAD_MINT_TOOL, ATTACHMENT_INLINE_TOOL]) {
+    const tool = tools.find((t) => t.name === toolName);
+    if (!tool) continue;
+    const orig = tool.execute;
+    tool.execute = async (params) => {
+      const prevActive = transcribeOverrideActive;
+      const prevVal = currentTranscribe;
+      transcribeOverrideActive = true;
+      currentTranscribe =
+        params?.transcribe === true ? true : params?.transcribe === false ? false : undefined;
+      try {
+        return await orig(params);
+      } finally {
+        transcribeOverrideActive = prevActive;
+        currentTranscribe = prevVal;
+      }
+    };
+  }
   if (effectiveScope) {
     const searchOnly = generateMcpTools(store, { ...toolOpts, searchVisibility: undefined }).find((t) => t.name === "query-notes");
     applyScopeWrappers(tools, store, effectiveScope, !!auth.grant, searchOnly ? (p) => Promise.resolve(searchOnly.execute(p)) : undefined);

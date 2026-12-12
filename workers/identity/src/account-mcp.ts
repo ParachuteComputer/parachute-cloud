@@ -1550,7 +1550,11 @@ const addAttachmentTool: AccountMcpTool = {
             "x-parachute-record": encodeURIComponent(record),
             ...(effectiveName ? { "x-parachute-filename": encodeURIComponent(effectiveName) } : {}),
             ...(effectiveMime ? { "x-parachute-mime-type": effectiveMime } : {}),
-            ...(args.transcribe === true ? { "x-parachute-transcribe": "true" } : {}),
+            ...(args.transcribe === true
+              ? { "x-parachute-transcribe": "true" }
+              : args.transcribe === false
+                ? { "x-parachute-transcribe": "false" }
+                : {}),
             ...(fetched.contentLength !== null ? { "content-length": String(fetched.contentLength) } : {}),
           },
           signal: AbortSignal.timeout(DOWNLOAD_STREAM_TIMEOUT_MS),
@@ -1644,7 +1648,7 @@ const addAttachmentTool: AccountMcpTool = {
           mime_type: f.mimeType,
           size_bytes: f.size,
           ...(f.digest !== undefined ? { digest: f.digest } : {}),
-          transcribe: args.transcribe === true,
+          ...(args.transcribe !== undefined ? { transcribe: args.transcribe } : {}),
         },
         signal: AbortSignal.timeout(VAULT_TOOL_TIMEOUT_MS),
         ...hopAuthOpts,
