@@ -35,6 +35,7 @@ import {
   BLOCKED_ATTACHMENT_MIME_EXTENSIONS,
   mimeForAttachmentExtension,
   sanitizeAttachmentExtension,
+  sanitizeOriginalName,
 } from "@openparachute/core/src/attachment/policy.js";
 import { isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import type { ProviderAvailability } from "@openparachute/core/src/transcription/provider.js";
@@ -793,7 +794,12 @@ export async function registerUpload(ticket: CloudAttachmentTicket, relativePath
   // The request's own hint is stamped as a box stamps it ("wanted", "off", "auto"); an omitted one on a vault set to
   // diarize is stamped "wanted" (T-701 §4.1). A vault "auto" is the worker's to resolve (resolveWorkerDiarize).
   const diarizeStamp = resolveEffectiveDiarize(ticket.transcribeDiarize, autoPolicy?.diarize) ? "wanted" : diarizeStampFor(ticket.transcribeDiarize);
-  const attMeta: Record<string, unknown> = { original_name: ticket.filename, size };
+  // The name it came with is for display only: its last segment, cleaned (T-700); never a path.
+  const shownName = typeof ticket.filename === "string" ? sanitizeOriginalName(ticket.filename) : undefined;
+  const attMeta: Record<string, unknown> = {
+    ...(shownName ? { original_name: shownName } : {}),
+    size,
+  };
   if (decision.action === "enqueue") {
     attMeta.transcribe_requested_at = new Date().toISOString();
     attMeta.transcribe_origin = decision.origin;
@@ -979,21 +985,23 @@ export function validateAttachmentNameAndMime(
   const typeExt = typed
     ? Object.entries(ATTACHMENT_MIME_TYPES).find(([, m]) => m.split(";")[0]!.trim() === typed)?.[0] ?? ""
     : "";
-  // Reduce caller filename to a safe basename (strip any path components after / or \).
-  const baseName =
-    typeof rawFilename === "string" && rawFilename.trim() !== ""
-      ? rawFilename.trim().replace(/^.*[/\\]/, "").trim()
-      : "";
-  const safeBase = baseName && baseName !== "." && baseName !== ".." ? baseName : "";
+  // Reduce caller filename to a clean display basename (T-700: last path segment, no control/bidi/invisible chars, capped at 255).
+  const safeBase = typeof rawFilename === "string" ? sanitizeOriginalName(rawFilename) : undefined;
   const filename = safeBase || `file${typeExt}`;
   const ext = sanitizeAttachmentExtension(filename);
-  if (BLOCKED_ATTACHMENT_EXTENSIONS.has(ext)) {
+  const rawExt = typeof rawFilename === "string" ? sanitizeAttachmentExtension(rawFilename) : "";
+  const blockedExt = BLOCKED_ATTACHMENT_EXTENSIONS.has(ext)
+    ? ext
+    : BLOCKED_ATTACHMENT_EXTENSIONS.has(rawExt)
+      ? rawExt
+      : null;
+  if (blockedExt) {
     return {
       ok: false,
       error_type: "blocked_upload_extension",
       field: "file.name",
-      message: `File type ${ext} not allowed (active/executable content)`,
-      extension: ext,
+      message: `File type ${blockedExt} not allowed (active/executable content)`,
+      extension: blockedExt,
       how_to: "rename with a non-executable extension, or store the content as record text instead",
     };
   }

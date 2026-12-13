@@ -174,7 +174,7 @@ import {
   type TranscriptSegment,
   type TranscriptionProvider,
 } from "@openparachute/core/src/transcription/provider.js";
-import { MAX_TRANSCRIBE_BYTES, resolveTranscriptionProvider } from "./transcription/workers-ai.js";
+import { MAX_TRANSCRIBE_BYTES, offEngineState, resolveTranscriptionProvider } from "./transcription/workers-ai.js";
 import { resolveTranscriptionHttpExtensions } from "./transcription/http.js";
 import {
   TRANSCRIPT_LIMIT_REACHED,
@@ -231,6 +231,7 @@ import {
   generateTicketId,
   type AttachmentTicket,
 } from "@openparachute/core/src/attachment/tickets.js";
+import { sanitizeOriginalName } from "@openparachute/core/src/attachment/policy.js";
 
 function errText(e: unknown): string {
   if (e instanceof Error) return `${e.name}: ${e.message}`;
@@ -1581,8 +1582,8 @@ export class VaultDO extends DurableObject {
         // mic on `enabled`. True ONLY when BOTH the owner's plan permits voice
         // AND a transcription engine is bound/available on this Worker (e.g.
         // `env.AI` for workers-ai). Unbound personal deploys (`VOICE=off`)
-        // report `{ enabled: false, minutes_remaining: 0 }` even when
-        // `OWNER_PLAN` entitles voice. This is the cloud analogue of self-host
+        // report `{ enabled: false, state: "off", diarize: false, minutes_remaining: 0 }`
+        // even when `OWNER_PLAN` entitles voice. This is the cloud analogue of self-host
         // landing's `transcription` flag, extended with `minutes_remaining`.
         transcription: await this.transcriptionCapability(),
         // Semantic-search capability (C2, EXPERIMENTAL) — same placement +
@@ -5325,16 +5326,20 @@ export class VaultDO extends DurableObject {
   }
 
   /**
-   * The voice capability for the landing and `/api/vault` (T-701 W1/P2):
+   * The voice capability for the landing and `/api/vault` (T-701 W1/P2, Core `#285`):
+   * - `off` engine: `TRANSCRIPTION_ENGINE=off` (personal `VOICE=off`) is `state: "off"`; no engine
+   *   configured or an unknown engine name is `state: "unavailable"` (Core #285). Never probed.
    * - `http` engine (e.g. personal deploy `VOICE=http`): the operator runs or
    *   pays for their own external transcription endpoint, so readiness depends
    *   purely on `provider.available().ok` (valid `TRANSCRIPTION_URL`) and is
-   *   unmetered (`{ enabled: true, provider: "http" }` when ready, `{ enabled:
-   *   false, minutes_remaining: 0 }` when missing/invalid).
-   * - `workers-ai` (hosted Cloud + personal `VOICE=workers-ai`): `enabled` is
-   *   true ONLY when BOTH the plan entitlement permits voice AND the engine
-   *   reports itself available (`provider.available().ok`). `minutes_remaining`
-   *   = limit − used-this-month (0 when disabled).
+   *   unmetered (`{ enabled: true, state: "ready", provider: "http", diarize }` when ready,
+   *   `{ enabled: false, state: "unavailable", diarize: false, minutes_remaining: 0 }` when missing/invalid).
+   * - `workers-ai` (hosted Cloud + personal `VOICE=workers-ai`): when the plan
+   *   entitlement has voice off (`!ent?.enabled`), reports `state: "off"`. When
+   *   the plan permits voice, reports `state: "ready"` if `provider.available().ok`
+   *   (even when `auto_transcribe.enabled` is `false`, since on-demand transcription
+   *   is ready) and `state: "unavailable"` otherwise. `minutes_remaining` =
+   *   limit − used-this-month (0 when disabled).
    */
   /** Whether the active transcription provider supports speaker diarization (`http` with extensions enabled). */
   private engineSupportsDiarize(provider: TranscriptionProvider): boolean {
@@ -5347,21 +5352,35 @@ export class VaultDO extends DurableObject {
 
   private async transcriptionCapability(): Promise<{
     enabled: boolean;
+    state: "ready" | "off" | "unavailable";
     provider?: string;
     diarize: boolean;
     minutes_remaining?: number;
   }> {
     const provider = this.transcriptionProvider();
-    const avail = await provider.available();
-    const diarize = avail.ok && this.engineSupportsDiarize(provider);
+    // Core #285's rule (`resolveTranscriptionCapability`): "off" only when the engine is turned off on purpose
+    // (`TRANSCRIPTION_ENGINE=off`, which personal `VOICE=off` writes; or an injected "off" test provider), said before
+    // probing. No engine configured, or an unknown engine name, is "unavailable": meant to run, but missing.
+    if (provider.name === "off") {
+      const state = this.testProvider ? "off" : offEngineState(this.env);
+      return { enabled: false, state, diarize: false, minutes_remaining: 0 };
+    }
     if (provider.name === "http") {
-      if (!avail.ok) return { enabled: false, diarize: false, minutes_remaining: 0 };
-      return { enabled: true, provider: "http", diarize };
+      const avail = await provider.available();
+      if (!avail.ok) return { enabled: false, state: "unavailable", diarize: false, minutes_remaining: 0 };
+      return { enabled: true, state: "ready", provider: "http", diarize: this.engineSupportsDiarize(provider) };
     }
     const ent = this.config?.transcription;
-    if (!ent?.enabled || !avail.ok) return { enabled: false, diarize: false, minutes_remaining: 0 };
+    if (!ent?.enabled) {
+      return { enabled: false, state: "off", diarize: false, minutes_remaining: 0 };
+    }
+    const avail = await provider.available();
+    if (!avail.ok) {
+      return { enabled: false, state: "unavailable", diarize: false, minutes_remaining: 0 };
+    }
     return {
       enabled: true,
+      state: "ready",
       diarize: false,
       minutes_remaining: Math.max(0, ent.minutes_limit - this.usedMinutesThisMonth()),
     };
@@ -7036,7 +7055,11 @@ export class VaultDO extends DurableObject {
       const late = await this.refuseLateWrite(vaultName, key);
       if (late) return late;
       await this.meterAdd(bytes.byteLength);
-      return json({ path: relativePath, size: bytes.byteLength, mimeType }, 201);
+      const originalName = sanitizeOriginalName(file.name);
+      return json(
+        { path: relativePath, size: bytes.byteLength, mimeType, ...(originalName ? { original_name: originalName } : {}) },
+        201,
+      );
     }
 
     // GET /<date>/<filename> — accept literal or %2F-encoded slash.

@@ -283,6 +283,15 @@ export function resolveTranscriptionEngine(env: TranscriptionEnvLike): Transcrip
 }
 
 /**
+ * Why a Worker's engine resolved to "off", in Core #285's words (`transcription.state` on vault info): `"off"` when the
+ * owner turned it off on purpose (`TRANSCRIPTION_ENGINE=off`, which personal `VOICE=off` writes), `"unavailable"` when
+ * an engine is meant to run but none is configured or the name is unknown.
+ */
+export function offEngineState(env: TranscriptionEnvLike): "off" | "unavailable" {
+  return env.TRANSCRIPTION_ENGINE?.trim().toLowerCase() === "off" ? "off" : "unavailable";
+}
+
+/**
  * Resolve the Worker's configured transcription provider from `env` (T-701 W1/P2).
  *
  * Used by both capability reporting (`transcriptionCapability`) and execution
