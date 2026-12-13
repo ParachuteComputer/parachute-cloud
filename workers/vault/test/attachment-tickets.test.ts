@@ -570,4 +570,76 @@ describe("attachment tickets — DO-storage provider (direct unit coverage)", ()
       expect(rows[0].id).not.toBe(staleId);
     });
   });
+
+  it("sanitizes path-like and control/bidi filenames on upload-ticket spend, staged, and streamed uploads (Core #285)", async () => {
+    const v = freshVault("tk-san");
+    const note = await createNote(v, { content: "ticket filename test" });
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+
+    // 1. MCP upload ticket spend: path segments + control + bidi overrides are stripped before recording original_name.
+    const mint = toolResult(
+      await callTool(v, "request-attachment-upload", {
+        note: note.id,
+        filename: "../private/evil\u0007\u202Ereport.pdf",
+        mime_type: "application/pdf",
+        size_bytes: bytes.length,
+      }),
+    );
+    const spend = await SELF.fetch(`https://vault.test${new URL(mint.url).pathname}`, {
+      method: "PUT",
+      headers: { "content-length": String(bytes.length), "content-type": "application/pdf" },
+      body: bytes,
+    });
+    expect(spend.status).toBe(201);
+    const att = (await spend.json()) as any;
+    expect(att.metadata?.original_name).toBe("evilreport.pdf");
+
+    // 2. Traversal-only ticket filename omits original_name rather than recording "../".
+    const emptyMint = toolResult(
+      await callTool(v, "request-attachment-upload", {
+        note: note.id,
+        filename: "../",
+        mime_type: "application/octet-stream",
+        size_bytes: bytes.length,
+      }, 2),
+    );
+    const emptySpend = await SELF.fetch(`https://vault.test${new URL(emptyMint.url).pathname}`, {
+      method: "PUT",
+      headers: { "content-length": String(bytes.length), "content-type": "application/octet-stream" },
+      body: bytes,
+    });
+    expect(emptySpend.status).toBe(201);
+    const emptyAtt = (await emptySpend.json()) as any;
+    expect("original_name" in (emptyAtt.metadata ?? {})).toBe(false);
+
+    // 3. Staged upload sanitizes filename at mint and records clean original_name on finalize.
+    const stagedRes = await op(v, "/api/attachments/staged", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        record: note.id,
+        filename: "..\\dir\\memo\u202E\u0000.txt",
+        mime_type: "text/plain",
+        size_bytes: bytes.length,
+      }),
+    });
+    expect(stagedRes.status).toBe(201);
+    const staged = (await stagedRes.json()) as any;
+    expect(staged.filename).toBe("memo.txt");
+
+    // 4. Streamed upload sanitizes X-Parachute-Filename before recording metadata.original_name.
+    const streamRes = await op(v, "/api/attachments/stream", {
+      method: "POST",
+      headers: {
+        "x-parachute-record": encodeURIComponent(note.id),
+        "x-parachute-filename": encodeURIComponent("../secret/clip\u202E\u0007.png"),
+        "x-parachute-mime-type": "image/png",
+        "content-length": String(bytes.length),
+      },
+      body: bytes,
+    });
+    expect(streamRes.status).toBe(201);
+    const listed = (await (await op(v, `/api/notes/${note.id}/attachments`)).json()) as any[];
+    expect(listed.map((a) => a.metadata?.original_name)).toContain("clip.png");
+  });
 });

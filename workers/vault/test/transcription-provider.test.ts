@@ -12,6 +12,7 @@ import {
   WorkersAiProvider,
   WHISPER_MODEL,
   MAX_TRANSCRIBE_BYTES,
+  offEngineState,
   resolveTranscriptionEngine,
   resolveTranscriptionProvider,
   type WorkersAiLike,
@@ -190,6 +191,12 @@ describe("WorkersAiProvider", () => {
     const off = resolveTranscriptionProvider({});
     expect(off.name).toBe("off");
     expect((await off.available()).ok).toBe(false);
+    // Core #285's transcription.state: only an engine turned off on purpose says "off"; none configured, or an
+    // unknown name, is "unavailable".
+    expect(offEngineState({ TRANSCRIPTION_ENGINE: "off" })).toBe("off");
+    expect(offEngineState({ TRANSCRIPTION_ENGINE: " OFF " })).toBe("off");
+    expect(offEngineState({})).toBe("unavailable");
+    expect(offEngineState({ TRANSCRIPTION_ENGINE: "whisper" })).toBe("unavailable");
 
     // Auto-selected http when TRANSCRIPTION_URL is configured and AI is unbound.
     expect(resolveTranscriptionEngine({ TRANSCRIPTION_URL: "https://whisper.example.com" })).toBe("http");

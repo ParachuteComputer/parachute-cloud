@@ -168,6 +168,7 @@ describe("T-701 W5 §4.1: transcription.diarize hint, vault setting & capability
     await setProvider(vHttpOn, new HttpTranscriptionProvider({ url: "https://asr.example", httpExtensions: true }));
     expect(((await (await op(vHttpOn, "/api/vault")).json()) as any).transcription).toEqual({
       enabled: true,
+      state: "ready",
       provider: "http",
       diarize: true,
     });
@@ -176,6 +177,7 @@ describe("T-701 W5 §4.1: transcription.diarize hint, vault setting & capability
     await setProvider(vHttpOff, new HttpTranscriptionProvider({ url: "https://asr.example", httpExtensions: false }));
     expect(((await (await op(vHttpOff, "/api/vault")).json()) as any).transcription).toEqual({
       enabled: true,
+      state: "ready",
       provider: "http",
       diarize: false,
     });
@@ -184,6 +186,7 @@ describe("T-701 W5 §4.1: transcription.diarize hint, vault setting & capability
     await pushEntitlement(vWai, true, 600);
     expect(((await (await op(vWai, "/api/vault")).json()) as any).transcription).toEqual({
       enabled: true,
+      state: "ready",
       diarize: false,
       minutes_remaining: 600,
     });

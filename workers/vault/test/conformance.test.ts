@@ -520,7 +520,7 @@ describe("vault landing + config", () => {
     const v = freshVault();
     const apiVault = (await (await op(v, "/api/vault")).json()) as any;
     const landing = (await (await op(v, "")).json()) as any;
-    expect(apiVault.transcription).toEqual({ enabled: false, diarize: false, minutes_remaining: 0 });
+    expect(apiVault.transcription).toEqual({ enabled: false, state: "off", diarize: false, minutes_remaining: 0 });
     expect(apiVault.transcription).toEqual(landing.transcription);
   });
 
@@ -536,7 +536,7 @@ describe("vault landing + config", () => {
 
     const apiVault = (await (await op(v, "/api/vault")).json()) as any;
     const landing = (await (await op(v, "")).json()) as any;
-    expect(apiVault.transcription).toEqual({ enabled: true, diarize: false, minutes_remaining: 600 });
+    expect(apiVault.transcription).toEqual({ enabled: true, state: "ready", diarize: false, minutes_remaining: 600 });
     expect(apiVault.transcription).toEqual(landing.transcription);
   });
 
@@ -868,12 +868,58 @@ describe("storage — R2 round-trip + caps", () => {
     const meta = await up.json() as any;
     expect(meta.mimeType).toBe("image/png");
     expect(meta.size).toBe(8);
+    expect(meta.original_name).toBe("clip.png");
 
     const get = await op(v, `/api/storage/${meta.path}`);
     expect(get.status).toBe(200);
     expect(get.headers.get("X-Content-Type-Options")).toBe("nosniff");
     const served = new Uint8Array(await get.arrayBuffer());
     expect([...served]).toEqual([...bytes]);
+  });
+
+  it("POST /api/storage/upload returns sanitized original_name; REST attach sanitizes and rejects non-string original_name (Core #285)", async () => {
+    const v = freshVault();
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+
+    // Path-like + control + bidi override chars are stripped to the cleaned basename.
+    const dirtyForm = new FormData();
+    dirtyForm.set("file", new File([bytes], "../private/Budget\u0007 \u202E2026.png", { type: "image/png" }));
+    const dirtyUp = await op(v, "/api/storage/upload", { method: "POST", body: dirtyForm });
+    expect(dirtyUp.status).toBe(201);
+    const dirtyMeta = (await dirtyUp.json()) as any;
+    expect(dirtyMeta.original_name).toBe("Budget 2026.png");
+
+    // Traversal-only / empty-after-sanitizing names omit original_name rather than emitting an empty string.
+    const emptyForm = new FormData();
+    emptyForm.set("file", new File([bytes], "../", { type: "application/octet-stream" }));
+    const emptyUp = await op(v, "/api/storage/upload", { method: "POST", body: emptyForm });
+    expect(emptyUp.status).toBe(201);
+    const emptyMeta = (await emptyUp.json()) as any;
+    expect("original_name" in emptyMeta).toBe(false);
+
+    // REST attach inherits Core #285 sanitization and refuses non-string original_name with 400.
+    const note = await createNote(v, { content: "has a named file" });
+    const attRes = await op(v, `/api/notes/${note.id}/attachments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: dirtyMeta.path,
+        mimeType: "image/png",
+        original_name: "..\\secret\\Q4\u0000\u202EReport.png",
+      }),
+    });
+    expect(attRes.status).toBe(201);
+    const att = (await attRes.json()) as any;
+    expect(att.metadata?.original_name).toBe("Q4Report.png");
+
+    const badRes = await op(v, `/api/notes/${note.id}/attachments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: dirtyMeta.path, mimeType: "image/png", original_name: 42 }),
+    });
+    expect(badRes.status).toBe(400);
+    const bad = (await badRes.json()) as any;
+    expect(bad).toMatchObject({ error_type: "invalid_request", field: "original_name" });
   });
 
   it("GET Content-Type is extension-first even when R2 httpMetadata lies (cloud#257)", async () => {
