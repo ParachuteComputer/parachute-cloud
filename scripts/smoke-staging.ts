@@ -2650,16 +2650,17 @@ async function main() {
       );
 
       // tools/list — EXACTLY the 0.9 account tools for a connection that can write (account-mcp.ts ACCOUNT_MCP_TOOLS):
-      // list-vaults, create-vault, the record tools, the rest of a vault's tools and docs (T-573), and the old note names.
+      // list-vaults, create-vault, the record tools, the rest of a vault's tools (check-applet since T-721) and docs (T-573).
+      // The old note names still answer calls but are no longer listed (T-700 K-8).
       const ACCOUNT_TOOLS_09 =
-        "add-attachment,attachment-url,create-note,create-record,create-vault,delete-note,delete-record,docs,doctor,list-types,list-vaults," +
-        "manage-types,query-notes,query-records,read-attachment,update-note,update-record,vault-info";
+        "add-attachment,attachment-url,check-applet,create-record,create-vault,delete-record,docs,doctor,list-types,list-vaults," +
+        "manage-types,query-records,read-attachment,update-record,vault-info";
       const listRes = await accountMcpCall(blanket.access, { jsonrpc: "2.0", id: 2, method: "tools/list" });
       const listJson = (await listRes.json()) as any;
       const toolNames = (listJson.result?.tools ?? []).map((t: any) => t.name).sort();
       assert(
         listRes.status === 200 && toolNames.join(",") === ACCOUNT_TOOLS_09,
-        "account-mcp: tools/list → EXACTLY the 18 account tools (vaults, records, a vault's other tools, docs, old note names)",
+        "account-mcp: tools/list → EXACTLY the 15 account tools (vaults, records, a vault's other tools, docs)",
         toolNames.join(","),
       );
 

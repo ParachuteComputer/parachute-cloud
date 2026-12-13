@@ -202,6 +202,7 @@ export const WRITE_GATES: Readonly<Record<string, WriteGateClass | Readonly<Reco
   "update-record": "notes",
   "delete-record": "open",
   "list-types": "open",
+  "check-applet": "open",
   "vault-info": "open",
   "update-vault": "notes",
   doctor: "open",

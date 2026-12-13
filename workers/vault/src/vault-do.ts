@@ -55,6 +55,7 @@ import { conflictResponse, resolveNote } from "@openparachute/core/src/rest/help
 import { handleNotes } from "@openparachute/core/src/rest/notes.js";
 import { handleTags } from "@openparachute/core/src/rest/tags.js";
 import { handleFindPath } from "@openparachute/core/src/rest/find-path.js";
+import { handleAppletCheck } from "@openparachute/core/src/rest/applets.js";
 import { handleVault, descriptionNeedsAdmin } from "@openparachute/core/src/rest/vault.js";
 import { handleRecordsRest } from "@openparachute/core/src/rest/records.js";
 import { notesDeprecationHeaders, recordsRoute, type RecordsRoute } from "@openparachute/core/src/rest-records.js";
@@ -1702,7 +1703,13 @@ export class VaultDO extends DurableObject {
     // `/api/tags/*` stays admin, as on a box.
     const typeWriteOnly = records?.kind === "types" && isTagSchemaMutation(request.method, apiPath) &&
       !hasScopeForVault(auth.scopes, vaultName, "admin") && hasScopeForVault(auth.scopes, vaultName, "write");
-    const requiredVerb = typeWriteOnly
+    // Read-only POST carve-out (T-721): POST /applets/check carries the code to check and writes nothing.
+    // Gate it on `read`, as Box's `isReadOnlyPost` (core packages/vault/src/routing.ts) does. Box's list also has the
+    // tag conformance preview, which Cloud still gates at write (pre-existing, not part of T-721).
+    const isReadOnlyPost = request.method === "POST" && apiPath === "/applets/check";
+    const requiredVerb = isReadOnlyPost
+      ? "read"
+      : typeWriteOnly
       ? "write"
       : isTagSchemaMutation(request.method, apiPath) || isPackApply(request.method, apiPath) || isHistoryErase || isHistoryCompact || isDescriptionWrite
       ? "admin"
@@ -1801,6 +1808,7 @@ export class VaultDO extends DurableObject {
     // tenant at the cap can always delete their way back under it. Storage
     // upload runs its own precise (file-size-aware) check.
     if (
+      !isReadOnlyPost &&
       (request.method === "POST" || request.method === "PATCH" || request.method === "PUT") &&
       !apiPath.startsWith("/storage") &&
       !apiPath.startsWith("/attachments/")
@@ -1910,6 +1918,8 @@ export class VaultDO extends DurableObject {
       return handleTags(request, apiPath.slice(5), restCtx());
     }
     if (apiPath === "/find-path") return handleFindPath(request, { store: this.store, tagScope: scope });
+    // Applet check — POST /api/applets/check (T-721). Read-tier via isReadOnlyPost above; enforces tagScope inside.
+    if (apiPath === "/applets/check") return handleAppletCheck(request, { store: this.store, tagScope: scope });
     // Doctor — GET /api/doctor (vault#552; cloud#118 item 3, B4). Read-tier:
     // GET → read via the generic gate above, the same way /find-path is gated.
     // A typed key or skills_pin reader gets the scan through its scope; every other credential's is unscoped.
@@ -2318,6 +2328,8 @@ export class VaultDO extends DurableObject {
     if (request.method === "GET" && apiPath === "/subscribe") return this.scopedQueryRequest(request, new URL(request.url), scope);
     // The vault's own card: the engine counts its map and stats through the key's records only, as on a box.
     if (request.method === "GET" && apiPath === "/vault") return null;
+    // Applet check (T-721): dry-run inspects the request body only; `{id}` enforces tagScope inside handleAppletCheck.
+    if (apiPath === "/applets/check") return null;
     return tagScopedVaultWideForbidden(raw);
   }
 

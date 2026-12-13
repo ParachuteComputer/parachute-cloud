@@ -87,9 +87,9 @@ Every line is from parachute.computer (home page, Start, privacy, terms) or the 
 
 Run these against the reviewer account (section 5) before submitting. Tool names are the **account door's**
 (`workers/identity/src/account-mcp.ts`): `list-vaults`, `query-records`, `create-record`, `update-record`,
-`delete-record`, `create-vault`, and a vault's other tools with `vault` named (`list-types`, `vault-info`, `doctor`,
+`delete-record`, `create-vault`, and a vault's other tools with `vault` named (`list-types`, `check-applet`, `vault-info`, `doctor`,
 `read-attachment`, `attachment-url`, and `add-attachment` and `manage-types` for a connection that can write), plus `docs`, which names no vault
-(T-573; plus the old names `query-notes`, `create-note`, `update-note`, `delete-note`, listed until 1.0).
+(T-573). The old names `query-notes`, `create-note`, `update-note`, `delete-note` still answer calls but are no longer listed (T-700 K-8).
 **Production's `https://my.parachute.computer/mcp` is not that door until `door/0.9` deploys** (#496 made it the
 account door there): today it serves one vault, chosen at sign-in, with that vault's own tools, and no `list-vaults`.
 `build-zip.sh` warns until then (the live OAuth metadata lacks the `account:vaults` scope).
@@ -122,6 +122,7 @@ account door there): today it serves one vault, chosen at sign-in, with that vau
 | create-record, create-note, update-record, update-note | no | yes | no | `create-record` with `if_exists: "update"/"replace"` and every update can overwrite a record's text or fields |
 | delete-record, delete-note | no | yes | no | Removes a record |
 | list-types, doctor, read-attachment | yes | no | no | Read one vault's types, its health check, an attachment |
+| check-applet | yes | no | no | Checks an applet's code (sent in the call, or a stored applet record the connection can see) and reports problems; writes nothing |
 | vault-info | yes | no | no | Reads the vault's description and types; changes nothing at any level |
 | attachment-url | yes for a read-only connection, else no | no | no | A download link; a connection that can write may also get an upload link, which adds a file and overwrites nothing |
 | add-attachment (only for a connection that can write) | no | yes | no | Adds a file the person attached in ChatGPT to one of their records (`_meta["openai/fileParams"]`): Parachute downloads it once from the link ChatGPT hands over and stores it in that vault. The hints are the vault's own for its add-attachment (core `toolAnnotations`), which marks it destructive; it adds a file and overwrites nothing (T-646) |

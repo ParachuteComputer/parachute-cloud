@@ -1710,7 +1710,7 @@ const addAttachmentTool: AccountMcpTool = {
 
 /**
  * The rest of a vault's tools (T-573), so a connection at this one address loses nothing it would have at a single
- * vault's: list-types, vault-info, doctor, read-attachment and attachment-url for every connection (each at the level
+ * vault's: list-types, check-applet, vault-info, doctor, read-attachment and attachment-url for every connection (each at the level
  * its call needs: attachment-url's upload needs write), and add-attachment + manage-types for one that can
  * write somewhere. Words, schemas and hints are the vault's own (account-vault-tools.ts). `docs` is answered here
  * ({@link docsTool}); it sits where a vault lists it.

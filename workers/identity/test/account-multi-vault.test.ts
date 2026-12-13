@@ -286,7 +286,7 @@ describe("one multi-vault door: a key read on A and write on B", () => {
     // Its tool list is the tools it had before and the vault's reading tools (T-573): nothing that writes.
     // Its tool list is the tools it had before and the vault's reading tools (T-573): nothing that writes, and no old
     // name (T-700 K-8; query-notes still answers above).
-    expect((await a.tools(legacy)).map((t) => t.name).sort()).toEqual(["attachment-url", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-records", "read-attachment", "vault-info"]);
+    expect((await a.tools(legacy)).map((t) => t.name).sort()).toEqual(["attachment-url", "check-applet", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-records", "read-attachment", "vault-info"]);
   });
 });
 
@@ -302,8 +302,8 @@ describe("the account door on record names (T-456)", () => {
     // vaults, so create-vault isn't listed to it (the box's rule: listed only to a connection that may create).
     expect(names).toEqual([
       "list-vaults", "query-records", "create-record", "update-record", "delete-record",
-      // T-573 + T-646: the rest of a vault's tools, in the order a vault lists them.
-      "list-types", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types",
+      // T-573 + T-646 + T-721: the rest of a vault's tools, in the order a vault lists them.
+      "list-types", "check-applet", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types",
     ]);
 
     const q = await a.tool(key, "query-records", { type: "invoice", fields: { status: { eq: "open" } }, limit: 5 });
