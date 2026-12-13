@@ -4866,6 +4866,7 @@ export class VaultDO extends DurableObject {
         continue;
       }
       if (att.state !== "ready") continue; // pending: registers on auth
+      if (ws.readyState !== WebSocket.OPEN) continue; // already closing: nothing to prepare
 
       // No snapshot on a wake (the client keeps its set): the engine's snapshot=none path builds the matcher and, for a
       // narrowed socket (a typed key's, or a pinned pass's, T-641), seeds the ids it holds from an ids-only query (no
