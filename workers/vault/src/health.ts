@@ -187,6 +187,7 @@ const API_ROUTES = new Set([
   "subscribe",
   "vault",
   "find-path",
+  "applets",
   "doctor",
   "packs",
   "history",

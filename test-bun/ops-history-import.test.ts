@@ -13,9 +13,9 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
-import { SqliteStore } from "../workers/vault/node_modules/@openparachute/core/src/store.js";
-import { applyImportedNote, beginImportRun, importTargetDigest } from "../workers/vault/node_modules/@openparachute/core/src/history-import.js";
-import { DEFAULT_HISTORY_POLICY, hashContent, readBlobContent } from "../workers/vault/node_modules/@openparachute/core/src/history.js";
+import { SqliteStore } from "@openparachute/core/src/store.js";
+import { applyImportedNote, beginImportRun, importTargetDigest } from "@openparachute/core/src/history-import.js";
+import { DEFAULT_HISTORY_POLICY, hashContent, readBlobContent } from "@openparachute/core/src/history.js";
 import {
   BATCH_MAX_NOTES,
   EMPTY_OBSERVATIONS_DIGEST,

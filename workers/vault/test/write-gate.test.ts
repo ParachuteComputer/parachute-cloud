@@ -18,6 +18,7 @@ const CALLS: Array<{ tool: string; action?: string; want: Want; args: (id: strin
   { tool: "update-record", want: "gated", args: (id) => ({ id, body: "frozen" }) },
   { tool: "delete-record", want: "open", args: (id) => ({ id }) },
   { tool: "list-types", want: "open", args: () => ({}) },
+  { tool: "check-applet", want: "open", args: () => ({ body: "export default function A() { return null; }", extension: "tsx" }) },
   { tool: "vault-info", want: "open", args: () => ({}) },
   { tool: "update-vault", want: "gated", args: () => ({ description: "frozen" }) },
   { tool: "doctor", want: "open", args: () => ({}) },

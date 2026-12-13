@@ -70,7 +70,7 @@ async function person(vaults: number) {
 }
 
 const HINTS = ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint", "title"];
-const VAULT_TOOLS = ["list-types", "vault-info", "doctor", "read-attachment", "attachment-url", "manage-types"];
+const VAULT_TOOLS = ["list-types", "check-applet", "vault-info", "doctor", "read-attachment", "attachment-url", "manage-types"];
 
 describe("tools/list: a vault's tools at the account door", () => {
   test("a read connection lists the vault's reading tools, with read hints; never manage-types", async () => {
@@ -78,7 +78,7 @@ describe("tools/list: a vault's tools at the account door", () => {
     const p = await person(1);
     const listed = await a.tools(await p.sign([`account:${p.id}:vaults:*:read`]));
     const by = new Map(listed.map((t) => [t.name, t]));
-    for (const name of ["docs", "vault-info", "list-types", "doctor", "read-attachment", "attachment-url"]) expect(by.has(name), name).toBe(true);
+    for (const name of ["docs", "check-applet", "vault-info", "list-types", "doctor", "read-attachment", "attachment-url"]) expect(by.has(name), name).toBe(true);
     expect(by.has("manage-types")).toBe(false);
     for (const t of listed) expect({ tool: t.name, hints: Object.keys(t.annotations).sort() }).toEqual({ tool: t.name, hints: HINTS });
     // A reader can only read with vault-info and attachment-url, so they say so (a client needn't ask before each call).

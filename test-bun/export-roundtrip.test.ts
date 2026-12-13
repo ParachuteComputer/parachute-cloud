@@ -20,12 +20,11 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { tmpdir } from "os";
 
-// Resolve core through workers/vault's OWN install (bare specifiers don't
-// reach a nested workspace's node_modules from the repo root) — this is the
-// EXACT copy export.ts resolves to, so both sides of the round-trip share one
-// core.
-import { SqliteStore } from "../workers/vault/node_modules/@openparachute/core/src/store.js";
-import { importPortableVault } from "../workers/vault/node_modules/@openparachute/core/src/portable-md.js";
+// Both the root workspace and workers/vault link the exact same pinned @openparachute/core
+// entry in Bun's store, so bare imports resolve core's own dependencies (such as sucrase)
+// cleanly under tsc --noEmit and share one copy with export.ts.
+import { SqliteStore } from "@openparachute/core/src/store.js";
+import { importPortableVault } from "@openparachute/core/src/portable-md.js";
 import {
   collectExportEntries,
   streamTar,

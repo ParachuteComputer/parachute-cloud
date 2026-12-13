@@ -268,7 +268,7 @@ describe("account MCP — tools/list", () => {
     const names = body.result.tools.map((t: any) => t.name).sort();
     // T-573: and the rest of a vault's reading tools, so this one address loses nothing a single vault's would give.
     // T-700 K-8: no old name is listed (query-notes still answers a call, test/account-multi-vault.test.ts).
-    expect(names).toEqual(["attachment-url", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-records", "read-attachment", "vault-info"]);
+    expect(names).toEqual(["attachment-url", "check-applet", "create-vault", "docs", "doctor", "list-types", "list-vaults", "query-records", "read-attachment", "vault-info"]);
     for (const t of body.result.tools) {
       expect(typeof t.description).toBe("string");
       expect(t.inputSchema).toBeTruthy();

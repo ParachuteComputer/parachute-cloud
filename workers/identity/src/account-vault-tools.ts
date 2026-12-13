@@ -73,6 +73,7 @@ export const QUERY_RECORDS_ACCEPTED: readonly string[] = recordParamNames("query
 /** The vault tools a connection that can only read is shown, in the order a vault lists them. */
 export const VAULT_READ_TOOLS: readonly ListedVaultTool[] = [
   record("list-types", "list-tags"),
+  short("check-applet"),
   short("vault-info"),
   DOCS_TOOL,
   short("doctor"),
