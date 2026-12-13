@@ -56,6 +56,10 @@ export function sseLiveSink(push: (frame: string) => boolean, onClose: () => voi
 export interface RegisterArgs extends Omit<RegisterLiveSubscriptionArgs, "vaultName"> {
   /** The key the grant was given to (T-476): the grant must still be that key's. */
   keyName?: string | null;
+  /** The account the stream was opened for (the token's subject): a member's cut or a handover closes that account's alone. */
+  actor?: string | null;
+  /** The token's `jti`: revoking that key closes the stream at once. */
+  jti?: string | null;
 }
 
 export class SubscriptionManager {
@@ -64,6 +68,8 @@ export class SubscriptionManager {
   private unregisters: Array<() => void> = [];
   /** Subscriptions under a typed key's grant, with the key's name (closed when the grant stops being that key's). */
   private readonly keyed = new Map<SubscriptionHandle, { grant: string; keyName: string | null }>();
+  /** Who each subscription was opened for (closed when the vault bars that account or revokes that key). */
+  private readonly owners = new Map<SubscriptionHandle, { actor: string | null; jti: string | null }>();
   private readonly resolveVault: () => string;
 
   constructor(
@@ -83,7 +89,7 @@ export class SubscriptionManager {
   }
 
   register(args: RegisterArgs): SubscriptionHandle | null {
-    const { keyName, ...rest } = args;
+    const { keyName, actor, jti, ...rest } = args;
     const vaultName = this.resolveVault();
     if ((rest.countsTowardCap ?? true) && !this.hub.hasCapacity(vaultName)) return null;
     this.ensureHooks();
@@ -93,11 +99,27 @@ export class SubscriptionManager {
       flushed: inner.flushed,
       close: (code, reason) => {
         this.keyed.delete(handle);
+        this.owners.delete(handle);
         inner.close(code, reason);
       },
     };
     if (rest.grant) this.keyed.set(handle, { grant: rest.grant, keyName: keyName ?? null });
+    if (actor || jti) this.owners.set(handle, { actor: actor ?? null, jti: jti ?? null });
     return handle;
+  }
+
+  /**
+   * Close every subscription opened for `actor` now (4401), leaving everyone else's open: a member's cut or a
+   * handover bars one account, and only that account's streams end (R4-P2-04; each reconnects through the door that
+   * now refuses it). A WebSocket the DO registers here without an actor is closed by its own sweep instead.
+   */
+  closeActor(actor: string, reason: string): void {
+    for (const [handle, o] of [...this.owners]) if (o.actor === actor) handle.close(WS_CLOSE.UNAUTHORIZED, reason);
+  }
+
+  /** Close every subscription opened with the key `jti` now (4401): a revoked key's SSE streams end with its sockets. */
+  closeJti(jti: string, reason: string): void {
+    for (const [handle, o] of [...this.owners]) if (o.jti === jti) handle.close(WS_CLOSE.UNAUTHORIZED, reason);
   }
 
   /** Close every subscription under grant `id` now (T-476: ending a typed key closes its live streams at once). */
@@ -115,11 +137,12 @@ export class SubscriptionManager {
 
   /**
    * Close every subscription (each sink closes; an SSE client reconnects and re-snapshots, a WS client re-opens and
-   * re-authenticates) while keeping the hooks for the next ones. A handover (T-446) uses it so a stream the previous
-   * owner opened doesn't keep receiving the new owner's writes.
+   * re-authenticates) while keeping the hooks for the next ones (shutdown). A handover or a member's cut closes one
+   * account's streams instead ({@link closeActor}).
    */
   closeAll(): void {
     this.keyed.clear();
+    this.owners.clear();
     this.hub.closeAll();
   }
 
