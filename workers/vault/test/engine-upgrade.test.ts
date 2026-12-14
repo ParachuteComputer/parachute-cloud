@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { createNote, freshVault, op } from "./helpers.ts";
 import { NewerSchemaError, READABLE_SCHEMA_VERSION, SCHEMA_VERSION } from "@openparachute/core/src/schema.js";
 import { DoSqliteStore } from "../src/store-do.ts";
-import { ROLLBACK_ENGINE, ROLLBACK_ENGINE_DDL } from "./fixtures/engine-ddl-b154175.ts";
+import { ROLLBACK_ENGINE, ROLLBACK_ENGINE_DDL } from "./fixtures/engine-ddl-0b4905b.ts";
 
 /**
  * Engine upgrade on a LIVE vault DO. A deploy that moves the engine pin does
@@ -108,7 +108,7 @@ describe("engine upgrade on an existing vault DO", () => {
       // and types apart from tags.
       const names = new Set(engine.map((o: any) => String(o.name)));
       for (const gone of ["unresolved_wikilinks", "ambiguous_wikilinks"]) expect(names.has(gone), gone).toBe(false);
-      for (const kept of ["links", "types", "record_types", "tags", "key_names", "idx_notes_path_nocase", "notes_field_text"]) {
+      for (const kept of ["links", "types", "record_types", "tags", "key_names", "idx_notes_path_nocase", "notes_field_text", "notes_attachment_text"]) {
         expect(names.has(kept), kept).toBe(true);
       }
       expect(String((engine.find((o: any) => o.name === "links") as any).sql)).toMatch(/\bstate\s+TEXT NOT NULL\b/);
