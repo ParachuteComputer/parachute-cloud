@@ -31,6 +31,7 @@ import {
   bodyWithTranscript,
   bodyWithFailureMarker,
   bodyWithPendingRestored,
+  hasTranscriptionMarker,
   collectSpeakers,
   formatSpeakerTurns,
   joinNoteRawTranscript,
@@ -900,6 +901,18 @@ describe("T-701 W5: Workers AI K12 segments, speaker-turn formatting, and diariz
     expect(pass("done", false, true)).toBe(false);
     expect(resolveWorkerDiarize("wanted", undefined, false)).toEqual({ wanted: true, explicit: true, pass: false });
     expect(resolveWorkerDiarize("auto", undefined, false)).toEqual({ wanted: false, explicit: false, pass: false });
+  });
+
+  it("hasTranscriptionMarker detects bare, parted, and limit markers without matching plain notes", () => {
+    expect(hasTranscriptionMarker("Plain note with no markers.")).toBe(false);
+    expect(hasTranscriptionMarker("# Memo\n\n_Transcript pending._\n")).toBe(true);
+    expect(hasTranscriptionMarker("# Memo\n\n_Transcription unavailable._\n")).toBe(true);
+    expect(hasTranscriptionMarker(`# Memo\n\n${TRANSCRIPT_LIMIT_REACHED}\n`)).toBe(true);
+    expect(hasTranscriptionMarker("# Memo\n\n_Transcription unavailable (part 2)._\n", 2)).toBe(true);
+    expect(hasTranscriptionMarker("# Memo\n\n_Transcription unavailable (part 2)._\n", 1)).toBe(false);
+    // Un-parted limit marker counts for a segmented part only when that part failed with monthly_limit_reached.
+    expect(hasTranscriptionMarker(`# Memo\n\n${TRANSCRIPT_LIMIT_REACHED}\n`, 1)).toBe(false);
+    expect(hasTranscriptionMarker(`# Memo\n\n${TRANSCRIPT_LIMIT_REACHED}\n`, 1, "monthly_limit_reached")).toBe(true);
   });
 
 });

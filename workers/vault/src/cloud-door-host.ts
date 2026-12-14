@@ -27,6 +27,7 @@ import type {
   AudioRetention,
   DoorHost,
   EmbeddingCapability,
+  RetryTranscriptionOptions,
   TranscriptionCapability,
   VaultConfigPatch,
   VaultInfoState,
@@ -61,8 +62,9 @@ export interface CloudDoorHostDeps {
   /** The attachment bucket. */
   attachments: R2Bucket;
   /**
-   * Whether the Worker's transcription engine can take work now, read by the DO before the handler runs (the
-   * engine's `decide` is synchronous). Absent: not read for this request, so an attach that asks is refused.
+   * Whether the Worker's transcription engine (and, for retry requests, the vault's voice entitlement on metered
+   * engines) can take work now, read by the DO before the handler runs. Absent: not read for this request, so an
+   * attach or retry that asks is refused.
    */
   transcriptionReady?: ProviderAvailability;
   /**
@@ -239,7 +241,22 @@ export function createCloudDoorHost(deps: CloudDoorHostDeps): DoorHost {
       enqueue: () => deps.scheduleTranscription(),
     },
 
-    retryTranscription: (note: Note, skillAuthority: SkillAuthority) =>
-      handleRetryTranscription(store, note, deps.scheduleTranscription, skillAuthority),
+    retryTranscription: (note: Note, skillAuthority: SkillAuthority, options?: RetryTranscriptionOptions) =>
+      handleRetryTranscription(
+        {
+          store,
+          // A path that would leave the vault's attachment space is missing. Otherwise head the stored path as it is:
+          // the pipeline reads that same key (vault-do.ts transcribeOne), as `statFile` does.
+          audioExists: async (relPath: string) => {
+            if (!canonicalAttachmentPath(relPath)) return false;
+            return (await deps.attachments.head(r2Key(vaultName, relPath))) !== null;
+          },
+          scheduleTranscription: deps.scheduleTranscription,
+          transcriptionReady: deps.transcriptionReady,
+        },
+        note,
+        skillAuthority,
+        options,
+      ),
   };
 }
