@@ -1,27 +1,21 @@
 /**
  * The engine's DDL on a fresh SQLite file, as written by the ROLLBACK engine:
- * parachute-core b154175f (packages/vault/core), Schema 35, the engine pin of
- * T-700 C-2. That pin is a one-way schema crossing (32 -> 35: types split from
- * tags, one links table). The engines before it write schema 32: the old
- * rollback engine (parachute-vault f147e34, this fixture's predecessor
- * engine-ddl-f147e34.ts) and the previous pin (parachute-core 8ed99b88, which
- * reads at most schema 33) refuse a vault this engine wrote
- * (NewerSchemaError). So from this pin on the rollback target is this engine
- * itself; going back past it is not a redeploy.
+ * parachute-core 0b4905b9 (packages/vault/core), Schema 35, T-701 C8 (FTS
+ * indexing of attachment transcripts via `notes_attachment_text` and the 4th
+ * `notes_fts` column `transcripts`, with no schema version bump).
+ *
+ * Production is still on Schema 32 (b77fc25), so Schema 35 has not crossed
+ * into production yet; the first forward-only Schema 35 deploy will ship with
+ * this DDL, making 0b4905b9 the new rollback baseline (superseding b154175f,
+ * which was never deployed to production).
+ *
  * Generated under bun:sqlite: that engine's BunSqliteStore on `:memory:`, then
  * the same four notes as before ("x [[Nowhere]]", A/Same, B/Same, "[[Same]]";
  * at Schema 35 their unresolved and ambiguous links are rows of `links`), then
  *   SELECT type, name, tbl_name, sql FROM sqlite_master
  *   WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name
- * The additions the f147e34 comparison carved out (idx_notes_path_nocase, the
- * 0.9.3 search objects, tags.kind/created_by/created_via,
- * note_versions.via_kind, key_names) are this engine's own DDL now, so they
- * are in the list and need no carve-out. engine-upgrade.test.ts compares a
- * fresh DO against it: while they match, a rollback to b154175f opens what
- * the current engine wrote. A pin bump that changes the DDL or SCHEMA_VERSION
- * fails there and must decide the rollback story before this fixture moves.
  */
-export const ROLLBACK_ENGINE = "parachute-core b154175f7db3fed2ee9a0bb4757d916649e2e7e4";
+export const ROLLBACK_ENGINE = "parachute-core 0b4905b908277d64755f2076a9d21688cc437f05";
 export const ROLLBACK_ENGINE_DDL: {
   schema_version: number;
   objects: { type: string; name: string; tbl_name: string; sql: string | null }[];
@@ -283,6 +277,12 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "table",
+   "name": "notes_attachment_text",
+   "tbl_name": "notes_attachment_text",
+   "sql": "CREATE TABLE notes_attachment_text (\n  note_id TEXT PRIMARY KEY,\n  text TEXT NOT NULL\n) WITHOUT ROWID"
+  },
+  {
+   "type": "table",
    "name": "notes_field_text",
    "tbl_name": "notes_field_text",
    "sql": "CREATE TABLE notes_field_text (\n  note_id TEXT PRIMARY KEY,\n  text TEXT NOT NULL\n) WITHOUT ROWID"
@@ -291,7 +291,7 @@ export const ROLLBACK_ENGINE_DDL: {
    "type": "table",
    "name": "notes_fts",
    "tbl_name": "notes_fts",
-   "sql": "CREATE VIRTUAL TABLE notes_fts USING fts5(\n  path,\n  content,\n  fields,\n  content='notes_fts_source',\n  content_rowid='rid',\n  tokenize='porter unicode61'\n)"
+   "sql": "CREATE VIRTUAL TABLE notes_fts USING fts5(\n  path,\n  content,\n  fields,\n  transcripts,\n  content='notes_fts_source',\n  content_rowid='rid',\n  tokenize='porter unicode61'\n)"
   },
   {
    "type": "table",
@@ -367,6 +367,30 @@ export const ROLLBACK_ENGINE_DDL: {
   },
   {
    "type": "trigger",
+   "name": "attachments_fts_delete",
+   "tbl_name": "attachments",
+   "sql": "CREATE TRIGGER attachments_fts_delete AFTER DELETE ON attachments\nWHEN (CASE WHEN json_valid(old.metadata) THEN CASE WHEN json_type(old.metadata, '$.transcript') = 'text' THEN json_extract(old.metadata, '$.transcript') END END) IS NOT NULL BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) SELECT 'delete', n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = old.note_id;\n  DELETE FROM notes_attachment_text WHERE note_id = old.note_id AND EXISTS (SELECT 1 FROM notes WHERE id = old.note_id);\n  INSERT INTO notes_attachment_text(note_id, text) SELECT n.id, t FROM notes n, (SELECT (SELECT group_concat(t, char(10, 10)) FROM (SELECT (CASE WHEN json_valid(a.metadata) THEN CASE WHEN json_type(a.metadata, '$.transcript') = 'text' THEN json_extract(a.metadata, '$.transcript') END END) AS t FROM attachments a WHERE a.note_id = old.note_id ORDER BY a.created_at, a.id) WHERE t <> '') AS t) WHERE n.id = old.note_id AND t IS NOT NULL;\n  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) SELECT n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = old.note_id;\nEND"
+  },
+  {
+   "type": "trigger",
+   "name": "attachments_fts_insert",
+   "tbl_name": "attachments",
+   "sql": "CREATE TRIGGER attachments_fts_insert AFTER INSERT ON attachments\nWHEN (CASE WHEN json_valid(new.metadata) THEN CASE WHEN json_type(new.metadata, '$.transcript') = 'text' THEN json_extract(new.metadata, '$.transcript') END END) IS NOT NULL BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) SELECT 'delete', n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = new.note_id;\n  DELETE FROM notes_attachment_text WHERE note_id = new.note_id AND EXISTS (SELECT 1 FROM notes WHERE id = new.note_id);\n  INSERT INTO notes_attachment_text(note_id, text) SELECT n.id, t FROM notes n, (SELECT (SELECT group_concat(t, char(10, 10)) FROM (SELECT (CASE WHEN json_valid(a.metadata) THEN CASE WHEN json_type(a.metadata, '$.transcript') = 'text' THEN json_extract(a.metadata, '$.transcript') END END) AS t FROM attachments a WHERE a.note_id = new.note_id ORDER BY a.created_at, a.id) WHERE t <> '') AS t) WHERE n.id = new.note_id AND t IS NOT NULL;\n  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) SELECT n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = new.note_id;\nEND"
+  },
+  {
+   "type": "trigger",
+   "name": "attachments_fts_move",
+   "tbl_name": "attachments",
+   "sql": "CREATE TRIGGER attachments_fts_move AFTER UPDATE OF note_id ON attachments\nWHEN old.note_id IS NOT new.note_id AND ((CASE WHEN json_valid(old.metadata) THEN CASE WHEN json_type(old.metadata, '$.transcript') = 'text' THEN json_extract(old.metadata, '$.transcript') END END) IS NOT NULL OR (CASE WHEN json_valid(new.metadata) THEN CASE WHEN json_type(new.metadata, '$.transcript') = 'text' THEN json_extract(new.metadata, '$.transcript') END END) IS NOT NULL) BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) SELECT 'delete', n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = old.note_id;\n  DELETE FROM notes_attachment_text WHERE note_id = old.note_id AND EXISTS (SELECT 1 FROM notes WHERE id = old.note_id);\n  INSERT INTO notes_attachment_text(note_id, text) SELECT n.id, t FROM notes n, (SELECT (SELECT group_concat(t, char(10, 10)) FROM (SELECT (CASE WHEN json_valid(a.metadata) THEN CASE WHEN json_type(a.metadata, '$.transcript') = 'text' THEN json_extract(a.metadata, '$.transcript') END END) AS t FROM attachments a WHERE a.note_id = old.note_id ORDER BY a.created_at, a.id) WHERE t <> '') AS t) WHERE n.id = old.note_id AND t IS NOT NULL;\n  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) SELECT n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = old.note_id;\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) SELECT 'delete', n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = new.note_id;\n  DELETE FROM notes_attachment_text WHERE note_id = new.note_id AND EXISTS (SELECT 1 FROM notes WHERE id = new.note_id);\n  INSERT INTO notes_attachment_text(note_id, text) SELECT n.id, t FROM notes n, (SELECT (SELECT group_concat(t, char(10, 10)) FROM (SELECT (CASE WHEN json_valid(a.metadata) THEN CASE WHEN json_type(a.metadata, '$.transcript') = 'text' THEN json_extract(a.metadata, '$.transcript') END END) AS t FROM attachments a WHERE a.note_id = new.note_id ORDER BY a.created_at, a.id) WHERE t <> '') AS t) WHERE n.id = new.note_id AND t IS NOT NULL;\n  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) SELECT n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = new.note_id;\nEND"
+  },
+  {
+   "type": "trigger",
+   "name": "attachments_fts_update",
+   "tbl_name": "attachments",
+   "sql": "CREATE TRIGGER attachments_fts_update AFTER UPDATE OF metadata ON attachments\nWHEN old.note_id IS new.note_id AND (CASE WHEN json_valid(old.metadata) THEN CASE WHEN json_type(old.metadata, '$.transcript') = 'text' THEN json_extract(old.metadata, '$.transcript') END END) IS NOT (CASE WHEN json_valid(new.metadata) THEN CASE WHEN json_type(new.metadata, '$.transcript') = 'text' THEN json_extract(new.metadata, '$.transcript') END END) BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) SELECT 'delete', n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = new.note_id;\n  DELETE FROM notes_attachment_text WHERE note_id = new.note_id AND EXISTS (SELECT 1 FROM notes WHERE id = new.note_id);\n  INSERT INTO notes_attachment_text(note_id, text) SELECT n.id, t FROM notes n, (SELECT (SELECT group_concat(t, char(10, 10)) FROM (SELECT (CASE WHEN json_valid(a.metadata) THEN CASE WHEN json_type(a.metadata, '$.transcript') = 'text' THEN json_extract(a.metadata, '$.transcript') END END) AS t FROM attachments a WHERE a.note_id = new.note_id ORDER BY a.created_at, a.id) WHERE t <> '') AS t) WHERE n.id = new.note_id AND t IS NOT NULL;\n  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) SELECT n.rowid, COALESCE(n.path, ''), n.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = n.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = n.id), '') FROM notes n WHERE n.id = new.note_id;\nEND"
+  },
+  {
+   "type": "trigger",
    "name": "links_orphan_target",
    "tbl_name": "notes",
    "sql": "CREATE TRIGGER links_orphan_target BEFORE DELETE ON notes BEGIN\n  UPDATE links SET state = 'orphaned', was_id = OLD.id, target_id = NULL, bound_at = NULL\n   WHERE target_id = OLD.id AND source_id <> OLD.id;\nEND"
@@ -375,25 +399,25 @@ export const ROLLBACK_ENGINE_DDL: {
    "type": "trigger",
    "name": "notes_fts_delete",
    "tbl_name": "notes",
-   "sql": "CREATE TRIGGER notes_fts_delete AFTER DELETE ON notes BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = old.id), ''));\n  DELETE FROM notes_field_text WHERE note_id = old.id;\nEND"
+   "sql": "CREATE TRIGGER notes_fts_delete AFTER DELETE ON notes BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = old.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = old.id), ''));\n  DELETE FROM notes_field_text WHERE note_id = old.id;\n  DELETE FROM notes_attachment_text WHERE note_id = old.id;\nEND"
   },
   {
    "type": "trigger",
    "name": "notes_fts_insert",
    "tbl_name": "notes",
-   "sql": "CREATE TRIGGER notes_fts_insert AFTER INSERT ON notes BEGIN\n  DELETE FROM notes_field_text WHERE note_id = new.id;\n  INSERT INTO notes_field_text(note_id, text) SELECT new.id, t FROM (SELECT COALESCE(CASE WHEN json_valid(new.metadata) THEN (SELECT group_concat(CASE type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE value END, ' ') FROM json_tree(new.metadata) WHERE type NOT IN ('object', 'array')) END, '') AS t) WHERE t <> '';\n  INSERT INTO notes_fts(rowid, path, content, fields) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''));\nEND"
+   "sql": "CREATE TRIGGER notes_fts_insert AFTER INSERT ON notes BEGIN\n  DELETE FROM notes_field_text WHERE note_id = new.id;\n  INSERT INTO notes_field_text(note_id, text) SELECT new.id, t FROM (SELECT COALESCE(CASE WHEN json_valid(new.metadata) THEN (SELECT group_concat(CASE type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE value END, ' ') FROM json_tree(new.metadata) WHERE type NOT IN ('object', 'array')) END, '') AS t) WHERE t <> '';\n  DELETE FROM notes_attachment_text WHERE note_id = new.id;\n  INSERT INTO notes_attachment_text(note_id, text) SELECT new.id, t FROM (SELECT (SELECT group_concat(t, char(10, 10)) FROM (SELECT (CASE WHEN json_valid(a.metadata) THEN CASE WHEN json_type(a.metadata, '$.transcript') = 'text' THEN json_extract(a.metadata, '$.transcript') END END) AS t FROM attachments a WHERE a.note_id = new.id ORDER BY a.created_at, a.id) WHERE t <> '') AS t) WHERE t IS NOT NULL;\n  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = new.id), ''));\nEND"
   },
   {
    "type": "trigger",
    "name": "notes_fts_update",
    "tbl_name": "notes",
-   "sql": "CREATE TRIGGER notes_fts_update AFTER UPDATE OF content, path, metadata ON notes\nWHEN old.content IS NOT new.content OR old.path IS NOT new.path OR old.metadata IS NOT new.metadata BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = old.id), ''));\n  DELETE FROM notes_field_text WHERE note_id = old.id;\n  INSERT OR REPLACE INTO notes_field_text(note_id, text) SELECT new.id, t FROM (SELECT COALESCE(CASE WHEN json_valid(new.metadata) THEN (SELECT group_concat(CASE type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE value END, ' ') FROM json_tree(new.metadata) WHERE type NOT IN ('object', 'array')) END, '') AS t) WHERE t <> '';\n  INSERT INTO notes_fts(rowid, path, content, fields) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''));\nEND"
+   "sql": "CREATE TRIGGER notes_fts_update AFTER UPDATE OF content, path, metadata ON notes\nWHEN old.content IS NOT new.content OR old.path IS NOT new.path OR old.metadata IS NOT new.metadata BEGIN\n  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = old.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = old.id), ''));\n  DELETE FROM notes_field_text WHERE note_id = old.id;\n  INSERT OR REPLACE INTO notes_field_text(note_id, text) SELECT new.id, t FROM (SELECT COALESCE(CASE WHEN json_valid(new.metadata) THEN (SELECT group_concat(CASE type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE value END, ' ') FROM json_tree(new.metadata) WHERE type NOT IN ('object', 'array')) END, '') AS t) WHERE t <> '';\n  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = new.id), ''));\nEND"
   },
   {
    "type": "view",
    "name": "notes_fts_source",
    "tbl_name": "notes_fts_source",
-   "sql": "CREATE VIEW notes_fts_source AS\n  SELECT n.rowid AS rid, COALESCE(n.path, '') AS path, n.content AS content, COALESCE(f.text, '') AS fields\n  FROM notes n LEFT JOIN notes_field_text f ON f.note_id = n.id"
+   "sql": "CREATE VIEW notes_fts_source AS\n  SELECT n.rowid AS rid, COALESCE(n.path, '') AS path, n.content AS content, COALESCE(f.text, '') AS fields, COALESCE(x.text, '') AS transcripts\n  FROM notes n LEFT JOIN notes_field_text f ON f.note_id = n.id LEFT JOIN notes_attachment_text x ON x.note_id = n.id"
   },
   {
    "type": "view",
