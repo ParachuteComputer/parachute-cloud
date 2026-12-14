@@ -1766,9 +1766,15 @@ export class VaultDO extends DurableObject {
       writeCtx,
       auth: restAuth,
     });
-    // The engine's attach decision is synchronous: read the Worker's transcription engine + plan readiness first, only for an attach.
+    // The engine's attach decision is synchronous: read the Worker's transcription engine + plan readiness first,
+    // only for an attach or retry-transcription request.
     const isAttachPost = request.method === "POST" && /^\/notes\/[^/]+\/attachments$/.test(apiPath);
-    const transcriptionReady = isAttachPost ? await this.transcriptionProvider().available() : undefined;
+    const isRetryPost = request.method === "POST" && /^\/notes\/[^/]+\/retry-transcription$/.test(apiPath);
+    const transcriptionReady = isAttachPost
+      ? await this.transcriptionProvider().available()
+      : isRetryPost
+        ? await this.retryTranscriptionReadiness()
+        : undefined;
     // Plan readiness only matters to an omitted `transcribe` with auto_transcribe on (it reads the minutes meter).
     const transcriptionPlanReady =
       isAttachPost && this.config?.auto_transcribe?.enabled === true ? this.transcriptionPlanReady() : undefined;
@@ -2302,9 +2308,11 @@ export class VaultDO extends DurableObject {
     }
     if (apiPath === "/notes") return null;
     if (one) return null;
-    // A record's files (T-684, T-701 W5): the engine refuses an out-of-scope record (404), an invalid path (400) and a
-    // file the key may not attach (404), as on a box; `PUT .../transcript` checks tag-scope on the target note (403).
+    // A record's files (T-684, T-701 W5/C7): the engine refuses an out-of-scope record (404), an invalid path (400)
+    // and a file the key may not attach (404), as on a box; `PUT .../transcript` checks tag-scope on the target note
+    // (403); `POST .../retry-transcription` enforces record visibility in core rest/notes.ts (404 out of scope).
     if (/^\/notes\/[^/]+\/attachments(?:\/[^/]+(?:\/transcript)?)?$/.test(apiPath)) return null;
+    if (request.method === "POST" && /^\/notes\/[^/]+\/retry-transcription$/.test(apiPath)) return null;
     // Its own uploads, and a file's bytes only when a record it can see holds that file (handleStorage), as on a box.
     if (request.method === "POST" && apiPath === "/storage/upload") return null;
     if (request.method === "GET" && apiPath.startsWith("/storage/")) return null;
@@ -2335,7 +2343,7 @@ export class VaultDO extends DurableObject {
 
   /**
    * This vault's `DoorHost` for the engine's REST handlers (cloud-door-host.ts): its settings, R2, the transcription
-   * alarm and `waitUntil`. `transcriptionReady` is the Worker's engine readiness when the request is an attach.
+   * alarm and `waitUntil`. `transcriptionReady` is the Worker's engine/plan readiness on attach or retry requests.
    */
   private doorHost(
     vaultName: string,
@@ -5396,6 +5404,31 @@ export class VaultDO extends DurableObject {
       diarize: false,
       minutes_remaining: Math.max(0, ent.minutes_limit - this.usedMinutesThisMonth()),
     };
+  }
+
+  /**
+   * Readiness for `POST /notes/:id/retry-transcription` (T-701 C7): mirrors `transcriptionCapability()` and
+   * `transcribeOne()`'s gates so a retry refuses 409 instead of 202 when the engine is off/unavailable or the vault's
+   * plan has no voice entitlement.
+   */
+  private async retryTranscriptionReadiness(): Promise<TranscriptionAvailability> {
+    const provider = this.transcriptionProvider();
+    const avail = await provider.available();
+    if (!avail.ok) {
+      return {
+        ok: false,
+        code: avail.code ?? "missing_provider",
+        reason: avail.reason ?? "transcription provider unavailable",
+      };
+    }
+    if (provider.name !== "http" && !this.config?.transcription?.enabled) {
+      return {
+        ok: false,
+        code: "voice_not_enabled",
+        reason: "voice transcription is not enabled for this plan",
+      };
+    }
+    return { ok: true };
   }
 
   /** Whether the vault's plan/voice entitlement (and monthly minutes) allow auto-transcription on the active engine. */

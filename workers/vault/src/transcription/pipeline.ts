@@ -489,3 +489,23 @@ export function bodyWithPendingRestored(content: string, part?: number): string 
   }
   return content;
 }
+
+/**
+ * Whether `content` currently holds a transcription placeholder or terminal/limit marker
+ * for `part` (bare when `part` is undefined). Used by retry-transcription (T-701 C7) to
+ * decide whether a queued transcription should patch the note body in place (`"legacy"`)
+ * or stay on the attachment metadata (`"auto"`) without disturbing a plain or user-edited note.
+ *
+ * For a segmented part (`part !== undefined`), the un-parted monthly-limit marker counts only
+ * when `errorCode === "monthly_limit_reached"`, so retrying a different sibling part never
+ * misattributes another part's limit marker.
+ */
+export function hasTranscriptionMarker(content: string, part?: number, errorCode?: string): boolean {
+  if (part === undefined) {
+    return TRANSCRIPT_PLACEHOLDER.test(content) || ANY_TERMINAL_MARKER.test(content);
+  }
+  if (pendingRe(part).test(content) || content.includes(unavailableMarker(part))) {
+    return true;
+  }
+  return errorCode === "monthly_limit_reached" && /_Monthly voice limit reached[^\n]*\._/.test(content);
+}
