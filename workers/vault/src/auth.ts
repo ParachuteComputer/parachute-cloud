@@ -28,7 +28,7 @@ import {
 import { createLocalJWKSet, decodeJwt } from "jose";
 import type { Env } from "./env.js";
 import { APP_KEY_CLIENT_ID } from "./app-keys.js";
-import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, parsePersonClaim, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
 import { MalformedSkillsPinError, parseSkillsPin } from "@openparachute/core/src/skills-rev.js";
 
 export const SCOPE_READ = "vault:read";
@@ -128,6 +128,15 @@ export interface AuthResult {
    * app-keys.ts `refuses`) refuses the previous owner's tokens issued at or before the cut.
    */
   iat?: number | null;
+  /**
+   * T-668 3.1: the account this credential signed in as, for the engine's standing (core notifications.ts). Only a
+   * caller with a person may write a `parachute/notification` (it is written `for` them, by the engine) or mark one
+   * read. On Cloud every token identity signs has an account as its subject (tokens.ts signAccessToken), so the
+   * person is the verified `sub`, never the write stamp's `by` (an on-behalf-of key chooses that, mcp.ts forBy). A
+   * `person` claim, if a token carries one, must name that same subject (core write-stamp.ts parsePersonClaim), or
+   * the token is refused. The operator bearer has none.
+   */
+  person?: string | null;
 }
 
 /**
@@ -697,6 +706,7 @@ export async function authenticateVaultToken(
   let stampKey: ReturnType<typeof parseKeyClaim>;
   let actsFor: string | null;
   let keyLabel: string | null = null;
+  let person: string | null = null;
   // The signature is already verified (validateHubJwt above): decoded once here, for the stamp and for exp/iat below.
   let payload: Record<string, unknown> = {};
   try {
@@ -707,6 +717,9 @@ export async function authenticateVaultToken(
     // refused or used to decide anything. Handed to the vault's own store by the DO (AuthResult.writer).
     keyLabel = parseKeyLabel(payload);
     actsFor = parseActsForClaim(claims.permissions, stampKey);
+    // T-668 3.1: who a notification is for. A `person` claim must name the subject (fail closed on anything else);
+    // without one, the subject itself, which on Cloud is always an account.
+    person = parsePersonClaim(payload) ?? (typeof claims.sub === "string" && claims.sub.length > 0 && claims.sub.length <= 128 ? claims.sub : null);
   } catch (err) {
     if (err instanceof StampClaimError) {
       console.warn(`[auth] JWT rejected: ${err.message}`);
@@ -776,6 +789,7 @@ export async function authenticateVaultToken(
       exp,
       jti: claims.jti ?? null,
       iat,
+      person,
     },
   };
 }

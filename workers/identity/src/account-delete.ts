@@ -349,6 +349,8 @@ export async function requestAccountDeletion(
   const severance: Array<[step: string, run: () => Promise<unknown>]> = [
     ["sessions", () => deleteSessionsForUser(env.DB, user.id)],
     ["auth_codes", () => env.DB.prepare("DELETE FROM auth_codes WHERE user_id = ?").bind(user.id).run()],
+    // T-668 3.1: no notification reaches a device of an account that asked to go (an undo registers again).
+    ["push_devices", () => env.DB.prepare("DELETE FROM push_devices WHERE user_id = ?").bind(user.id).run()],
     [
       "tokens",
       () =>
@@ -998,6 +1000,10 @@ async function purgeAccountRows(
     purgeWords(db, userId),
     db.prepare("DELETE FROM grants WHERE user_id = ?").bind(userId),
     db.prepare("DELETE FROM auth_codes WHERE user_id = ?").bind(userId),
+    // T-668 3.1: push devices and mutes (migration 0041). The foreign keys cascade from users too; deleted here first
+    // so the purge never depends on them.
+    db.prepare("DELETE FROM push_devices WHERE user_id = ?").bind(userId),
+    db.prepare("DELETE FROM push_mutes WHERE user_id = ?").bind(userId),
     // T-318: by EMAIL too. A sign-up link is minted before the account exists,
     // so it is stored with `user_id NULL` (auth-handlers.ts, magic-links.ts)
     // and a `user_id`-only delete left the address behind forever.

@@ -144,4 +144,10 @@ export interface Env {
    * production — real deploys fetch keys from ISSUER_ORIGIN.
    */
   TEST_JWKS?: string;
+  /**
+   * T-668 3.1: the identity worker's `Push` entrypoint (wrangler.toml `[[services]] binding = "PUSH"`,
+   * `entrypoint = "Push"`). The outbox drain hands it due notification events (push-outbox.ts). Unbound (the test
+   * pool, a door without a sender): nothing is sent and the outbox is emptied as it comes due.
+   */
+  PUSH?: { deliver(req: { vault: string; events: unknown[] }): Promise<{ pushing: boolean; results: { id: string; kind: string; retry: boolean }[] }> };
 }

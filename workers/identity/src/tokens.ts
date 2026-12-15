@@ -122,6 +122,16 @@ export interface SignedAccessToken {
 }
 
 /**
+ * T-668: the top-level `person` claim, the account this token signs in as: a vault writes a `parachute/notification`
+ * for it (core notifications.ts; the vault reads it with core write-stamp.ts parsePersonClaim, which refuses one that
+ * isn't `sub`). Stamped `person: sub` whenever `sub` is a user, as the box's hub does (parachute-core hub jwt-sign.ts);
+ * a subject that isn't a user (a service principal) gets none. Never a caller's value.
+ */
+async function subjectIsUser(db: D1Database, sub: string): Promise<boolean> {
+  return !!(await db.prepare("SELECT 1 FROM users WHERE id = ?").bind(sub).first());
+}
+
+/**
  * Is `sub` someone other than the owner of the vault this token is for (T-476, the fresh-eyes review's finding 2)?
  * Then the token says so in a top-level `member: true`, and the vault lets its holder read and write at its level but
  * not shape the vault: no new type or field, no description (core type-write.ts; the vault reads the claim with core
@@ -162,6 +172,7 @@ export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts)
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + (opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS);
   const member = await subjectIsMember(db, opts.sub, opts.audience);
+  const person = await subjectIsUser(db, opts.sub);
   const stampKey =
     // keyed on the key, not the client: an account-door hop carries the caller's parachute-web key under its own client id
     member && opts.key?.name === WEB_CLIENT_ID
@@ -172,6 +183,7 @@ export async function signAccessToken(db: D1Database, opts: SignAccessTokenOpts)
     client_id: opts.clientId,
     vault_scope: opts.vaultScope ?? [],
     ...(member ? { member: true } : {}),
+    ...(person ? { person: opts.sub } : {}),
     ...(opts.permissions !== undefined ? { permissions: opts.permissions } : {}),
     ...(opts.emailVerified !== undefined ? { email_verified: opts.emailVerified } : {}),
     ...(opts.authTime !== undefined ? { auth_time: Math.floor(opts.authTime.getTime() / 1000) } : {}),
