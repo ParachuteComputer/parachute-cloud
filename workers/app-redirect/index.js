@@ -9,9 +9,21 @@
 // intercepts EVERY app. request — root and deep — at the platform layer and
 // 301s it to the same path on my. The token issuer is UNCHANGED (cloud.); this
 // is an advertised-origin move only.
+//
+// `Cache-Control: no-store` (T-751 Step 1): a browser keeps a bare 301 for good,
+// and Step 4 moves the app back onto app. A browser that kept app. → my. would
+// never ask app. again. With no-store it asks every time, so the day this worker
+// is removed, app. answers for itself. (`Response.redirect` gives immutable
+// headers, so the response is built by hand.)
 export default {
   fetch(request) {
     const url = new URL(request.url);
-    return Response.redirect(`https://my.parachute.computer${url.pathname}${url.search}`, 301);
+    return new Response(null, {
+      status: 301,
+      headers: {
+        location: `https://my.parachute.computer${url.pathname}${url.search}`,
+        "cache-control": "no-store",
+      },
+    });
   },
 };

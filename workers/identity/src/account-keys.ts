@@ -188,11 +188,25 @@ export async function handleAccountKeyMint(db: D1Database, req: Request, deps: O
   const vaultAdmin = await vaultAdminCredential(db, req, deps);
   const auth = vaultAdmin ? { ok: true as const, accountId: vaultAdmin.accountId } : await ownerGate(db, req, deps, { mint: true });
   if (!auth.ok) return withAnyOrigin(auth.response);
-  return withAnyOrigin(await mintKey(db, req, deps, auth.accountId, vaultAdmin?.vault ?? null));
+  return withAnyOrigin(await mintKey(db, await readJsonBody(req), deps, auth.accountId, vaultAdmin?.vault ?? null));
 }
 
-async function mintKey(db: D1Database, req: Request, deps: OAuthDeps, userId: string, adminOf: string | null): Promise<Response> {
-  const body = await readJsonBody(req);
+/**
+ * The account page's Mint (T-751, console-portal.ts): the owner, signed in, makes a one-vault key. The same mint as
+ * `POST /account/keys`, with the same rules (never admin, the owner's own vault, a verified address, one name per
+ * account for good); the page's session is the owner's, as the account token is.
+ */
+export async function mintAppKeyForOwner(
+  db: D1Database,
+  deps: OAuthDeps,
+  owner: { id: string; emailVerified: boolean },
+  body: Record<string, unknown>,
+): Promise<Response> {
+  if (!owner.emailVerified) return err(403, "unverified_account", "verify your address before minting app keys");
+  return mintKey(db, body, deps, owner.id, null);
+}
+
+async function mintKey(db: D1Database, body: Record<string, unknown>, deps: OAuthDeps, userId: string, adminOf: string | null): Promise<Response> {
   const extra = Object.keys(body).filter((k) => !BODY_FIELDS.has(k));
   if (extra.length) {
     return err(400, "invalid_request", `unknown field(s): ${extra.join(", ")}; an app key takes name, vault, can, expires_in and on_behalf_of, or name, vaults and expires_in`);
@@ -505,6 +519,13 @@ export async function appKeyRow(db: D1Database, userId: string, name: string): P
 /** Every one of this account's app keys. */
 export async function appKeyRows(db: D1Database, userId: string): Promise<AppKeyRow[]> {
   return (await db.prepare(`${ROWS_SQL} ORDER BY a.created_at, a.name`).bind(userId).all<AppKeyRow>()).results ?? [];
+}
+
+/** The same keys with each one's last use asked of its vault first, as GET /account/keys lists them (the account page). */
+export async function appKeyRowsFresh(db: D1Database, deps: OAuthDeps, userId: string, now: Date): Promise<AppKeyRow[]> {
+  const rows = await appKeyRows(db, userId);
+  await refreshLastUsed(db, deps, userId, rows, now);
+  return rows;
 }
 
 /**

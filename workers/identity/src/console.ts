@@ -15,8 +15,9 @@
  *                            `next` (safeNext-guarded — the "Not you?"
  *                            ceremony switch, auth redesign §3)
  *   GET  /console            zero vaults → the first-run hero ("Name your
- *                            vault"); otherwise the checklist card + vault
- *                            cards + create form
+ *                            vault"); otherwise the account portal (T-751):
+ *                            overview, vaults, connected apps & API keys,
+ *                            sign out everywhere, danger zone
  *   POST /console/vaults     claim a vault name → 303 straight to the new
  *                            vault's Notes UI (the everyday-user door; the
  *                            console stays reachable for plan/billing). A
@@ -34,6 +35,9 @@
  *                            read verb — see handleExportPost)
  *   POST /console/vaults/disconnect  end one app's access to a vault (console-leave.ts)
  *   POST /console/delete     delete the account, 24 hours to undo (console-leave.ts)
+ *   POST /console/display-name, /console/vaults/delete, /console/keys,
+ *        /console/keys/revoke, /console/sign-out-everywhere
+ *                            the account portal's doors (T-751, console-portal.ts)
  *   POST /console/checklist  mark a getting-started item done (or `hidden` to
  *                            dismiss the card) → 302 to the item's destination
  *                            (door items) or /console
@@ -128,6 +132,7 @@ import {
 } from "./checklist.ts";
 import { latestUsageForVaults } from "./usage.ts";
 import { listConnectionsForVaults } from "./oauth-connections.ts";
+import { appKeyRowsFresh } from "./account-keys.ts";
 import { isTotpEnrolled } from "./two-factor.ts";
 import {
   type ConsoleVaultCard,
@@ -153,6 +158,16 @@ import {
 
 function csrfExtra(setCookie?: string): Record<string, string> {
   return setCookie ? { "set-cookie": setCookie } : {};
+}
+
+/** What one API key reaches, vault by vault: its one vault, or a several-vault key's own level per vault (migration 0032). */
+function keyReach(r: { vault_name: string; vaults: string | null; can: "read" | "write" }): { vault: string; can: "read" | "write" }[] {
+  if (!r.vaults) return [{ vault: r.vault_name, can: r.can }];
+  try {
+    return Object.entries(JSON.parse(r.vaults) as Record<string, string>).map(([vault, can]) => ({ vault, can: can === "write" ? "write" : "read" }));
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -366,7 +381,16 @@ export async function renderConsoleFor(
   req: Request,
   deps: OAuthDeps,
   user: User,
-  opts: { error?: string; notice?: string; firstRun?: FirstRunValues; deleteError?: string } = {},
+  opts: {
+    error?: string;
+    notice?: string;
+    firstRun?: FirstRunValues;
+    deleteError?: string;
+    /** A refused portal action (console-portal.ts), shown at the top of the page. */
+    alert?: string;
+    /** A key just minted on this page (console-portal.ts): shown once, and the page is then never cached. */
+    mintedKey?: { name: string; vault: string; token: string };
+  } = {},
 ): Promise<Response> {
   // Live vaults get cards; soft-deleted ones (T-700 F3) render apart, each with its undo time and button.
   const allVaults = await listVaultsForOwner(db, user.id);
@@ -453,10 +477,29 @@ export async function renderConsoleFor(
     trial = { tierLabel: PLAN_SPECS[currentTier].label, isDefault, daysLeft, currentTier };
   }
   const csrf = ensureCsrfToken(req);
+  // The account's API keys (account-keys.ts), newest last, each with its live state (revoked/expired read live) and its
+  // last use asked of its vault, as GET /account/keys does (bounded by that call's timeout; a sleeping vault keeps D1's).
+  const now = deps.now?.() ?? new Date();
+  const nowIso = now.toISOString();
+  const appKeys = (await appKeyRowsFresh(db, deps, user.id, now)).map((r) => ({
+    name: r.name,
+    reach: keyReach(r),
+    status: r.revoked_at ? ("revoked" as const) : r.expires_at <= nowIso ? ("expired" as const) : ("active" as const),
+    createdAt: r.created_at,
+    lastUsedAt: r.last_used_at,
+  }));
+  const vaultLimit = vaultLimitFor(user, billingModeOf(deps), doorOf(deps));
+  const headers: Record<string, string> = csrfExtra(csrf.setCookie);
+  // A key is shown once: the page that holds it is never stored by a browser or a cache.
+  if (opts.mintedKey) headers["cache-control"] = "no-store";
   return htmlResponse(
     renderConsole({
       email: user.email,
+      displayName: user.displayName,
       vaults: cards,
+      vaultLimit,
+      appKeys,
+      mintedKey: opts.mintedKey ?? null,
       deletedVaults,
       csrfToken: csrf.token,
       error: opts.error,
@@ -493,7 +536,7 @@ export async function renderConsoleFor(
       // At (or over — grandfathered) the account's vault limit (vaultLimitFor): the create form
       // gives way to the friendly at-cap note. The POST handler is the real
       // gate; this just keeps the UI honest.
-      atVaultCap: cards.length >= vaultLimitFor(user, billingModeOf(deps), doorOf(deps)),
+      atVaultCap: cards.length >= vaultLimit,
       pendingPlan: user.pendingPlan,
       vaultLimitOverride: activeVaultLimitOverride(user, billingModeOf(deps)),
       door: doorOf(deps),
@@ -503,10 +546,11 @@ export async function renderConsoleFor(
       // the page says what it is, with the way back to the app (ui.ts `appOrigin`)
       appOrigin: deps.appOrigin,
       deleteError: opts.deleteError,
+      alert: opts.alert,
       hasSubscription: user.stripeSubscriptionId !== null,
     }),
     200,
-    csrfExtra(csrf.setCookie),
+    headers,
   );
 }
 

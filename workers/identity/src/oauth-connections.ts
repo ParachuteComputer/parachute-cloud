@@ -45,7 +45,7 @@ import { prepareRevokeClientTokens } from "./tokens.ts";
 import { userOwnsVault } from "./vaults.ts";
 
 /** Parachute's own clients — never shown as a "connected app" (the web app's reserved client too, T-576). */
-const FIRST_PARTY_CLIENTS = new Set([CONSOLE_CLIENT_ID, APP_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, WEB_CLIENT_ID]);
+export const FIRST_PARTY_CLIENTS: ReadonlySet<string> = new Set([CONSOLE_CLIENT_ID, APP_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, WEB_CLIENT_ID]);
 
 /**
  * Whether Parachute can vouch for this client on the Allow screen (T-419, audit L3-03 F2): one of Parachute's own
