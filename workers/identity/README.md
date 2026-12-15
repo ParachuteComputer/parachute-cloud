@@ -65,15 +65,18 @@ Tables: migration `0041_push_devices.sql`.
 | `GET`/`PUT`/`DELETE /account/push/mutes` | `{vault, source?}`: a whole vault (`source` `""`) or one sender (`key:<name>`) |
 
 Only Parachute's own app may call these: the session-minted account token (`parachute-account`, admin), the native
-app's `account:<id>:push` under `parachute-app` (not mintable yet: T-668 3.3), or the web app's own vault token
-(`parachute-web`, admin, a vault the caller owns). An endpoint must be public https on 443, never private or
+app's `account:<id>:push` under `parachute-app` (not mintable yet: T-668 3.3), or the app's own vault token
+(`parachute-web`, the ordinary read or write sign-in the app sends, App #404) for a vault the caller owns or is a
+member of now. An endpoint must be public https on 443, never private or
 Parachute's own; a browser's must be on its push service, an iPhone's or Mac's on the relay. Checked at registration
 and before every send.
 
 Secret: `PUSH_VAPID_KEYS` (JSON `[{key_id, public_key, private_key}]`, newest first, at most two; unset = no push).
 Vars: `PUSH_CONTACT` (VAPID subject, default `https://parachute.computer`), `PUSH_RELAY_ORIGIN` (default
 `https://push.parachute.computer`). The two workers bind each other (`VAULT_SERVICE`, `PUSH`): on a fresh account,
-deploy one of them once without its binding, since a binding's target must exist when the binder deploys.
+deploy one of them once without its binding, since Cloudflare refuses a binding to a worker that doesn't exist yet.
+Where both exist, either order is inferred to deploy (not documented for a not-yet-exported entrypoint); the safe
+first release is identity first.
 
 ## Handing a vault to another account (T-446)
 

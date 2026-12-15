@@ -3,10 +3,10 @@
  * `push:out:<time>:<n>`, so the vault's SQLite keeps the tables it had (CR:116; the box keeps a table instead).
  *
  * WRITTEN INSIDE THE RECORD'S WRITE (Gate G1). The engine calls the store's `onNotification` synchronously inside the
- * write's `transactionSync` (core store.ts); {@link enqueueNotification} puts the entry there, through the DO's
- * synchronous key-value API when the runtime has it (`ctx.storage.kv`) and otherwise its `put`, which a SQLite-backed
- * object applies to the same database inside the open transaction. Either way the record and its entry commit
- * together or roll back together (test/push-outbox.test.ts proves both directions under workerd).
+ * write's `transactionSync` (core store.ts); {@link enqueueNotification} puts the entry there with the DO's `put`,
+ * which a SQLite-backed object applies to the same database inside the open transaction, so the record and its entry
+ * commit together or roll back together (test/push-outbox.test.ts proves both directions under workerd). One path
+ * only: the synchronous `ctx.storage.kv` API is not in the test runtime, so it is not used.
  *
  * AN ENTRY HOLDS NO WORDS: `{kind, id, for, due, attempts, next}`. The record is read when the entry is sent; an
  * entry whose record is gone, or a notice already read, is dropped. Imports, restores and seed packs never send: the
@@ -50,7 +50,6 @@ export interface PushSender {
 
 /** The storage the outbox needs: the DO's own. */
 export interface OutboxStorage {
-  kv?: { put(key: string, value: unknown): void };
   put(key: string, value: unknown): Promise<void>;
   put(entries: Record<string, unknown>): Promise<void>;
   list<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>;
@@ -78,8 +77,7 @@ export function enqueueNotification(storage: OutboxStorage, ev: NotificationEven
   }
   const entry: OutboxEntry = { kind: ev.kind, id: ev.id, for: ev.for, due, attempts: 0, next: due };
   const key = entryKey(now);
-  if (storage.kv && typeof storage.kv.put === "function") storage.kv.put(key, entry);
-  else void storage.put(key, entry).catch(() => {});
+  void storage.put(key, entry).catch(() => {});
   return due;
 }
 

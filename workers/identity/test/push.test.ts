@@ -26,7 +26,8 @@ import { PUSH_TEST_MAX_PER_HOUR, routeAccountPush } from "../src/push-routes.ts"
 import { MAX_PUSH_DEVICES_PER_USER } from "../src/push-store.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { deleteVaultD1Rows } from "../src/vaults.ts";
-import { ISSUER, db, deps, seedApprovedClient, seedUser, seedVault } from "./helpers.ts";
+import app from "../src/index.ts";
+import { ISSUER, REDIRECT_URI, db, deps, mintInitialPair, seedApprovedClient, seedOwnWebClient, seedUser, seedVault } from "./helpers.ts";
 
 let PENV: Env;
 let VAPID_PUBLIC: string;
@@ -131,7 +132,6 @@ describe("the first-party gate", () => {
       await sign(p.id, [`account:${p.id}:push`], ACCOUNT_TOKEN_AUDIENCE, ACCOUNT_TOKEN_CLIENT_ID), // push scope, wrong client
       await sign(p.id, [`account:${p.id}:admin`], ACCOUNT_TOKEN_AUDIENCE, thirdParty), // an OAuth app at the account door
       await sign(p.id, [`account:${p.id}:admin`], ACCOUNT_TOKEN_AUDIENCE, ACCOUNT_TOKEN_CLIENT_ID, { permissions: { admin_pubkey: "ab".repeat(32) } }), // an owner key's
-      await webVaultToken(p.id, vault, "write"), // web app, not admin
       await sign(p.id, [`vault:${vault}:admin`], `vault.${vault}`, thirdParty), // an OAuth app's vault token
       await webVaultToken(other.id, vault), // a vault the caller doesn't own
     ];
@@ -140,6 +140,47 @@ describe("the first-party gate", () => {
       expect(res.status).toBe(403);
       expect(((await res.json()) as any).error).toBe("first_party_required");
     }
+  });
+
+  test("the web app's ordinary vault token (read or write) passes for its owner and for a member in force; an ended member's is refused", async () => {
+    const owner = await person();
+    const member = await person();
+    const vault = `pm${n}`;
+    await seedVault(vault, owner.id);
+    expect((await call("GET", "/account/push/devices", await webVaultToken(owner.id, vault, "write"))).status).toBe(200);
+    expect((await call("GET", "/account/push/devices", await webVaultToken(owner.id, vault, "read"))).status).toBe(200);
+    const vid = (await db().prepare("SELECT vault_id FROM vaults WHERE name = ?").bind(vault).first<{ vault_id: string }>())!.vault_id;
+    await db()
+      .prepare("INSERT INTO vault_members (vault_id, vault_name, user_id, owner_user_id, name, can, created_at) VALUES (?, ?, ?, ?, 'Guest', 'write', ?)")
+      .bind(vid, vault, member.id, owner.id, new Date().toISOString())
+      .run();
+    const mt = await webVaultToken(member.id, vault, "write");
+    expect((await call("GET", "/account/push/devices", mt)).status).toBe(200);
+    await db().prepare("UPDATE vault_members SET ended_at = ?, ended_how = 'ended' WHERE vault_id = ? AND user_id = ?").bind(new Date().toISOString(), vid, member.id).run();
+    expect((await call("GET", "/account/push/devices", mt)).status).toBe(403);
+  });
+
+  test("through the worker, as the app does it: a parachute-web token from the token endpoint registers a device; preflight answers", async () => {
+    const p = await person();
+    const { clientId } = await seedOwnWebClient([REDIRECT_URI, `${ISSUER}/oauth/callback`]);
+    const vault = `pw${n}`;
+    const pair = await mintInitialPair(clientId, p.id, { scope: `vault:${vault}:read vault:${vault}:write` });
+    const worker = (path: string, init: RequestInit = {}) => app.fetch(new Request(`${ISSUER}${path}`, init), PENV);
+    const auth = { authorization: `Bearer ${pair.access_token}` };
+    const key = await worker("/account/push/key", { headers: auth });
+    expect(key.status, await key.clone().text()).toBe(200);
+    expect(((await key.json()) as any).account_id).toBe(p.id);
+    const { keys } = await newReceiver();
+    const reg = await worker("/account/push/devices", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ endpoint: `https://ntfy.example.org/up${crypto.randomUUID()}`, keys, key_id: "k1", platform: "android", label: "Parachute on Android", detail: "preview", visible_only: 0 }),
+    });
+    expect(reg.status, await reg.clone().text()).toBe(201);
+    const pre = await worker("/account/push/devices", { method: "OPTIONS", headers: { origin: "https://app.example", "access-control-request-method": "POST" } });
+    expect(pre.status).toBe(204);
+    expect(pre.headers.get("access-control-allow-origin")).toBe("*");
+    expect(pre.headers.get("access-control-allow-headers")?.toLowerCase()).toContain("authorization");
   });
 
   test("a suspended account is 401", async () => {

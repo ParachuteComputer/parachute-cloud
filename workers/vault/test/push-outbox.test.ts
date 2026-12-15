@@ -147,7 +147,10 @@ describe("the drain", () => {
     const t = await personToken(v, "user-alice");
     expect((await rest(v, t, "POST", "/api/notes", { content: "first", path: "first" })).status).toBe(201);
     const c = capture();
-    await inDO(v, async (inst) => void (inst.testPushSender = c));
+    await inDO(v, async (inst) => {
+      inst.testPushSender = c;
+      inst.alarm = async () => {}; // only the write's own drain may send here
+    });
     const made = await notify(v, t, { title: "Now" });
     // the drain runs in the write's waitUntil; a later call into the same object waits behind it
     for (let i = 0; i < 40 && c.calls.length === 0; i++) await inDO(v, async () => {});

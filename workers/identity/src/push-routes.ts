@@ -16,10 +16,11 @@
  *   - the web app's account token: `aud=account`, minted from a live session at /account/token (client
  *     `parachute-account`), with `account:<id>:admin`, and not an ADMIN_PUBKEYS key's;
  *   - the native app's push token: `aud=account`, client `parachute-app` (a reserved client id nobody can register),
- *     with the one scope `account:<id>:push` (oauth-token.ts holds that scope to that client);
- *   - the app's own vault sign-in, as the app sends it to a vault home (App #404): `aud=vault.<v>`, client
- *     `parachute-web` (reserved; only Parachute's own app gets one), with `vault:<v>:admin` on a vault the subject
- *     owns, not a member's.
+ *     with the scope `account:<id>:push` (no route mints it yet: T-668 3.3);
+ *   - the app's own vault sign-in, as the app sends it to a vault home (App #404 senders.ts: the vault's ordinary
+ *     token, read or read+write): `aud=vault.<v>`, client `parachute-web` (reserved; only Parachute's own app gets
+ *     one, clients.ts), a `vault:<v>:*` scope, on a live vault the subject owns or is a member of now. The box's hub
+ *     asks the same of a token (`shell`, its own app) before a device changes.
  * Every other credential (an OAuth app's, an app key, the account door's AI connection) is refused 403
  * `first_party_required`. The account is always the token's subject, never a field.
  *
@@ -115,11 +116,17 @@ export async function pushCaller(db: D1Database, req: Request, deps: OAuthDeps):
     return refused();
   }
   const vaultAud = aud.find((a): a is string => typeof a === "string" && a.startsWith("vault."));
-  if (vaultAud && clientId === WEB_CLIENT_ID && payload.member !== true) {
+  if (vaultAud && clientId === WEB_CLIENT_ID) {
     const vault = vaultAud.slice("vault.".length);
-    if (!scopes.includes(`vault:${vault}:admin`)) return refused();
-    const owns = await db.prepare("SELECT 1 FROM vaults WHERE name = ? AND owner_user_id = ? AND deleted_at IS NULL").bind(vault, sub).first();
-    if (owns) return { userId: sub, clientId };
+    if (!scopes.some((s) => s.startsWith(`vault:${vault}:`))) return refused();
+    const reaches = await db
+      .prepare(
+        `SELECT 1 FROM vaults v WHERE v.name = ? AND v.deleted_at IS NULL
+            AND (v.owner_user_id = ? OR EXISTS (SELECT 1 FROM vault_members m WHERE m.vault_id = v.vault_id AND m.user_id = ? AND m.ended_at IS NULL))`,
+      )
+      .bind(vault, sub, sub)
+      .first();
+    if (reaches) return { userId: sub, clientId };
   }
   return refused();
 }
