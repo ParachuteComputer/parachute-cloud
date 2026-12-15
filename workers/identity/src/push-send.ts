@@ -266,10 +266,10 @@ function cutUtf8(s: string, max: number): string {
 /**
  * The names a mute of one source may hold for a write stamp's via: the label the app's inbox gives it and writes on
  * "Mute this source" (the box's rule, parachute-core push-deliver.ts `sourceLabel` without its key table: a key's own
- * name, cut to 80 bytes), the label this push showed (`shown`, which may be an OAuth app's name or "You"), and the
- * via itself (`key:<name>`, what this route first documented).
+ * name, cut to 80 bytes), and the via itself (`key:<name>`, what this route first documented). Never the label a push
+ * shows here, which may be an OAuth app's self-chosen name: registration is open, so an app could take a key's name.
  */
-export function muteNames(source: string | null | undefined, shown: string): string[] {
+export function muteNames(source: string | null | undefined): string[] {
   const via = typeof source === "string" ? source.trim() : "";
   let inbox = "An app";
   if (via.startsWith("key:") && via.length > 4) {
@@ -278,7 +278,7 @@ export function muteNames(source: string | null | undefined, shown: string): str
     const squashed = label.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g, "");
     inbox = squashed.startsWith("parachute") || squashed === "you" || squashed === "anapp" ? `an app calling itself "${cutUtf8(name, 70)}"` : label;
   }
-  return [...new Set([inbox, shown, ...(via ? [via] : [])])];
+  return via && via !== inbox ? [inbox, via] : [inbox];
 }
 
 /** The browser notification's title: the frame, `<source> · <vault>` (only the app's name at detail `none`). */
@@ -412,7 +412,7 @@ export async function deliverVaultEvent(deps: SendDeps, vaultName: string, ev: V
   if (ev.kind === "notice" && ev.priority === "low") return { ...out, skipped: "low" };
   const label = await sourceLabel(deps.db, ev.source, ev.for);
   // A read shows nothing and only clears a notification already shown, so a mute made since never holds it back.
-  if (ev.kind !== "read" && (await isMuted(deps.db, ev.for, reach.vault.vaultId, muteNames(ev.source, label)))) return { ...out, skipped: "muted" };
+  if (ev.kind !== "read" && (await isMuted(deps.db, ev.for, reach.vault.vaultId, muteNames(ev.source)))) return { ...out, skipped: "muted" };
   const devices = await listDevices(deps.db, ev.for, now);
   if (devices.length === 0) return { ...out, skipped: "no_devices" };
   const env = await vaultEnvelope(ev, reach.vault, label);

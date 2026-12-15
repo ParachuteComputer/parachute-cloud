@@ -62,7 +62,7 @@ Tables: migration `0041_push_devices.sql`.
 | `GET`/`POST /account/push/devices` | list; register `{endpoint, keys:{p256dh,auth}, key_id, platform, label, visible_only?, detail?}` (201 new, 200 renewed; 409 `endpoint_in_use`; 429 `push_device_limit` past 16) |
 | `DELETE /account/push/devices/<id>` | remove (sign-out) |
 | `POST /account/push/devices/<id>/test` | `{status: sent\|refused\|unreachable}`; six an hour per person |
-| `GET`/`PUT`/`DELETE /account/push/mutes` | `{vault, source?}`: a whole vault (`source` `""`) or one sender (`key:<name>`) |
+| `GET`/`PUT`/`DELETE /account/push/mutes` | `{vault, source?}`: a whole vault (`source` `""`) or one sender: the label the app's inbox gives it (a key's name, as a box's hub), or `key:<name>` |
 
 Only Parachute's own app may call these: the session-minted account token (`parachute-account`, admin), the native
 app's `account:<id>:push` under `parachute-app` (not mintable yet: T-668 3.3), or the app's own vault token

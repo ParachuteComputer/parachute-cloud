@@ -527,9 +527,16 @@ describe("delivery", () => {
       await call("DELETE", "/account/push/mutes", owner.token, { vault, source: label });
       expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { source: via })] } as never, net.fetch)).results[0]!.sent).toBe(1);
     }
-    // another sender in the same vault still reaches the person
+    // another sender in the same vault still reaches the person; an OAuth app that named itself "reminders" too
     await call("PUT", "/account/push/mutes", owner.token, { vault, source: "reminders" });
     expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { source: "key:other" })] } as never, net.fetch)).results[0]!.sent).toBe(1);
+    const lookalike = await seedApprovedClient({ clientName: "reminders" });
+    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { source: `key:${lookalike.clientId}` })] } as never, net.fetch)).results[0]!.sent).toBe(1);
+    // "An app" (what the inbox names a stamp without a key) mutes those, never a named key
+    await call("DELETE", "/account/push/mutes", owner.token, { vault, source: "reminders" });
+    await call("PUT", "/account/push/mutes", owner.token, { vault, source: "An app" });
+    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { source: "mcp" })] } as never, net.fetch)).results[0]!.skipped).toBe("muted");
+    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { source: "key:reminders" })] } as never, net.fetch)).results[0]!.sent).toBe(1);
   });
 
   test("404 prunes the device; a push service that is down asks the vault to retry", async () => {

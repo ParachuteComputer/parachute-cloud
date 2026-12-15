@@ -10,8 +10,7 @@
  *   GET    /account/push/mutes               { mutes }
  *   PUT    /account/push/mutes               { vault, source? }  mute a vault ('' or no source) or one source in it
  *                                            (source: the label the app's inbox gives the sender, as a box's hub keys
- *                                            it; the label a push showed, or the via `key:<name>`, match too:
- *                                            push-send.ts muteNames)
+ *                                            it; the via `key:<name>` matches too: push-send.ts muteNames)
  *   DELETE /account/push/mutes               { vault, source? }  unmute
  *
  * ONLY PARACHUTE'S OWN APP may call them (plan §5.4): otherwise an AI connector holding the person's token could
