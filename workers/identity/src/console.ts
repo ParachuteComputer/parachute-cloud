@@ -269,15 +269,19 @@ function signupError(req: Request, message: string, email: string, deps: OAuthDe
 
 // --- login / logout --------------------------------------------------------
 
-export function handleLoginGet(req: Request): Response {
+export function handleLoginGet(req: Request, deps?: OAuthDeps): Response {
   const csrf = ensureCsrfToken(req);
-  return htmlResponse(renderConsoleLogin({ csrfToken: csrf.token }), 200, csrfExtra(csrf.setCookie));
+  const rawNext = new URL(req.url).searchParams.get("next")?.trim() ?? "";
+  const next = rawNext && deps ? safeNext(rawNext, deps) : undefined;
+  return htmlResponse(renderConsoleLogin({ csrfToken: csrf.token, ...(next ? { next } : {}) }), 200, csrfExtra(csrf.setCookie));
 }
 
 export async function handleLoginPost(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   const form = await req.formData();
+  const requestedNext = String(form.get("next") ?? "").trim();
+  const next = requestedNext ? safeNext(requestedNext, deps) : "/console";
   if (!verifyCsrfToken(req, form) || !isSameOriginRequest(req, resolveBoundOrigins(deps))) {
-    return loginError(req, "Your session expired. Please try again.", "");
+    return loginError(req, "Your session expired. Please try again.", "", requestedNext ? next : undefined);
   }
   const email = String(form.get("email") ?? "").trim();
   const password = String(form.get("password") ?? "");
@@ -288,7 +292,7 @@ export async function handleLoginPost(db: D1Database, req: Request, deps: OAuthD
   // clears the key, so a parallel burst can't all be checked (T-419).
   const key = loginKey(clientIp(req), email);
   if ((await attemptLogin(deps.rateLimiter, key, now)).locked) {
-    return loginError(req, "Too many attempts. Please wait a few minutes and try again.", email);
+    return loginError(req, "Too many attempts. Please wait a few minutes and try again.", email, requestedNext ? next : undefined);
   }
   const user = email ? await getUserByEmail(db, email) : null;
   // A SUSPENDED or DELETED account fails with the exact wrong-password
@@ -296,7 +300,7 @@ export async function handleLoginPost(db: D1Database, req: Request, deps: OAuthD
   // migrations 0011 + 0023). Its reserved guess stays counted like any other
   // failure, so the fence stays indistinguishable.
   if (!user || !(await verifyPassword(user, password)) || user.suspendedAt || user.deletedAt) {
-    return loginError(req, "Incorrect email or password.", email);
+    return loginError(req, "Incorrect email or password.", email, requestedNext ? next : undefined);
   }
   await clearLoginFailures(deps.rateLimiter, key);
   // Transparent KDF upgrade: a verified-correct password stored under the
@@ -308,12 +312,12 @@ export async function handleLoginPost(db: D1Database, req: Request, deps: OAuthD
     : user.passwordHash;
   // 2FA on → this diverts to the code prompt; otherwise it mints the session,
   // only if the row still holds that verifier.
-  return finishPrimaryAuth(db, deps, user.id, "/console", { passwordHash });
+  return finishPrimaryAuth(db, deps, user.id, next, { passwordHash });
 }
 
-function loginError(req: Request, message: string, email: string): Response {
+function loginError(req: Request, message: string, email: string, next?: string): Response {
   const csrf = ensureCsrfToken(req);
-  return htmlResponse(renderConsoleLogin({ csrfToken: csrf.token, error: message, email }), 200, csrfExtra(csrf.setCookie));
+  return htmlResponse(renderConsoleLogin({ csrfToken: csrf.token, error: message, email, ...(next ? { next } : {}) }), 200, csrfExtra(csrf.setCookie));
 }
 
 /**
@@ -390,6 +394,8 @@ export async function renderConsoleFor(
     alert?: string;
     /** A key just minted on this page (console-portal.ts): shown once, and the page is then never cached. */
     mintedKey?: { name: string; vault: string; token: string };
+    /** Optional HTTP status override (e.g. 409 when an operator account attempts immediate self-erase). */
+    status?: number;
   } = {},
 ): Promise<Response> {
   // Live vaults get cards; soft-deleted ones (T-700 F3) render apart, each with its undo time and button.
@@ -549,7 +555,7 @@ export async function renderConsoleFor(
       alert: opts.alert,
       hasSubscription: user.stripeSubscriptionId !== null,
     }),
-    200,
+    opts.status ?? 200,
     headers,
   );
 }

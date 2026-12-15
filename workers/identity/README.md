@@ -31,6 +31,30 @@ writes a notification for); `aud = vault.<name>` for a named
 vault scope. Refresh tokens: 30-day, rotated on use, one-generation 30s grace
 window (`REFRESH_GRACE_MS`), family revocation on replay.
 
+### Refresh refusal for deleted accounts (T-751 Step 3)
+
+When Parachute's own app (the reserved `parachute-web` client) calls `POST /oauth/token` with
+`grant_type=refresh_token` for an account that carries the deletion tombstone (`users.deleted_at` set), the endpoint
+answers HTTP `400` in RFC 6749's two-field shape:
+
+```json
+{ "error": "account_deleted", "error_description": "account has been deleted" }
+```
+
+The check runs before the revoked-token check (a delete revokes every token at once, which would otherwise mask it as
+`invalid_grant`). Every other client, a suspended account, an expired or revoked grant on a live account, and every
+`authorization_code` redemption keep `400 invalid_grant`. `account_deleted` is an extension code (RFC 6749 §8.5).
+
+It means "closed", not "erased": the account may still be inside its 24-hour undo window, so the App should sign out
+and point to the undo email rather than treat it as gone. Once the sweep has purged the account its tokens are gone
+too, and a refresh answers `invalid_grant` (`refresh_token not found`); an immediate erase purges at once, so the App
+sees that answer.
+
+An immediate erase (Erase immediately on `/console`) stamps `users.delete_waived_at` and runs the sweep inline. Another
+sweep pass leaves that row alone for `WAIVED_INLINE_GRACE_MS` (10 minutes), then retries it hourly. If the purge
+finishes but the leftover check still finds a record, the person sees "a few records remain", is mailed no receipt,
+and the operator is paged to clear them and send the receipt by hand.
+
 ## Deleting a vault: 24 hours to undo (T-700 F3)
 
 A vault delete erases nothing for 24 hours, on every plan. The vault is refused at once (410 `vault_deleted`, with
@@ -52,7 +76,9 @@ flag disagrees with D1. Code: `src/vault-delete.ts`; columns: migration
 
 `GET /console` is the Cloud Account Portal: an overview (who is signed in, the plan, the name they go by, "Open
 Parachute"), the vaults (size, count against the limit, export, delete with 24 hours to undo, Undo), connected apps
-and API keys, sign out everywhere, and a danger zone (Delete my account, unchanged). Zero vaults still shows the
+and API keys, sign out everywhere, and a danger zone (Delete my account: 24-hour undo window by default, or Erase
+immediately with typed email, a sign-in within `RECENT_SIGN_IN_SECONDS` / 10 minutes, and a second confirmation page —
+T-751 Step 3, migration `0042_account_delete_waived.sql`). Zero vaults still shows the
 first-run hero. Every door is session + CSRF + same-origin and calls the function the `/account` API calls
 (`src/console-portal.ts`, `src/console-leave.ts`); the page is `renderConsole` in `src/ui.ts`.
 

@@ -1,0 +1,15 @@
+-- Self-service immediate account deletion (T-751 Step 3): records that the
+-- account holder explicitly waived the 24-hour undo window and confirmed
+-- immediate erasure.
+--
+-- `users.delete_waived_at` — ISO-8601 timestamp when immediate erasure was
+-- confirmed (NULL = ordinary 24-hour undo window). When set alongside
+-- `deleted_at`, `runAccountDeleteSweep` treats the row as due immediately
+-- even without `waiveWindow: true`, so retries on the hourly sweep converge
+-- automatically after a transient vault-destroy or billing failure with no
+-- operator intervention. Undo also refuses any row with `delete_waived_at`
+-- set (and immediate deletion writes `delete_undo_hash = NULL`).
+--
+-- Not indexed, on purpose: `runAccountDeleteSweep` already scans the tiny
+-- set of rows with `deleted_at IS NOT NULL`.
+ALTER TABLE users ADD COLUMN delete_waived_at TEXT;

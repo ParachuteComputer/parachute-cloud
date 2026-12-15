@@ -39,6 +39,8 @@ export function auditTargetHash(userId: string): Promise<string> {
 }
 
 export interface AuditEntry {
+  /** Optional explicit row id (defaults to a random 16-byte base64url id) — lets a purge receipt cite its own audit row. */
+  id?: string;
   actor: AuditActor;
   action: AuditAction;
   userId: string;
@@ -52,7 +54,7 @@ export async function auditStatement(db: D1Database, entry: AuditEntry): Promise
   return db
     .prepare("INSERT INTO account_audit (id, at, actor, action, target_hash, note) VALUES (?, ?, ?, ?, ?, ?)")
     .bind(
-      randomBase64url(16),
+      entry.id ?? randomBase64url(16),
       entry.now.toISOString(),
       entry.actor,
       entry.action,
