@@ -135,6 +135,18 @@ bucket_name = "parachute-vault"
 [ai]
 binding = "AI"
 
+# Push sender (T-668 3.1). A notification record's write queues a words-free entry in the vault DO's own KV
+# (push-outbox.ts); the DO hands it to identity's `Push` entrypoint over this binding, and identity seals and sends
+# it (push-entrypoint.ts). The pair binds both ways (identity's VAULT_SERVICE is the other half). Deploy order: a
+# service binding's target must exist when the binding worker deploys, so on a fresh account deploy identity first
+# without VAULT_SERVICE, or the vault first without this block, once; where both workers exist (production,
+# staging) either order deploys. vitest.config.ts drops this block for the test pool (no auxiliary identity
+# worker there); tests hand the DO a stub sender.
+[[services]]
+binding = "PUSH"
+service = "parachute-identity"
+entrypoint = "Push"
+
 [vars]
 # The Identity Worker origin — validates token `iss` + fetches its JWKS +
 # revocation list (scope-guard). This is the LIVE value so the deployed config is
@@ -220,6 +232,12 @@ bucket_name = "parachute-vault-staging"
 # staging (deploy-staging → smoke's live transcription E2E).
 [env.staging.ai]
 binding = "AI"
+
+# Staging's push sender: its own identity worker (bindings are not inherited by named envs).
+[[env.staging.services]]
+binding = "PUSH"
+service = "parachute-identity-staging"
+entrypoint = "Push"
 
 # vars are non-inheritable: restate the full set. ISSUER_ORIGIN MUST equal the
 # staging identity worker's ISSUER ([env.staging.vars] in

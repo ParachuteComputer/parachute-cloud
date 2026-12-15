@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { defineWorkersProject } from "@cloudflare/vitest-pool-workers/config";
 import { configDefaults, defineConfig } from "vitest/config";
 import { TEST_PUBLIC_JWKS } from "./test/test-keys.ts";
@@ -22,6 +24,23 @@ function jsToTsResolver() {
     },
   };
 }
+
+/**
+ * wrangler.toml without its top-level PUSH service binding (T-668 3.1): under miniflare a service binding needs an
+ * auxiliary worker, and the suite hands the DO a stub sender instead (vault-do.ts `testPushSender`). Same pattern as
+ * the identity worker's VAULT_SERVICE; fails loudly if the block moves, so the strip can't silently stop matching.
+ */
+function testWranglerConfig(): string {
+  const dir = path.dirname(new URL(import.meta.url).pathname);
+  const src = fs.readFileSync(path.join(dir, "wrangler.toml"), "utf8");
+  const block = /^\[\[services\]\]\nbinding = "PUSH"\nservice = "parachute-identity"\nentrypoint = "Push"\n/m;
+  const blocks = src.match(new RegExp(block.source, "gm")) ?? [];
+  if (blocks.length !== 1) throw new Error(`vitest.config.ts: expected one top-level PUSH [[services]] block in wrangler.toml, found ${blocks.length}`);
+  const out = path.join(dir, "wrangler.test.gen.toml");
+  fs.writeFileSync(out, src.replace(block, ""));
+  return out;
+}
+const TEST_WRANGLER = testWranglerConfig();
 
 /**
  * FOUR PROJECTS, one `bun x vitest run` (T-318 money switch). The vault DO reads
@@ -54,7 +73,7 @@ function project(name: string, billingMode: "paid" | "open_beta", files: { inclu
           // instead uses a UNIQUE vault name → a fresh DO (idFromName), so state
           // never crosses tests without the snapshot machinery.
           isolatedStorage: false,
-          wrangler: { configPath: "./wrangler.toml" },
+          wrangler: { configPath: TEST_WRANGLER },
           miniflare: {
             // Conformance-test bindings. TEST_JWKS lets the auth matrix run
             // without a live Identity Worker (auth.ts validates against this

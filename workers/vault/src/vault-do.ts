@@ -41,6 +41,8 @@ import {
   type AuthResult,
 } from "./auth.js";
 import { grantInForce, handleGrants, narrowToGrant } from "./grants.js";
+import { afterCommit } from "@openparachute/core/src/txn.js";
+import { clearOutbox, drainOutbox, enqueueNotification, type PushSender } from "./push-outbox.ts";
 import { NO_TAG_SCOPE, type DoorHost, type EmbeddingCapability, type RestAuth, type RestContext, type TagScopeCtx, type WriteCtx } from "@openparachute/core/src/rest/host.js";
 import {
   buildNoteVisibility,
@@ -700,6 +702,10 @@ export class VaultDO extends DurableObject {
    * under vitest-pool-workers' concurrency model (see `alarm()`'s doc).
    */
   private alarmRunning = false;
+  /** T-668 3.1: one outbox drain at a time (push-outbox.ts drainOutbox), whether a write or the alarm started it. */
+  private pushDraining = false;
+  /** Test seam: what the outbox drain hands events to instead of the PUSH binding. */
+  testPushSender?: PushSender | null;
 
   /**
    * The import lock (T-318): set while an import or snapshot restore replays
@@ -899,6 +905,13 @@ export class VaultDO extends DurableObject {
     this._store.doorReleaseFile = (path, mode, noteId) => this.enqueueFileRelease(path, mode, noteId);
     this._store.noteErased = (noteId) => this.enqueueFileWork("erase", (vaultName) => this.eraseNoteFiles(vaultName, noteId));
     this._store.attachmentFileLinked = (path) => this.fileLinkedAgain(path);
+    // T-668 3.1: a notification's outbox entry is written inside the record's own transaction (Gate G1,
+    // push-outbox.ts); once the write commits, the drain runs and the alarm is armed for when it comes due.
+    const store = this._store;
+    store.onNotification = (ev) => {
+      const due = enqueueNotification(this.ctx.storage as never, ev);
+      afterCommit(store.db as never, () => this.notificationQueued(due));
+    };
     this._subManager = new SubscriptionManager(this._store.hooks, { resolveVault: () => this.config?.name ?? "" });
     // Embedding-on-write arm (semantic search MVP, C2): any note create/
     // update arms the embedding alarm — cheap (just maybe-setAlarm, see
@@ -3298,6 +3311,8 @@ export class VaultDO extends DurableObject {
       this.writtenSinceImport = false;
       await this.putImportState({ kind, state: "running" });
       const res = await replay();
+      // T-668 3.1: an imported or restored vault never sends what was queued in the vault it replaced.
+      await clearOutbox(this.ctx.storage as never);
       if (!res.ok) await this.putImportState({ kind, state: "failed", error_type: `status_${res.status}` });
       return res;
     } catch (err) {
@@ -5541,6 +5556,66 @@ export class VaultDO extends DurableObject {
   }
 
   /**
+   * T-668 3.1: `armAt(t)` (plan §4.1 item 2): the alarm goes off at the earlier of `t` and whatever is armed, never
+   * later; the end-of-wake re-arm takes the outbox's earliest entry too (rearmFromPending). Best-effort: an entry
+   * whose arm is lost is still sent on the next wake for any reason.
+   */
+  private async armAt(t: number): Promise<void> {
+    try {
+      const existing = await this.ctx.storage.getAlarm();
+      const at = Math.max(t, Date.now());
+      if (existing === null || existing > at) await this.ctx.storage.setAlarm(at);
+    } catch (e) {
+      console.warn(`[push-arm ${this.config?.name}]`, errText(e));
+    }
+  }
+
+  /** After a notification's write commits: send what is due now (Gate G2's fallback: no wait for an alarm wake that a
+   *  transcription can hold for minutes), and arm the alarm for when the rest comes due. */
+  private notificationQueued(due: number): void {
+    this.ctx.waitUntil(this.armAt(due));
+    if (due <= Date.now() && this.config?.name) {
+      const name = this.config.name;
+      this.ctx.waitUntil(
+        this.drainPushOutbox(name).then(async (next) => {
+          if (next !== null) await this.armAt(next);
+        }),
+      );
+    }
+  }
+
+  private pushSender(): PushSender | null {
+    if (this.testPushSender !== undefined) return this.testPushSender;
+    return this.env.PUSH ?? null;
+  }
+
+  /**
+   * One pass of the outbox (push-outbox.ts drainOutbox), behind the in-flight guard: returns when the earliest entry
+   * left comes due, or null for none. While another pass runs, a few seconds from now (that pass re-arms itself).
+   */
+  private async drainPushOutbox(vaultName: string): Promise<number | null> {
+    if (this.destroyed || this.importRun) return null;
+    if (this.pushDraining) return Date.now() + 5_000;
+    this.pushDraining = true;
+    try {
+      const r = await drainOutbox({
+        storage: this.ctx.storage as never,
+        vaultName,
+        getNote: (id) => this.store.getNote(id),
+        resolveTarget: async (ref) => (await this.store.getNote(ref))?.id ?? (await this.store.getNoteByPath(ref))?.id ?? null,
+        sender: this.pushSender(),
+      });
+      if (r.handed > 0 || r.dropped > 0) console.log(`event=push_drain handed=${r.handed} retried=${r.retried} dropped=${r.dropped}`);
+      return r.next;
+    } catch (e) {
+      console.warn(`[push-drain ${vaultName}]`, errText(e));
+      return Date.now() + 60_000;
+    } finally {
+      this.pushDraining = false;
+    }
+  }
+
+  /**
    * Arm the transcription alarm to fire ~immediately. Called when a
    * `transcribe:true` attachment link lands (notes handler → RestDeps). If an
    * alarm is already due (a burst of uploads), leave it — the alarm drains ALL
@@ -5678,6 +5753,9 @@ export class VaultDO extends DurableObject {
       await this.ensureSubscriptionsRehydrated();
       await this.sweepWsSockets();
 
+      // T-668 3.1: the notification outbox first, so a push never waits behind a transcription's inference.
+      const pushNext = await this.drainPushOutbox(vaultName);
+
       // Test-env guard (cloud#171 de-flake): an alarm wake with NO injected
       // test provider, under the vitest harness, is a WAKE THAT ISN'T
       // ACTUALLY UNDER A TEST'S OWN CONTROL — the vitest pool's own
@@ -5779,7 +5857,7 @@ export class VaultDO extends DurableObject {
       // anything pending. One whisper inference per wake either way, and we
       // wake exactly when the next item is actually due (never spin early on a
       // backed-off item).
-      await this.rearmFromPending(vaultName, embeddingNeedsRearm, embedDelayMs);
+      await this.rearmFromPending(vaultName, embeddingNeedsRearm, embedDelayMs, pushNext);
     } finally {
       this.alarmRunning = false;
       // A destroy that landed while this wake awaited a model (the alarm twin
@@ -5871,7 +5949,7 @@ export class VaultDO extends DurableObject {
    * return;` early exit exactly. So this is a superset, not a rewrite, of
    * the pre-C2 transcription-only logic.
    */
-  private async rearmFromPending(vaultName: string, embeddingNeedsRearm: boolean, embedDelayMs = 0): Promise<void> {
+  private async rearmFromPending(vaultName: string, embeddingNeedsRearm: boolean, embedDelayMs = 0, pushNext: number | null = null): Promise<void> {
     try {
       const pending = await this.store.listAttachmentsByTranscribeStatus("pending", 50);
       const now = Date.now();
@@ -5883,7 +5961,9 @@ export class VaultDO extends DurableObject {
         }, soonest);
       }
       if (embeddingNeedsRearm) soonest = Math.min(soonest, now + embedDelayMs);
-      if (!Number.isFinite(soonest)) return; // neither queue has anything pending
+      // T-668 3.1: the notification outbox's earliest entry (a reminder's deliver_at, a retry) wakes the vault too.
+      if (pushNext !== null) soonest = Math.min(soonest, Math.max(pushNext, now));
+      if (!Number.isFinite(soonest)) return; // no queue has anything pending
       await this.ctx.storage.setAlarm(soonest);
     } catch (e) {
       console.warn(`[alarm-rearm ${vaultName}] re-arm check failed:`, errText(e));
