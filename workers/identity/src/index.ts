@@ -7,7 +7,7 @@
  * origin — the cloud issuer is a fixed configured origin.
  */
 import { markSigningKeyCompromised } from "./signing-keys.ts";
-import { handleAccountKeyMint, handleAccountKeyRevoke, handleAccountKeysList } from "./account-keys.ts";
+import { handleAccountKeyMint, handleAccountKeyRevoke, handleAccountKeysList, withAnyOrigin } from "./account-keys.ts";
 import { handleAccountPubkeyLink, handleAccountPubkeyUnlink, handleAccountPubkeysList } from "./account-pubkeys.ts";
 import { Hono } from "hono";
 import type { Env } from "./env.ts";
@@ -28,6 +28,13 @@ import {
   handleSignupPost,
 } from "./console.ts";
 import { handleConsoleDeletePost, handleConsoleDisconnectPost, handleConsoleVaultUndoPost } from "./console-leave.ts";
+import {
+  handleConsoleDisplayNamePost,
+  handleConsoleKeyMintPost,
+  handleConsoleKeyRevokePost,
+  handleConsoleSignOutEverywherePost,
+  handleConsoleVaultDeletePost,
+} from "./console-portal.ts";
 import {
   handleCodeVerifyPost,
   handleHandleClaimPost,
@@ -399,6 +406,14 @@ app.post("/console/handle", (c) => handleHandleClaimPost(c.env.DB, c.req.raw, de
 // console write boundary), then the race-safe claim + comp grant (promo.ts).
 // Pure comp machinery — no Stripe, no env gate; LIVE in production by design.
 app.post("/console/promo", (c) => handlePromoRedeemPost(c.env.DB, c.req.raw, depsFor(c.env)));
+// The account portal's own doors (T-751 Step 1, console-portal.ts): the name the person goes by, deleting one vault
+// (24 hours to undo), API keys (make one, shown once; revoke one), and sign out everywhere. Session + CSRF +
+// same-origin, then the function the /account API already calls.
+app.post("/console/display-name", (c) => handleConsoleDisplayNamePost(c.env.DB, c.req.raw, depsFor(c.env)));
+app.post("/console/vaults/delete", (c) => handleConsoleVaultDeletePost(c.env.DB, c.req.raw, depsFor(c.env), senderFor(c.env)));
+app.post("/console/keys", (c) => handleConsoleKeyMintPost(c.env.DB, c.req.raw, depsFor(c.env)));
+app.post("/console/keys/revoke", (c) => handleConsoleKeyRevokePost(c.env.DB, c.req.raw, depsFor(c.env)));
+app.post("/console/sign-out-everywhere", (c) => handleConsoleSignOutEverywherePost(c.env.DB, c.req.raw, depsFor(c.env)));
 
 // --- account credential (Parachute App campaign #116, Phase 2 C2) ---
 // POST /account/token exchanges the session cookie for a short-lived
@@ -417,7 +432,11 @@ app.post("/account/token", (c) => handleAccountToken(c.env.DB, c.req.raw, depsFo
 app.get("/account/session", (c) => handleAccountSession(c.env.DB, c.req.raw, depsFor(c.env)));
 app.get("/account/summary", (c) => handleAccountSummary(c.env.DB, c.req.raw, depsFor(c.env)));
 // T-641: the name the person goes by (read back on /account/summary), shown beside their writes in a vault they share.
-app.put("/account/display-name", (c) => handleAccountDisplayNamePut(c.env.DB, c.req.raw, depsFor(c.env)));
+// T-751: the app sets it from its own origin (app.parachute.computer after Step 4), bearer only: any origin may send
+// the PUT and read the answer, with no credentials (the /account/keys pattern), and the preflight answers here.
+app.on(["PUT", "OPTIONS"], "/account/display-name", async (c) =>
+  c.req.method === "OPTIONS" ? anyOriginPreflight() : withAnyOrigin(await handleAccountDisplayNamePut(c.env.DB, c.req.raw, depsFor(c.env))),
+);
 // T-414 (0.9.1): named app keys and linked Nostr keys (account-keys.ts, account-pubkeys.ts).
 app.get("/account/keys", (c) => handleAccountKeysList(c.env.DB, c.req.raw, depsFor(c.env)));
 app.post("/account/keys", (c) => handleAccountKeyMint(c.env.DB, c.req.raw, depsFor(c.env)));

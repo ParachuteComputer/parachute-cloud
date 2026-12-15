@@ -1,6 +1,7 @@
 # app-redirect worker
 
-`app.parachute.computer/*` → **301** `https://my.parachute.computer/*` (path + query preserved).
+`app.parachute.computer/*` → **301** `https://my.parachute.computer/*` (path + query preserved),
+with **`Cache-Control: no-store`** (T-751 Step 1).
 
 my.-canonical Phase 1: `my.parachute.computer` is the one advertised human origin. `app.`
 remains a co-equal SPA Custom Domain on the identity worker, but a **Custom Domain only
@@ -23,7 +24,8 @@ route only intercepts proxied hostnames.
 
 Deploy: `cd workers/app-redirect && CLOUDFLARE_ACCOUNT_ID=d5d7c8646c3b69ce9f16bfd12ecbe98a bunx wrangler deploy`
 (the `app.parachute.computer/*` route is declared in wrangler.toml and applied on deploy).
-Verify: `curl -sI https://app.parachute.computer/n/x` → `301` + `location: https://my.parachute.computer/n/x`.
+Verify: `curl -sI https://app.parachute.computer/n/x` → `301` + `location: https://my.parachute.computer/n/x`
++ `cache-control: no-store`.
 
 **Deploy ordering (Phase 1 cutover):** deploy this worker (and re-point notes-redirect) as
 part of the same change that flips `APP_ORIGIN` to `my.` — and TIME it with the announcement
@@ -51,3 +53,16 @@ Consequences to plan around, not to discover during an incident:
   be 302 BEFORE the cutover deploy** — switching to 302 afterwards does not evict caches that
   already hold the 301. (Open question, deliberately not decided here: cloud#203 says
   "consider 302"; Phase 1 shipped 301.)
+
+## `Cache-Control: no-store` (T-751 Step 1, ahead of Step 4)
+
+T-751 Step 4 moves the app back onto `app.` and removes this worker. A browser that kept this
+worker's 301 would go on sending `app.` visitors to `my.` with no request reaching `app.`. So
+this worker's 301 now says `Cache-Control: no-store` (pinned in
+`test-bun/redirect-workers.test.ts`): a browser asks `app.` again every time. Two limits:
+
+- It only helps browsers that see the new header. A browser that cached the old bare 301
+  before this deploy keeps it until that entry expires or is cleared. Deploy this well before
+  Step 4, so most returning visitors pick up the new header first.
+- It covers this worker only. notes-redirect and the in-worker `cloud./login` and
+  `cloud./console` 301s are unchanged; they stay pointed at `my.`, which keeps serving.

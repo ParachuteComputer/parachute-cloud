@@ -164,7 +164,12 @@ export function signedInRecently(signedInAt: number | null, now: Date = new Date
 
 /** Delete ALL of a user's sessions (the suspend action's immediate part). */
 export async function deleteSessionsForUser(db: D1Database, userId: string): Promise<void> {
-  await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+  await prepareDeleteSessionsForUser(db, userId).run();
+}
+
+/** The same delete, unexecuted, for a caller that puts it in one D1 batch (console-portal.ts sign out everywhere). */
+export function prepareDeleteSessionsForUser(db: D1Database, userId: string): D1PreparedStatement {
+  return db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId);
 }
 
 /** Delete a session row (logout). Idempotent. */

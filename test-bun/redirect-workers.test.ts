@@ -50,6 +50,17 @@ describe("app-redirect worker — app.parachute.computer/* → my. (301)", () =>
     expect(loc).not.toContain("app.parachute.computer");
   });
 
+  // T-751 Step 1: browsers cache a bare 301 for good, and Step 4 moves the app back onto app. A visitor whose browser
+  // kept app. → my. would never reach the new app. So the redirect says `no-store` on every path, root and deep.
+  it("says Cache-Control: no-store, so no browser keeps the 301 (T-751, ahead of Step 4's app. cutover)", () => {
+    for (const path of ["/", "/n/abc123?highlight=x", "/oauth/callback?code=c&state=s"]) {
+      const res = appRedirect.fetch(new Request(`https://app.parachute.computer${path}`));
+      expect(res.status).toBe(301);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("location")).toBe(`${MY}${path}`);
+    }
+  });
+
   it("declares the app.parachute.computer/* zone route, zone-scoped to parachute.computer", () => {
     const cfg = appWrangler as WranglerShape;
     const route = (cfg.routes ?? []).find((r) => r.pattern === "app.parachute.computer/*");

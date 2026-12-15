@@ -106,23 +106,31 @@ async function owner(prefix: string) {
   return { email, userId, vault, other, sessionId };
 }
 
-describe("console — Connected apps on each vault card", () => {
+describe("console — Connected apps, one group per vault", () => {
+  // T-751: the account portal lists every vault's connected apps together, in its “Connected apps & API keys”
+  // section, one group per vault (“Connected to <vault>”), instead of on each vault's card.
   test("lists the app that reaches this vault, in plain words, with a Disconnect button; the other vault says nothing is connected", async () => {
     const { vault, other, sessionId } = await owner("lst");
     const { clientId } = await seedApprovedClient({ clientName: "Claude" });
     await connect(clientId, sessionId, `vault:${vault}:read vault:${vault}:write`);
 
     const html = await consolePage(sessionId);
-    const card = html.slice(html.indexOf(`<h3>${vault}</h3>`), html.indexOf(`<h3>${other}</h3>`) > html.indexOf(`<h3>${vault}</h3>`) ? html.indexOf(`<h3>${other}</h3>`) : undefined);
-    expect(card).toContain("Connected apps");
+    const section = html.slice(html.indexOf('data-testid="section-apps"'), html.indexOf('data-testid="api-keys"'));
+    expect(section).toContain("Connected apps");
+    const group = (v: string) => {
+      const at = section.indexOf(`Connected to ${v}</p>`);
+      const next = section.indexOf('data-testid="vault-connected"', at);
+      return section.slice(at, next > at ? next : undefined);
+    };
+    const card = group(vault);
     expect(card).toContain("<strong>Claude</strong>");
     expect(card).toContain("can read and change");
     expect(card).toContain(`name="client_id" value="${clientId}"`);
     expect(card).toContain('action="/console/vaults/disconnect"');
     expect(card).toContain(">Disconnect</button>");
 
-    const otherCard = html.slice(html.indexOf(`<h3>${other}</h3>`));
-    expect(otherCard).toContain("Nothing is connected to this vault.");
+    expect(group(other)).toContain("Nothing is connected to this vault.");
+    expect(group(other)).not.toContain("<strong>Claude</strong>");
     // No jargon on screen.
     const visible = html.replace(/<[^>]+>/g, " ");
     expect(visible).not.toMatch(/\bOAuth\b|\brevoke\b|\bscope\b/i);
@@ -140,7 +148,7 @@ describe("console — Connected apps on each vault card", () => {
 });
 
 describe("console — Disconnect (POST /console/vaults/disconnect)", () => {
-  test("an app connected to every vault says so on each card, and Disconnect ends it everywhere", async () => {
+  test("an app connected to every vault says so in each vault's group, and Disconnect ends it everywhere", async () => {
     const { userId, vault, other, sessionId } = await owner("dce");
     const { clientId } = await seedApprovedClient({ clientName: "Agent" });
     await env.DB.prepare("INSERT INTO grants (user_id, client_id, scopes, granted_at) VALUES (?, ?, ?, ?)")
@@ -432,6 +440,6 @@ describe("the promise of a place to disconnect", () => {
     const { sessionId } = await owner("cc");
     const html = await consolePage(sessionId);
     expect(html).not.toContain("vault&#39;s settings");
-    expect(html).toContain("To disconnect an AI later, use Connected apps on this vault.");
+    expect(html).toContain("To disconnect an AI later, use Connected apps on this page.");
   });
 });

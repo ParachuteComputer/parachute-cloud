@@ -45,7 +45,32 @@ flag disagrees with D1. Code: `src/vault-delete.ts`; columns: migration
 | `POST /account/vaults/<name>/undo-delete` | the owner's undo (account token, admin). 410 `undo_window_expired` once the window closed or the purge claimed it; 409 `account_closed` while the owner's account is being deleted |
 | `GET`/`POST /account/undo-vault-delete?token=` | the mailed link: GET never changes anything (a page, or `{restorable, name, undo_until}` for JSON); POST undoes |
 | `POST /console/vaults/undo-delete` | the console's Undo button beside a deleted vault |
+| `POST /console/vaults/delete` `{vault, confirm: "<name>"}` | the account page's Delete this vault (T-751): the same request as `DELETE /account/vaults/<name>` |
 | `GET /account/vaults` | live vaults in `vaults`; deleted ones in `deleted_vaults` `[{name, deleted_at, undo_until, erasing?}]` (present only when there is one; `erasing: true` once the window has passed or the purge has claimed it) |
+
+## The account portal at /console (T-751 Step 1)
+
+`GET /console` is the Cloud Account Portal: an overview (who is signed in, the plan, the name they go by, "Open
+Parachute"), the vaults (size, count against the limit, export, delete with 24 hours to undo, Undo), connected apps
+and API keys, sign out everywhere, and a danger zone (Delete my account, unchanged). Zero vaults still shows the
+first-run hero. Every door is session + CSRF + same-origin and calls the function the `/account` API calls
+(`src/console-portal.ts`, `src/console-leave.ts`); the page is `renderConsole` in `src/ui.ts`.
+
+| Route | What |
+|---|---|
+| `POST /console/display-name` `{display_name}` | the name the person goes by (`PUT /account/display-name`'s rules; empty clears it) |
+| `POST /console/vaults/delete` `{vault, confirm}` | opens the vault's 24-hour window (above) |
+| `POST /console/keys` `{name, vault, can: read\|write}` | a one-vault API key (`POST /account/keys`'s mint); the key is shown once, on a `no-store` page |
+| `POST /console/keys/revoke` `{name}` | ends that key (`DELETE /account/keys/<name>`); the button says End key |
+| `POST /console/sign-out-everywhere` | deletes every session of the account and revokes the token rows of Parachute's own clients (the app on the web and on a phone); account tokens have no row and run out (10 min, and a vault token minted from one 15 more: the page says "within half an hour"); connected apps, API keys and a linked Nostr key keep their own access |
+
+`PUT /account/display-name` (bearer, the person's own account token) answers any origin without credentials and has
+its own preflight, so the app can set the name from `app.parachute.computer`.
+
+The pages share one sheet (`STYLE` in `src/ui.ts`): the warm palette's named tokens (`--sky`/`--paper`/`--sand` wash,
+`--card`, `--ink`, `--sky-ink`, `--coral`, `--canopy`) in light, dark (`prefers-color-scheme`) and a slow screen
+(`update: slow` or `monochrome`: black on white, no wash, no motion). The older names (`--bg`, `--accent`,
+`--primary`, …) are aliases.
 
 ## Notifications to devices (T-668 3.1)
 

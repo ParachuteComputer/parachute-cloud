@@ -73,9 +73,16 @@ function hiddenParams(p: AuthorizeParams): string {
 }
 
 // The look: the Parachute app's own (T-476, call 4, "one skin"), so the sign-in, consent and account pages a person
-// reaches from the app read as the same product: its three faces (served by this worker, fonts.ts), the paper palette
-// and its dark twin, five type sizes, a 16 px edge, groups of rows with 14 px corners, 44 px pills, ticks drawn in the
-// sky ink. The class names are the pages' own; only how they look changed.
+// reaches from the app read as the same product: its three faces (served by this worker, fonts.ts), five type sizes,
+// a 16 px edge, groups of rows with 14 px corners, 44 px pills, ticks drawn in the sky ink. The class names are the
+// pages' own; only how they look changed.
+//
+// T-751 Step 1 unifies the palette into named warm tokens: a sky → paper → sand wash behind the page, white cards on
+// it, warm ink, sky ink for links, coral for the one thing to do, canopy for what is on. Three modes: light, dark
+// (prefers-color-scheme), and a slow screen (an e-ink reader, `update: slow`, or a monochrome one) that drops the wash,
+// shadows and motion for plain black on white. Every text pairing is checked at WCAG AA (4.5:1) on paper, sky, sand
+// and card in each mode; coral is a fill, never text, held to 3:1 against the wash and 4.5:1 under its own label.
+// The older names (--bg, --accent, --primary, …) stay as aliases, so every rule and page that reads them still works.
 const STYLE = `${FONTS_CSS}
   :root{
     color-scheme:light dark;
@@ -87,31 +94,47 @@ const STYLE = `${FONTS_CSS}
     --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
     /* five sizes (the app's scale): a page's name, a lead, the body, small, a label */
     --fs-title:2rem;--fs-lead:1.12rem;--fs-body:1rem;--fs-small:.875rem;--fs-label:.8125rem;
-    /* the paper palette (the app's "Paper" look): sky ink for links, focus and ticks; coral only for the one thing to do */
-    --bg:#fbf8f1;--card:#ffffff;--ink:#27221d;--muted:#6b6459;--line:#e6ddcc;
-    --accent:#36627d;--primary:#bf4a2a;--primary-strong:#a5401f;--on-primary:#ffffff;--danger:#a3341f;
+    /* the warm palette (T-751): the wash, the card, the ink; sky ink for links, focus and ticks; coral only for the one thing to do; canopy for what is on */
+    --sky:#e8f0f4;--paper:#fbf8f1;--sand:#f3ebdc;--card:#ffffff;--ink:#27221d;--muted:#6b6459;--line:#e6ddcc;
+    --sky-ink:#36627d;--coral:#bf4a2a;--coral-strong:#a5401f;--on-coral:#ffffff;--canopy:#3d6b47;--danger:#a3341f;
+    --wash:linear-gradient(180deg,var(--sky) 0,var(--paper) 20rem,var(--sand) 100%);
+    /* the older names, kept as aliases of the tokens above */
+    --bg:var(--paper);--accent:var(--sky-ink);--primary:var(--coral);--primary-strong:var(--coral-strong);--on-primary:var(--on-coral);
     --line-2:var(--line);--field:var(--card);--accent-link:var(--accent);--accent-strong:var(--primary-strong);--accent-bright:var(--primary);
     --fill:color-mix(in srgb,var(--ink) 6%,transparent);--fill-hover:color-mix(in srgb,var(--ink) 10%,transparent);
     --fill-2:color-mix(in srgb,var(--ink) 4%,transparent);--code-bg:var(--fill-2);
     --accent-soft:color-mix(in srgb,var(--accent) 9%,var(--card));--accent-soft-line:color-mix(in srgb,var(--accent) 28%,var(--card));--accent-soft-ink:var(--accent);
     --sage-dark:var(--accent);
     --warn-bg:color-mix(in srgb,var(--danger) 8%,var(--card));--warn-line:color-mix(in srgb,var(--danger) 30%,var(--card));--warn-ink:var(--danger);
-    --dot-off:var(--line);--mark-line:var(--muted);
+    --dot-on:var(--canopy);--dot-off:var(--line);--mark-line:var(--muted);
     --shadow-soft:none;--shadow-lift:0 1px 2px rgb(60 45 30 / .05),0 12px 32px -6px rgb(60 45 30 / .12);
     /* three corners: a group of rows, a field, a pill */
     --radius-card:14px;--radius-panel:14px;--radius-media:10px;--radius-control:10px;--radius-chip:10px;--radius-code:10px;--pill:999px;
   }
   @media (prefers-color-scheme:dark){:root{
-    --bg:#1a1814;--card:#24211c;--ink:#ede6d9;--muted:#a89f90;--line:#3a352d;
-    --accent:#8fbad3;--primary:#e07552;--primary-strong:#ea8a6a;--on-primary:#1a1814;--danger:#f08f7f;
+    --sky:#162027;--paper:#1a1814;--sand:#221d16;--card:#24211c;--ink:#ede6d9;--muted:#a89f90;--line:#3a352d;
+    --sky-ink:#8fbad3;--coral:#e07552;--coral-strong:#ea8a6a;--on-coral:#1a1814;--canopy:#8cc49a;--danger:#f08f7f;
     --shadow-lift:0 1px 0 rgb(0 0 0 / .3),0 12px 28px -18px rgb(0 0 0 / .6);
   }}
+  /* a slow screen (e-ink) or a monochrome one: black on white, no wash, no shadow, no motion, every edge drawn */
+  @media (update:slow),(monochrome){:root{
+    color-scheme:light;
+    --sky:#ffffff;--paper:#ffffff;--sand:#ffffff;--card:#ffffff;--ink:#000000;--muted:#333333;--line:#000000;
+    --sky-ink:#000000;--coral:#000000;--coral-strong:#000000;--on-coral:#ffffff;--canopy:#000000;--danger:#000000;
+    --wash:none;--shadow-lift:none;
+    --fill:transparent;--fill-hover:transparent;--fill-2:transparent;
+    --accent-soft:#ffffff;--accent-soft-line:#000000;--warn-bg:#ffffff;--warn-line:#000000;
+  }
+    *,*::before,*::after{animation:none!important;transition:none!important}
+    a{text-decoration-color:currentColor}
+  }
   *{box-sizing:border-box}
-  body{font:400 var(--fs-body)/1.5 var(--font-body);background:var(--bg);max-width:34rem;margin:0 auto;padding:0 16px 32px;color:var(--ink);-webkit-text-size-adjust:100%}
+  html{min-height:100%;background:var(--paper) var(--wash) no-repeat;background-size:100% 100%}
+  body{font:400 var(--fs-body)/1.5 var(--font-body);background:transparent;max-width:34rem;margin:0 auto;padding:0 16px 32px;color:var(--ink);-webkit-text-size-adjust:100%}
   a{color:var(--accent);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 40%,transparent);text-underline-offset:.18em}
   :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   /* the top bar, as the app's: the way back, the page's name */
-  .topbar{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px;min-height:52px;margin:0 -16px 16px;padding:0 16px;background:var(--bg);border-bottom:1px solid var(--line)}
+  .topbar{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px;min-height:52px;margin:0 -16px 16px;padding:0 16px;background:var(--sky);border-bottom:1px solid var(--line)}
   .topbar>:first-child{justify-self:start}
   .bar-back{display:inline-flex;align-items:center;gap:2px;min-height:44px;margin-left:-4px;padding-right:8px;color:var(--accent);text-decoration:none;font-size:var(--fs-body)}
   .bar-back .chev{font-size:1.7em;line-height:1;margin-top:-.14em}
@@ -172,7 +195,7 @@ const STYLE = `${FONTS_CSS}
   .status{font-weight:600}
   .status .dot{margin-right:8px;vertical-align:.05em}
   .dot{width:.6rem;height:.6rem;border-radius:var(--pill);display:inline-block}
-  .dot-on{background:var(--accent)}.dot-off{background:var(--dot-off)}
+  .dot-on{background:var(--dot-on)}.dot-off{background:var(--dot-off)}
   .h2row{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-bottom:8px}
   .secret{font-family:var(--mono);font-size:var(--fs-body);letter-spacing:.14em;word-break:break-all;background:var(--code-bg);border:1px solid var(--line);border-radius:var(--radius-chip);padding:8px 12px;text-align:center}
   .biginput{font-size:var(--fs-lead);padding:12px}
@@ -236,6 +259,37 @@ const STYLE = `${FONTS_CSS}
   .creating.ready .creating-title,.creating.ready .creating-sub{animation:readyfade .5s ease}
   @keyframes orbpulse{0%,100%{transform:scale(.82);opacity:.55}50%{transform:scale(1);opacity:1}}
   @keyframes readyfade{from{opacity:0;transform:translateY(.18rem)}to{opacity:1;transform:none}}
+  /* the account portal (T-751, /console): one column on a phone; on a wide screen, the sections' nav beside them */
+  body.portal-page{max-width:34rem}
+  .portal-nav{position:sticky;top:52px;z-index:1;margin:-16px -16px 16px;padding:8px 16px;background:var(--sky);border-bottom:1px solid var(--line);flex-wrap:nowrap;overflow-x:auto}
+  .portal-main{min-width:0}
+  .portal-main [id],.portal-main #download,.portal-main #connected,.portal-main #delete{scroll-margin-top:120px}
+  .section-head{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin:24px 0 8px}
+  .section-head h2{margin:0}
+  .overview{display:grid;gap:12px}
+  .overview .open-app{display:flex;align-items:center;justify-content:center;margin-top:4px}
+  .inline-field{display:flex;gap:8px;align-items:stretch}
+  .inline-field input{flex:1;min-width:0}
+  .inline-field button{flex:none;margin:0;width:auto}
+  ul.keys{list-style:none;padding:0;margin:4px 0 0}
+  ul.keys li{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-top:1px solid var(--line);padding:8px 0;min-height:52px;font-size:var(--fs-small)}
+  ul.keys li:first-child{border-top:0}
+  ul.keys form{margin-left:auto}
+  .keystate{font-family:var(--font-sans);font-size:var(--fs-label);font-weight:600;border-radius:var(--pill);padding:0 8px;border:1px solid var(--line);color:var(--muted)}
+  .keystate.on{color:var(--canopy);border-color:color-mix(in srgb,var(--canopy) 40%,var(--card))}
+  .danger-zone{border:1px solid var(--warn-line);border-radius:var(--radius-card);background:var(--card);padding:4px 16px 16px;margin-top:24px}
+  .danger-zone>h2{margin:12px 0 0;color:var(--danger)}
+  .danger-zone details{margin-top:8px}
+  .linkbtn.danger,.secondary.danger{color:var(--danger)}
+  @media (min-width:60rem){
+    body.portal-page{max-width:68rem}
+    .portal{display:grid;grid-template-columns:13rem minmax(0,1fr);gap:32px;align-items:start}
+    .portal-nav{flex-direction:column;flex-wrap:nowrap;top:68px;margin:0;padding:0;border:0;background:none;overflow:visible}
+    .portal-nav a{justify-content:flex-start;border-color:transparent;background:none}
+    .portal-nav a:hover{background:var(--fill-2)}
+    .portal-main{max-width:44rem}
+    .portal-main [id],.portal-main #download,.portal-main #connected,.portal-main #delete{scroll-margin-top:68px}
+  }
   /* nothing moves for a person who asked for stillness */
   @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 `;
@@ -256,8 +310,14 @@ export function accountBar(opts: { title: string; back?: { href: string; label: 
 // Exported for admin-ui.ts (the operator console reuses the exact page shell +
 // brand styles, widening itself with its own style block). Every page opens with the app's top bar: an account page
 // passes its own (`accountBar`), the rest carry the name Parachute.
-export function page(title: string, inner: string, bar = `<header class="topbar"><span class="brand">Parachute</span></header>`): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${esc(title)}</title><style>${STYLE}</style></head><body>${bar}${inner}</body></html>`;
+export function page(
+  title: string,
+  inner: string,
+  bar = `<header class="topbar"><span class="brand">Parachute</span></header>`,
+  opts: { bodyClass?: string } = {},
+): string {
+  const bodyAttr = opts.bodyClass ? ` class="${esc(opts.bodyClass)}"` : "";
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${esc(title)}</title><style>${STYLE}</style></head><body${bodyAttr}>${bar}${inner}</body></html>`;
 }
 
 /**
@@ -434,10 +494,10 @@ export interface OwnerVerbSelector {
  * console header — no pending connector to resume) keeps the bare-logout
  * landing on `/login` byte-identical to before this line existed.
  */
-function signedInAsLine(email: string, csrfToken: string, next?: string): string {
+function signedInAsLine(email: string, csrfToken: string, next?: string, margin = "0 0 1rem"): string {
   // A <div>, not a <p>: the inline logout <form> would otherwise end the
   // paragraph and drop "Not you?" onto its own line.
-  return `<div class="muted" data-testid="signed-in-as" style="margin:0 0 1rem">Signed in as <strong>${esc(email)}</strong> &middot; <form class="inline" method="post" action="/logout"><input type="hidden" name="__csrf" value="${esc(csrfToken)}">${next ? `<input type="hidden" name="next" value="${esc(next)}">` : ""}<button class="linkbtn" type="submit">Not you?</button></form></div>`;
+  return `<div class="muted" data-testid="signed-in-as" style="margin:${margin}">Signed in as <strong>${esc(email)}</strong> &middot; <form class="inline" method="post" action="/logout"><input type="hidden" name="__csrf" value="${esc(csrfToken)}">${next ? `<input type="hidden" name="next" value="${esc(next)}">` : ""}<button class="linkbtn" type="submit">Not you?</button></form></div>`;
 }
 
 function scopeLabel(scope: string): string {
@@ -1286,6 +1346,16 @@ export interface ConsoleConnection {
   connectedAt: string;
 }
 
+/** One API key in the account portal's keys list (account-keys.ts, read live). */
+export interface ConsoleAppKey {
+  name: string;
+  /** What it opens, vault by vault: its one vault, or each of a several-vault key's with that vault's own level. */
+  reach: { vault: string; can: "read" | "write" }[];
+  status: "active" | "revoked" | "expired";
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
 /** State for the getting-started checklist card (null → don't render it). */
 export interface ConsoleChecklistProps {
   /** Item keys already done (checklist.ts CHECKLIST_ITEMS). */
@@ -1303,6 +1373,14 @@ export interface FirstRunValues {
 
 export interface ConsoleProps {
   email: string;
+  /** The name the person goes by (users.display_name, PUT /account/display-name), or null: the overview's name field. */
+  displayName?: string | null;
+  /** The account's vault limit (plans.ts vaultLimitFor): the vaults section's "2 of 5 vaults". */
+  vaultLimit?: number;
+  /** The account's API keys (account-keys.ts), with their live state: the keys list. */
+  appKeys?: ConsoleAppKey[];
+  /** A key minted on this page a moment ago: shown once, with its token (console.ts sends the page no-store). */
+  mintedKey?: { name: string; vault: string; token: string } | null;
   vaults: ConsoleVaultCard[];
   /** Soft-deleted vaults (T-700 F3), shown apart from the live ones, each with its undo time and button. */
   deletedVaults?: { name: string; undoUntil: string; erasing?: boolean }[];
@@ -1347,6 +1425,8 @@ export interface ConsoleProps {
    * "a cloud console that is disconnected in style and flow from the rest of the app").
    */
   appOrigin?: string;
+  /** A refused portal action (T-751: a vault delete, a key, the name): shown at the top, under the overview. */
+  alert?: string;
   /** A refused Delete my account (wrong email, or the request failed): shown in that section, opened. */
   deleteError?: string;
   /** A live subscription: the delete section says it stops renewing (account-delete.ts deferBilling). */
@@ -1437,7 +1517,7 @@ function connectAiContent(v: ConsoleVaultCard): string {
         <li>Paste the URL above and connect</li>
       </ol>
     </div>
-    <p class="muted" style="margin:.65rem 0 0">To disconnect an AI later, use Connected apps on this vault.</p>
+    <p class="muted" style="margin:.65rem 0 0">To disconnect an AI later, use Connected apps on this page.</p>
     <p class="muted" style="margin:.65rem 0 0"><strong>Other AIs:</strong> that same URL works in any MCP-compatible client — paste it wherever your AI asks for an MCP server.</p>
     <p class="muted" style="margin:.45rem 0 0">Command line: <code>${esc(v.connectCmd)}</code></p>
     <p class="muted" style="margin:.45rem 0 0">Need more detail? See the <a href="https://parachute.computer/guides/connect-your-ai/" target="_blank" rel="noopener">Connect your AI guide</a>.</p>`;
@@ -1525,6 +1605,7 @@ const ACCESS_WORDS: Record<ConsoleConnection["access"], string> = {
 /**
  * Connected apps (T-476): every app or AI that reaches this vault, each with a Disconnect button
  * (POST /console/vaults/disconnect). The promise the consent page makes ("disconnect it anytime") is kept here.
+ * Since T-751 they are listed together in the portal's "Connected apps & API keys" section, one group per vault.
  */
 function connectedSection(v: ConsoleVaultCard, csrfToken: string, anchor: boolean): string {
   if (!v.connections) return "";
@@ -1547,8 +1628,8 @@ function connectedSection(v: ConsoleVaultCard, csrfToken: string, anchor: boolea
         )
         .join("\n")}
     </ul>`;
-  return `<div${anchor ? ' id="connected"' : ""} data-testid="vault-connected" style="margin-top:1.1rem;border-top:1px solid var(--line);padding-top:.9rem">
-      <p style="margin:0;font-size:var(--fs-small);font-weight:600">Connected apps</p>
+  return `<div${anchor ? ' id="connected"' : ""} data-testid="vault-connected" style="${anchor ? "margin-top:.4rem" : "margin-top:.9rem;border-top:1px solid var(--line);padding-top:.9rem"}">
+      <p style="margin:0;font-size:var(--fs-small);font-weight:600">Connected to ${esc(v.name)}</p>
       ${body}
     </div>`;
 }
@@ -1597,7 +1678,7 @@ function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: b
   </details>`;
 }
 
-/** `anchors`: the first card carries #download and #connected, where the app's Settings links land (consoleScript reveal). */
+/** `anchors`: the first card carries #download, where the app's Settings link lands (consoleScript reveal). */
 function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId, anchors: boolean): string {
   // Storage line: the latest rollup row as TWO meters, each against this
   // vault's own plan budget (vaultUsageLine — plans.ts owns the copy and the
@@ -1618,7 +1699,6 @@ function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId, anchors
       <summary>Connect your AI</summary>
       ${connectAiContent(v)}
     </details>
-    ${connectedSection(v, csrfToken, anchors)}
     ${historySection(v, csrfToken)}
     <form${anchors ? ' id="download"' : ""} method="post" action="/console/vaults/export" data-testid="vault-export" style="margin-top:1.1rem;border-top:1px solid var(--line);padding-top:.9rem">
       <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
@@ -1626,7 +1706,27 @@ function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId, anchors
       <button class="linkbtn" type="submit">Download everything (.tar)</button>
       <span class="muted" style="font-size:var(--fs-label)">— portable Markdown, attachment files included</span>
     </form>
+    ${vaultDeleteDetails(v.name, csrfToken)}
   </div>`;
+}
+
+/**
+ * Delete this vault (T-751, console-portal.ts): the same 24-hour window `DELETE /account/vaults/<name>` opens
+ * (vault-delete.ts). Folded shut; the retype is the vault's name.
+ */
+function vaultDeleteDetails(name: string, csrfToken: string): string {
+  const id = `vault-delete-${name}`;
+  return `<details data-testid="vault-delete">
+      <summary>Delete this vault</summary>
+      <p class="muted" style="margin:.2rem 0 .5rem">The vault closes at once: every app and key that reaches it stops. For 24 hours you can undo it on this page, under Deleted, or from the email we send you. After that, the vault and everything in it are erased for good.</p>
+      <form method="post" action="/console/vaults/delete">
+        <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+        <input type="hidden" name="vault" value="${esc(name)}">
+        <label for="${esc(id)}">Type <strong>${esc(name)}</strong> to confirm</label>
+        <input id="${esc(id)}" name="confirm" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+        <button class="secondary danger" type="submit">Delete this vault</button>
+      </form>
+    </details>`;
 }
 
 /**
@@ -1965,23 +2065,168 @@ function renderPlanCards(opts: {
 }
 
 /**
- * The console section nav (#97) — a light, wrapping row of anchor links that
- * turns the one-long-scroll page into something you can jump around. Anchors
- * resolve to the on-page sections (#vaults, #plans); Security is its own page.
- * With exactly one vault, an "Open notes" link (#99) puts the everyday
- * destination one tap away — no scroll to the card. Wraps on narrow screens
- * (`.secnav` flex-wrap), so it stays usable on mobile.
+ * The portal's section nav (#97, T-751): anchor links to the page's sections, and Security, its own page. With exactly
+ * one vault an "Open notes" link (#99) keeps the everyday destination one tap away. A wrapping row of pills on a phone
+ * (sticky under the top bar); on a wide screen, a column beside the sections (`.portal-nav`).
  */
 function sectionNav(vaults: ConsoleVaultCard[], hasPlans: boolean): string {
-  const links: string[] = [`<a href="#vaults">Vaults</a>`];
+  const links: string[] = [`<a href="#overview">Overview</a>`, `<a href="#vaults">Vaults</a>`];
   if (vaults.length === 1) {
     links.push(
       `<a href="${esc(vaults[0]!.notesUrl)}" target="_blank" rel="noopener" data-testid="nav-open-notes">Open notes &nearr;</a>`,
     );
   }
+  links.push(`<a href="#apps">Apps &amp; keys</a>`);
   if (hasPlans) links.push(`<a href="#plans">Plan</a>`);
   links.push(`<a href="/console/security">Security</a>`);
-  return `<nav class="secnav" data-testid="section-nav" aria-label="Account sections">${links.join("")}</nav>`;
+  links.push(`<a href="#sessions">Sign out everywhere</a>`);
+  links.push(`<a href="#danger">Danger zone</a>`);
+  return `<nav class="secnav portal-nav" data-testid="section-nav" aria-label="Account sections">${links.join("")}</nav>`;
+}
+
+/**
+ * The overview (T-751): who is signed in, the plan, the name they go by (the same name PUT /account/display-name
+ * sets, shown beside their writes in a vault they share), and the way into the app.
+ */
+function overviewSection(o: {
+  email: string;
+  displayName: string | null;
+  csrfToken: string;
+  planHtml: string;
+  promoHtml: string;
+  appOrigin?: string;
+  isOperator?: boolean;
+}): string {
+  return `<section id="overview" class="card overview" data-testid="section-overview">
+       <div class="h2row" style="margin:0">
+         <h1 style="margin:0">Your account</h1>
+         <span style="display:flex;gap:1rem;align-items:baseline">${o.isOperator ? `<a href="/admin" data-testid="admin-link">Admin</a>` : ""}<a href="/console/security">Security</a></span>
+       </div>
+       ${signedInAsLine(o.email, o.csrfToken, undefined, "0")}
+       <p class="muted" data-testid="plan-line" style="margin:0;font-size:var(--fs-small)">${o.planHtml}</p>
+       ${o.promoHtml}
+       <form method="post" action="/console/display-name" data-testid="display-name-form">
+         <input type="hidden" name="__csrf" value="${esc(o.csrfToken)}">
+         <label for="display-name" style="margin-top:0">Your name</label>
+         <div class="inline-field">
+           <input id="display-name" name="display_name" type="text" autocomplete="name" value="${esc(o.displayName ?? "")}" placeholder="How people see you in a shared vault">
+           <button class="secondary" type="submit">Save</button>
+         </div>
+         <p class="muted" style="margin:.35rem 0 0">Shown beside what you write in a vault you share. Leave it empty to clear it.</p>
+       </form>
+       ${o.appOrigin ? `<a class="primary open-app" href="${esc(o.appOrigin)}/" data-testid="open-parachute">Open Parachute &rarr;</a>` : ""}
+     </section>`;
+}
+
+/** One API key's line: its name, what it opens, its state, and End while it still works ("revoke" in the API). */
+function appKeyLine(k: ConsoleAppKey, csrfToken: string): string {
+  const writes = k.reach.filter((r) => r.can === "write").map((r) => esc(r.vault));
+  const reads = k.reach.filter((r) => r.can === "read").map((r) => esc(r.vault));
+  const reach = [writes.length ? `reads and writes ${writes.join(", ")}` : "", reads.length ? `reads ${reads.join(", ")}` : ""]
+    .filter(Boolean)
+    .join("; ");
+  const used = k.lastUsedAt ? `last used ${esc(k.lastUsedAt.slice(0, 10))}` : "not used yet";
+  const state = k.status === "active" ? `<span class="keystate on">working</span>` : `<span class="keystate">${k.status === "revoked" ? "ended" : "expired"}</span>`;
+  const revoke =
+    k.status === "active"
+      ? `<form class="inline" method="post" action="/console/keys/revoke">
+          <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+          <input type="hidden" name="name" value="${esc(k.name)}">
+          <button class="linkbtn danger" type="submit">End key</button>
+        </form>`
+      : "";
+  return `<li data-testid="app-key">
+        <strong>${esc(k.name)}</strong> ${state}
+        <span class="muted">${reach} &middot; made ${esc(k.createdAt.slice(0, 10))} &middot; ${used}</span>
+        ${revoke}
+      </li>`;
+}
+
+/**
+ * Connected apps & API keys (T-751). Connected apps: every app or AI the person allowed, one group per vault, each
+ * with Disconnect. API keys: the account's named keys (POST /account/keys's), each with End, and a form that makes
+ * a one-vault key. A key just made is shown once, here, with Copy; the page that holds it is never cached.
+ */
+function appsSection(o: {
+  vaults: ConsoleVaultCard[];
+  appKeys: ConsoleAppKey[];
+  mintedKey: { name: string; vault: string; token: string } | null;
+  csrfToken: string;
+}): string {
+  const groups = o.vaults.map((v, i) => connectedSection(v, o.csrfToken, i === 0)).join("\n");
+  const minted = o.mintedKey
+    ? `<div class="notice" data-testid="minted-key" role="status">
+         <p style="margin:0 0 .4rem"><strong>Your key “${esc(o.mintedKey.name)}” for ${esc(o.mintedKey.vault)} is ready.</strong> Copy it now: it is shown only this once.</p>
+         <div class="copyrow"><pre>${esc(o.mintedKey.token)}</pre><button type="button" class="copybtn" data-copy="${esc(o.mintedKey.token)}">Copy</button></div>
+       </div>`
+    : "";
+  const list =
+    o.appKeys.length === 0
+      ? `<p class="muted" style="margin:.2rem 0 0" data-testid="no-app-keys">No API keys yet.</p>`
+      : `<ul class="keys">${o.appKeys.map((k) => appKeyLine(k, o.csrfToken)).join("\n")}</ul>`;
+  const vaultOptions = o.vaults.map((v) => `<option value="${esc(v.name)}">${esc(v.name)}</option>`).join("");
+  return `<section id="apps" data-testid="section-apps">
+       <div class="section-head"><h2>Connected apps &amp; API keys</h2></div>
+       <div class="card" data-testid="connected-apps">
+         <h3 style="margin:0;font:600 var(--fs-body)/1.3 var(--font-sans)">Connected apps</h3>
+         <p class="muted" style="margin:.2rem 0 0">Apps and AIs you allowed into a vault. Disconnect one and it can no longer reach that vault.</p>
+         ${groups}
+       </div>
+       <div class="card" id="keys" data-testid="api-keys">
+         <h3 style="margin:0;font:600 var(--fs-body)/1.3 var(--font-sans)">API keys</h3>
+         <p class="muted" style="margin:.2rem 0 .3rem">A key lets a script or a tool of your own read, or read and write, one vault. It is never an admin key. End it and it stops at once.</p>
+         ${minted}
+         ${list}
+         <details data-testid="mint-key">
+           <summary>Make a key</summary>
+           <form method="post" action="/console/keys">
+             <input type="hidden" name="__csrf" value="${esc(o.csrfToken)}">
+             <label for="key-name">Name</label>
+             <input id="key-name" name="name" type="text" maxlength="80" placeholder="e.g. notes-sync" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+             <p class="muted" style="margin:.35rem 0 0">Letters, digits, dots, dashes and underscores. A name is used once, for good.</p>
+             <label for="key-vault">Vault</label>
+             <select id="key-vault" name="vault" class="field" required>${vaultOptions}</select>
+             <label for="key-can">It can</label>
+             <select id="key-can" name="can" class="field"><option value="read" selected>Read</option><option value="write">Read and write</option></select>
+             <button class="secondary" type="submit">Make key</button>
+           </form>
+         </details>
+       </div>
+     </section>`;
+}
+
+/** Sign out everywhere (T-751, console-portal.ts): every session of the account ends, in every browser. */
+function sessionsSection(csrfToken: string): string {
+  return `<section id="sessions" class="card" data-testid="section-sessions">
+       <h2>Sign out everywhere</h2>
+       <p class="muted" style="margin:0">Ends every sign-in to your account: every browser at once, and Parachute on every device within half an hour, this one too. Connected apps, API keys and a sign-in key linked under Security keep their own access until you disconnect, end or remove them.</p>
+       <form method="post" action="/console/sign-out-everywhere">
+         <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+         <button class="secondary" type="submit">Sign out everywhere</button>
+       </form>
+     </section>`;
+}
+
+/** The danger zone (T-751): Delete my account, as before (deleteSection), under a heading that says what it is. */
+function dangerZone(csrfToken: string, hasVaults: boolean, hasSubscription: boolean, error?: string): string {
+  return `<section id="danger" class="danger-zone" data-testid="section-danger">
+       <h2>Danger zone</h2>
+       <p class="muted" style="margin:.2rem 0 0">Deleting your account closes it at once and erases it after 24 hours. Deleting one vault is on that vault, above.</p>
+       ${deleteSection(csrfToken, hasVaults, hasSubscription, error)}
+     </section>`;
+}
+
+/** After Sign out everywhere: what happened, and the way back in. */
+export function renderSignedOutEverywhere(o: { signInUrl: string }): string {
+  return page(
+    "Signed out everywhere — Parachute",
+    `<h1>You're signed out everywhere</h1>
+     <div class="card" data-testid="signed-out-everywhere">
+       <p style="margin:0">Every sign-in to your account has ended: every browser now, and Parachute on every device within half an hour.</p>
+       <p class="muted" style="margin:.5rem 0 0">Connected apps and API keys keep their own access until you disconnect them or end them on your account page.</p>
+       <a class="primary" href="${esc(o.signInUrl)}">Sign in again</a>
+     </div>`,
+  );
 }
 
 /**
@@ -2111,10 +2356,12 @@ export function renderConsole(props: ConsoleProps): string {
       "Your account — Parachute",
       `${header("Name your vault")}
        ${notice ? `<div class="notice">${esc(notice)}</div>` : ""}
+       ${props.alert ? `<div class="warn" role="alert" data-testid="portal-alert">${esc(props.alert)}</div>` : ""}
        ${firstRunHero(csrfToken, firstRun ?? {}, error)}
        ${deletedVaultsSection(props.deletedVaults ?? [], csrfToken)}
        ${plansSectionHtml}
-       ${deleteSection(csrfToken, false, props.hasSubscription === true, deleteError)}
+       ${sessionsSection(csrfToken)}
+       ${dangerZone(csrfToken, false, props.hasSubscription === true, deleteError)}
        ${consoleScript(csrfToken)}`,
       bar,
     );
@@ -2150,27 +2397,37 @@ export function renderConsole(props: ConsoleProps): string {
          <button class="linkbtn" type="submit" style="color:var(--muted)" data-testid="show-setup-guide">Show setup guide</button>
        </form></div>`
     : "";
-  // Product above the upsell (FIX 4): a user who just made their first vault sees
-  // getting-started + their vault(s) + the create/at-cap door FIRST, then the
-  // plan cards — pricing sits below the thing they came here to use. The section
-  // nav (#97) rides just under the header so the page is navigable, not just a
-  // scroll; the vault list + create door live under the #vaults anchor it points
-  // to.
+  // The account portal (T-751): the overview first (who, the plan, the name they go by, the way into the app), then
+  // getting-started and the vaults with the create/at-cap door, then the plan cards (product above the upsell, FIX 4),
+  // connected apps & API keys, sign out everywhere, and the danger zone last. The section nav (#97) rides under the
+  // top bar on a phone and beside the sections on a wide screen.
+  const count = props.vaultLimit !== undefined && Number.isFinite(props.vaultLimit)
+    ? `${vaults.length} of ${props.vaultLimit} ${props.vaultLimit === 1 ? "vault" : "vaults"}`
+    : `${vaults.length} ${vaults.length === 1 ? "vault" : "vaults"}`;
   return page(
-    "Your account — Parachute",
-    `${header("Your vaults")}
+    "Your account \u2014 Parachute",
+    `<div class="portal">
      ${sectionNav(vaults, plansSectionHtml !== "")}
-     ${notice ? `<div class="notice">${esc(notice)}</div>` : ""}
+     <div class="portal-main">
+     ${overviewSection({ email, displayName: props.displayName ?? null, csrfToken, planHtml, promoHtml, appOrigin, isOperator })}
+     ${notice ? `<div class="notice" role="status">${esc(notice)}</div>` : ""}
+     ${props.alert ? `<div class="warn" role="alert" data-testid="portal-alert">${esc(props.alert)}</div>` : ""}
      ${checklist ? checklistCard(checklist, csrfToken) : ""}
      <section id="vaults" data-testid="section-vaults">
+       <div class="section-head"><h2>Vaults</h2><span class="muted" data-testid="vault-count">${esc(count)}</span></div>
        ${list}
        ${createCard}
        ${deletedVaultsSection(props.deletedVaults ?? [], csrfToken)}
      </section>
      ${plansSectionHtml}
+     ${appsSection({ vaults, appKeys: props.appKeys ?? [], mintedKey: props.mintedKey ?? null, csrfToken })}
+     ${sessionsSection(csrfToken)}
      ${restoreFoot}
-     ${deleteSection(csrfToken, true, props.hasSubscription === true, deleteError)}
+     ${dangerZone(csrfToken, true, props.hasSubscription === true, deleteError)}
+     </div>
+     </div>
      ${consoleScript(csrfToken)}`,
     bar,
+    { bodyClass: "portal-page" },
   );
 }

@@ -85,7 +85,9 @@ describe("console first-run (zero vaults)", () => {
     const { id: userId } = await seedUser("settled@example.com");
     await seedVault("homebase", userId);
     const html = await consoleHtml(await seedSession(userId));
-    expect(html).toContain("Your vaults");
+    // T-751: the account portal names the page “Your account”; the vaults are its section
+    expect(html).toContain(">Your account</h1>");
+    expect(html).toContain('data-testid="section-vaults"');
     expect(html).toContain('data-testid="checklist"');
     expect(html).toContain("Getting started");
     expect(html).not.toContain("What do you take notes in today?");
