@@ -102,6 +102,15 @@ export interface User {
    */
   deletePurgeClaimedAt: string | null;
   /**
+   * ISO-8601 timestamp when the account holder waived the 24-hour undo window
+   * via self-service immediate erasure (migration 0042, T-751 Step 3); null =
+   * ordinary 24-hour undo window. When set alongside `deletedAt`, the sweep
+   * treats the row as due immediately on every pass (including hourly retries
+   * after a transient vault/billing failure) and mails the zero-leftover
+   * receipt once purged.
+   */
+  deleteWaivedAt: string | null;
+  /**
    * Stripe linkage (migration 0012) — set by the checkout.session.completed
    * webhook; null for free users and comped accounts. The lifecycle handlers
    * resolve events by these ids (billing-lifecycle.ts).
@@ -155,6 +164,7 @@ interface Row {
   delete_notice_sent_at: string | null;
   delete_purge_attempts: number | null;
   delete_purge_claimed_at: string | null;
+  delete_waived_at?: string | null;
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
   pending_plan: string | null;
@@ -184,6 +194,7 @@ function rowToUser(r: Row): User {
     deleteNoticeSentAt: r.delete_notice_sent_at,
     deletePurgeAttempts: r.delete_purge_attempts ?? 0,
     deletePurgeClaimedAt: r.delete_purge_claimed_at,
+    deleteWaivedAt: r.delete_waived_at ?? null,
     stripeCustomerId: r.stripe_customer_id,
     stripeSubscriptionId: r.stripe_subscription_id,
     // Same defensive coercion as `plan`; null stays null (no pending change).
@@ -330,6 +341,7 @@ export async function createUser(
     deleteUndoHash: null,
     deleteNoticeSentAt: null,
     deletePurgeClaimedAt: null,
+    deleteWaivedAt: null,
     deletePurgeAttempts: 0,
     stripeCustomerId: null,
     stripeSubscriptionId: null,

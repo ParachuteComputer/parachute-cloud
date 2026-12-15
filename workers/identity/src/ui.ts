@@ -932,9 +932,10 @@ export function renderRedirectBridge(url: string, opts: { clientName?: string } 
 // --- console (accounts + vaults) ------------------------------------------
 
 /** The magic-link (passwordless) form — the primary sign-in / sign-up affordance. */
-function magicForm(csrfToken: string, email: string | undefined, buttonLabel: string, error?: string): string {
+function magicForm(csrfToken: string, email: string | undefined, buttonLabel: string, error?: string, next?: string): string {
   return `<form method="post" action="/auth/magic">
        <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+       ${next ? `<input type="hidden" name="next" value="${esc(next)}">` : ""}
        <label for="email">Email</label>
        <input id="email" name="email" type="email" autocomplete="email" value="${esc(email ?? "")}" required autofocus>
        ${error ? `<div class="err">${esc(error)}</div>` : ""}
@@ -1010,14 +1011,16 @@ export function renderConsoleLogin(opts: {
   showPassword?: boolean;
   /** Opens the "have a code?" disclosure with `error` shown there instead. */
   showCode?: boolean;
+  /** Safe post-login return path (e.g. `/console#delete` after step-up re-auth). */
+  next?: string;
 }): string {
-  const { csrfToken, error, email, showPassword, showCode } = opts;
+  const { csrfToken, error, email, showPassword, showCode, next } = opts;
   return page(
     "Sign in — Parachute",
     `<h1>Sign in</h1>
      <p class="muted" style="margin:.15rem 0 1.1rem">Parachute Cloud — your notes, and everything you want your AI to remember, in a vault of your own. Open format, export anytime.</p>
      <div class="card">
-       ${magicForm(csrfToken, email, "Email me a sign-in link", !showPassword && !showCode ? error : undefined)}
+       ${magicForm(csrfToken, email, "Email me a sign-in link", !showPassword && !showCode ? error : undefined, next)}
        <p class="muted" style="margin:.7rem 0 0">We'll email you a link that signs you in — or type the 6-digit code from that email below.</p>
        <details${showCode ? " open" : ""}>
          <summary>Have a code?</summary>
@@ -1027,6 +1030,7 @@ export function renderConsoleLogin(opts: {
          <summary>Use a password instead</summary>
          <form method="post" action="/login">
            <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+           ${next ? `<input type="hidden" name="next" value="${esc(next)}">` : ""}
            <label for="pw-email">Email</label>
            <input id="pw-email" name="email" type="email" autocomplete="username" value="${esc(email ?? "")}" required>
            <label for="password">Password</label>
@@ -1659,17 +1663,29 @@ function deletedVaultsSection(deleted: { name: string; undoUntil: string; erasin
 }
 
 /**
- * Delete my account (T-476) — the same request the API makes (account-delete.ts requestAccountDeletion), in its own
- * words: closed at once, 24 hours to undo from the mail, then erased. Closed by default; opened on a refusal, or on
- * arrival at #delete (the app's Settings link; consoleScript reveal).
+ * Delete my account (T-476 + T-751 Step 3) — two-way chooser: close now and erase in 24 hours (default, with undo
+ * link by email) or erase immediately (no undo, requires typed email, recent sign-in within 10 minutes, and a plain
+ * second confirmation page). Closed by default; opened on a refusal, or on arrival at #delete (the app's Settings
+ * link; consoleScript reveal).
  */
 function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: boolean, error?: string): string {
   return `<details id="delete" data-testid="delete-account"${error ? " open" : ""} style="margin-top:1.6rem">
     <summary style="color:var(--danger)">Delete my account</summary>
-    <p class="muted" style="margin:.2rem 0 .5rem">Your account closes at once: you are signed out everywhere and every connected app loses access. For 24 hours you can undo it from the email we send you. After that, your vaults and everything in them are erased for good.${hasSubscription ? " Your subscription stops renewing." : ""}</p>
+    <p class="muted" style="margin:.2rem 0 .5rem">Your account closes at once: you are signed out everywhere and every connected app loses access. Choose whether to keep a 24-hour undo window or erase immediately.${hasSubscription ? " Your subscription stops renewing." : ""}</p>
     ${hasVaults ? `<p class="muted" style="margin:0 0 .5rem">Download everything first: each vault above has a <strong>Download everything</strong> button.</p>` : ""}
     <form method="post" action="/console/delete">
       <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
+      <fieldset style="border:1px solid var(--line);border-radius:var(--radius-sm);padding:.65rem .8rem;margin:.6rem 0">
+        <legend style="font-size:var(--fs-small);font-weight:600;padding:0 .25rem">When to erase</legend>
+        <label style="display:flex;gap:.5rem;align-items:flex-start;margin:.2rem 0 .45rem;font-weight:400;cursor:pointer">
+          <input type="radio" name="mode" value="delayed" checked style="width:auto;margin-top:.2rem">
+          <span><strong>Close now, erase in 24 hours</strong> <span class="muted">&mdash; we email you an undo link in case you change your mind.</span></span>
+        </label>
+        <label style="display:flex;gap:.5rem;align-items:flex-start;margin:0;font-weight:400;cursor:pointer">
+          <input type="radio" name="mode" value="immediate" style="width:auto;margin-top:.2rem">
+          <span><strong>Erase immediately</strong> <span class="muted">&mdash; no undo; requires a sign-in from the last 10 minutes and one more confirmation step.</span></span>
+        </label>
+      </fieldset>
       <label for="delete-confirm">Type your email to confirm</label>
       <input id="delete-confirm" name="confirm" type="text" inputmode="email" autocomplete="off" autocapitalize="none" spellcheck="false" required>
       ${error ? `<div class="err" data-testid="delete-error">${esc(error)}</div>` : ""}

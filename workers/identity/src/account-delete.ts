@@ -64,12 +64,16 @@ import { endMembershipsOfAccount } from "./vault-members.ts";
 import { leaveAllDoors, purgeDoorRows } from "./door-shares.ts";
 import { purgeWords } from "./vault-words.ts";
 import { type AuditActor, auditStatement, recordAudit, scrubOperatorImportNotes } from "./account-audit.ts";
+import { type PurgeReceipt, buildPurgeReceipt, sendPurgeReceiptEmail, verifyPurge } from "./account-purge-receipt.ts";
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import { frontDoorOrigin, htmlResponse, isSameOriginRequest, resolveBoundOrigins } from "./oauth-shared.ts";
 import { humanUtc, renderUndoConfirm, renderUndoDone, renderUndoProblem } from "./account-delete-ui.ts";
 
 /** The ratified undo window: 24 hours from the delete REQUEST (`deleted_at`). */
 export const DELETE_UNDO_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** How long an immediate erase's own inline pass has its account to itself before the hourly sweep may retry it. */
+export const WAIVED_INLINE_GRACE_MS = 10 * 60 * 1000;
 
 /**
  * Accounts converged per sweep pass. The sweep rides the hourly tick and each
@@ -207,6 +211,8 @@ export type DeletionRequestOutcome =
       noticeSent: boolean;
       vaultsLocked: number;
       vaultsLockFailed: number;
+      /** True when the holder explicitly waived the 24-hour undo window (T-751 Step 3). */
+      immediate?: boolean;
     }
   | { ok: false; status: number; error: string; message: string };
 
@@ -217,6 +223,13 @@ export type DeletionRequestOutcome =
  * operator-filed deletion gets exactly the same hold, tombstone, severance,
  * vault lock, 24-hour undo window and notice email as a self-service one.
  * `actor` only changes the audit row and the log line.
+ *
+ * When `opts.immediate` is true (T-751 Step 3, self-service immediate erase):
+ *   - operator accounts are refused (409), matching `/ops/account-delete`;
+ *   - `users.delete_waived_at` is stamped alongside `deleted_at` so any retry
+ *     on the hourly sweep treats the account as due immediately;
+ *   - NO undo token is minted (`delete_undo_hash = NULL`) and NO undo email is
+ *     sent (the zero-leftover receipt email goes out once the sweep converges).
  */
 export async function requestAccountDeletion(
   env: Env,
@@ -232,15 +245,26 @@ export async function requestAccountDeletion(
     /** false = do not mail the holder (the ops door: they asked in writing and
      *  the operator replies by hand). `sender` still carries operator alerts. */
     notifyHolder?: boolean;
+    /** true = waive the 24-hour undo window (T-751 Step 3 self-service immediate erase). */
+    immediate?: boolean;
   },
 ): Promise<DeletionRequestOutcome> {
   const { sender, overrides, actor } = opts;
+  const immediate = opts.immediate === true;
   const fail = (status: number, error: string, message: string): DeletionRequestOutcome => ({
     ok: false,
     status,
     error,
     message,
   });
+
+  if (immediate && user.role === "operator") {
+    return fail(
+      409,
+      "operator_account",
+      "An operator account cannot be erased immediately this way. Nothing was deleted.",
+    );
+  }
 
   // 1. The reversible hold, before anything durable.
   const stripe = stripeFor(env, overrides);
@@ -269,8 +293,9 @@ export async function requestAccountDeletion(
   // 2. The tombstone — the durable fact that makes the account deleted.
   const now = deps.now?.() ?? new Date();
   const nowIso = now.toISOString();
-  const undoToken = randomBase64url(32);
-  const undoHash = await sha256Hex(undoToken);
+  const undoToken = immediate ? "" : randomBase64url(32);
+  const undoHash = immediate ? null : await sha256Hex(undoToken);
+  const waivedAt = immediate ? nowIso : null;
   let changed = 0;
   try {
     const res = await env.DB
@@ -282,9 +307,9 @@ export async function requestAccountDeletion(
       // module (an operator SQL restore, say). Without it, such an account
       // would re-delete straight into an unrestorable state.
       .prepare(
-        "UPDATE users SET deleted_at = ?, delete_undo_hash = ?, delete_purge_claimed_at = NULL WHERE id = ? AND deleted_at IS NULL",
+        "UPDATE users SET deleted_at = ?, delete_undo_hash = ?, delete_purge_claimed_at = NULL, delete_waived_at = ? WHERE id = ? AND deleted_at IS NULL",
       )
-      .bind(nowIso, undoHash, user.id)
+      .bind(nowIso, undoHash, waivedAt, user.id)
       .run();
     changed = res.meta.changes ?? 0;
   } catch (err) {
@@ -400,11 +425,12 @@ export async function requestAccountDeletion(
     console.error(`event=account_delete_memberships_failed user=${user.id} error=${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 4. The notice, carrying the way back.
-  const purgeAt = new Date(now.getTime() + DELETE_UNDO_WINDOW_MS);
-  const undoUrl = `${deps.issuer}/account/undo-delete?token=${encodeURIComponent(undoToken)}`;
+  // 4. The notice, carrying the way back (skipped when immediate: no undo window,
+  //    no undo token, and the receipt email goes out once the sweep reaches zero).
+  const purgeAt = immediate ? now : new Date(now.getTime() + DELETE_UNDO_WINDOW_MS);
+  const undoUrl = immediate ? "" : `${deps.issuer}/account/undo-delete?token=${encodeURIComponent(undoToken)}`;
   let noticeSent = false;
-  if (sender && opts.notifyHolder !== false) {
+  if (!immediate && sender && opts.notifyHolder !== false) {
     // TRANSPORT NOTE: this rides `sendOps` — plain text, no List-Unsubscribe
     // headers, which is CORRECT for a transactional deletion notice (an
     // unsubscribable "your account is closing" email would be a bug). What it
@@ -449,6 +475,7 @@ export async function requestAccountDeletion(
     userId: user.id,
     note: {
       ...(opts.writtenRequest !== undefined ? { written_request: opts.writtenRequest } : {}),
+      ...(immediate ? { immediate: true } : {}),
       notice_sent: noticeSent,
       vaults_locked: vaultsLocked,
       vaults_lock_failed: vaultsLockFailed,
@@ -456,17 +483,18 @@ export async function requestAccountDeletion(
     now,
   });
   console.log(
-    `event=account_delete_requested user=${user.id} actor=${actor} purge_at=${purgeAt.toISOString()} notice_sent=${noticeSent} vaults_locked=${vaultsLocked} vaults_lock_failed=${vaultsLockFailed}`,
+    `event=account_delete_requested user=${user.id} actor=${actor} immediate=${immediate} purge_at=${purgeAt.toISOString()} notice_sent=${noticeSent} vaults_locked=${vaultsLocked} vaults_lock_failed=${vaultsLockFailed}`,
   );
   return {
     ok: true,
     deletedAt: nowIso,
-    undoExpiresAt: purgeAt.toISOString(),
+    undoExpiresAt: immediate ? "" : purgeAt.toISOString(),
     undoToken,
     undoUrl,
     noticeSent,
     vaultsLocked,
     vaultsLockFailed,
+    ...(immediate ? { immediate: true } : {}),
   };
 }
 
@@ -524,8 +552,10 @@ async function resolveUndoToken(
   // held the real, unspent token for an account whose window has in fact
   // closed, so it tells that holder nothing they did not already have (the
   // module's stated no-oracle exception).
-  if (user.deletePurgeClaimedAt !== null) {
-    console.log(`event=account_undo_lost_to_purge user=${user.id} claimed_at=${user.deletePurgeClaimedAt}`);
+  if (user.deletePurgeClaimedAt !== null || user.deleteWaivedAt !== null) {
+    console.log(
+      `event=account_undo_lost_to_purge user=${user.id} claimed_at=${user.deletePurgeClaimedAt ?? "null"} waived_at=${user.deleteWaivedAt ?? "null"}`,
+    );
     return UNDO_EXPIRED;
   }
   return { ok: true, user, expiresAt: new Date(requestedAtMs + DELETE_UNDO_WINDOW_MS).toISOString() };
@@ -579,7 +609,7 @@ async function restoreAccount(
   // a sweep selected just before this line loses its exact-tombstone claim.
   const res = await env.DB
     .prepare(
-      "UPDATE users SET deleted_at = NULL, delete_undo_hash = NULL, delete_notice_sent_at = NULL WHERE id = ? AND deleted_at = ? AND delete_undo_hash = ? AND delete_purge_claimed_at IS NULL",
+      "UPDATE users SET deleted_at = NULL, delete_undo_hash = NULL, delete_notice_sent_at = NULL WHERE id = ? AND deleted_at = ? AND delete_undo_hash = ? AND delete_purge_claimed_at IS NULL AND delete_waived_at IS NULL",
     )
     .bind(user.id, user.deletedAt, user.deleteUndoHash)
     .run();
@@ -946,6 +976,8 @@ export interface AccountDeleteSweepSummary {
   /** Accounts that threw — counted apart from an orderly deferral, but a
    *  claimed one also takes an attempt (and pages past the threshold). */
   failed: number;
+  /** Populated for single-user (`onlyUserId`) immediate-erase passes once D1 rows are purged. */
+  receipt?: PurgeReceipt;
 }
 
 /**
@@ -968,9 +1000,11 @@ async function purgeAccountRows(
   db: D1Database,
   user: Pick<User, "id" | "email">,
   audit: D1PreparedStatement,
+  now: Date = new Date(),
 ): Promise<void> {
   const userId = user.id;
   const email = user.email.trim().toLowerCase();
+  const nowIso = now.toISOString();
   await db.batch([
     db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId),
     // T-414: an app key lives up to a year, and the vault knows it only by vault name, which a later account can
@@ -978,12 +1012,15 @@ async function purgeAccountRows(
     // its jti stays on the public revocation list until the key would have expired anyway.
     // NEVER delete an unexpired, revoked app-key row anywhere else (a cleanup job, a retention sweep): the vault
     // knows the key only by vault name, and that row is what keeps it refused if the name is reused.
+    // Scrub user-identifying columns (`subject`, `scopes`, `permissions`) on detach (T-751 Step 3): the revocation
+    // list reads only `jti`, `revoked_at` and `expires_at`, so keeping vault names or `account:<userId>:` in
+    // `scopes` left real PII/residue behind in `buildPurgeReport`.
     db
       .prepare(
-        `UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?), user_id = NULL
+        `UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?), user_id = NULL, subject = NULL, scopes = '', permissions = NULL
           WHERE user_id = ? AND created_via = 'app_key' AND expires_at > ?`,
       )
-      .bind(new Date().toISOString(), userId, new Date().toISOString()),
+      .bind(nowIso, userId, nowIso),
     db.prepare("DELETE FROM tokens WHERE user_id = ?").bind(userId),
     // T-414: the account's app keys (named rows of the tokens above) and its linked Nostr keys, so a key it
     // linked can't sign in as whoever claims a reused id, and a freed npub can own another account.
@@ -1082,17 +1119,26 @@ export async function runAccountDeleteSweep(
     waiveWindow?: boolean;
     /** The ops door's written-request reference, onto the purge audit row. */
     writtenRequest?: string;
+    /** false = do not mail a zero-leftover purge receipt (the ops door replies by hand). */
+    notifyHolder?: boolean;
   },
 ): Promise<AccountDeleteSweepSummary> {
   // `onlyUserId` scopes the pass to one account — the staging proof hook
   // (`/__test/account-delete/sweep`) uses it so a test run never purges
   // anyone else's expired account early. The cron never sets it.
   const only = overrides?.onlyUserId;
-  // `waiveWindow` (T-328, /ops/account-delete): the account holder asked in
-  // writing, so there is no undo to wait for. Honoured ONLY with `onlyUserId`,
-  // so it can never widen a pass beyond the one account it names.
+  // `waiveWindow` (T-328, /ops/account-delete; T-751 Step 3, immediate erase):
+  // the account holder waived the 24-hour undo window. Honoured ONLY with
+  // `onlyUserId`, so it can never widen a pass beyond the one account it names.
+  // Independently, any tombstoned row with `delete_waived_at IS NOT NULL` is
+  // treated as due immediately on every sweep (including hourly cron retries
+  // after a transient failure).
   const waived = only !== undefined && overrides?.waiveWindow === true;
   const cutoff = (waived ? now : new Date(now.getTime() - DELETE_UNDO_WINDOW_MS)).toISOString();
+  // A waived row is due at once for a pass that names it (the inline erase), and for any other pass only after
+  // WAIVED_INLINE_GRACE_MS, so the hourly tick never claims a row the inline pass is still erasing (two purges,
+  // two receipts). The claim CAS alone can't tell two passes apart: both see the same tombstone.
+  const waivedCutoff = (waived ? now : new Date(now.getTime() - WAIVED_INLINE_GRACE_MS)).toISOString();
   const res = await env.DB
     .prepare(
       // `deleted_at` rides along because the claim below CASes on its exact
@@ -1101,20 +1147,21 @@ export async function runAccountDeleteSweep(
       // account this sweep keeps deferring must not hold a slot ahead of one
       // it has never tried, or a cap's worth of wedged accounts would block
       // every later deletion forever (and those never alert: 0 attempts).
-      `SELECT id, deleted_at FROM users
-       WHERE deleted_at IS NOT NULL AND deleted_at <= ?${only !== undefined ? " AND id = ?" : ""}
+      `SELECT id, deleted_at, delete_waived_at FROM users
+       WHERE deleted_at IS NOT NULL AND (deleted_at <= ? OR delete_waived_at <= ?)${only !== undefined ? " AND id = ?" : ""}
        ORDER BY delete_purge_attempts ASC, deleted_at ASC LIMIT ?`,
     )
-    .bind(...(only !== undefined ? [cutoff, only] : [cutoff]), ACCOUNT_DELETE_SWEEP_CAP)
-    .all<{ id: string; deleted_at: string }>();
+    .bind(...(only !== undefined ? [cutoff, waivedCutoff, only] : [cutoff, waivedCutoff]), ACCOUNT_DELETE_SWEEP_CAP)
+    .all<{ id: string; deleted_at: string; delete_waived_at: string | null }>();
   const due = res.results ?? [];
   const summary: AccountDeleteSweepSummary = { due: due.length, purged: 0, deferred: 0, skipped: 0, failed: 0 };
 
-  for (const { id: userId, deleted_at: tombstone } of due) {
+  for (const { id: userId, deleted_at: tombstone, delete_waived_at: waivedAt } of due) {
     let claimed: User | null = null;
     try {
       const user = await getUserById(env.DB, userId);
       if (!user) continue; // Raced with another pass — already gone.
+      const rowWaived = waivedAt !== null || user.deleteWaivedAt !== null;
 
       // 0. THE CLAIM — before billing, before storage, before anything this
       //    module cannot take back. Everything below is irreversible or
@@ -1165,7 +1212,9 @@ export async function runAccountDeleteSweep(
       let storageConverged = true;
       let vaultsDestroyed = 0;
       let r2ObjectsDeleted = 0;
-      for (const vault of await listVaultsForOwner(env.DB, userId)) {
+      const ownedVaults = await listVaultsForOwner(env.DB, userId);
+      const ownedVaultNames = ownedVaults.map((v) => v.name);
+      for (const vault of ownedVaults) {
         let outcome: Awaited<ReturnType<typeof readDestroyOutcome>>;
         try {
           outcome = await readDestroyOutcome(await callVaultDestroy(env.DB, deps, userId, vault.name));
@@ -1191,7 +1240,9 @@ export async function runAccountDeleteSweep(
 
       // 3. The account. Vault counts here are THIS pass's; a deferred earlier
       //    pass may already have destroyed some (their D1 rows went with them).
+      const auditId = randomBase64url(16);
       const audit = await auditStatement(env.DB, {
+        id: auditId,
         actor: "sweep",
         action: "purged",
         userId,
@@ -1203,16 +1254,68 @@ export async function runAccountDeleteSweep(
           stripe_customer_deleted: hadStripeCustomer,
           vaults_destroyed: vaultsDestroyed,
           r2_objects_deleted: r2ObjectsDeleted,
-          ...(waived ? { undo_window_waived: true } : {}),
+          ...(waived || rowWaived ? { undo_window_waived: true } : {}),
           ...(overrides?.writtenRequest !== undefined ? { written_request: overrides.writtenRequest } : {}),
         },
         now,
       });
-      await purgeAccountRows(env.DB, user, audit);
+      await purgeAccountRows(env.DB, user, audit, now);
       summary.purged++;
       console.log(
         `event=account_purged user=${userId} vaults_destroyed=${vaultsDestroyed} r2_objects_deleted=${r2ObjectsDeleted} stripe_customer_deleted=${hadStripeCustomer}`,
       );
+
+      // 4. Self-service immediate-erase receipt (T-751 Step 3): verify leftovers
+      //    across every D1 table using the shared helper and mail the plain
+      //    receipt (NO undo link) only once every confirmed count is zero.
+      //    Runs both on the inline immediate-erase pass AND on any later hourly
+      //    retry pass that finishes a deferred immediate erase.
+      if (rowWaived && overrides?.notifyHolder !== false) {
+        try {
+          const verified = await verifyPurge(env.DB, {
+            email: user.email,
+            userId: user.id,
+            ownerId: user.ownerId,
+            vaults: ownedVaultNames,
+          });
+          const receipt = buildPurgeReceipt(verified, {
+            erasedAt: now.toISOString(),
+            referenceId: auditId,
+            billingStopped: hadStripeCustomer || hadStripeSubscription,
+          });
+          if (receipt.allZero && overrides?.sender) {
+            receipt.emailSent = await sendPurgeReceiptEmail(overrides.sender, user.email, receipt);
+          }
+          if (!receipt.allZero) {
+            // The account row is gone, so no later pass will look again: a person has to clear these by hand.
+            await raiseOpsAlert(env, overrides?.sender, {
+              key: `account-purge-leftovers:${auditId}`,
+              subject: `immediate erase left ${receipt.leftovers.rows_total} rows behind`,
+              text: [
+                `An immediate account erase purged the account, but the leftover check still found rows.`,
+                ``,
+                `  reference: ${auditId}`,
+                `  tables:    ${Object.entries(receipt.leftovers.tables).map(([t, n]) => `${t}=${n}`).join(", ")}`,
+                ``,
+                `Clear them, then mail the holder their receipt by hand.`,
+              ].join("\n"),
+              now,
+            });
+          }
+          if (only !== undefined) {
+            summary.receipt = receipt;
+          }
+        } catch (receiptErr) {
+          const detail = receiptErr instanceof Error ? receiptErr.message : String(receiptErr);
+          console.error(`event=account_purge_receipt_failed user=${userId} error=${detail}`);
+          await raiseOpsAlert(env, overrides?.sender, {
+            key: `account-purge-leftovers:${auditId}`,
+            subject: "immediate erase purged, but its leftover check failed",
+            text: `An immediate account erase purged the account, but the leftover check threw (${detail}).\n\n  reference: ${auditId}\n\nRun the purge report by hand, then mail the holder their receipt.`,
+            now,
+          }).catch(() => undefined);
+        }
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(`event=account_purge_failed user=${userId} error=${message}`);

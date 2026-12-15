@@ -134,12 +134,13 @@ async function denyUnownedVaultMint(
  * Closed-account mint gate, applied in BOTH mint paths (code redemption and
  * refresh rotation). A subject whose account carries the deletion tombstone
  * (`users.deleted_at`, migration 0023) or is SUSPENDED (`users.suspended_at`,
- * migration 0011) — or whose row is gone — gets no new token, answered
- * `400 invalid_grant` like any other grant that can no longer be used
- * (RFC 6749 §5.2). Suspension already refuses every other mint (sign-in,
- * magic link, 2FA, account MCP); without it here a connected app's refresh
- * token kept rotating, so a suspended account's apps never lost vault access.
- * Nothing is revoked, so un-suspending lets the same apps refresh again.
+ * migration 0011) — or whose row is gone — gets no new token.
+ *
+ * On `refresh_token` from Parachute's own app (`parachute-web`), a tombstoned
+ * account answers `400 account_deleted` (T-751 Step 3, §5.2) so the App can
+ * tell account deletion from an ordinary expired or revoked grant. Every other
+ * client, suspended accounts and `authorization_code` redemptions keep
+ * `400 invalid_grant` (RFC 6749 §5.2).
  *
  * This is what makes "deleting an account severs auth immediately" true at
  * the token endpoint. The delete request also drops the account's unredeemed
@@ -149,10 +150,33 @@ async function denyUnownedVaultMint(
  * the whole 24-hour window. Undo clears `deleted_at`, so a restored account
  * mints again; whatever the delete did revoke stays revoked.
  */
-async function denyClosedAccountMint(db: D1Database, userId: string): Promise<Response | null> {
+async function denyClosedAccountMint(
+  db: D1Database,
+  userId: string,
+  opts: { ownAppRefresh?: boolean } = {},
+): Promise<Response | null> {
   const user = await getUserById(db, userId);
   if (user && user.deletedAt === null && user.suspendedAt === null) return null;
+  if (opts.ownAppRefresh === true && (!user || user.deletedAt !== null)) {
+    return jsonResponse({ error: "account_deleted", error_description: "account has been deleted" }, 400);
+  }
   return jsonResponse({ error: "invalid_grant", error_description: "account is closed" }, 400);
+}
+
+/**
+ * T-751 Step 3 (§5.2): check whether a refresh token's account is tombstoned or
+ * deleted BEFORE the `row.revokedAt` branch in `handleTokenRefresh`. Account
+ * deletion revokes all token rows in the same request as writing `deleted_at`,
+ * so checking revocation first would mask `account_deleted` as `invalid_grant`.
+ * Suspended accounts (`suspended_at` without `deleted_at`) return null here and
+ * fall through to `denyClosedAccountMint`'s `invalid_grant`.
+ */
+async function denyDeletedAccountRefresh(db: D1Database, client: OAuthClient, userId: string): Promise<Response | null> {
+  // Only Parachute's own app learns the reason; every other client keeps RFC 6749's `invalid_grant`.
+  if (!isOwnWebClient(client)) return null;
+  const user = await getUserById(db, userId);
+  if (user && user.deletedAt === null) return null;
+  return jsonResponse({ error: "account_deleted", error_description: "account has been deleted" }, 400);
 }
 
 /** A `400 invalid_scope` refusal — the single shape every account-mint gate uses. */
@@ -459,6 +483,8 @@ async function handleTokenRefresh(
     );
   }
   const now = deps.now?.() ?? new Date();
+  const deletedDenied = await denyDeletedAccountRefresh(db, client, row.userId);
+  if (deletedDenied) return deletedDenied;
   if (row.revokedAt) {
     // Replay of an already-rotated token. One-generation grace (hub#685):
     //   (a) WINDOW — revoked within the last REFRESH_GRACE_MS, and
@@ -505,7 +531,7 @@ async function rotateAndRespond(
   now: Date,
 ): Promise<Response> {
   const refreshUserId = row.userId ?? "";
-  const closedDenied = await denyClosedAccountMint(db, refreshUserId);
+  const closedDenied = await denyClosedAccountMint(db, refreshUserId, { ownAppRefresh: isOwnWebClient(client) });
   if (closedDenied) return closedDenied;
   const ownershipDenied = await denyUnownedVaultMint(db, refreshUserId, row.scopes, client, deps, { softDeletedOwned: true });
   if (ownershipDenied) return ownershipDenied;
@@ -557,6 +583,8 @@ async function rotateAndRespond(
     // review: an in-flight refresh must not outlive a Disconnect). Kill the
     // replacement we just inserted and refuse, so no live token survives.
     await db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ?").bind(now.toISOString(), access.jti).run();
+    const deletedDenied = await denyDeletedAccountRefresh(db, client, refreshUserId);
+    if (deletedDenied) return deletedDenied;
     return jsonResponse({ error: "invalid_grant", error_description: "refresh_token revoked" }, 400);
   }
   const vault = singleVaultName(row.scopes);
