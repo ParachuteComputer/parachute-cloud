@@ -9,6 +9,9 @@
  *   POST   /account/push/devices/:id/test    a real test push → { status: sent | refused | unreachable }, 6 an hour
  *   GET    /account/push/mutes               { mutes }
  *   PUT    /account/push/mutes               { vault, source? }  mute a vault ('' or no source) or one source in it
+ *                                            (source: the label the app's inbox gives the sender, as a box's hub keys
+ *                                            it; the label a push showed, or the via `key:<name>`, match too:
+ *                                            push-send.ts muteNames)
  *   DELETE /account/push/mutes               { vault, source? }  unmute
  *
  * ONLY PARACHUTE'S OWN APP may call them (plan §5.4): otherwise an AI connector holding the person's token could
@@ -216,7 +219,7 @@ export async function routeAccountPush(db: D1Database, req: Request, deps: PushR
     const source = b?.source === undefined || b?.source === null ? "" : b.source;
     if (typeof vault !== "string" || vault.length < 1 || vault.length > 128) return err(400, "invalid_request", "vault: the vault's name", { field: "vault" });
     if (typeof source !== "string" || source.length > 96) {
-      return err(400, "invalid_request", "source: the sender as its records name it (key:<name>), at most 96 characters ('' for the whole vault)", { field: "source" });
+      return err(400, "invalid_request", "source: the sender as a push names it, at most 96 characters ('' for the whole vault)", { field: "source" });
     }
     const vaultId = await vaultIdFor(db, who.userId, vault);
     if (!vaultId) return err(404, "not_found", "no such vault of yours", { field: "vault" });

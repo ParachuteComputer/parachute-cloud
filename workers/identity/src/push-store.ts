@@ -188,10 +188,12 @@ export async function listMutes(db: D1Database, userId: string): Promise<{ vault
   return r.results ?? [];
 }
 
-/** Whether `userId` muted the whole vault, or this source in it. */
-export async function isMuted(db: D1Database, userId: string, vaultId: string, source: string): Promise<boolean> {
+/** Whether `userId` muted the whole vault, or this source in it (any of the names a mute may hold for it). */
+export async function isMuted(db: D1Database, userId: string, vaultId: string, sources: string[]): Promise<boolean> {
+  const names = sources.filter((s) => s.length > 0);
+  const any = names.length ? ` OR source IN (${names.map(() => "?").join(", ")})` : "";
   return !!(await db
-    .prepare("SELECT 1 FROM push_mutes WHERE user_id = ? AND vault_id = ? AND (source = '' OR source = ?)")
-    .bind(userId, vaultId, source)
+    .prepare(`SELECT 1 FROM push_mutes WHERE user_id = ? AND vault_id = ? AND (source = ''${any})`)
+    .bind(userId, vaultId, ...names)
     .first());
 }
