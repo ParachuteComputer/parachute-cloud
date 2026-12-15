@@ -111,7 +111,8 @@ export interface DrainDeps {
   /** The sender; null when this vault has none bound (then nothing is sent and the outbox is emptied). */
   sender: PushSender | null;
   now?: () => number;
-  /** False once the vault was destroyed (or an import took it) during the hand-over: then nothing is written. */
+  /** False once the vault was destroyed, or an import took it, during the hand-over: then no entry is written back
+   *  (the entries handed over are deleted, so nothing already sent goes again). */
   stillHere?: () => boolean;
 }
 
@@ -194,7 +195,10 @@ export async function drainOutbox(deps: DrainDeps): Promise<DrainResult> {
       console.warn(`event=push_handover_failed error=${e instanceof Error ? e.name : "unknown"} entries=${handed.length}`);
       answer = null;
     }
-    if (deps.stillHere && !deps.stillHere()) return { ...out, handed: handed.length, next: null };
+    if (deps.stillHere && !deps.stillHere()) {
+      await deps.storage.delete(handed.map((h) => h.key)).catch(() => 0);
+      return { ...out, handed: handed.length, next: null };
+    }
     const retry = new Set<string>();
     if (answer === null) for (const h of handed) retry.add(`${h.entry.kind}:${h.entry.id}`);
     else if (answer.pushing) for (const r of answer.results ?? []) if (r.retry) retry.add(`${r.kind}:${r.id}`);

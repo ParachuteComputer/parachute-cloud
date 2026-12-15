@@ -5606,6 +5606,7 @@ export class VaultDO extends DurableObject {
     if (this.destroyed || this.importRun) return null;
     if (this.pushDraining) return Date.now() + 5_000;
     this.pushDraining = true;
+    const generation = this.importGeneration;
     try {
       const r = await drainOutbox({
         storage: this.ctx.storage as never,
@@ -5613,7 +5614,8 @@ export class VaultDO extends DurableObject {
         getNote: (id) => this.store.getNote(id),
         resolveTarget: async (ref) => (await this.store.getNote(ref))?.id ?? (await this.store.getNoteByPath(ref))?.id ?? null,
         sender: this.pushSender(),
-        stillHere: () => !this.destroyed && !this.importRun,
+        // an import that started, or ran, during the hand-over (alarmMustYield's test) replaced what was queued
+        stillHere: () => !this.alarmMustYield(generation),
       });
       if (r.handed > 0 || r.dropped > 0) console.log(`event=push_drain handed=${r.handed} retried=${r.retried} dropped=${r.dropped}`);
       return r.next;

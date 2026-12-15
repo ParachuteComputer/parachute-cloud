@@ -302,24 +302,28 @@ describe("the hand-over in flight", () => {
     expect(alarm).toBeGreaterThanOrEqual(Date.now() + 3_000);
   });
 
-  it("a vault destroyed during the hand-over gets nothing written back", async () => {
-    const { v, t } = await heldVault("pob-gone");
-    await notify(v, t, { title: "Then the vault went" });
-    const entry = await inDO(v, async (inst) => {
-      inst.testPushSender = {
-        async deliver(req: { events: any[] }) {
-          inst.destroyed = true; // the delete purge reached the object while the RPC was out
-          return { pushing: true, results: req.events.map((e) => ({ id: e.id, kind: e.kind, retry: true })) };
-        },
-      };
-      inst.pushDraining = false;
-      await inst.drainPushOutbox(v);
-      inst.destroyed = false;
-      const [[, e]] = [...(await inst.ctx.storage.list({ prefix: OUTBOX_PREFIX })).entries()] as [string, OutboxEntry][];
-      return e;
+  for (const [what, during] of [
+    ["destroyed", (inst: any) => void (inst.destroyed = true)],
+    ["imported (an import ran and ended)", (inst: any) => void inst.importGeneration++],
+  ] as const) {
+    it(`a vault ${what} during the hand-over gets no retry written back, and what was handed isn't sent again`, async () => {
+      const { v, t } = await heldVault("pob-gone");
+      await notify(v, t, { title: "Then the vault changed" });
+      const left = await inDO(v, async (inst) => {
+        inst.testPushSender = {
+          async deliver(req: { events: any[] }) {
+            during(inst);
+            return { pushing: true, results: req.events.map((e) => ({ id: e.id, kind: e.kind, retry: true })) };
+          },
+        };
+        inst.pushDraining = false;
+        await inst.drainPushOutbox(v);
+        inst.destroyed = false;
+        return [...(await inst.ctx.storage.list({ prefix: OUTBOX_PREFIX })).values()] as OutboxEntry[];
+      });
+      expect(left).toEqual([]);
     });
-    expect(entry!.attempts).toBe(0); // no retry was written into the wiped object
-  });
+  }
 });
 
 describe("an import never sends what the replaced vault had queued", () => {
