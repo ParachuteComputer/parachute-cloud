@@ -6,8 +6,9 @@
  * record's words read at send time. For each event this module:
  *
  *   1. checks, now, that the person still reaches the vault (its owner, or a member in force), that the vault and
- *      the person's account are live, and that they didn't mute the vault or this source; a `low` notice is inbox
- *      only and makes no push;
+ *      the person's account are live, and, for a notice, that they didn't mute the vault or this source (a read
+ *      carries no words and only clears a notice already shown, so a mute made since never holds it back); a `low`
+ *      notice is inbox only and makes no push;
  *   2. for each of their devices, skips a quiet one (a push service said 429) and, for a `read`, a visible-only one
  *      (a browser must show every push it gets);
  *   3. shapes the payload with `@openparachute/push` (the app's own package, vendored in packages/push): the v2
@@ -184,7 +185,7 @@ export interface VaultPushEvent {
   source?: string | null;
   title?: string | null;
   body?: string | null;
-  /** The target record's id, when it has one. */
+  /** What the notification points at: a note's id, but also a path or a title (words), so only a ULID reaches `at`. */
   target?: string | null;
   group?: string | null;
   priority?: "low" | "normal" | "high";
@@ -196,7 +197,9 @@ export interface VaultRef {
 }
 
 const TOKEN = /^[A-Za-z0-9_-]{1,64}$/;
-const AT = /^[A-Za-z0-9_-]{1,200}$/;
+/** A note's id (a ULID): the only target a push names in `at`, which rides at every detail, `none` too (as a box's,
+ *  parachute-core push-deliver.ts NOTE_ID). */
+const NOTE_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
 async function hashToken(...parts: string[]): Promise<string> {
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(parts.join("\u0000")));
@@ -213,7 +216,7 @@ export async function vaultEnvelope(ev: VaultPushEvent, vault: VaultRef, label: 
   const thread = ev.group ? await hashToken("group", vault.vaultId, ev.source ?? "", ev.group) : id;
   const env: Envelope = { v: 2, kind: ev.kind, subject, to: ev.for, thread, id, ts: Math.floor(ev.ts / 1000) };
   if (ev.kind === "notice") {
-    if (ev.target && AT.test(ev.target)) env.at = ev.target;
+    if (ev.target && NOTE_ID.test(ev.target)) env.at = ev.target;
     env.from = { name: label, vault: vault.name };
     if (ev.title) env.title = ev.title;
     if (ev.body) env.body = ev.body;
@@ -243,6 +246,39 @@ export async function sourceLabel(db: D1Database, source: string | null | undefi
   const squashed = shown.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g, "");
   if (squashed.startsWith("parachute") || squashed === "you" || squashed === "anapp") return `an app calling itself "${cut(shown, 40)}"`;
   return cut(shown, 64) || "An app";
+}
+
+/** The UTF-8 bytes of `s` up to `max`, cut between characters (parachute-core push-crypto.ts `cutUtf8`). */
+function cutUtf8(s: string, max: number): string {
+  const enc = new TextEncoder();
+  if (enc.encode(s).length <= max) return s;
+  let out = "";
+  let used = 0;
+  for (const ch of s) {
+    const n = enc.encode(ch).length;
+    if (used + n > max) break;
+    out += ch;
+    used += n;
+  }
+  return out;
+}
+
+/**
+ * The names a mute of one source may hold for a write stamp's via: the label the app's inbox gives it and writes on
+ * "Mute this source" (the box's rule, parachute-core push-deliver.ts `sourceLabel` without its key table: a key's own
+ * name, cut to 80 bytes), and the via itself (`key:<name>`, what this route first documented). Never the label a push
+ * shows here, which may be an OAuth app's self-chosen name: registration is open, so an app could take a key's name.
+ */
+export function muteNames(source: string | null | undefined): string[] {
+  const via = typeof source === "string" ? source.trim() : "";
+  let inbox = "An app";
+  if (via.startsWith("key:") && via.length > 4) {
+    const name = via.slice(4);
+    const label = cutUtf8(name, 80);
+    const squashed = label.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g, "");
+    inbox = squashed.startsWith("parachute") || squashed === "you" || squashed === "anapp" ? `an app calling itself "${cutUtf8(name, 70)}"` : label;
+  }
+  return via && via !== inbox ? [inbox, via] : [inbox];
 }
 
 /** The browser notification's title: the frame, `<source> · <vault>` (only the app's name at detail `none`). */
@@ -374,10 +410,11 @@ export async function deliverVaultEvent(deps: SendDeps, vaultName: string, ev: V
   const reach = await reachesVault(deps.db, ev.for, vaultName);
   if (!reach.ok) return { ...out, skipped: reach.why };
   if (ev.kind === "notice" && ev.priority === "low") return { ...out, skipped: "low" };
-  if (await isMuted(deps.db, ev.for, reach.vault.vaultId, typeof ev.source === "string" ? ev.source : "")) return { ...out, skipped: "muted" };
+  const label = await sourceLabel(deps.db, ev.source, ev.for);
+  // A read shows nothing and only clears a notification already shown, so a mute made since never holds it back.
+  if (ev.kind !== "read" && (await isMuted(deps.db, ev.for, reach.vault.vaultId, muteNames(ev.source)))) return { ...out, skipped: "muted" };
   const devices = await listDevices(deps.db, ev.for, now);
   if (devices.length === 0) return { ...out, skipped: "no_devices" };
-  const label = await sourceLabel(deps.db, ev.source, ev.for);
   const env = await vaultEnvelope(ev, reach.vault, label);
   const quiet = devices.filter((d) => (d.quiet_until ?? 0) > now).length;
   const due = devices.filter((d) => !((d.quiet_until ?? 0) > now || (ev.kind === "read" && d.visible_only === 1)));
