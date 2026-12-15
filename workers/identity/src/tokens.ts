@@ -122,15 +122,6 @@ export interface SignedAccessToken {
 }
 
 /**
- * Is `sub` someone other than the owner of the vault this token is for (T-476, the fresh-eyes review's finding 2)?
- * Then the token says so in a top-level `member: true`, and the vault lets its holder read and write at its level but
- * not shape the vault: no new type or field, no description (core type-write.ts; the vault reads the claim with core
- * write-stamp.ts parseMemberClaim). Decided here, the one place every access token is signed, from the vault's row
- * alone, so no mint path (OAuth, a refresh, the account door's forward, a guest from another door) can leave it out
- * and no caller can set or clear it. A vault with no row is nobody's: its token is a member's too.
- * Only a vault token (`aud` = `vault.<name>`) carries it; the account token reaches no vault by itself.
- */
-/**
  * T-668: the top-level `person` claim, the account this token signs in as: a vault writes a `parachute/notification`
  * for it (core notifications.ts; the vault reads it with core write-stamp.ts parsePersonClaim, which refuses one that
  * isn't `sub`). Stamped `person: sub` whenever `sub` is a user, as the box's hub does (parachute-core hub jwt-sign.ts);
@@ -140,6 +131,15 @@ async function subjectIsUser(db: D1Database, sub: string): Promise<boolean> {
   return !!(await db.prepare("SELECT 1 FROM users WHERE id = ?").bind(sub).first());
 }
 
+/**
+ * Is `sub` someone other than the owner of the vault this token is for (T-476, the fresh-eyes review's finding 2)?
+ * Then the token says so in a top-level `member: true`, and the vault lets its holder read and write at its level but
+ * not shape the vault: no new type or field, no description (core type-write.ts; the vault reads the claim with core
+ * write-stamp.ts parseMemberClaim). Decided here, the one place every access token is signed, from the vault's row
+ * alone, so no mint path (OAuth, a refresh, the account door's forward, a guest from another door) can leave it out
+ * and no caller can set or clear it. A vault with no row is nobody's: its token is a member's too.
+ * Only a vault token (`aud` = `vault.<name>`) carries it; the account token reaches no vault by itself.
+ */
 async function subjectIsMember(db: D1Database, sub: string, audience: string): Promise<boolean> {
   if (!audience.startsWith("vault.")) return false;
   const row = await db

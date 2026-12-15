@@ -3310,9 +3310,17 @@ export class VaultDO extends DurableObject {
       await this.ctx.storage.delete(WRITTEN_SINCE_IMPORT_KEY);
       this.writtenSinceImport = false;
       await this.putImportState({ kind, state: "running" });
-      const res = await replay();
-      // T-668 3.1: an imported or restored vault never sends what was queued in the vault it replaced.
-      await clearOutbox(this.ctx.storage as never);
+      let res: Response;
+      try {
+        res = await replay();
+      } catch (err) {
+        // A replay that threw may have replaced part of the vault: what was queued for the old one goes.
+        await clearOutbox(this.ctx.storage as never).catch(() => {});
+        throw err;
+      }
+      // T-668 3.1: an imported or restored vault never sends what was queued in the vault it replaced; a refused one
+      // (the vault unchanged) keeps its reminders.
+      if (res.ok) await clearOutbox(this.ctx.storage as never);
       if (!res.ok) await this.putImportState({ kind, state: "failed", error_type: `status_${res.status}` });
       return res;
     } catch (err) {
@@ -5561,6 +5569,7 @@ export class VaultDO extends DurableObject {
    * whose arm is lost is still sent on the next wake for any reason.
    */
   private async armAt(t: number): Promise<void> {
+    if (this.destroyed) return;
     try {
       const existing = await this.ctx.storage.getAlarm();
       const at = Math.max(t, Date.now());
@@ -5604,6 +5613,7 @@ export class VaultDO extends DurableObject {
         getNote: (id) => this.store.getNote(id),
         resolveTarget: async (ref) => (await this.store.getNote(ref))?.id ?? (await this.store.getNoteByPath(ref))?.id ?? null,
         sender: this.pushSender(),
+        stillHere: () => !this.destroyed && !this.importRun,
       });
       if (r.handed > 0 || r.dropped > 0) console.log(`event=push_drain handed=${r.handed} retried=${r.retried} dropped=${r.dropped}`);
       return r.next;
@@ -5964,7 +5974,9 @@ export class VaultDO extends DurableObject {
       // T-668 3.1: the notification outbox's earliest entry (a reminder's deliver_at, a retry) wakes the vault too,
       // read now: a notification written during this wake armed its own alarm, which the setAlarm below replaces.
       const pushNext = await earliestDue(this.ctx.storage as never);
-      if (pushNext !== null) soonest = Math.min(soonest, Math.max(pushNext, now));
+      // While a write's own drain is handing entries over they still read as due: wake a little later, not at once
+      // again and again until the hand-over ends (it re-arms for what is left itself).
+      if (pushNext !== null) soonest = Math.min(soonest, Math.max(pushNext, this.pushDraining ? now + 5_000 : now));
       if (!Number.isFinite(soonest)) return; // no queue has anything pending
       await this.ctx.storage.setAlarm(soonest);
     } catch (e) {

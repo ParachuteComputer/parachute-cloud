@@ -312,19 +312,22 @@ export async function sendToDevice(deps: SendDeps, device: PushDevice, env: Enve
       return res;
     }) as typeof fetch,
   });
+  // The push service's answer decides the outcome; a D1 fault in the bookkeeping after it never turns a delivered
+  // push into a retry (which would deliver it again).
+  const book = (p: Promise<unknown>) => p.catch((e) => console.error(`event=push_bookkeeping_failed error=${e instanceof Error ? e.name : "unknown"}`));
   if (r.outcome === "delivered") {
-    await markDeviceOk(deps.db, device.id, now);
+    await book(markDeviceOk(deps.db, device.id, now));
     return "sent";
   }
   if (r.outcome === "gone") {
-    await removeDevice(deps.db, device.id);
+    await book(removeDevice(deps.db, device.id));
     return "refused";
   }
   if (r.status === 429) {
-    await quietDevice(deps.db, device.id, now + retryAfterMs(retryAfter, now));
+    await book(quietDevice(deps.db, device.id, now + retryAfterMs(retryAfter, now)));
     return "unreachable";
   }
-  await markDeviceFailed(deps.db, device.id);
+  await book(markDeviceFailed(deps.db, device.id));
   return r.outcome === "retryable" ? "unreachable" : "refused";
 }
 
@@ -376,6 +379,7 @@ export async function deliverVaultEvent(deps: SendDeps, vaultName: string, ev: V
   if (devices.length === 0) return { ...out, skipped: "no_devices" };
   const label = await sourceLabel(deps.db, ev.source, ev.for);
   const env = await vaultEnvelope(ev, reach.vault, label);
+  const quiet = devices.filter((d) => (d.quiet_until ?? 0) > now).length;
   const due = devices.filter((d) => !((d.quiet_until ?? 0) > now || (ev.kind === "read" && d.visible_only === 1)));
   out.passed = devices.length - due.length;
   const urgency = ev.kind === "read" ? "normal" : ev.priority === "high" ? "high" : "normal";
@@ -389,7 +393,8 @@ export async function deliverVaultEvent(deps: SendDeps, vaultName: string, ev: V
     else if (r === "unreachable") out.unreachable++;
     else out.passed++;
   }
-  out.retry = out.sent === 0 && out.unreachable > 0;
+  // Nothing went out and a device couldn't take it now (unreachable, or quiet after a 429): the vault tries again.
+  out.retry = out.sent === 0 && (out.unreachable > 0 || quiet > 0);
   return out;
 }
 

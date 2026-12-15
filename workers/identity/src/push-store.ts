@@ -6,7 +6,7 @@
  *   push_devices  one push subscription of one person's device; an endpoint never moves between people
  *   push_mutes    a person's "don't push from this vault" (source '') or "from this source in this vault"
  *
- * The VAPID signing keys are not here: they are a secret of this worker (`PUSH_VAPID_KEYS`, push-keys.ts), so a D1
+ * The VAPID signing keys are not here: they are a secret of this worker (`PUSH_VAPID_KEYS`, push-send.ts pushConfig), so a D1
  * export never carries them.
  */
 import { b64u } from "@openparachute/push";

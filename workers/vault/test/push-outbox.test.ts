@@ -289,7 +289,54 @@ describe("the end-of-wake re-arm", () => {
   });
 });
 
+describe("the hand-over in flight", () => {
+  it("while a write's own drain runs, the re-arm waits a few seconds instead of firing at once again and again", async () => {
+    const { v, t } = await heldVault("pob-spin");
+    await notify(v, t, { title: "Due now" });
+    const alarm = await inDO(v, async (inst) => {
+      await inst.ctx.storage.deleteAlarm();
+      inst.pushDraining = true; // the write's drain is waiting on the sender
+      await inst.rearmFromPending(v, false, 0);
+      return inst.ctx.storage.getAlarm();
+    });
+    expect(alarm).toBeGreaterThanOrEqual(Date.now() + 3_000);
+  });
+
+  it("a vault destroyed during the hand-over gets nothing written back", async () => {
+    const { v, t } = await heldVault("pob-gone");
+    await notify(v, t, { title: "Then the vault went" });
+    const entry = await inDO(v, async (inst) => {
+      inst.testPushSender = {
+        async deliver(req: { events: any[] }) {
+          inst.destroyed = true; // the delete purge reached the object while the RPC was out
+          return { pushing: true, results: req.events.map((e) => ({ id: e.id, kind: e.kind, retry: true })) };
+        },
+      };
+      inst.pushDraining = false;
+      await inst.drainPushOutbox(v);
+      inst.destroyed = false;
+      const [[, e]] = [...(await inst.ctx.storage.list({ prefix: OUTBOX_PREFIX })).entries()] as [string, OutboxEntry][];
+      return e;
+    });
+    expect(entry!.attempts).toBe(0); // no retry was written into the wiped object
+  });
+});
+
 describe("an import never sends what the replaced vault had queued", () => {
+  it("a refused import leaves the vault, and its queued reminders, as they were", async () => {
+    const { v, t } = await heldVault("pob-impno");
+    await notify(v, t, { title: "Tomorrow", deliver_at: new Date(Date.now() + 86_400_000).toISOString() });
+    await inDO(v, async (inst) => void (inst.pushDraining = false));
+    const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin`, vaultScope: [v], clientId: FIRST_PARTY_CLIENT_ID });
+    const res = await SELF.fetch(`${base(v)}/api/internal/import`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/x-tar", "x-parachute-import-id": "imp-bad" },
+      body: toTar([{ name: "notes/a.md", bytes: new TextEncoder().encode("no vault.yaml here\n") }]),
+    });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect((await outbox(v)).length).toBe(1);
+  });
+
   it("the outbox is empty after an import", async () => {
     const { v, t } = await heldVault("pob-imp");
     await notify(v, t, { title: "Before the import" });

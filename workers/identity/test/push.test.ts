@@ -26,6 +26,7 @@ import { PUSH_TEST_MAX_PER_HOUR, routeAccountPush } from "../src/push-routes.ts"
 import { MAX_PUSH_DEVICES_PER_USER } from "../src/push-store.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { deleteVaultD1Rows } from "../src/vaults.ts";
+import { DRIP_CRON, handleScheduled } from "../src/ops.ts";
 import app from "../src/index.ts";
 import { ISSUER, REDIRECT_URI, db, deps, mintInitialPair, seedApprovedClient, seedOwnWebClient, seedUser, seedVault } from "./helpers.ts";
 
@@ -463,7 +464,8 @@ describe("delivery", () => {
     await call("DELETE", "/account/push/mutes", owner.token, { vault, source: "key:reminders" });
     expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { priority: "low" })] } as never, net.fetch)).results[0]!.skipped).toBe("low");
     await db().prepare("UPDATE push_devices SET quiet_until = ? WHERE id = ?").bind(Date.now() + 60_000, d.id).run();
-    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch)).results[0]).toMatchObject({ sent: 0, passed: 1 });
+    // quiet after a 429: nothing sent now, and the vault is asked to try again later rather than drop it
+    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch)).results[0]).toMatchObject({ sent: 0, passed: 1, retry: true });
     await call("DELETE", `/account/push/devices/${d.id}`, owner.token); // sign-out
     expect((await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch)).results[0]!.skipped).toBe("no_devices");
     expect(net.sent).toHaveLength(1);
@@ -477,6 +479,22 @@ describe("delivery", () => {
     const gone = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, pushService(() => new Response(null, { status: 404 })).fetch);
     expect(gone.results[0]).toMatchObject({ refused: 1, retry: false });
     expect(await row(d.id)).toBeNull();
+  });
+
+  test("a D1 fault after the push service accepted it never makes a delivered push a retry", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    await register(owner.token);
+    const real = (env as unknown as Env).DB;
+    const flaky = new Proxy(real, {
+      get(t, k) {
+        if (k === "prepare") return (sql: string) => (/^UPDATE push_devices SET last_ok_at/.test(sql) ? { bind: () => ({ run: async () => { throw new Error("D1 blip"); } }) } : real.prepare(sql));
+        const v = (t as any)[k];
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const out = await deliverBatch({ ...PENV, DB: flaky } as Env, { vault, events: [notice(owner.id)] } as never, pushService().fetch);
+    expect(out.results[0]).toMatchObject({ sent: 1, retry: false });
   });
 
   test("an event that isn't the outbox's shape is dropped, never sent", async () => {
@@ -515,6 +533,18 @@ describe("deleting leaves no push row", () => {
     expect(await count("push_devices")).toBe(0);
     await runAccountDeleteSweep(env as unknown as Env, { ...deps(), vaultFetch }, new Date(Date.now() + DELETE_UNDO_WINDOW_MS + 60_000), { onlyUserId: owner.id });
     expect([await count("push_devices"), await count("push_mutes")]).toEqual([0, 0]);
+  });
+
+  test("the hourly tick removes devices past their 60 days, and only those", async () => {
+    const p = await person();
+    const stale = await register(p.token);
+    const fresh = await register(p.token);
+    await db().prepare("UPDATE push_devices SET renewed_at = 1, expires_at = 2 WHERE id = ?").bind(stale.id).run();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await handleScheduled(DRIP_CRON, env as unknown as Env, { sendDrip: async () => ({ ok: true }) } as never, {});
+    expect(await row(stale.id)).toBeNull();
+    expect(await row(fresh.id)).not.toBeNull();
   });
 
   test("vault delete: the mutes of that vault go with its rows", async () => {

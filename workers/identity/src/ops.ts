@@ -42,6 +42,7 @@
  * + fetch, mirroring the OAuth handlers, so the tests drive the same code the
  * cron does.
  */
+import { purgeExpiredDevices } from "./push-store.ts";
 import type { Env } from "./env.ts";
 import type { EmailSender } from "./email.ts";
 import { runAccountDeleteSweep } from "./account-delete.ts";
@@ -163,6 +164,13 @@ export async function handleScheduled(cron: string, env: Env, sender: EmailSende
       console.log(`event=auth_retention_purge magic_links=${r.magicLinks} pending_logins=${r.pendingLogins} auth_codes=${r.authCodes}`);
     } catch (err) {
       console.error(`event=auth_retention_purge_failed error=${err instanceof Error ? err.message : String(err)}`);
+    }
+    // Push devices past their 60 days without a renewal or an accepted push (T-668 3.1): endpoint and keys go.
+    try {
+      const n = await purgeExpiredDevices(env.DB, (deps.now?.() ?? new Date()).getTime());
+      console.log(`event=push_device_purge removed=${n}`);
+    } catch (err) {
+      console.error(`event=push_device_purge_failed error=${err instanceof Error ? err.name : "unknown"}`);
     }
   } else if (job === "usage") {
     // The rollup's vault reads go through the mint seam, so it takes the full
