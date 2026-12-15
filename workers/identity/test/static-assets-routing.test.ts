@@ -84,12 +84,15 @@ describe("runsWorkerFirst — the runtime twin of CF's matcher (P1.1)", () => {
     "/billing/checkout",
     "/unsubscribe",
     "/health",
+    "/llms.txt", // T-797 — plain-text agent guide, never the SPA shell
     "/.well-known/jwks.json",
     "/.well-known/oauth-authorization-server",
     "/.well-known/oauth-protected-resource",
     "/__test/drip-run",
     "/vault", // Phase A1 — the my./vault/* defensive backstop (DEFENSIVE_PREFIXES)
     "/vault/some-name/mcp",
+    "/vault/some-name/api",
+    "/vault/some-name/api/",
     "/mcp", // parachute-cloud#196, T-573 — the root /mcp is the account door, never the SPA shell
     "/mcp/some-vault-name",
   ];
@@ -133,6 +136,7 @@ describe("runsWorkerFirst — the runtime twin of CF's matcher (P1.1)", () => {
       "/oauth/callback?code=x&state=y",
       "/console/x",
       "/health",
+      "/llms.txt",
       "/admin",
       "/__test/x",
       "/billing/webhook",
@@ -141,6 +145,8 @@ describe("runsWorkerFirst — the runtime twin of CF's matcher (P1.1)", () => {
       "/settings",
       "/vault",
       "/vault/some-name/mcp",
+      "/vault/some-name/api",
+      "/vault/some-name/api/",
       "/mcp",
       "/mcp/some-vault-name",
     ];
@@ -285,6 +291,20 @@ describe("the /vault defensive backstop (Phase A1, DEFENSIVE_PREFIXES)", () => {
     const res = await worker.fetch(new Request("https://my.example/vault/some-name/mcp"), env);
     expect(res.status).toBe(503);
     expect(res.headers.get("content-type") ?? "").toContain("application/json");
+  });
+
+  test("GET /vault/<name>/api (with and without trailing slash) → 503 route_missing JSON, never SPA HTML (T-797)", async () => {
+    for (const path of ["/vault/some-name/api", "/vault/some-name/api/"]) {
+      const res = await worker.fetch(
+        new Request(`https://my.example${path}`, { headers: { accept: "text/html,application/json,*/*" } }),
+        env,
+      );
+      expect(res.status, path).toBe(503);
+      expect(res.headers.get("content-type") ?? "", path).toContain("application/json");
+      const text = await res.text();
+      expect(text, path).not.toMatch(/<!doctype\s+html/i);
+      expect((JSON.parse(text) as { error_type: string }).error_type, path).toBe("vault_route_missing");
+    }
   });
 
   test("any method (POST too — the REST/MCP write path) gets the same 503, not a 404 or a redirect", async () => {

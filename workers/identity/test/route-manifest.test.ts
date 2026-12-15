@@ -184,10 +184,15 @@ describe("route manifest — the run_worker_first contract (P0.4)", () => {
     //               The parachute-app SW entry `/^\/mcp(\/|$)/` is a separate
     //               follow-up in the other repo, per PR #195's Judgment call,
     //               so this gap is intentional until that PR lands.
+    // - /llms.txt : ceremony-manifest-only (T-797). Plain-text agent discovery
+    //               guide fetched by HTTP/LLM clients — non-navigational like
+    //               /__test and /ops; run_worker_first keeps Static Assets' SPA
+    //               fallback from shadowing it with index.html.
     const KNOWN_PARITY_DIFFERENCES = {
       swOnly: ["/api", "/u"],
       manifestOnly: [
         "/__test",
+        "/llms.txt",
         "/ops", // operator-agent JSON (/ops/daily, bearer) — non-navigational, like /__test; the SW needn't deny it.
         "/mcp", // cloud#196 ships the identity half; parachute-app follows separately.
       ],

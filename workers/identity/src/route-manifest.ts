@@ -42,7 +42,7 @@
  * (`parachute-surface/packages/notes-ui/src/pwa-navigation-denylist.ts`) is the
  * OTHER half of the same guarantee: the installed service worker must let these
  * same ceremonies reach the origin instead of serving its cached shell. The two
- * lists are the same set, with three DELIBERATE, documented differences — see
+ * lists are the same set, with DELIBERATE, documented differences — see
  * `P03_DENYLIST_PREFIXES` + `KNOWN_PARITY_DIFFERENCES` in the test, which pins
  * the symmetric difference so neither can silently drift from the other.
  */
@@ -56,6 +56,7 @@
  */
 export const CEREMONY_PREFIXES = [
   "/.well-known", // OAuth/OIDC discovery + JWKS + the revocation list
+  "/llms.txt", // plain-text agent discovery guide (MCP + HTTP REST API + safety) — never the SPA shell
   "/oauth", // authorize / token / register / revoke (callback is an SPA exception)
   "/signup", // signup GET/POST
   "/login", // login GET/POST + /login/2fa (subsumed by the prefix)

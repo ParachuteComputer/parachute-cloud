@@ -14,7 +14,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import wrangler from "../workers/identity/wrangler.toml";
-import { runWorkerFirstRules } from "../workers/identity/src/route-manifest.ts";
+import { runWorkerFirstRules, runsWorkerFirst } from "../workers/identity/src/route-manifest.ts";
 
 interface AssetsBlock {
   directory?: string;
@@ -35,8 +35,12 @@ describe("run_worker_first config ↔ the P0.4 manifest (P1.1)", () => {
     // Guard against a vacuous pass if the manifest ever yields an empty set.
     expect(expected.length).toBeGreaterThan(20);
     expect(expected).toContain("/oauth/*");
+    expect(expected).toContain("/llms.txt");
     expect(expected).toContain("/");
     expect(expected).toContain("!/oauth/callback");
+    expect(runsWorkerFirst("/llms.txt")).toBe(true);
+    expect(runsWorkerFirst("/vault/demo/api")).toBe(true);
+    expect(runsWorkerFirst("/vault/demo/api/")).toBe(true);
   });
 
   it("production [assets].run_worker_first is byte-equal to runWorkerFirstRules()", () => {

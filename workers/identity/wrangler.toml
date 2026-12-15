@@ -202,6 +202,7 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = [
   "/.well-known", "/.well-known/*",
+  "/llms.txt", "/llms.txt/*",
   "/oauth", "/oauth/*",
   "/signup", "/signup/*",
   "/login", "/login/*",
@@ -483,6 +484,7 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = [
   "/.well-known", "/.well-known/*",
+  "/llms.txt", "/llms.txt/*",
   "/oauth", "/oauth/*",
   "/signup", "/signup/*",
   "/login", "/login/*",
