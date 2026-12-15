@@ -471,6 +471,67 @@ describe("delivery", () => {
     expect(net.sent).toHaveLength(1);
   });
 
+  test("at names only a note id (a ULID), at every detail: a path, slug or title target never rides a push", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    const none = await register(owner.token, { detail: "none" });
+    const preview = await register(owner.token, { detail: "preview" });
+    const ULID = "01HZY3K8Q4N5V6W7X8Y9Z0ABCD";
+    for (const target of ["Projects-zephyrine-plan", "zephyrine", "Notes/zephyrine plan", "01hzy3k8q4n5v6w7x8y9z0abcd"]) {
+      const net = pushService();
+      await deliverBatch(PENV, { vault, events: [notice(owner.id, { target })] } as never, net.fetch);
+      for (const d of [none, preview]) {
+        const e = await opened(net.sent.find((s) => s.url === d.endpoint)!, d.receiver);
+        expect(e).not.toHaveProperty("at");
+        if (d === none) expect(JSON.stringify(e).toLowerCase()).not.toContain("zephyrine");
+      }
+    }
+    const net = pushService();
+    await deliverBatch(PENV, { vault, events: [notice(owner.id, { target: ULID })] } as never, net.fetch);
+    for (const d of [none, preview]) expect((await opened(net.sent.find((s) => s.url === d.endpoint)!, d.receiver)).at).toBe(ULID);
+  });
+
+  test("a read still goes when its source or the whole vault was muted since, on the notice's own thread", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    const phone = await register(owner.token);
+    const net = pushService();
+    const ev = notice(owner.id);
+    await deliverBatch(PENV, { vault, events: [ev] } as never, net.fetch);
+    const thread = (await opened(net.sent[0]!, phone.receiver)).thread;
+    const read = { kind: "read", id: ev.id, for: owner.id, ts: Date.now(), source: ev.source, group: ev.group };
+    await call("PUT", "/account/push/mutes", owner.token, { vault, source: "reminders" });
+    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch)).results[0]!.skipped).toBe("muted");
+    expect((await deliverBatch(PENV, { vault, events: [read] } as never, net.fetch)).results[0]).toMatchObject({ kind: "read", sent: 1 });
+    await call("PUT", "/account/push/mutes", owner.token, { vault });
+    expect((await deliverBatch(PENV, { vault, events: [read] } as never, net.fetch)).results[0]).toMatchObject({ kind: "read", sent: 1 });
+    const reads = net.sent.slice(1);
+    expect(reads).toHaveLength(2);
+    for (const s of reads) expect(await opened(s, phone.receiver)).toMatchObject({ kind: "read", thread });
+  });
+
+  test("Mute this source: the source the app's inbox names (its label for the write stamp) silences that sender", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    await register(owner.token);
+    const net = pushService();
+    const named = await seedApprovedClient({ clientName: "Garden Helper" });
+    const long = `k${"x".repeat(90)}`;
+    // [the stamp's via, what App #409's inbox sourceLabel(via) writes as the mute's source]
+    const cases: [string, string][] = [
+      ["key:reminders", "reminders"],
+      [`key:${named.clientId}`, named.clientId], // an OAuth client: the push says its name, the inbox its id
+      ["key:parachute-web", 'an app calling itself "parachute-web"'],
+      [`key:${long}`, long.slice(0, 80)],
+    ];
+    for (const [via, label] of cases) {
+      expect((await call("PUT", "/account/push/mutes", owner.token, { vault, source: label })).status).toBe(200);
+      expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { source: via })] } as never, net.fetch)).results[0]!.skipped).toBe("muted");
+      await call("DELETE", "/account/push/mutes", owner.token, { vault, source: label });
+      expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { source: via })] } as never, net.fetch)).results[0]!.sent).toBe(1);
+    }
+    // another sender in the same vault still reaches the person
+    await call("PUT", "/account/push/mutes", owner.token, { vault, source: "reminders" });
+    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id, { source: "key:other" })] } as never, net.fetch)).results[0]!.sent).toBe(1);
+  });
+
   test("404 prunes the device; a push service that is down asks the vault to retry", async () => {
     const { owner, vault } = await vaultWithOwner();
     const d = await register(owner.token);
