@@ -26,7 +26,8 @@ Token response: `{access_token, token_type:"Bearer", expires_in:900,
 refresh_token, scope, services}`. The `services` catalog maps `vault` /
 `vault:<name>` → `https://<name>.<VAULT_BASE_DOMAIN>` (cloud subdomain
 addressing). Access tokens: 15-min RS256 JWTs, claims `{scope, client_id,
-vault_scope, sub, iss, iat, exp, aud, jti}`; `aud = vault.<name>` for a named
+vault_scope, sub, iss, iat, exp, aud, jti}`, plus `person: sub` when the subject is a user (T-668: whom a vault
+writes a notification for); `aud = vault.<name>` for a named
 vault scope. Refresh tokens: 30-day, rotated on use, one-generation 30s grace
 window (`REFRESH_GRACE_MS`), family revocation on replay.
 
@@ -45,6 +46,34 @@ flag disagrees with D1. Code: `src/vault-delete.ts`; columns: migration
 | `GET`/`POST /account/undo-vault-delete?token=` | the mailed link: GET never changes anything (a page, or `{restorable, name, undo_until}` for JSON); POST undoes |
 | `POST /console/vaults/undo-delete` | the console's Undo button beside a deleted vault |
 | `GET /account/vaults` | live vaults in `vaults`; deleted ones in `deleted_vaults` `[{name, deleted_at, undo_until, erasing?}]` (present only when there is one; `erasing: true` once the window has passed or the purge has claimed it) |
+
+## Notifications to devices (T-668 3.1)
+
+A `parachute/notification` record written in a vault is pushed to the devices of the person it is `for`. The vault
+DO queues a words-free entry in its own KV inside the record's write (`workers/vault/src/push-outbox.ts`), and hands
+it to this worker's `Push` entrypoint over the vault's `PUSH` service binding (`src/push-entrypoint.ts`). Push
+checks the person, their reach of the vault and their mutes at send time, then seals each push at 1,638 bytes with
+`@openparachute/push` (vendored in `packages/push`) and posts it with VAPID. Titles and bodies are never logged.
+Tables: migration `0041_push_devices.sql`.
+
+| Route | What |
+|---|---|
+| `GET /account/push/key` | `{key_id, vapid, account_id, relay, play}`; 404 when this Cloud has no `PUSH_VAPID_KEYS` (the app reads it as "no push here") |
+| `GET`/`POST /account/push/devices` | list; register `{endpoint, keys:{p256dh,auth}, key_id, platform, label, visible_only?, detail?}` (201 new, 200 renewed; 409 `endpoint_in_use`; 429 `push_device_limit` past 16) |
+| `DELETE /account/push/devices/<id>` | remove (sign-out) |
+| `POST /account/push/devices/<id>/test` | `{status: sent\|refused\|unreachable}`; six an hour per person |
+| `GET`/`PUT`/`DELETE /account/push/mutes` | `{vault, source?}`: a whole vault (`source` `""`) or one sender (`key:<name>`) |
+
+Only Parachute's own app may call these: the session-minted account token (`parachute-account`, admin), the native
+app's `account:<id>:push` under `parachute-app` (not mintable yet: T-668 3.3), or the web app's own vault token
+(`parachute-web`, admin, a vault the caller owns). An endpoint must be public https on 443, never private or
+Parachute's own; a browser's must be on its push service, an iPhone's or Mac's on the relay. Checked at registration
+and before every send.
+
+Secret: `PUSH_VAPID_KEYS` (JSON `[{key_id, public_key, private_key}]`, newest first, at most two; unset = no push).
+Vars: `PUSH_CONTACT` (VAPID subject, default `https://parachute.computer`), `PUSH_RELAY_ORIGIN` (default
+`https://push.parachute.computer`). The two workers bind each other (`VAULT_SERVICE`, `PUSH`): on a fresh account,
+deploy one of them once without its binding, since a binding's target must exist when the binder deploys.
 
 ## Handing a vault to another account (T-446)
 
