@@ -50,11 +50,11 @@ describe("the app's skin on Cloud's own pages", () => {
     const css = sheet(await (await get("/login")).text());
     // T-751 Step 1: named warm tokens (the sky → paper → sand wash, the card, the ink, coral, canopy), the older names
     // kept as their aliases so every rule that reads them still works
-    for (const c of ["--sky:#e8f0f4", "--paper:#fbf8f1", "--sand:#f3ebdc", "--card:#ffffff", "--ink:#27221d", "--sky-ink:#36627d", "--coral:#bf4a2a", "--canopy:#3d6b47"]) expect(css).toContain(c);
+    for (const c of ["--sky:#dcebf3", "--paper:#fbf8f1", "--sand:#f4ecdd", "--card:#ffffff", "--ink:#27221d", "--sky-ink:#36627d", "--coral:#bf4a2a", "--canopy:#d9562f", "--grass:#3d6b47"]) expect(css).toContain(c);
     for (const c of ["--bg:var(--paper)", "--accent:var(--sky-ink)", "--primary:var(--coral)", "--on-primary:var(--on-coral)"]) expect(css).toContain(c);
     expect(css).toMatch(/--wash:linear-gradient\(180deg,var\(--sky\) 0,var\(--paper\) [^,]+,var\(--sand\) 100%\)/);
     expect(css).toMatch(/html\{min-height:100%;background:var\(--paper\) var\(--wash\)/);
-    expect(css).toMatch(/@media \(prefers-color-scheme:dark\)\{:root\{\s*--sky:#162027;--paper:#1a1814;--sand:#221d16;--card:#24211c;--ink:#ede6d9/);
+    expect(css).toMatch(/@media \(prefers-color-scheme:dark\)\{:root\{\s*--sky:#1f313d;--paper:#1a1814;--sand:#141210;--card:#24211c;--ink:#ede6d9/);
     // a slow (e-ink) or monochrome screen: black on white, no wash, no shadow, no motion
     expect(css).toMatch(/@media \(update:slow\),\(monochrome\)\{:root\{[^}]*--paper:#ffffff;[^}]*--ink:#000000;[^}]*--wash:none;--shadow-lift:none;/);
     expect(css).toMatch(/input\[type=checkbox\],input\[type=radio\]\{appearance:none/);

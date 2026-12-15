@@ -94,9 +94,9 @@ const STYLE = `${FONTS_CSS}
     --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
     /* five sizes (the app's scale): a page's name, a lead, the body, small, a label */
     --fs-title:2rem;--fs-lead:1.12rem;--fs-body:1rem;--fs-small:.875rem;--fs-label:.8125rem;
-    /* the warm palette (T-751): the wash, the card, the ink; sky ink for links, focus and ticks; coral only for the one thing to do; canopy for what is on */
-    --sky:#e8f0f4;--paper:#fbf8f1;--sand:#f3ebdc;--card:#ffffff;--ink:#27221d;--muted:#6b6459;--line:#e6ddcc;
-    --sky-ink:#36627d;--coral:#bf4a2a;--coral-strong:#a5401f;--on-coral:#ffffff;--canopy:#3d6b47;--danger:#a3341f;
+    /* the warm palette (T-751, VISUAL-TOKENS.md): the wash, the card, the ink; sky ink for links, focus and ticks; coral for the one thing to do; canopy for the parachute mark/felt word; grass for what is on */
+    --sky:#dcebf3;--paper:#fbf8f1;--sand:#f4ecdd;--card:#ffffff;--ink:#27221d;--muted:#6b6459;--line:#e6ddcc;
+    --sky-ink:#36627d;--coral:#bf4a2a;--coral-strong:#a5401f;--on-coral:#ffffff;--canopy:#d9562f;--grass:#3d6b47;--danger:#a3341f;
     --wash:linear-gradient(180deg,var(--sky) 0,var(--paper) 20rem,var(--sand) 100%);
     /* the older names, kept as aliases of the tokens above */
     --bg:var(--paper);--accent:var(--sky-ink);--primary:var(--coral);--primary-strong:var(--coral-strong);--on-primary:var(--on-coral);
@@ -106,21 +106,21 @@ const STYLE = `${FONTS_CSS}
     --accent-soft:color-mix(in srgb,var(--accent) 9%,var(--card));--accent-soft-line:color-mix(in srgb,var(--accent) 28%,var(--card));--accent-soft-ink:var(--accent);
     --sage-dark:var(--accent);
     --warn-bg:color-mix(in srgb,var(--danger) 8%,var(--card));--warn-line:color-mix(in srgb,var(--danger) 30%,var(--card));--warn-ink:var(--danger);
-    --dot-on:var(--canopy);--dot-off:var(--line);--mark-line:var(--muted);
+    --dot-on:var(--grass);--dot-off:var(--line);--mark-line:var(--muted);
     --shadow-soft:none;--shadow-lift:0 1px 2px rgb(60 45 30 / .05),0 12px 32px -6px rgb(60 45 30 / .12);
     /* three corners: a group of rows, a field, a pill */
     --radius-card:14px;--radius-panel:14px;--radius-media:10px;--radius-control:10px;--radius-chip:10px;--radius-code:10px;--pill:999px;
   }
   @media (prefers-color-scheme:dark){:root{
-    --sky:#162027;--paper:#1a1814;--sand:#221d16;--card:#24211c;--ink:#ede6d9;--muted:#a89f90;--line:#3a352d;
-    --sky-ink:#8fbad3;--coral:#e07552;--coral-strong:#ea8a6a;--on-coral:#1a1814;--canopy:#8cc49a;--danger:#f08f7f;
+    --sky:#1f313d;--paper:#1a1814;--sand:#141210;--card:#24211c;--ink:#ede6d9;--muted:#a89f90;--line:#3a352d;
+    --sky-ink:#8fbad3;--coral:#e07552;--coral-strong:#ea8a6a;--on-coral:#1a1814;--canopy:#e8704c;--grass:#8cc49a;--danger:#f08f7f;
     --shadow-lift:0 1px 0 rgb(0 0 0 / .3),0 12px 28px -18px rgb(0 0 0 / .6);
   }}
   /* a slow screen (e-ink) or a monochrome one: black on white, no wash, no shadow, no motion, every edge drawn */
   @media (update:slow),(monochrome){:root{
     color-scheme:light;
     --sky:#ffffff;--paper:#ffffff;--sand:#ffffff;--card:#ffffff;--ink:#000000;--muted:#333333;--line:#000000;
-    --sky-ink:#000000;--coral:#000000;--coral-strong:#000000;--on-coral:#ffffff;--canopy:#000000;--danger:#000000;
+    --sky-ink:#000000;--coral:#000000;--coral-strong:#000000;--on-coral:#ffffff;--canopy:#000000;--grass:#000000;--danger:#000000;
     --wash:none;--shadow-lift:none;
     --fill:transparent;--fill-hover:transparent;--fill-2:transparent;
     --accent-soft:#ffffff;--accent-soft-line:#000000;--warn-bg:#ffffff;--warn-line:#000000;
@@ -276,7 +276,7 @@ const STYLE = `${FONTS_CSS}
   ul.keys li:first-child{border-top:0}
   ul.keys form{margin-left:auto}
   .keystate{font-family:var(--font-sans);font-size:var(--fs-label);font-weight:600;border-radius:var(--pill);padding:0 8px;border:1px solid var(--line);color:var(--muted)}
-  .keystate.on{color:var(--canopy);border-color:color-mix(in srgb,var(--canopy) 40%,var(--card))}
+  .keystate.on{color:var(--grass);border-color:color-mix(in srgb,var(--grass) 40%,var(--card))}
   .danger-zone{border:1px solid var(--warn-line);border-radius:var(--radius-card);background:var(--card);padding:4px 16px 16px;margin-top:24px}
   .danger-zone>h2{margin:12px 0 0;color:var(--danger)}
   .danger-zone details{margin-top:8px}
@@ -1665,7 +1665,7 @@ function deletedVaultsSection(deleted: { name: string; undoUntil: string; erasin
  */
 function deleteSection(csrfToken: string, hasVaults: boolean, hasSubscription: boolean, error?: string): string {
   return `<details id="delete" data-testid="delete-account"${error ? " open" : ""} style="margin-top:1.6rem">
-    <summary style="color:var(--muted)">Delete my account</summary>
+    <summary style="color:var(--danger)">Delete my account</summary>
     <p class="muted" style="margin:.2rem 0 .5rem">Your account closes at once: you are signed out everywhere and every connected app loses access. For 24 hours you can undo it from the email we send you. After that, your vaults and everything in them are erased for good.${hasSubscription ? " Your subscription stops renewing." : ""}</p>
     ${hasVaults ? `<p class="muted" style="margin:0 0 .5rem">Download everything first: each vault above has a <strong>Download everything</strong> button.</p>` : ""}
     <form method="post" action="/console/delete">
@@ -1717,7 +1717,7 @@ function vaultCard(v: ConsoleVaultCard, csrfToken: string, plan: PlanId, anchors
 function vaultDeleteDetails(name: string, csrfToken: string): string {
   const id = `vault-delete-${name}`;
   return `<details data-testid="vault-delete">
-      <summary>Delete this vault</summary>
+      <summary style="color:var(--danger)">Delete this vault</summary>
       <p class="muted" style="margin:.2rem 0 .5rem">The vault closes at once: every app and key that reaches it stops. For 24 hours you can undo it on this page, under Deleted, or from the email we send you. After that, the vault and everything in it are erased for good.</p>
       <form method="post" action="/console/vaults/delete">
         <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
@@ -2076,8 +2076,8 @@ function sectionNav(vaults: ConsoleVaultCard[], hasPlans: boolean): string {
       `<a href="${esc(vaults[0]!.notesUrl)}" target="_blank" rel="noopener" data-testid="nav-open-notes">Open notes &nearr;</a>`,
     );
   }
-  links.push(`<a href="#apps">Apps &amp; keys</a>`);
   if (hasPlans) links.push(`<a href="#plans">Plan</a>`);
+  links.push(`<a href="#apps">Apps &amp; keys</a>`);
   links.push(`<a href="/console/security">Security</a>`);
   links.push(`<a href="#sessions">Sign out everywhere</a>`);
   links.push(`<a href="#danger">Danger zone</a>`);
