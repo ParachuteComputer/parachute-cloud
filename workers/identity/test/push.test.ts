@@ -158,6 +158,16 @@ describe("the first-party gate", () => {
   });
 });
 
+describe("the person claim (T-668: who a vault writes a notification for)", () => {
+  test("a user's token carries person = sub; a subject that isn't a user gets none", async () => {
+    const p = await person();
+    const claims = (t: string) => JSON.parse(atob(t.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/")));
+    expect(claims(p.token).person).toBe(p.id);
+    expect(claims(await webVaultToken(p.id, "anyvault")).person).toBe(p.id);
+    expect(claims(await sign("svc-principal-not-a-user", [], ACCOUNT_TOKEN_AUDIENCE, ACCOUNT_TOKEN_CLIENT_ID))).not.toHaveProperty("person");
+  });
+});
+
 describe("registering a device", () => {
   test("201, then the same endpoint renews (200, same id); unknown fields are ignored; list and delete", async () => {
     const p = await person();
