@@ -299,4 +299,14 @@ export interface Env {
    * door's own router here so two doors run in one process.
    */
   DOOR_FETCH?: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
+  /**
+   * SECRET (T-668 3.1): this door's VAPID signing keys for Web Push, JSON
+   * `[{"key_id": "k1", "public_key": "<87 base64url>", "private_key": "<43 base64url>"}]`, newest first, at most two
+   * (push-send.ts pushConfig). Unset: this door doesn't push, and `GET /account/push/key` answers 404.
+   */
+  PUSH_VAPID_KEYS?: string;
+  /** VAPID contact a push service can reach the sender at (mailto: or https:). Unset: https://parachute.computer. */
+  PUSH_CONTACT?: string;
+  /** The Apple relay's origin (plan §4.3), named in `GET /account/push/key`. Unset: https://push.parachute.computer. */
+  PUSH_RELAY_ORIGIN?: string;
 }

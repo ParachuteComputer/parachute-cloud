@@ -242,3 +242,21 @@ export async function checkAndBumpMagic(
     return { allowed: true, retryAfterSeconds: 0 };
   }
 }
+
+// --- push Send test (T-668 3.1) ------------------------------------------------
+
+export const PUSH_TEST_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+export const PUSH_TEST_MAX_PER_WINDOW = 6;
+
+/**
+ * Reserve one Send test for `accountId` (6 an hour per person, plan §5.4). FAIL CLOSED: a test is a real push to a
+ * push service, so while the limiter is down none is sent.
+ */
+export async function checkAndBumpPushTest(limiter: RateLimiterNamespace, accountId: string, now: Date = new Date()): Promise<BumpOutcome> {
+  try {
+    return await stubFor(limiter, `push-test:${accountId}`).checkAndBump(PUSH_TEST_WINDOW_MS, PUSH_TEST_MAX_PER_WINDOW, now.getTime());
+  } catch (err) {
+    limiterDown("push-test", err);
+    return { allowed: false, retryAfterSeconds: LIMITER_DOWN_RETRY_SECONDS };
+  }
+}

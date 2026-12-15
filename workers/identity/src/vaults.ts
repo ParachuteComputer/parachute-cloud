@@ -371,6 +371,10 @@ export async function deleteVaultD1Rows(
   // What anyone said of it for their AI (vault-words.ts): a vault that takes the name later inherits none of it.
   // Before `mirrorsAt`: the counts below are read by position from there.
   statements.push(db.prepare("DELETE FROM vault_words WHERE vault_ref = ?").bind(vaultName));
+  // T-668 3.1: everyone's push mutes of this vault (migration 0041), by its own id, read before its row goes below.
+  statements.push(
+    db.prepare("DELETE FROM push_mutes WHERE vault_id = (SELECT vault_id FROM vaults WHERE name = ? AND owner_user_id = ?)").bind(vaultName, ownerUserId),
+  );
 
   const mirrorsAt = statements.length;
   statements.push(

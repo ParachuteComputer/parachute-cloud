@@ -12,12 +12,17 @@
         "wrangler": "^4.106.0",
       },
     },
+    "packages/push": {
+      "name": "@openparachute/push",
+      "version": "0.1.0",
+    },
     "workers/identity": {
       "name": "@openparachute/identity-worker",
       "version": "0.0.0",
       "dependencies": {
         "@noble/curves": "^2.3.0",
         "@openparachute/core": "file:../../../parachute-core/packages/vault/core",
+        "@openparachute/push": "workspace:*",
         "@paulmillr/qr": "^0.3.0",
         "hono": "^4.6.0",
         "jose": "^5.9.0",
@@ -197,6 +202,8 @@
     "@openparachute/core": ["@openparachute/core@file:../parachute-core/packages/vault/core", { "dependencies": { "sucrase": "3.35.1" } }],
 
     "@openparachute/identity-worker": ["@openparachute/identity-worker@workspace:workers/identity"],
+
+    "@openparachute/push": ["@openparachute/push@workspace:packages/push"],
 
     "@openparachute/scope-guard": ["@openparachute/scope-guard@0.5.0", "", { "dependencies": { "jose": "^6.2.2" }, "peerDependencies": { "typescript": "^5" } }, "sha512-cnX4hutteyIWPSj1I5UvIGShBNLrQSrW1DpP2CNJfHl0ndi5DrdvQvxjXQj3S8/F/FDlhTbFyTNqmyErATuN4Q=="],
 

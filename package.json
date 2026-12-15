@@ -6,7 +6,8 @@
   "license": "AGPL-3.0",
   "type": "module",
   "workspaces": [
-    "workers/*"
+    "workers/*",
+    "packages/*"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

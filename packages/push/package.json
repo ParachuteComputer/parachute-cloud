@@ -1,0 +1,18 @@
+{
+  "name": "@openparachute/push",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Vendored copy of the Parachute app's packages/push (VENDORED.md): Web Push sealing at one fixed size, the v2 envelope with per-device detail, VAPID, endpoint rules, delivery, and a conformance runner. Web Crypto only.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p . --noEmit",
+    "types": "rm -rf types && tsc -p . --declaration --emitDeclarationOnly --noEmit false --outDir types"
+  }
+}

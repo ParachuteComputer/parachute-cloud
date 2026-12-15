@@ -144,6 +144,9 @@ import { serveFont } from "./fonts.ts";
 // The rate-limiter DO class (#30) — the runtime resolves it from this module
 // (wrangler.toml [[durable_objects.bindings]] class_name = "RateLimiterDO").
 export { RateLimiterDO } from "./rate-limiter-do.ts";
+// T-668 3.1: the vault worker's outbox drain calls this over its PUSH service binding (entrypoint = "Push").
+export { Push } from "./push-entrypoint.ts";
+import { routeAccountPush } from "./push-routes.ts";
 
 // Construction lives in oauth-shared.ts (depsForEnv) so the scheduled handler
 // can build the same deps; this alias keeps the route wiring below readable.
@@ -422,6 +425,10 @@ app.delete("/account/keys/:name", (c) => handleAccountKeyRevoke(c.env.DB, c.req.
 // T-476 typed keys: the app makes keys and reads who reaches a vault from its own origin, bearer only (any origin, no
 // credentials); and the one list of who reaches a vault, with End (vault-grants.ts).
 app.options("/account/keys", () => anyOriginPreflight());
+// T-668 3.1: the account's push devices and mutes (push-routes.ts): Parachute's own app only, bearer from any origin.
+app.on(["GET", "POST", "PUT", "DELETE", "OPTIONS"], "/account/push/*", async (c) =>
+  (await routeAccountPush(c.env.DB, c.req.raw, { oauth: depsFor(c.env), env: c.env })) ?? c.notFound(),
+);
 app.on(["GET", "POST", "DELETE", "PUT", "PATCH", "OPTIONS"], ["/account/vaults/:name/statements", "/account/vaults/:name/statements/:id"], async (c) =>
   (await routeVaultGrants(c.env.DB, c.req.raw, depsFor(c.env))) ?? c.notFound(),
 );
