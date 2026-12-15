@@ -644,8 +644,21 @@ function visibleTools(
   const wrappedStoreUpload = attachmentTickets.storeUpload
     ? (ticket: AttachmentTicket, bytes: Uint8Array) => attachmentTickets.storeUpload!(withTriState(ticket), bytes)
     : undefined;
+  const maySkills = mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member === true });
   const toolOpts: Parameters<typeof generateMcpTools>[1] = {
     writeContext,
+    // The caller's standing for the built-in record types: the engine's own default for these options (core mcp.ts
+    // baseStanding), plus T-668 3.1's `person`, the account the token signed in as (auth.ts), never the stamp's `by`.
+    standing: {
+      admin: maySkills,
+      scoped: !!tagScope,
+      member: auth.member === true,
+      shell: false,
+      requireShellClaim: false,
+      actor: writeContext.actor,
+      via: writeContext.via,
+      person: auth.person ?? null,
+    },
     // T-476: a write's reply carries the record's (or applet's) ready address in the person's Parachute app, and the
     // applets that open it. A typed key's link is made from the record as it sees it (core app-links.ts).
     app,
@@ -672,7 +685,7 @@ function visibleTools(
     hybridAuto: () => hybridAuto?.() ?? CLOUD_HYBRID_AUTO_DEFAULT,
     // T-476: only an admin key adds or changes a skill (core skills.ts mayWriteSkills, the box's rule too): a typed
     // key never, and never a member, whatever its token carries (the brief calls a skill the owner's instructions).
-    maySkills: mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member === true }),
+    maySkills,
     // T-641 C3: skills_pin on core's MCP write/precondition/hiding hooks.
     ...(skillsPin ? { skillsPin } : {}),
     // T-476 call 4 (core type-declare.ts): a new type takes the fields its records carry; not for a typed key.

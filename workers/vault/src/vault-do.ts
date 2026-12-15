@@ -1736,7 +1736,8 @@ export class VaultDO extends DurableObject {
       ...(auth.member === true ? { member: true } : {}),
       ...(typeWriteOnly ? { typeWriteOnly: true } : {}),
       // Schema 34 (T-643 §6.2): the caller's standing for the built-in record types, as a box passes it. Cloud has no
-      // shell claim and no person claim on a vault token.
+      // shell claim. T-668 3.1: `person` is the account the token signed in as (auth.ts), so a notification is
+      // written for it by the engine; the operator bearer has none and can't notify.
       standing: {
         admin: isAdmin,
         scoped: isScoped,
@@ -1745,6 +1746,7 @@ export class VaultDO extends DurableObject {
         requireShellClaim: false,
         actor: stamp.by,
         via: auth.via,
+        person: auth.person ?? null,
         ...(writeVisible ? { isVisible: (n: Note) => writeVisible(n) } : {}),
       },
     };
@@ -1758,6 +1760,7 @@ export class VaultDO extends DurableObject {
       write: hasScopeForVault(auth.scopes, vaultName, "write"),
       member: auth.member === true,
       grant: Boolean(auth.grant),
+      person: auth.person ?? null,
     };
     const restCtx = (): RestContext => ({
       store: this.store,
