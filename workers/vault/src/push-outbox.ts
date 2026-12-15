@@ -66,8 +66,9 @@ function entryKey(now: number): string {
 
 /**
  * The store's `onNotification`: one entry, inside the write's transaction (above). Synchronous, as the engine calls
- * it. A throw here rolls the write back (the engine's contract), so a notification is never made without its entry.
- * Returns the entry's due time, for the caller to arm the alarm once the write commits.
+ * it; a throw here rolls the write back (the engine's contract). The `put` is applied inside the open transaction; a
+ * failure it reports later, after the commit, is not seen here (the outbox is best-effort past that point, and the
+ * record itself is the inbox). Returns the entry's due time, for the caller to arm the alarm once the write commits.
  */
 export function enqueueNotification(storage: OutboxStorage, ev: NotificationEvent, now = Date.now()): number {
   let due = now;

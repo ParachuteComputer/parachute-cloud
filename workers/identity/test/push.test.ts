@@ -363,6 +363,10 @@ describe("mutes", () => {
     expect((await call("PUT", "/account/push/mutes", p.token, { vault: `mo${n}` })).status).toBe(404);
     expect((await call("DELETE", "/account/push/mutes", p.token, { vault: `mv${n}`, source: "key:reminders" })).status).toBe(200);
     expect(((await (await call("GET", "/account/push/mutes", p.token)).json()) as any).mutes).toEqual([]);
+    // a vault in its 24 hours before erasure: its mutes stay (an undo brings them back) but aren't listed
+    expect((await call("PUT", "/account/push/mutes", p.token, { vault: `mv${n}` })).status).toBe(200);
+    await db().prepare("UPDATE vaults SET deleted_at = ? WHERE name = ?").bind(new Date().toISOString(), `mv${n}`).run();
+    expect(((await (await call("GET", "/account/push/mutes", p.token)).json()) as any).mutes).toEqual([]);
   });
 });
 

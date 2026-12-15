@@ -267,6 +267,28 @@ describe("armAt: the outbox's alarm keeps every other alarm", () => {
   });
 });
 
+describe("the end-of-wake re-arm", () => {
+  it("reads the outbox as it is when the wake ends: an entry queued during the wake keeps its alarm", async () => {
+    const { v } = await heldVault("pob-rearm");
+    const at = Date.now() + 3_600_000;
+    const alarm = await inDO(v, async (inst) => {
+      inst.pushDraining = false;
+      inst.testPushSender = capture();
+      await inst.ctx.storage.deleteAlarm();
+      const real = inst.drainPushOutbox.bind(inst);
+      // a write lands while the wake is busy after its drain (a transcription, the embeddings)
+      inst.drainPushOutbox = async (name: string) => {
+        const r = await real(name);
+        await inst.ctx.storage.put(`${OUTBOX_PREFIX}${String(Date.now()).padStart(15, "0")}:999999`, { kind: "notice", id: "later", for: "user-alice", due: at, attempts: 0, next: at });
+        return r;
+      };
+      await inst.alarm();
+      return inst.ctx.storage.getAlarm();
+    });
+    expect(alarm).toBe(at);
+  });
+});
+
 describe("an import never sends what the replaced vault had queued", () => {
   it("the outbox is empty after an import", async () => {
     const { v, t } = await heldVault("pob-imp");

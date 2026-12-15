@@ -181,7 +181,7 @@ export async function listMutes(db: D1Database, userId: string): Promise<{ vault
     .prepare(
       `SELECT v.name AS vault, m.source AS source, m.created_at AS created_at
          FROM push_mutes m JOIN vaults v ON v.vault_id = m.vault_id
-        WHERE m.user_id = ? ORDER BY v.name, m.source`,
+        WHERE m.user_id = ? AND v.deleted_at IS NULL ORDER BY v.name, m.source`,
     )
     .bind(userId)
     .all<{ vault: string; source: string; created_at: number }>();

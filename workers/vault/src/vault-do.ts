@@ -42,7 +42,7 @@ import {
 } from "./auth.js";
 import { grantInForce, handleGrants, narrowToGrant } from "./grants.js";
 import { afterCommit } from "@openparachute/core/src/txn.js";
-import { clearOutbox, drainOutbox, enqueueNotification, type PushSender } from "./push-outbox.ts";
+import { clearOutbox, drainOutbox, earliestDue, enqueueNotification, type PushSender } from "./push-outbox.ts";
 import { NO_TAG_SCOPE, type DoorHost, type EmbeddingCapability, type RestAuth, type RestContext, type TagScopeCtx, type WriteCtx } from "@openparachute/core/src/rest/host.js";
 import {
   buildNoteVisibility,
@@ -5754,7 +5754,7 @@ export class VaultDO extends DurableObject {
       await this.sweepWsSockets();
 
       // T-668 3.1: the notification outbox first, so a push never waits behind a transcription's inference.
-      const pushNext = await this.drainPushOutbox(vaultName);
+      await this.drainPushOutbox(vaultName);
 
       // Test-env guard (cloud#171 de-flake): an alarm wake with NO injected
       // test provider, under the vitest harness, is a WAKE THAT ISN'T
@@ -5857,7 +5857,7 @@ export class VaultDO extends DurableObject {
       // anything pending. One whisper inference per wake either way, and we
       // wake exactly when the next item is actually due (never spin early on a
       // backed-off item).
-      await this.rearmFromPending(vaultName, embeddingNeedsRearm, embedDelayMs, pushNext);
+      await this.rearmFromPending(vaultName, embeddingNeedsRearm, embedDelayMs);
     } finally {
       this.alarmRunning = false;
       // A destroy that landed while this wake awaited a model (the alarm twin
@@ -5949,7 +5949,7 @@ export class VaultDO extends DurableObject {
    * return;` early exit exactly. So this is a superset, not a rewrite, of
    * the pre-C2 transcription-only logic.
    */
-  private async rearmFromPending(vaultName: string, embeddingNeedsRearm: boolean, embedDelayMs = 0, pushNext: number | null = null): Promise<void> {
+  private async rearmFromPending(vaultName: string, embeddingNeedsRearm: boolean, embedDelayMs = 0): Promise<void> {
     try {
       const pending = await this.store.listAttachmentsByTranscribeStatus("pending", 50);
       const now = Date.now();
@@ -5961,7 +5961,9 @@ export class VaultDO extends DurableObject {
         }, soonest);
       }
       if (embeddingNeedsRearm) soonest = Math.min(soonest, now + embedDelayMs);
-      // T-668 3.1: the notification outbox's earliest entry (a reminder's deliver_at, a retry) wakes the vault too.
+      // T-668 3.1: the notification outbox's earliest entry (a reminder's deliver_at, a retry) wakes the vault too,
+      // read now: a notification written during this wake armed its own alarm, which the setAlarm below replaces.
+      const pushNext = await earliestDue(this.ctx.storage as never);
       if (pushNext !== null) soonest = Math.min(soonest, Math.max(pushNext, now));
       if (!Number.isFinite(soonest)) return; // no queue has anything pending
       await this.ctx.storage.setAlarm(soonest);
