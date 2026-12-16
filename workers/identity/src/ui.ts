@@ -248,7 +248,7 @@ const STYLE = `${FONTS_CSS}
   ol.steps{margin:8px 0 12px;padding-left:1.35rem}
   ol.steps li{margin:4px 0}
   .copyrow{display:flex;gap:8px;align-items:flex-start}
-  .copyrow pre{flex:1;margin:0}
+  .copyrow pre{flex:1;margin:0;max-height:9rem;overflow-y:auto}
   .copybtn{flex:none;background:var(--card);border:1px solid var(--line);border-radius:var(--pill);padding:0 16px;font-size:var(--fs-small);font-weight:600;color:var(--ink)}
   .copybtn:hover{background:var(--fill-2)}
   ul.history,ul.conn{list-style:none;padding:0;margin:4px 0 0}
