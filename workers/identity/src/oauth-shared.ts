@@ -656,8 +656,18 @@ export function oauthErrorRedirect(
   u.searchParams.set("error", error);
   u.searchParams.set("error_description", description);
   if (state) u.searchParams.set("state", state);
-  return redirectResponse(u.toString());
+  const res = redirectResponse(u.toString());
+  ERROR_REDIRECTS.set(res, error);
+  return res;
 }
+
+/**
+ * The OAuth error a redirect built here carries (T-799): what the bridge page says ("You denied access", "could not
+ * be completed") comes from the code that refused, never from reading the target URL, whose registered query can hold
+ * its own `code=` or `error=`. In memory, per response object; nothing reaches the client.
+ */
+const ERROR_REDIRECTS = new WeakMap<Response, string>();
+export const oauthRedirectError = (res: Response): string | null => ERROR_REDIRECTS.get(res) ?? null;
 
 /**
  * Scopes the public authorization flow refuses to mint. Operator-only service

@@ -1019,7 +1019,8 @@ async function purgeAccountRows(
     // Such a row is kept only that long (its `expires_at` capped at now + the access TTL), not for its refresh life,
     // so the list every vault reads doesn't grow with deletions. The vault's own erase mark (vault app-keys.ts
     // DESTROYED_AT_KEY) refuses them too; the list is the second fence.
-    // NEVER delete an unexpired, revoked row anywhere else (a cleanup job, a retention sweep): the vault knows the
+    // Any other kind of row is kept until its own `expires_at`, as app keys are. NEVER delete a revoked row anywhere
+    // else while a JWT carrying its jti can still be live (a cleanup job, a retention sweep): the vault knows the
     // token only by vault name, and that row is what keeps it refused if the name is reused.
     // Scrub user-identifying columns (`subject`, `scopes`, `permissions`) on detach (T-751 Step 3): the revocation
     // list reads only `jti`, `revoked_at` and `expires_at`, so keeping vault names or `account:<userId>:` in
@@ -1029,8 +1030,8 @@ async function purgeAccountRows(
       .prepare(
         `UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?1), user_id = NULL, subject = NULL, scopes = '', permissions = NULL,
             refresh_token_hash = NULL, family_id = NULL, rotated_to = NULL,
-            expires_at = CASE WHEN created_via = 'app_key' THEN expires_at ELSE MIN(expires_at, ?3) END
-          WHERE user_id = ?2 AND expires_at > ?1 AND (created_via = 'app_key' OR created_at > ?4)`,
+            expires_at = CASE WHEN created_via = 'oauth_refresh' THEN MIN(expires_at, ?3) ELSE expires_at END
+          WHERE user_id = ?2 AND expires_at > ?1 AND (created_via <> 'oauth_refresh' OR created_at > ?4)`,
       )
       .bind(nowIso, userId, accessLiveUntil, accessIssuedAfter),
     db.prepare("DELETE FROM tokens WHERE user_id = ?").bind(userId),

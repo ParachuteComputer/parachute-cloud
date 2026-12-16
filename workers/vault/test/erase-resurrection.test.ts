@@ -71,6 +71,7 @@ function coldWake(inst: unknown, ctx: DurableObjectState): Fetcher {
 }
 
 const nextSecond = () => Math.floor(Date.now() / 1000) + 1;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("T-592 S3-F1: a token from before an erase never brings the vault back", () => {
   it("refused warm (410) and on a cold wake (401), on REST and MCP, and nothing is written", async () => {
@@ -152,6 +153,30 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
       expect(notes).toHaveLength(1);
       expect(JSON.stringify(notes)).toContain("the new owner's note");
       expect((await storageOf(ctx)).kv).toContain(DESTROYED_AT_KEY);
+    });
+  });
+
+  it("a fresh erase of a name made again but never touched moves the mark: that owner's tokens can't reach the next vault", async () => {
+    const v = freshVault("untouched");
+    expect((await write(SELF, v, await person(v, "owner-a"), "the first owner's note")).status).toBe(201);
+    await destroy(v);
+    await sleep(1100);
+    // The next owner is given the name and a token, and never sends a request: storage still holds only the mark.
+    const second = await person(v, "owner-b");
+    await runInDurableObject(stubFor(v), async (inst, ctx) => {
+      const cold = coldWake(inst, ctx);
+      const erase = await cold.fetch(
+        req(v, "/api/internal/destroy", await firstParty(v), { method: "POST", body: JSON.stringify({ confirm: v }) }),
+      );
+      expect(erase.status).toBe(200);
+      await sleep(1100);
+      // A third owner makes the name again: the second owner's token (from before the second erase) is refused.
+      const colder = coldWake(inst, ctx);
+      expect((await colder.fetch(req(v, "/api/internal/bare", await firstParty(v), { method: "POST" }))).status).toBe(200);
+      const third = await person(v, "owner-c");
+      expect((await write(colder, v, third, "the third owner's note")).status).toBe(201);
+      expect((await read(colder, v, second)).status).toBe(401);
+      expect((await write(colder, v, second, "into someone else's vault")).status).toBe(401);
     });
   });
 });

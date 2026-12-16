@@ -1287,7 +1287,7 @@ export class VaultDO extends DurableObject {
       if (!repeatOfErase && (await this.appKeys.refuses(destroyAuth))) {
         return json({ error: "Unauthorized", message: "this token's account no longer owns this vault" }, 401);
       }
-      return this.handleDestroy(request, vaultName);
+      return this.handleDestroy(request, vaultName, repeatOfErase);
     }
     // STAGING/DEV-ONLY purge probe (T-318 delete proof) — GET
     // /vault/<name>/__test/purge-check. Dispatched BEFORE ensureState for the
@@ -3863,7 +3863,7 @@ export class VaultDO extends DurableObject {
    * responding — that would kill this reply in flight, and it's unnecessary:
    * the flag alone already guarantees no further write lands.
    */
-  private async handleDestroy(request: Request, vaultName: string): Promise<Response> {
+  private async handleDestroy(request: Request, vaultName: string, repeatOfErase = false): Promise<Response> {
     if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
     let body: { confirm?: unknown; if_unwritten?: unknown };
     try {
@@ -3882,11 +3882,11 @@ export class VaultDO extends DurableObject {
     const deleted = await this.ctx.blockConcurrencyWhile(async () => {
       // The operator's abort (T-379), with other events held off: a write can't slip in after this.
       if (body.if_unwritten === true && (await this.isWritten())) return null;
-      // A repeat of an erase on a name that holds nothing since (identity's retry, a cold wake) keeps that erase's
-      // time: moving it to now would refuse tokens minted after the erase for nothing. An erase of a vault made under
-      // the name since moves it forward.
-      const earlier = await this.appKeys.erasedAt();
-      const markAt = earlier !== null && !(await this.holdsMoreThanEraseMark()) ? earlier : Date.now();
+      // A true retry of the erase (its token predates the mark, and the name holds nothing since) keeps that erase's
+      // time: moving it to now would refuse tokens minted after the erase for nothing. Any other erase, a fresh one of
+      // a vault made under the name since (even one never touched), moves it to now.
+      const earlier = repeatOfErase ? await this.appKeys.erasedAt() : null;
+      const markAt = earlier ?? Date.now();
       for (const ws of this.ctx.getWebSockets()) this.closeWs(ws, 1001, "vault destroyed");
 
       const n = await purgePrefix(this.env.ATTACHMENTS, `vault-${vaultName}/`);

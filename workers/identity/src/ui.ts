@@ -733,7 +733,7 @@ export function renderConsent(props: ConsentProps): string {
   const singleVault = accountVaults && isSingleVault(accountVaults) ? accountVaults.ownedVaults[0]! : null;
   const described = singleVault === null
     ? scopeDescriptions
-    : scopeDescriptions.map((d) => (isAccountVaultsScope(d.scope) ? { ...d, label: `See and search your vault ${singleVault}, plus what you tick below` } : d));
+    : scopeDescriptions.map((d) => (isAccountVaultsScope(d.scope) ? { ...d, label: `Work with your vault ${singleVault}, as you choose below` } : d));
   const listed = adminElsewhere ? described.filter((s) => !isVaultAdminScope(s.scope)) : described;
   const scopeList = listed.map((s) => `<li><strong>${esc(s.label)}</strong></li>`).join("\n");
   const rawScopes = scopeDescriptions.map((s) => `<li><code>${esc(s.scope)}</code></li>`).join("");

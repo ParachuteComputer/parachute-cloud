@@ -56,6 +56,7 @@ import {
   isCrossOrigin,
   isSameOriginRequest,
   oauthErrorRedirect,
+  oauthRedirectError,
   redirectResponse,
   resolveBoundOrigins,
 } from "./oauth-shared.ts";
@@ -783,9 +784,8 @@ async function bridgeIfCrossOrigin(res: Response, issuer: string, db: D1Database
   // own header line, correct for 0, 1, or N cookies.
   const target = new URL(location, issuer);
   // A Deny, or a request that couldn't be completed, goes back with `error=` (RFC 6749 §4.1.2.1): the page must not say
-  // "You're connected" then (T-799).
-  // Decided by what the issuer appended: a code means connected, whatever the registered redirect's own query holds.
-  const error = target.searchParams.has("code") ? null : target.searchParams.get("error");
+  // "You're connected" then (T-799). Decided by the code that built the redirect, never by the URL's query.
+  const error = oauthRedirectError(res);
   const outcome = error === null ? "connected" : error === "access_denied" ? "denied" : "failed";
   const bridged = htmlResponse(
     renderRedirectBridge(target.toString(), { clientName: client?.clientName ?? undefined, outcome }),
