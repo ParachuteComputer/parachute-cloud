@@ -311,6 +311,43 @@ describe("the bridge after a Deny or a refused request says so (T-799)", () => {
     expect(html).not.toContain("You're connected");
   });
 
+  test("signing in on the authorize page, then a refused request: the sign-in's rebuilt answer still says could not be completed", async () => {
+    await seedUser("bridge-login@example.com", "correct horse");
+    const { clientId } = await seedApprovedClient({ clientName: "Test Connector" });
+    const res = await app.fetch(
+      new Request(`${ISSUER}/oauth/authorize`, {
+        method: "POST",
+        body: new URLSearchParams({
+          __action: "login",
+          __csrf: CSRF,
+          email: "bridge-login@example.com",
+          password: "correct horse",
+          client_id: clientId,
+          redirect_uri: REDIRECT_URI,
+          response_type: "code",
+          scope: "account:vaults vault:default:read", // refused: account:vaults can't be combined
+          code_challenge: "x".repeat(43),
+          code_challenge_method: "S256",
+        }),
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: ISSUER,
+          "cf-connecting-ip": "10.77.0.9",
+          "sec-fetch-mode": "navigate",
+          "sec-fetch-dest": "document",
+          cookie: `parachute_id_csrf=${CSRF}`,
+        },
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("set-cookie") ?? "").toContain("parachute_id_session=");
+    const html = await res.text();
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("invalid_scope");
+    expect(html).toContain("The request could not be completed. Test Connector was not connected.");
+    expect(html).not.toContain("You're connected");
+  });
+
   test("an approve still says connected (the positive control)", () => {
     const html = renderRedirectBridge("https://app.example/cb?code=abc", { clientName: "Claude", outcome: "connected" });
     expect(html).toContain("You're connected. If nothing happened");

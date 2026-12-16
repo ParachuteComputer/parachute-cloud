@@ -3885,7 +3885,7 @@ export class VaultDO extends DurableObject {
       // A true retry of the erase (its token predates the mark, and the name holds nothing since) keeps that erase's
       // time: moving it to now would refuse tokens minted after the erase for nothing. Any other erase, a fresh one of
       // a vault made under the name since (even one never touched), moves it to now.
-      const earlier = repeatOfErase ? await this.appKeys.erasedAt() : null;
+      const earlier = repeatOfErase && !(await this.holdsMoreThanEraseMark()) ? await this.appKeys.erasedAt() : null;
       const markAt = earlier ?? Date.now();
       for (const ws of this.ctx.getWebSockets()) this.closeWs(ws, 1001, "vault destroyed");
 

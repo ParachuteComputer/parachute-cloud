@@ -55,8 +55,10 @@ import {
   htmlResponse,
   isCrossOrigin,
   isSameOriginRequest,
+  carryOauthRedirect,
   oauthErrorRedirect,
-  oauthRedirectError,
+  oauthRedirectTag,
+  tagOauthRedirect,
   redirectResponse,
   resolveBoundOrigins,
 } from "./oauth-shared.ts";
@@ -406,7 +408,7 @@ async function issueAuthCodeRedirect(
   // posting it to that hub (an authorization-server mix-up; T-476 Fable review: with the account page skipped for
   // Parachute's own web app, a stranger's hub could otherwise relay a sign-in here and take the code with no tap).
   u.searchParams.set("iss", deps.issuer);
-  return redirectResponse(u.toString());
+  return tagOauthRedirect(redirectResponse(u.toString()), null);
 }
 
 /**
@@ -784,8 +786,10 @@ async function bridgeIfCrossOrigin(res: Response, issuer: string, db: D1Database
   // own header line, correct for 0, 1, or N cookies.
   const target = new URL(location, issuer);
   // A Deny, or a request that couldn't be completed, goes back with `error=` (RFC 6749 §4.1.2.1): the page must not say
-  // "You're connected" then (T-799). Decided by the code that built the redirect, never by the URL's query.
-  const error = oauthRedirectError(res);
+  // "You're connected" then (T-799). Decided by the code that built the redirect; a redirect without its tag (none
+  // today) falls back to the URL's `error=`, so a missing tag never turns a refusal into "connected".
+  const tag = oauthRedirectTag(res);
+  const error = tag === undefined ? target.searchParams.get("error") : tag;
   const outcome = error === null ? "connected" : error === "access_denied" ? "denied" : "failed";
   const bridged = htmlResponse(
     renderRedirectBridge(target.toString(), { clientName: client?.clientName ?? undefined, outcome }),
@@ -862,7 +866,7 @@ async function handleLoginSubmit(db: D1Database, req: Request, form: FormData, d
   const res = await authorizeCore(db, carrier, params, deps);
   const headers = new Headers(res.headers);
   headers.append("set-cookie", buildSessionCookie(session.id));
-  return new Response(res.body, { status: res.status, headers });
+  return carryOauthRedirect(res, new Response(res.body, { status: res.status, headers }));
 }
 
 /**

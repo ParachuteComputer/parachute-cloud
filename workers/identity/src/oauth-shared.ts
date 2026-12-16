@@ -656,18 +656,27 @@ export function oauthErrorRedirect(
   u.searchParams.set("error", error);
   u.searchParams.set("error_description", description);
   if (state) u.searchParams.set("state", state);
-  const res = redirectResponse(u.toString());
-  ERROR_REDIRECTS.set(res, error);
-  return res;
+  return tagOauthRedirect(redirectResponse(u.toString()), error);
 }
 
 /**
- * The OAuth error a redirect built here carries (T-799): what the bridge page says ("You denied access", "could not
- * be completed") comes from the code that refused, never from reading the target URL, whose registered query can hold
- * its own `code=` or `error=`. In memory, per response object; nothing reaches the client.
+ * What an OAuth redirect back to the app says (T-799): `null` for a code, else the error. The bridge page's words
+ * ("You're connected", "You denied access", "could not be completed") come from the code that built the redirect, not
+ * from the target URL, whose registered query can hold its own `code=` or `error=`. In memory, per response object;
+ * nothing reaches the client. A handler that rebuilds the response carries it over ({@link carryOauthRedirect}).
  */
-const ERROR_REDIRECTS = new WeakMap<Response, string>();
-export const oauthRedirectError = (res: Response): string | null => ERROR_REDIRECTS.get(res) ?? null;
+const OAUTH_REDIRECTS = new WeakMap<Response, string | null>();
+export function tagOauthRedirect(res: Response, error: string | null): Response {
+  OAUTH_REDIRECTS.set(res, error);
+  return res;
+}
+/** The tag on `res`: `undefined` when it carries none (then the bridge reads the URL's `error=`). */
+export const oauthRedirectTag = (res: Response): string | null | undefined => OAUTH_REDIRECTS.get(res);
+/** `to`, carrying `from`'s tag (a response rebuilt to add a header). */
+export function carryOauthRedirect(from: Response, to: Response): Response {
+  if (OAUTH_REDIRECTS.has(from)) OAUTH_REDIRECTS.set(to, OAUTH_REDIRECTS.get(from)!);
+  return to;
+}
 
 /**
  * Scopes the public authorization flow refuses to mint. Operator-only service
