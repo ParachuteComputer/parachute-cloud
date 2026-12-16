@@ -45,11 +45,10 @@ EOF
   exit 1
 fi
 
-# packages/vault/package.json too: core's version.ts reads PARACHUTE_VERSION from it, and both workers say that version
-# (test-bun/core-version.test.ts holds workers/*/src/parachute-version.ts to it).
-if [ -n "$(git -C "$CORE_REPO" status --porcelain -- "$CORE_ENGINE_DIR" packages/vault/package.json)" ]; then
+# Core's version.ts reads packages/vault/core/package.json (inside $CORE_ENGINE_DIR, since core #305).
+if [ -n "$(git -C "$CORE_REPO" status --porcelain -- "$CORE_ENGINE_DIR")" ]; then
   echo "error: pinned parachute-core engine package has local modifications: $PACKAGE_DIR" >&2
-  git -C "$CORE_REPO" status --short -- "$CORE_ENGINE_DIR" packages/vault/package.json >&2
+  git -C "$CORE_REPO" status --short -- "$CORE_ENGINE_DIR" >&2
   exit 1
 fi
 
@@ -62,8 +61,13 @@ json_field() {
   bun -e 'const p = await Bun.file(process.argv[1]).json(); process.stdout.write(String(p[process.argv[2]] ?? ""));' "$1" "$2"
 }
 
-# The engine and the workspace root are BOTH named @openparachute/core; make sure
-# the file: dep resolves to the engine library, not the CLI program.
+# The engine and the workspace root are BOTH named @openparachute/core (and since core #305 carry the same release
+# version, so core's version.ts reads its own package.json); make sure the file: dep resolves to the engine library,
+# not the CLI workspace root.
+if [ "$(cd "$PACKAGE_DIR" && pwd)" = "$(cd "$CORE_REPO" && pwd)" ] || [ -n "$(json_field "$PACKAGE_DIR/package.json" workspaces)" ]; then
+  echo "error: engine package dir is the workspace root, not the vault engine library: $PACKAGE_DIR" >&2
+  exit 1
+fi
 actual_name="$(json_field "$PACKAGE_DIR/package.json" name)"
 if [ "$actual_name" != "@openparachute/core" ]; then
   echo "error: engine package name mismatch at $PACKAGE_DIR: expected @openparachute/core, got $actual_name" >&2

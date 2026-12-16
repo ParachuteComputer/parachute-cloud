@@ -10,7 +10,6 @@
     "packages/*"
   ],
   "scripts": {
-    "postinstall": "bun scripts/engine-version-file.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test test-bun"
   },

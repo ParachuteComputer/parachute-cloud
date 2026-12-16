@@ -253,7 +253,7 @@ function safeDecode(s: string): string | null {
 }
 
 /** The engine's JSON answer (core rest/json.ts): an error with an `error_type` also carries `docs`, the page with its
- *  fix, from the docs context the DO registers (setRestDocs(cloudDocs)), as a box's REST errors do (T-797). */
+ *  fix, from the docs context the DO registers (setRestDocs(() => cloudDocs(env))), as a box's REST errors do (T-797). */
 function json(data: unknown, status = 200): Response {
   return restJson(data, status);
 }
@@ -1780,13 +1780,19 @@ export class VaultDO extends DurableObject {
       ? "admin"
       : isDeletedList ? "write" : verbForMethod(request.method);
     if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
-      // A key without write asking to change a type on the record door is a write short, not an admin short: the
-      // owner's write key may define a type there (typeWriteOnly). Only for the owner's unscoped key; a member's or a
-      // tag-scoped key may change no type. The engine's rule from T-797 H4 (core routing.ts `typeWriteShort`, on core
-      // next; the box at this pin still names admin), so a read key learns what it lacks (T-592 F5).
+      // T-797 H4: a key without write asking to change a type on the record door is a write short, not an admin short:
+      // an owner's write key may define a type and add fields there (typeWriteOnly). `/api/tags/*` stays admin. Only
+      // for the owner's unscoped key; a member's or a tag-scoped key may change no type (core routing.ts `typeWriteShort`).
       const typeWriteShort = records?.kind === "types" && isTagSchemaMutation(request.method, apiPath) &&
         !hasScopeForVault(auth.scopes, vaultName, "write") && auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0);
-      return insufficientScope(typeWriteShort ? "write" : requiredVerb, vaultName, auth.scopes);
+      return insufficientScope(
+        typeWriteShort ? "write" : requiredVerb,
+        vaultName,
+        auth.scopes,
+        typeWriteShort
+          ? { hint: "this needs a write key for this vault: it may define a type and add fields; changing an existing field's rules needs admin" }
+          : undefined,
+      );
     }
 
     // Everything but the platform's own hop (first-party admin, the operator's

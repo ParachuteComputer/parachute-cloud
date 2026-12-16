@@ -102,7 +102,7 @@ describe("GET /vault/<v>/api forwarding (with and without trailing slash, T-797)
       expect(deniedBody.required_scope, `${path} scopeless`).toBe("vault:read");
     }
 
-    // With read scope, both forms reach the engine's API brief (core 854ab8b1): JSON, as the Accept header ranks it
+    // With read scope, both forms reach the engine's API brief (core #303 / 6eb9cba0): JSON, as the Accept header ranks it
     // level with markdown (api-brief.test.ts holds the brief itself).
     const readToken = await mintToken({ vault: v, scopes: `vault:${v}:read` });
     for (const path of [`/vault/${v}/api`, `/vault/${v}/api/`]) {

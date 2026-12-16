@@ -857,19 +857,30 @@ export function vaultVerbRank(scopes: string[], vaultName: string): number {
 }
 
 /**
- * Insufficient-scope 403 envelope (parachute-vault HTTP_API.md). On REST it names its fix page in `docs`, as a box's
- * route gate does (T-797); `docs: false` gives the bare body a box's MCP door sends.
+ * Insufficient-scope 403 envelope (parachute-vault HTTP_API.md). On REST it names its fix page in `docs` and what
+ * to do next in `hint` (T-797 M6), as a box's route gate does (core routing.ts); `docs: false` gives the bare body
+ * a box's MCP door sends.
  */
-export function insufficientScope(requiredVerb: VaultVerb, vaultName: string, granted: string[], opts: { docs?: boolean } = {}): Response {
+export function insufficientScope(
+  requiredVerb: VaultVerb,
+  vaultName: string,
+  granted: string[],
+  opts: { docs?: boolean; hint?: string } = {},
+): Response {
   const broad = `vault:${requiredVerb}`;
-  const body = {
+  const defaultHint = requiredVerb === "admin"
+    ? "this needs an admin key for this vault; ask the vault's owner for one, or for the change"
+    : `this needs a key with ${requiredVerb} on this vault; ask the vault's owner for one`;
+  const body: Record<string, unknown> = {
     error: "Forbidden",
     error_type: "insufficient_scope",
     message: `This endpoint requires the '${broad}' scope (or 'vault:${vaultName}:${requiredVerb}').`,
     required_scope: broad,
     granted_scopes: granted,
   };
-  return opts.docs === false ? Response.json(body, { status: 403 }) : json(body, 403);
+  if (opts.docs === false) return Response.json(body, { status: 403 });
+  body.hint = opts.hint ?? defaultHint;
+  return json(body, 403);
 }
 
 /**

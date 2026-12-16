@@ -165,19 +165,23 @@ describe("owner write evolves types over REST (/api/types/*)", () => {
     expect((await req(v, a, "POST", "tags/formula/migrate", { field: "servings", transform: { kind: "to_string" } })).status).toBe(403);
     expect((await req(v, a, "DELETE", "tags/formula")).status).toBe(403);
 
-    // Read token: refused on /api/types/:name citing vault:write (F5, T-592), not vault:admin.
+    // Read token: refused on /api/types/:name citing vault:write (T-797 H4 + M6, T-592 F5), not vault:admin.
     const r = await keyFor(v, "reader", "read");
     const readTypePut = await put(v, r, "types/note-kind", { fields: { x: { type: "string" } } });
     expect(readTypePut.status).toBe(403);
-    const readTypeBody = (await readTypePut.json()) as { error_type?: string; required_scope?: string; message?: string };
+    const readTypeBody = (await readTypePut.json()) as { error_type?: string; required_scope?: string; message?: string; hint?: string; docs?: string };
     expect(readTypeBody.error_type).toBe("insufficient_scope");
     expect(readTypeBody.required_scope).toBe("vault:write");
     expect(readTypeBody.message).toContain("vault:write");
     expect(readTypeBody.message).not.toContain("vault:admin");
+    expect(readTypeBody.hint).toBe("this needs a write key for this vault: it may define a type and add fields; changing an existing field's rules needs admin");
+    expect(readTypeBody.docs).toMatch(/^http:\/\/127\.0\.0\.1:9\//);
     // Legacy /api/tags/:name still cites vault:admin for a read token.
     const readTagPut = await put(v, r, "tags/note-kind", { fields: { x: { type: "string" } } });
     expect(readTagPut.status).toBe(403);
-    expect(((await readTagPut.json()) as { required_scope?: string }).required_scope).toBe("vault:admin");
+    const readTagBody = (await readTagPut.json()) as { required_scope?: string; hint?: string };
+    expect(readTagBody.required_scope).toBe("vault:admin");
+    expect(readTagBody.hint).toBe("this needs an admin key for this vault; ask the vault's owner for one, or for the change");
 
     // Admin still may do all of it.
     expect((await put(v, admin0, "types/formula", { fields: { diet: { type: "string", required: true } } })).status).toBe(200);

@@ -652,7 +652,9 @@ describe("auth matrix", () => {
     const token = await mintToken({ vault: v, scopes: "" });
     const rest = await SELF.fetch(`${base(v)}/api/notes`, { headers: { Authorization: `Bearer ${token}` } });
     expect(rest.status).toBe(403);
-    expect(((await rest.json()) as any).docs).toMatch(/^http:\/\/127\.0\.0\.1:9\//);
+    const restBody = (await rest.json()) as any;
+    expect(restBody.docs).toMatch(/^http:\/\/127\.0\.0\.1:9\//);
+    expect(restBody.hint).toBe("this needs a key with read on this vault; ask the vault's owner for one");
     // A REST path with a segment named mcp is still REST.
     const restMcp = await SELF.fetch(`${base(v)}/api/notes/mcp`, { headers: { Authorization: `Bearer ${token}` } });
     expect(restMcp.status).toBe(403);
@@ -666,6 +668,7 @@ describe("auth matrix", () => {
     const body = (await mcp.json()) as any;
     expect(body.error_type).toBe("insufficient_scope");
     expect(body.docs).toBeUndefined();
+    expect(body.hint).toBeUndefined();
   });
 });
 

@@ -32,7 +32,7 @@ describe("GET / HEAD / OPTIONS /llms.txt (T-797)", () => {
     expect(text).toContain("Authorization: Bearer");
     expect(text).toContain("/console");
     expect(text).toContain("https://my.parachute.computer/vault/<vault>/api");
-    // The entry point an HTTP-only agent starts from: the vault's own API brief (T-797, core 854ab8b1).
+    // The entry point an HTTP-only agent starts from: the vault's own API brief (T-797, core #303).
     expect(text).toContain("Start with `GET https://my.parachute.computer/vault/<vault>/api`");
     expect(text).toContain("/vault/<vault>/api/records");
     expect(text).toContain("/vault/<vault>/api/types");
