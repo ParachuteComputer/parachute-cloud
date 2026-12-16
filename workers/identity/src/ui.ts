@@ -1532,6 +1532,8 @@ export interface ConsoleSharedVault {
   aiAccess: "read" | "write";
   /** Optional sharer label (`from_name`), when set. */
   from?: string | null;
+  /** The person's email isn't verified, so the vault doesn't open for them yet: the row says how, with no links. */
+  needsEmailVerified?: boolean;
   /** Deep link to open this vault in the Parachute app. */
   openUrl: string;
   /** Link to manage AI access / leave (`/account/shared-vault?vault=<name>`). */
@@ -1808,15 +1810,17 @@ function sharedWithYouSection(sharedVaults: ConsoleSharedVault[]): string {
   const rows = sharedVaults
     .map((s) => {
       const roleLabel = s.role === "write" ? "Read &amp; write" : "Read only";
-      const aiLabel = s.aiAccess === "write" ? "AI: read &amp; write" : "AI: read only";
+      const aiLabel = s.needsEmailVerified ? "AI: not yet" : s.aiAccess === "write" ? "AI: read &amp; write" : "AI: read only";
       const from = s.from ? `shared by ${esc(s.from)} &middot; ` : "";
       return `<li data-testid="shared-vault-row">
         <strong>${esc(s.name)}</strong>
         <span class="muted">${from}${roleLabel} &middot; ${aiLabel}</span>
-        <span style="display:flex;gap:.85rem;flex-wrap:wrap;margin-top:.2rem">
+        ${s.needsEmailVerified
+          ? `<span class="muted" style="display:block;margin-top:.2rem" data-testid="shared-vault-verify">To open it, confirm your email: sign out, then sign in with a link sent to your email.</span>`
+          : `<span style="display:flex;gap:.85rem;flex-wrap:wrap;margin-top:.2rem">
           <a href="${esc(s.openUrl)}" target="_blank" rel="noopener" data-testid="shared-vault-open">Open in Parachute &rarr;</a>
           <a href="${esc(s.manageUrl)}" data-testid="shared-vault-manage">Manage AI access</a>
-        </span>
+        </span>`}
       </li>`;
     })
     .join("\n");

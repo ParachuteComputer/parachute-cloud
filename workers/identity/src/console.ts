@@ -464,34 +464,32 @@ export async function renderConsoleFor(
     createdAt: r.created_at,
     lastUsedAt: r.last_used_at,
   }));
-  // Vaults shared with this user (F2, T-592): the members the account door and consent count (sharedHereFor: a
-  // verified member, not the owner), with the inviter's name from sharedVaultsFor (what /account/shared lists), so
-  // every row here is one the person can open and their AI can reach.
+  // Vaults shared with this user (F2, T-592), from sharedVaultsFor (what /account/shared lists) and the other doors.
+  // A row opens only where the account door counts the person (sharedHereFor: a verified member); an unverified one
+  // still sees the vault, with what to do, so an invited person never lands on "Name your vault" alone.
   const hereShared = new Map((await sharedHereFor(db, user.id)).map((m) => [m.vault, m]));
   const sharedVaults: ConsoleSharedVault[] = [
-    ...(await sharedVaultsFor(db, deps, user.id)).flatMap((v) => {
+    ...(await sharedVaultsFor(db, deps, user.id)).map((v) => {
       const m = hereShared.get(v.name);
-      return m
-        ? [{
-          name: v.name,
-          role: v.level,
-          aiAccess: aiLevelHere(m),
-          from: v.from,
-          openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(v.url)}`,
-          manageUrl: sharedVaultPage(deps, v.name),
-        }]
-        : [];
-    }),
-    ...(await doorMembershipsFor(db, deps, user.id)).map((m) => {
       return {
-        name: doorVaultRef(m),
-        role: m.can,
-        aiAccess: aiLevel(m),
-        from: m.from_name,
-        openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(`${m.door}/vault/${m.vault}`)}`,
-        manageUrl: doorSharePage(deps, m),
+        name: v.name,
+        role: v.level,
+        aiAccess: m ? aiLevelHere(m) : ("read" as const),
+        from: v.from,
+        needsEmailVerified: !m,
+        openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(v.url)}`,
+        manageUrl: sharedVaultPage(deps, v.name),
       };
     }),
+    ...(await doorMembershipsFor(db, deps, user.id)).map((m) => ({
+      name: doorVaultRef(m),
+      role: m.can,
+      aiAccess: aiLevel(m),
+      from: m.from_name,
+      needsEmailVerified: !user.emailVerified,
+      openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(`${m.door}/vault/${m.vault}`)}`,
+      manageUrl: doorSharePage(deps, m),
+    })),
   ];
   // The checklist card renders once a vault exists, until dismissed. Its doors
   // open the FIRST (oldest) vault — the one the first-run flow created.
