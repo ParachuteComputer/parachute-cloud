@@ -1816,7 +1816,7 @@ function sharedWithYouSection(sharedVaults: ConsoleSharedVault[]): string {
         <strong>${esc(s.name)}</strong>
         <span class="muted">${from}${roleLabel} &middot; ${aiLabel}</span>
         ${s.needsEmailVerified
-          ? `<span class="muted" style="display:block;margin-top:.2rem" data-testid="shared-vault-verify">To open it, confirm your email: sign out, then sign in with a link sent to your email.</span>`
+          ? `<span class="muted" style="display:block;margin-top:.2rem" data-testid="shared-vault-verify">It opens once your email is confirmed.</span>`
           : `<span style="display:flex;gap:.85rem;flex-wrap:wrap;margin-top:.2rem">
           <a href="${esc(s.openUrl)}" target="_blank" rel="noopener" data-testid="shared-vault-open">Open in Parachute &rarr;</a>
           <a href="${esc(s.manageUrl)}" data-testid="shared-vault-manage">Manage AI access</a>

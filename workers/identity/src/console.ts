@@ -469,17 +469,19 @@ export async function renderConsoleFor(
   // still sees the vault, with what to do, so an invited person never lands on "Name your vault" alone.
   const hereShared = new Map((await sharedHereFor(db, user.id)).map((m) => [m.vault, m]));
   const sharedVaults: ConsoleSharedVault[] = [
-    ...(await sharedVaultsFor(db, deps, user.id)).map((v) => {
+    ...(await sharedVaultsFor(db, deps, user.id)).flatMap((v) => {
       const m = hereShared.get(v.name);
-      return {
+      // Verified but not counted (the owner's own row, say): nothing to open, nothing to do, so no row.
+      if (!m && user.emailVerified) return [];
+      return [{
         name: v.name,
         role: v.level,
         aiAccess: m ? aiLevelHere(m) : ("read" as const),
         from: v.from,
-        needsEmailVerified: !m,
+        needsEmailVerified: !user.emailVerified,
         openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(v.url)}`,
         manageUrl: sharedVaultPage(deps, v.name),
-      };
+      }];
     }),
     ...(await doorMembershipsFor(db, deps, user.id)).map((m) => ({
       name: doorVaultRef(m),
