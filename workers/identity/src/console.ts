@@ -464,21 +464,23 @@ export async function renderConsoleFor(
     createdAt: r.created_at,
     lastUsedAt: r.last_used_at,
   }));
-  // Active vaults shared with this user (F2, T-592): reuse the same queries `/account/shared` uses so both
-  // 0-owned-vault collaborators and vault owners have a direct path to open each shared vault and manage AI access.
+  // Vaults shared with this user (F2, T-592): the members the account door and consent count (sharedHereFor: a
+  // verified member, not the owner), with the inviter's name from sharedVaultsFor (what /account/shared lists), so
+  // every row here is one the person can open and their AI can reach.
   const hereShared = new Map((await sharedHereFor(db, user.id)).map((m) => [m.vault, m]));
   const sharedVaults: ConsoleSharedVault[] = [
-    ...(await sharedVaultsFor(db, deps, user.id)).map((v) => {
+    ...(await sharedVaultsFor(db, deps, user.id)).flatMap((v) => {
       const m = hereShared.get(v.name);
-      return {
-        name: v.name,
-        role: v.level,
-        // No sharedHereFor row (an unverified email, say): the account door gives the AI nothing there, so say so.
-        aiAccess: m ? aiLevelHere(m) : ("none" as const),
-        from: v.from,
-        openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(v.url)}`,
-        manageUrl: sharedVaultPage(deps, v.name),
-      };
+      return m
+        ? [{
+          name: v.name,
+          role: v.level,
+          aiAccess: aiLevelHere(m),
+          from: v.from,
+          openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(v.url)}`,
+          manageUrl: sharedVaultPage(deps, v.name),
+        }]
+        : [];
     }),
     ...(await doorMembershipsFor(db, deps, user.id)).map((m) => {
       return {

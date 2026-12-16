@@ -462,6 +462,17 @@ describe("T-592 /console polish (F1, F2, P2, P3)", () => {
     await manageRes.body?.cancel();
   });
 
+  test("F2: a member whose email isn't verified isn't listed: they can't open the vault and their AI can't reach it", async () => {
+    const owner = await person([uniq("f2uv")]);
+    const collab = await person([]);
+    const shared = owner.vaults[0]!;
+    await shareVaultWith(owner.id, shared, collab.id, { can: "write", aiCan: "write" });
+    await env.DB.prepare("UPDATE users SET email_verified = 0 WHERE id = ?").bind(collab.id).run();
+    const { html } = await consolePage(collab.sessionId);
+    expect(html).not.toContain('data-testid="shared-vaults"');
+    expect(html).not.toContain(`<strong>${shared}</strong>`);
+  });
+
   test("F2: 1+-owned-vault user with an active shared vault sees both their owned vault and 'Shared with you' (ended memberships excluded)", async () => {
     const owner = await person([uniq("f2live"), uniq("f2ended")]);
     const member = await person([uniq("f2own")]);

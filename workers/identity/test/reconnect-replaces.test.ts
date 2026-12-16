@@ -266,7 +266,7 @@ describe("reconnecting the same app replaces its earlier connection", () => {
     await recordGrant(env.DB, userId, clientId, [`account:${userId}:vaults:notes-f6:read`]);
     const againHtml = await (await handleAuthorizeGet(db(), authorizeGetReq(q, sessionId), deps())).text();
     expect(againHtml).toContain('data-testid="consent-reconnect"');
-    expect(againHtml).toContain("You already connected <strong>ChatGPT</strong> (from <strong>chatgpt.com</strong>). Allowing changes what that connection may do.");
+    expect(againHtml).toContain("You already connected <strong>ChatGPT</strong> (from <strong>chatgpt.com</strong>). Allowing changes what that connection may do &mdash; allow only if you just started this.");
     expect(againHtml).not.toContain('data-testid="consent-unverified"');
     expect(againHtml).not.toContain("New connection");
   });

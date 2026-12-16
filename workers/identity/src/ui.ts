@@ -783,7 +783,7 @@ export function renderConsent(props: ConsentProps): string {
     `<h1>Connect ${esc(clientName)}</h1>
      ${signedInAsLine(email, csrfToken, notYouNext)}
      <div class="card">
-       ${alreadyConnected ? reconnectNotice(clientName, unverified ? returnHost(params.redirectUri) : null) : unverified ? unverifiedLabel(params.redirectUri) : ""}
+       ${alreadyConnected ? reconnectNotice(clientName, unverified ? { host: returnHost(params.redirectUri) } : null) : unverified ? unverifiedLabel(params.redirectUri) : ""}
        <p class="lead" data-testid="consent-ask">${ask}</p>
        ${adminChoice && listed.length === 0 ? `<p class="muted" data-testid="consent-admin-only">It asks only to manage the vault: without the tick below, Allow connects nothing.</p>` : `<ul class="scopes">${scopeList}</ul>`}
        ${!accountVaults && scopeDescriptions.some((d) => /^vault:/.test(d.scope)) ? `<p class="muted" data-testid="consent-reads-go" style="margin:.4rem 0 0">What this app reads from your vault goes to the company that runs it.</p>` : ""}
@@ -857,9 +857,11 @@ function unverifiedLabel(redirectUri: string): string {
  * reconnect never reads as new. "Changes": what Allow does to the grant depends on the page (recordGrant replaces
  * the vault choices and keeps other scopes), so it promises neither replace nor add.
  */
-function reconnectNotice(clientName: string, host: string | null): string {
-  const from = host ? ` (from <strong>${esc(host)}</strong>)` : "";
-  return `<p class="muted" data-testid="consent-reconnect" style="margin:0 0 .8rem">You already connected <strong>${esc(clientName)}</strong>${from}. Allowing changes what that connection may do.</p>`;
+function reconnectNotice(clientName: string, unverified: { host: string | null } | null): string {
+  const from = unverified?.host ? ` (from <strong>${esc(unverified.host)}</strong>)` : "";
+  // An app that registered itself keeps the caution: someone else can send a person its authorize link (T-476).
+  const caution = unverified ? " &mdash; allow only if you just started this" : "";
+  return `<p class="muted" data-testid="consent-reconnect" style="margin:0 0 .8rem">You already connected <strong>${esc(clientName)}</strong>${from}. Allowing changes what that connection may do${caution}.</p>`;
 }
 
 /** `vault:admin` or `vault:<name>:admin`. */
@@ -1526,8 +1528,8 @@ export interface ConsoleSharedVault {
   name: string;
   /** Role the vault's owner granted this user ("read" | "write"). */
   role: "read" | "write";
-  /** What the person's AI may do there (account door: aiLevelHere / aiLevel); "none" when the door gives it nothing. */
-  aiAccess: "read" | "write" | "none";
+  /** What the person's AI may do there (account door: aiLevelHere / aiLevel). */
+  aiAccess: "read" | "write";
   /** Optional sharer label (`from_name`), when set. */
   from?: string | null;
   /** Deep link to open this vault in the Parachute app. */
@@ -1806,7 +1808,7 @@ function sharedWithYouSection(sharedVaults: ConsoleSharedVault[]): string {
   const rows = sharedVaults
     .map((s) => {
       const roleLabel = s.role === "write" ? "Read &amp; write" : "Read only";
-      const aiLabel = s.aiAccess === "write" ? "AI: read &amp; write" : s.aiAccess === "read" ? "AI: read only" : "AI: no access";
+      const aiLabel = s.aiAccess === "write" ? "AI: read &amp; write" : "AI: read only";
       const from = s.from ? `shared by ${esc(s.from)} &middot; ` : "";
       return `<li data-testid="shared-vault-row">
         <strong>${esc(s.name)}</strong>
