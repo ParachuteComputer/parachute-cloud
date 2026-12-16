@@ -5,7 +5,8 @@
 // version.ts (rest/json.ts), so this file must exist.
 //
 // This writes it: the version in ../parachute-core/packages/vault/package.json (the checkout the `file:` dependency
-// copies, which scripts/materialize-vault-core.sh holds to the pin), at the place the copy's version.ts looks.
+// copies; scripts/materialize-vault-core.sh holds it to the pin when PARACHUTE_CORE_REPO is unset), at the place the
+// copy's version.ts looks.
 // Only `version` is read. The file lives inside this repository's node_modules, so the door contracts' sandbox (which
 // holds only the repository) sees it too.
 //
@@ -23,13 +24,14 @@ if (!existsSync(engineLink)) {
 }
 // version.ts is <engine>/src/version.ts; its ../../package.json is the directory holding <engine>.
 const target = resolve(dirname(realpathSync(engineLink)), "package.json");
-// The checkout bun copied the engine from: the `file:` dependency's own fixed path (../parachute-core), whatever
-// PARACHUTE_CORE_REPO says. Without it, a version written by an earlier install would be stale: remove it and fail.
+// The checkout bun copies the engine from: the `file:` dependency's own fixed path (../parachute-core), whatever
+// PARACHUTE_CORE_REPO says. Without it, a version an earlier install wrote would be stale: remove it, so the build
+// fails to resolve the import (visible) rather than naming a wrong version, and warn as bun install itself does.
 const source = resolve(root, "../parachute-core/packages/vault/package.json");
 if (!existsSync(source)) {
   rmSync(target, { force: true });
-  console.error(`engine-version-file: no ${source}. The engine dependency is copied from ../parachute-core: put the pinned checkout there (scripts/materialize-vault-core.sh with PARACHUTE_CORE_REPO unset), then bun install`);
-  process.exit(1);
+  console.warn(`engine-version-file: no ${source}. The engine dependency is copied from ../parachute-core: put the pinned checkout there (scripts/materialize-vault-core.sh with PARACHUTE_CORE_REPO unset), then bun install`);
+  process.exit(0);
 }
 const version = (JSON.parse(readFileSync(source, "utf8")) as { version?: unknown }).version;
 if (typeof version !== "string" || version === "") {

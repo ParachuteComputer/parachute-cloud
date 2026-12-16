@@ -836,7 +836,8 @@ export async function authenticateVaultRequest(
   // mint path makes such a token.)
   if (result.reason === "insufficient_scope") {
     const mcp = /\/mcp(\/|$)/.test(new URL(req.url).pathname);
-    return { error: insufficientScope(mcp ? "read" : verbForMethod(req.method), vaultName, result.scopes) };
+    // On MCP without `docs`, as a box's MCP door answers it; on REST with them, as a box's route gate does (T-797).
+    return { error: insufficientScope(mcp ? "read" : verbForMethod(req.method), vaultName, result.scopes, { docs: !mcp }) };
   }
   return unauthorized(result.message);
 }
@@ -853,19 +854,20 @@ export function vaultVerbRank(scopes: string[], vaultName: string): number {
   return -1;
 }
 
-/** Insufficient-scope 403 envelope (parachute-vault HTTP_API.md), with its fix page in `docs` as a box's (T-797). */
-export function insufficientScope(requiredVerb: VaultVerb, vaultName: string, granted: string[]): Response {
+/**
+ * Insufficient-scope 403 envelope (parachute-vault HTTP_API.md). On REST it names its fix page in `docs`, as a box's
+ * route gate does (T-797); `docs: false` gives the bare body a box's MCP door sends.
+ */
+export function insufficientScope(requiredVerb: VaultVerb, vaultName: string, granted: string[], opts: { docs?: boolean } = {}): Response {
   const broad = `vault:${requiredVerb}`;
-  return json(
-    {
-      error: "Forbidden",
-      error_type: "insufficient_scope",
-      message: `This endpoint requires the '${broad}' scope (or 'vault:${vaultName}:${requiredVerb}').`,
-      required_scope: broad,
-      granted_scopes: granted,
-    },
-    403,
-  );
+  const body = {
+    error: "Forbidden",
+    error_type: "insufficient_scope",
+    message: `This endpoint requires the '${broad}' scope (or 'vault:${vaultName}:${requiredVerb}').`,
+    required_scope: broad,
+    granted_scopes: granted,
+  };
+  return opts.docs === false ? Response.json(body, { status: 403 }) : json(body, 403);
 }
 
 /**

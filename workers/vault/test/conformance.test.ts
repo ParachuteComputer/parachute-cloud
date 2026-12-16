@@ -646,6 +646,23 @@ describe("auth matrix", () => {
     // A box's refusal (core packages/vault/src/auth.ts) carries no `docs`; this one answers MCP too, so it stays the same.
     expect(body.docs).toBeUndefined();
   });
+
+  it("a token without read scope: insufficient_scope names its fix page on REST, not on MCP (as a box's doors do)", async () => {
+    const v = freshVault();
+    const token = await mintToken({ vault: v, scopes: "" });
+    const rest = await SELF.fetch(`${base(v)}/api/notes`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(rest.status).toBe(403);
+    expect(((await rest.json()) as any).docs).toMatch(/^http:\/\/127\.0\.0\.1:9\//);
+    const mcp = await SELF.fetch(`${base(v)}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(mcp.status).toBe(403);
+    const body = (await mcp.json()) as any;
+    expect(body.error_type).toBe("insufficient_scope");
+    expect(body.docs).toBeUndefined();
+  });
 });
 
 /**
