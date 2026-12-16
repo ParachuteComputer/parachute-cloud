@@ -173,6 +173,6 @@ describe("an upload in flight across an account close or a vault destroy", () =>
     release();
     const res = await done;
     const probe = await purgeCheck(v);
-    expect({ patch: res.status, kv_keys: probe.kv_keys, alarm: probe.alarm }).toEqual({ patch: 410, kv_keys: ["destroyed_at"], // only the erase mark (T-592) alarm: null });
+    expect({ patch: res.status, kv_keys: probe.kv_keys, alarm: probe.alarm }).toEqual({ patch: 410, kv_keys: ["destroyed_at"], alarm: null }); // only the erase mark (T-592)
   });
 });

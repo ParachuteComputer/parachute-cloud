@@ -153,6 +153,6 @@ describe("a transcription wake in flight across a vault destroy", () => {
     await tick(200);
 
     const probe = await purgeCheck(v);
-    expect({ cleanupCalls, kv_keys: probe.kv_keys, alarm: probe.alarm }).toEqual({ cleanupCalls: 0, kv_keys: ["destroyed_at"], // only the erase mark (T-592) alarm: null });
+    expect({ cleanupCalls, kv_keys: probe.kv_keys, alarm: probe.alarm }).toEqual({ cleanupCalls: 0, kv_keys: ["destroyed_at"], alarm: null }); // only the erase mark (T-592)
   });
 });

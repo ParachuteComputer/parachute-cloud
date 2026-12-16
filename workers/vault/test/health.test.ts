@@ -172,8 +172,8 @@ describe("health counters — what a vault's requests leave behind", () => {
     expect(destroyed.status).toBe(200);
     expect((await op(v, "/api/notes")).status).toBe(410);
     const keys = await runInDurableObject(doStub(v), async (_inst, state) => [...(await state.storage.list()).keys()]);
-    // Nothing at all is left: the health counters, the name counts (T-456) and every other key.
-    expect(keys).toEqual([]);
+    // Nothing is left but the erase mark (T-592): the health counters, the name counts (T-456) and every other key go.
+    expect(keys).toEqual(["destroyed_at"]);
   });
 });
 
