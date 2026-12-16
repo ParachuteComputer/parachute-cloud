@@ -237,9 +237,9 @@ describe("form-action fix + post-consent contract, end-to-end: the OAuth consent
 // --- a Deny or a refused request goes back without "You're connected" (T-799) ---
 
 describe("the bridge after a Deny or a refused request says so (T-799)", () => {
-  async function consentAs(email: string, fields: Record<string, string>, decision: string) {
+  async function consentAs(email: string, fields: Record<string, string>, decision: string, vault = `v-${crypto.randomUUID().slice(0, 6)}`) {
     const { id: userId } = await seedUser(email);
-    await seedVault(`v-${crypto.randomUUID().slice(0, 6)}`, userId);
+    await seedVault(vault, userId);
     const { clientId } = await seedApprovedClient({ clientName: "Test Connector" });
     const sessionId = await seedSession(userId);
     const { challenge } = await makePkce();
@@ -262,6 +262,15 @@ describe("the bridge after a Deny or a refused request says so (T-799)", () => {
     expect(html).toContain(">Return to Test Connector →<");
     expect(html).not.toContain("You're connected");
     expect(html).not.toContain("Continue to");
+  });
+
+  test("Allow on an admin-only ask with admin unticked: nothing granted, but never 'You denied access'", async () => {
+    const vault = `v-${crypto.randomUUID().slice(0, 6)}`;
+    const html = await consentAs("bridge-noadmin@example.com", { scope: `vault:${vault}:admin`, admin_choice_shown: "1" }, "approve", vault);
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("access_denied");
+    expect(html).toContain("The request could not be completed. Test Connector was not connected.");
+    expect(html).not.toContain("You denied access");
+    expect(html).not.toContain("You're connected");
   });
 
   test("a request refused as invalid_scope: 'could not be completed', never 'You're connected'", async () => {

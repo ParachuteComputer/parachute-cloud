@@ -3885,8 +3885,9 @@ export class VaultDO extends DurableObject {
       // A true retry of the erase (its token predates the mark, and the name holds nothing since) keeps that erase's
       // time: moving it to now would refuse tokens minted after the erase for nothing. Any other erase, a fresh one of
       // a vault made under the name since (even one never touched), moves it to now.
-      const earlier = repeatOfErase && !(await this.holdsMoreThanEraseMark()) ? await this.appKeys.erasedAt() : null;
-      const markAt = earlier ?? Date.now();
+      // The name may have been made again while this request's body arrived: then the old token reaches nothing.
+      if (repeatOfErase && (await this.holdsMoreThanEraseMark())) return "refused" as const;
+      const markAt = (repeatOfErase ? await this.appKeys.erasedAt() : null) ?? Date.now();
       for (const ws of this.ctx.getWebSockets()) this.closeWs(ws, 1001, "vault destroyed");
 
       const n = await purgePrefix(this.env.ATTACHMENTS, `vault-${vaultName}/`);
@@ -3903,6 +3904,9 @@ export class VaultDO extends DurableObject {
     });
 
     if (deleted === null) return vaultInUseResponse();
+    if (deleted === "refused") {
+      return json({ error: "Unauthorized", message: "this token's account no longer owns this vault" }, 401);
+    }
     console.log(`[destroy ${vaultName}] r2_objects_deleted=${deleted}`);
     return json({ destroyed: true, r2_objects_deleted: deleted });
   }

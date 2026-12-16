@@ -1103,7 +1103,9 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
   if (form.get("admin_choice_shown") === "1" && form.get("grant_admin") === null) {
     scopes = scopes.filter((s) => !isVaultAdminScope(s));
     if (scopes.length === 0) {
-      return oauthErrorRedirect(params.redirectUri, "access_denied", "No permissions were granted: admin was not ticked.", params.state);
+      // The person clicked Allow: the bridge must not tell them they denied it (any tag but access_denied reads "failed").
+      const res = oauthErrorRedirect(params.redirectUri, "access_denied", "No permissions were granted: admin was not ticked.", params.state);
+      return tagOauthRedirect(res, "nothing_granted");
     }
   }
 

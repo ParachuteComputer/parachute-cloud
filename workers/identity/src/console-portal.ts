@@ -104,7 +104,7 @@ export async function handleConsoleKeyMintPost(db: D1Database, req: Request, dep
   const res = await mintAppKeyForOwner(db, deps, w.user, body);
   const answer = (await res.json().catch(() => ({}))) as { token?: string; name?: string; message?: string };
   if (res.status !== 201 || typeof answer.token !== "string") {
-    return renderConsoleFor(db, req, deps, w.user, { alert: answer.message ? `The key wasn't made: ${answer.message}.` : "The key wasn't made. Please try again." });
+    return renderConsoleFor(db, req, deps, w.user, { keyAlert: answer.message ? `The key wasn't made: ${answer.message}.` : "The key wasn't made. Please try again." });
   }
   return renderConsoleFor(db, req, deps, w.user, { mintedKey: { name: body.name, vault: body.vault, token: answer.token } });
 }

@@ -156,6 +156,37 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
     });
   });
 
+  it("a retry of the erase whose body is still arriving when the name is made again refuses, and the new vault stays", async () => {
+    const v = freshVault("race");
+    expect((await write(SELF, v, await person(v, "owner-a"), "the first owner's note")).status).toBe(201);
+    await destroy(v);
+    await runInDurableObject(stubFor(v), async (inst, ctx) => {
+      const cold = coldWake(inst, ctx);
+      // The retry arrives while the name holds only the mark; its body is still on the way.
+      let send!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({ start: (c) => void (send = c) });
+      const retry = cold.fetch(
+        new Request(`${base(v)}/api/internal/destroy`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await firstParty(v, Math.floor(Date.now() / 1000) - 1)}`, "content-type": "application/json" },
+          body,
+          duplex: "half",
+        } as RequestInit),
+      );
+      // Meanwhile the next owner makes the name again and writes.
+      const after = nextSecond();
+      expect((await cold.fetch(req(v, "/api/internal/bare", await firstParty(v, after), { method: "POST" }))).status).toBe(200);
+      const newOwner = await person(v, "owner-b", after);
+      expect((await write(cold, v, newOwner, "the new owner's note")).status).toBe(201);
+      send.enqueue(new TextEncoder().encode(JSON.stringify({ confirm: v })));
+      send.close();
+      expect((await retry).status).toBe(401);
+      const list = await read(coldWake(inst, ctx), v, newOwner);
+      expect(list.status).toBe(200);
+      expect(JSON.stringify(await list.json())).toContain("the new owner's note");
+    });
+  });
+
   it("a fresh erase of a name made again but never touched moves the mark: that owner's tokens can't reach the next vault", async () => {
     const v = freshVault("untouched");
     expect((await write(SELF, v, await person(v, "owner-a"), "the first owner's note")).status).toBe(201);

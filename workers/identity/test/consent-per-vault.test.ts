@@ -384,7 +384,7 @@ describe("single-vault calm consent (T-799)", () => {
     // and "Any vault" says it includes vaults shared with them; "Only the vaults you choose" says it doesn't.
     const shared$ = html.slice(html.indexOf('data-testid="account-vaults-shared"'));
     expect(shared$).toMatch(new RegExp(`^data-testid="account-vaults-shared"[^>]*>Shared with you: <strong>${shared}</strong> \\(read only\\)\\. Only “Any vault” reaches them\\.`));
-    expect(html).toContain("plus any you create later, and the vaults shared with you, at the access level below.");
+    expect(html).toContain("plus any you create later, at the access level below; and the vaults shared with you, each up to what you let your AI do there.");
     expect(html).toContain("Vaults shared with you are not included.");
     const o = await consent(p.sessionId, clientId, asRendered(html));
     expect(sorted((await redeem(o)).scope)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:*:write`]);

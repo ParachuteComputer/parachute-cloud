@@ -704,7 +704,7 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
            ${opt("checkbox", "vault_create", "1", "Create new vaults", "Let this app create new vaults in your account. Uncheck to withhold.", true)}
            <div data-testid="account-vaults-set" style="margin:1rem 0 0">
              <p class="verbopt-title" style="margin:0 0 .2rem">Which vaults</p>
-             ${opt("radio", "vault_mode", "wildcard", "Any vault — current and future", consent.sharedVaults?.length ? "Every vault you own now, plus any you create later, and the vaults shared with you, at the access level below." : "Every vault you own now, plus any you create later, at the access level below.", true)}
+             ${opt("radio", "vault_mode", "wildcard", "Any vault — current and future", consent.sharedVaults?.length ? "Every vault you own now, plus any you create later, at the access level below; and the vaults shared with you, each up to what you let your AI do there." : "Every vault you own now, plus any you create later, at the access level below.", true)}
              ${opt("radio", "vault_mode", "specific", "Only the vaults you choose, each at its own level", `None, read or read & write for each of your own vaults. A vault you create later won't be part of this connection until you reconnect.${consent.sharedVaults?.length ? " Vaults shared with you are not included." : ""}`, false)}
              <div data-testid="account-vaults-boxes">${rows}
                <p class="warn levelnote" data-testid="account-vaults-unused">With “Any vault” picked, these levels don't apply. Pick “Only the vaults you choose” to use them, or set them back to Read.</p>
@@ -1484,6 +1484,8 @@ export interface ConsoleProps {
   appKeys?: ConsoleAppKey[];
   /** A key minted on this page a moment ago: shown once, with its token (console.ts sends the page no-store). */
   mintedKey?: { name: string; vault: string; token: string } | null;
+  /** A refused key mint: shown in the API keys card, where the form's #keys return lands (not at the top). */
+  keyAlert?: string;
   vaults: ConsoleVaultCard[];
   /** Soft-deleted vaults (T-700 F3), shown apart from the live ones, each with its undo time and button. */
   deletedVaults?: { name: string; undoUntil: string; erasing?: boolean }[];
@@ -2266,6 +2268,7 @@ function appsSection(o: {
   vaults: ConsoleVaultCard[];
   appKeys: ConsoleAppKey[];
   mintedKey: { name: string; vault: string; token: string } | null;
+  keyAlert?: string;
   csrfToken: string;
 }): string {
   const groups = o.vaults.map((v, i) => connectedSection(v, o.csrfToken, i === 0)).join("\n");
@@ -2295,6 +2298,7 @@ function appsSection(o: {
        <div class="card" id="keys" data-testid="api-keys">
          <h3 style="margin:0;font:600 var(--fs-body)/1.3 var(--font-sans)">API keys</h3>
          <p class="muted" style="margin:.2rem 0 .3rem">A key lets a script or a tool of your own read, or read and write, one vault. It is never an admin key. End it and it stops at once.</p>
+         ${o.keyAlert ? `<div class="warn" role="alert" data-testid="key-alert">${esc(o.keyAlert)}</div>` : ""}
          ${minted}
          ${list}
          <details data-testid="mint-key">
@@ -2540,7 +2544,7 @@ export function renderConsole(props: ConsoleProps): string {
        ${deletedVaultsSection(props.deletedVaults ?? [], csrfToken)}
      </section>
      ${plansSectionHtml}
-     ${appsSection({ vaults, appKeys: props.appKeys ?? [], mintedKey: props.mintedKey ?? null, csrfToken })}
+     ${appsSection({ vaults, appKeys: props.appKeys ?? [], mintedKey: props.mintedKey ?? null, keyAlert: props.keyAlert, csrfToken })}
      ${sessionsSection(csrfToken)}
      ${restoreFoot}
      ${dangerZone(csrfToken, true, props.hasSubscription === true, deleteError)}

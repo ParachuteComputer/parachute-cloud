@@ -386,6 +386,10 @@ describe("API keys from the page", () => {
       const html = await (await app.fetch(post("/console/keys", fields, sessionId), env)).text();
       expect(html, JSON.stringify(fields)).toContain("The key wasn&#39;t made");
       expect(html).not.toContain('data-testid="minted-key"');
+      // The form returns to #keys, so the refusal sits in that card, where the page opens (T-799).
+      const card = html.slice(html.indexOf('id="keys"'));
+      expect(card).toContain('data-testid="key-alert"');
+      expect(card.indexOf('data-testid="key-alert"')).toBeLessThan(card.indexOf('data-testid="mint-key"'));
     };
     await refuse({ name: "k1", vault, can: "admin" });
     await refuse({ name: "k2", vault: other.vaults[0]!, can: "read" });
