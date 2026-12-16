@@ -4,13 +4,14 @@
 // worker bundle, the vitest pool and tsc all fail to resolve it. Since core #303 (854ab8b1) every REST answer reaches
 // version.ts (rest/json.ts), so this file must exist.
 //
-// This writes it: the pinned checkout's packages/vault/package.json version, at the place the copy's version.ts looks.
+// This writes it: the version in ../parachute-core/packages/vault/package.json (the checkout the `file:` dependency
+// copies, which scripts/materialize-vault-core.sh holds to the pin), at the place the copy's version.ts looks.
 // Only `version` is read. The file lives inside this repository's node_modules, so the door contracts' sandbox (which
 // holds only the repository) sees it too.
 //
 // Retire this when the engine package can say its version on its own (a core change: version.ts reading inside
 // packages/vault/core); then workers/*/src/parachute-version.ts can import it too.
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -20,17 +21,19 @@ if (!existsSync(engineLink)) {
   console.warn("engine-version-file: no node_modules/@openparachute/core; run scripts/materialize-vault-core.sh, then bun install");
   process.exit(0);
 }
-// The checkout bun copied the engine from: the `file:` dependency's own fixed path, whatever PARACHUTE_CORE_REPO says.
+// version.ts is <engine>/src/version.ts; its ../../package.json is the directory holding <engine>.
+const target = resolve(dirname(realpathSync(engineLink)), "package.json");
+// The checkout bun copied the engine from: the `file:` dependency's own fixed path (../parachute-core), whatever
+// PARACHUTE_CORE_REPO says. Without it, a version written by an earlier install would be stale: remove it and fail.
 const source = resolve(root, "../parachute-core/packages/vault/package.json");
 if (!existsSync(source)) {
-  console.warn(`engine-version-file: no ${source}; run scripts/materialize-vault-core.sh, then bun install`);
-  process.exit(0);
+  rmSync(target, { force: true });
+  console.error(`engine-version-file: no ${source}. The engine dependency is copied from ../parachute-core: put the pinned checkout there (scripts/materialize-vault-core.sh with PARACHUTE_CORE_REPO unset), then bun install`);
+  process.exit(1);
 }
 const version = (JSON.parse(readFileSync(source, "utf8")) as { version?: unknown }).version;
 if (typeof version !== "string" || version === "") {
   console.error(`engine-version-file: no version in ${source}`);
   process.exit(1);
 }
-// version.ts is <engine>/src/version.ts; its ../../package.json is the directory holding <engine>.
-const target = resolve(dirname(realpathSync(engineLink)), "package.json");
 writeFileSync(target, `${JSON.stringify({ version })}\n`);

@@ -641,7 +641,10 @@ describe("auth matrix", () => {
     const token = await mintToken({ vault: v, scopes: `vault:${v}:read`, vaultScope: ["someone-else"] });
     const res = await SELF.fetch(`${base(v)}/api/notes`, { headers: { Authorization: `Bearer ${token}` } });
     expect(res.status).toBe(403);
-    expect((await res.json() as any).error_type).toBe("vault_scope_mismatch");
+    const body = (await res.json()) as any;
+    expect(body.error_type).toBe("vault_scope_mismatch");
+    // A box's refusal (core packages/vault/src/auth.ts) carries no `docs`; this one answers MCP too, so it stays the same.
+    expect(body.docs).toBeUndefined();
   });
 });
 

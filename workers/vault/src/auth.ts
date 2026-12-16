@@ -818,15 +818,15 @@ export async function authenticateVaultRequest(
 
   if (result.reason === "vault_scope_mismatch") {
     return {
-      // The engine's json: names its fix page in `docs`, as insufficientScope below does (T-797).
-      error: json(
+      // Byte for byte a box's (core packages/vault/src/auth.ts: no `docs`); it also answers the MCP door.
+      error: Response.json(
         {
           error: "Forbidden",
           error_type: "vault_scope_mismatch",
           message: `token's vault_scope (${result.vaultScope.join(", ")}) does not include the requested vault '${vaultName}'`,
           required_vault: vaultName,
         },
-        403,
+        { status: 403 },
       ),
     };
   }
