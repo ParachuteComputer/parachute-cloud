@@ -32,8 +32,8 @@ import {
 } from "./oauth-connections.ts";
 import { findGrant, GrantWriteConflictError, isCoveredByGrant, recordGrant } from "./grants.ts";
 import { listActiveVaultsForOwner, namedVaultsInScopes, unreachableNamedVaults, userOwnsVault } from "./vaults.ts";
-import { sharedHereFor } from "./vault-words.ts";
-import { doorMembershipsFor } from "./door-shares.ts";
+import { aiLevelHere, sharedHereFor } from "./vault-words.ts";
+import { aiLevel, doorMembershipsFor, doorVaultRef } from "./door-shares.ts";
 import {
   SESSION_COOKIE,
   buildSessionCookie,
@@ -46,7 +46,7 @@ import { isTotpEnrolled } from "./two-factor.ts";
 import { buildPendingLoginCookie, createPendingLogin } from "./pending-login.ts";
 import { attemptLogin, clearLoginFailures, clientIp, loginKey } from "./rate-limit.ts";
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
-import { type AuthorizeParams, type ReplacesNote, describeScopes, isVaultAdminScope, renderConsent, renderError, renderLogin, renderRedirectBridge } from "./ui.ts";
+import { type AuthorizeParams, type ReplacesNote, type SharedOnConsent, describeScopes, isVaultAdminScope, renderConsent, renderError, renderLogin, renderRedirectBridge } from "./ui.ts";
 import {
   type OAuthDeps,
   consentIssuedByHost,
@@ -55,7 +55,10 @@ import {
   htmlResponse,
   isCrossOrigin,
   isSameOriginRequest,
+  carryOauthRedirect,
   oauthErrorRedirect,
+  oauthRedirectTag,
+  tagOauthRedirect,
   redirectResponse,
   resolveBoundOrigins,
 } from "./oauth-shared.ts";
@@ -405,7 +408,7 @@ async function issueAuthCodeRedirect(
   // posting it to that hub (an authorization-server mix-up; T-476 Fable review: with the account page skipped for
   // Parachute's own web app, a stranger's hub could otherwise relay a sign-in here and take the code with no tap).
   u.searchParams.set("iss", deps.issuer);
-  return redirectResponse(u.toString());
+  return tagOauthRedirect(redirectResponse(u.toString()), null);
 }
 
 /**
@@ -537,10 +540,12 @@ async function authorizeCore(
     const consentUser = await getUserById(db, session.userId);
     const ownedVaults = (await listActiveVaultsForOwner(db, session.userId)).map((v) => v.name);
     // The one-vault page (T-799) grants that vault alone unless its box is ticked; "Any vault" also reaches vaults
-    // shared with the person (account-mcp.ts sharedTarget, the same sharedHereFor), so a member keeps the page that offers it.
-    const sharedWithThem =
-      ownedVaults.length === 1 &&
-      ((await sharedHereFor(db, session.userId)).length > 0 || (await doorMembershipsFor(db, deps, session.userId)).length > 0);
+    // shared with the person (account-mcp.ts sharedTarget / doorTarget, the same sharedHereFor / doorMembershipsFor),
+    // so a member keeps the page that offers it, and every page names those vaults and what the AI may do in each.
+    const sharedVaults: SharedOnConsent[] = [
+      ...(await sharedHereFor(db, session.userId)).map((m) => ({ name: m.vault, aiWrite: aiLevelHere(m) === "write" })),
+      ...(await doorMembershipsFor(db, deps, session.userId)).map((m) => ({ name: doorVaultRef(m), aiWrite: aiLevel(m) === "write" })),
+    ];
     // The vaults are chosen on this page, so name the same app's earlier
     // connections and say which choices replace them (Codex r1/r2 on #383).
     const earlier = await earlierSameAppReach(db, session.userId, client);
@@ -556,7 +561,7 @@ async function authorizeCore(
         needsVaultPick: false,
         ownedVaults: [],
         verbSelector: null,
-        accountVaults: { ownedVaults, sharedWithThem },
+        accountVaults: { ownedVaults, sharedVaults },
         replaces,
         issuerHost: consentIssuedByHost(req, params.resource, deps),
         email: consentUser?.email ?? "",
@@ -779,8 +784,15 @@ async function bridgeIfCrossOrigin(res: Response, issuer: string, db: D1Database
   // cookies, whose own values can legitimately contain commas, e.g. an
   // `Expires=Wed, 21 Oct...` attribute) + `.append()` preserves each as its
   // own header line, correct for 0, 1, or N cookies.
+  const target = new URL(location, issuer);
+  // A Deny, or a request that couldn't be completed, goes back with `error=` (RFC 6749 §4.1.2.1): the page must not say
+  // "You're connected" then (T-799). Decided by the code that built the redirect; a redirect without its tag (none
+  // today) falls back to the URL's `error=`, so a missing tag never turns a refusal into "connected".
+  const tag = oauthRedirectTag(res);
+  const error = tag === undefined ? target.searchParams.get("error") : tag;
+  const outcome = error === null ? "connected" : error === "access_denied" ? "denied" : "failed";
   const bridged = htmlResponse(
-    renderRedirectBridge(new URL(location, issuer).toString(), { clientName: client?.clientName ?? undefined }),
+    renderRedirectBridge(target.toString(), { clientName: client?.clientName ?? undefined, outcome }),
     200,
     { "cache-control": "no-store" }, // the page carries a one-time code — defense-in-depth
   );
@@ -854,7 +866,7 @@ async function handleLoginSubmit(db: D1Database, req: Request, form: FormData, d
   const res = await authorizeCore(db, carrier, params, deps);
   const headers = new Headers(res.headers);
   headers.append("set-cookie", buildSessionCookie(session.id));
-  return new Response(res.body, { status: res.status, headers });
+  return carryOauthRedirect(res, new Response(res.body, { status: res.status, headers }));
 }
 
 /**
@@ -1091,7 +1103,9 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
   if (form.get("admin_choice_shown") === "1" && form.get("grant_admin") === null) {
     scopes = scopes.filter((s) => !isVaultAdminScope(s));
     if (scopes.length === 0) {
-      return oauthErrorRedirect(params.redirectUri, "access_denied", "No permissions were granted: admin was not ticked.", params.state);
+      // The person clicked Allow: the bridge must not tell them they denied it (any tag but access_denied reads "failed").
+      const res = oauthErrorRedirect(params.redirectUri, "access_denied", "No permissions were granted: admin was not ticked.", params.state);
+      return tagOauthRedirect(res, "nothing_granted");
     }
   }
 

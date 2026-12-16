@@ -13,6 +13,66 @@ been invalid since 10-28.
 | `cutover-mcp-routes.sh` | One-shot T-573 cutover helper for removing `my.parachute.computer/mcp*` and `my.parachute.computer/.well-known/oauth-protected-resource/mcp*` from `parachute-vault-do`. Verifies those exact two routes are the only trigger diff from `PROD_LIVE`, deletes/restores them under a sealed `workers-routes-write` child key, and drives `prod-job.sh` with `CUTOVER_DROP_MCP_ROUTES=1` (identity first → delete 2 routes → vault deploy → `EXPECT_MY_MCP=account bun scripts/smoke-prod.ts`; rollback restores the 2 routes FIRST, then rolls back workers). The card's payload must allow `workers-routes-write` (Zone Workers Routes edit on parachute.computer; pin `CF_ZONE_ID`, or the key also needs Zone read). Once production runs PR #496, the normal `prod-job.sh` path takes over again and this mode retires. |
 | `version-at-100.py` | Reads the version at 100% from `wrangler deployments status --json`. |
 
+## Production from b77fc25 to schema 35: two releases (T-592 S7-1)
+
+Production runs `b77fc25` (vault schema 32, every snapshot format 1). It reaches `door/0.9`'s schema 35 in two
+releases, never one: the T-573 route cutover and forward-only vault mode each have their own rollback order, so
+`prod-job.sh` refuses `CUTOVER_DROP_MCP_ROUTES=1` with `FORWARD_ONLY_VAULT=1`. Between them, every vault gets a
+format 2 backup that a schema 32 worker can still restore, kept aside before the one-way step.
+
+**Release A: `5a69034`, the route cutover (schema 32, identity first).** C-1 (#523): whole-vault exports and the
+nightly snapshot are format 2; the engine pin is still schema 32, so this release can roll back like any other.
+Staging must have proven `5a69034` (its `SUMMARY.txt`, with `PASS door-contracts`).
+
+```sh
+# on the card (payload: d1-write + workers-scripts-write + workers-routes-write; CF_ZONE_ID set)
+PROD_LIVE=b77fc25 \
+  bash scripts/release/cutover-mcp-routes.sh run <cloud checkout at 5a69034> 5a69034 <evidence dir> <staging evidence dir>
+```
+
+It deploys identity, deletes the two `my.parachute.computer/mcp*` routes, deploys the vault, and runs `smoke-prod.ts`
+with `EXPECT_MY_MCP=account` (`cutover-mcp-routes.sh` above). Exit 0, then write down the two version ids it shipped
+(`<evidence dir>`) and the time it finished (`A_AT`, ISO UTC).
+
+**Between the releases: a format 2 backup of every vault, kept aside.**
+
+1. Wait for the snapshots. The nightly sweep (04:00 UTC) takes a vault's snapshot only when its plan would keep it
+   (vault-do.ts `takeSnapshot`, `wouldRetain`): a paid vault gets one the next night, a free vault (one rolling
+   weekly) only in the next ISO week. So wait at least one full week after `A_AT`. `POST /ops/snapshot-run` with
+   `{"vault": "<name>"}` re-runs one vault, under the same plan rule.
+2. Check coverage (read-only D1, production identity). Both numbers must be equal, and `live_vaults` under 500: one
+   nightly sweep takes at most `SNAPSHOT_RUN_CAP` (500) vaults, so above that a night does not cover the fleet.
+
+   ```sql
+   SELECT COUNT(*) AS live_vaults,
+          SUM(EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.vault_name = v.name AND s.taken_at >= '<A_AT>')) AS format2_backed_up
+     FROM vaults v JOIN users u ON u.id = v.owner_user_id
+    WHERE v.deleted_at IS NULL AND u.deleted_at IS NULL;
+   ```
+
+   `vault_snapshots` is the sweep's mirror of each vault's R2 manifest; a snapshot taken after `A_AT` is format 2.
+3. Copy the backups aside: every vault's newest `vault-<name>/snapshots/<ts>.tar` and its `<ts>.files.json` from the
+   production bucket to a place no worker writes (another bucket, or off Cloudflare). GFS retention prunes snapshots
+   as new ones land, and after Release B every new one is written by the schema 35 engine. Record the object count
+   beside `format2_backed_up`.
+
+**Release B: `door/0.9` at schema 35 (forward-only vault).** The pinned engine (`scripts/core-source.env`) moves
+every vault it wakes from 32 to 35, for good. Staging must have proven the commit.
+
+```sh
+# on the card (payload: d1-write + workers-scripts-write)
+PROD_LIVE=5a69034 EXPECT_LIVE_VAULT=<A's vault version> EXPECT_LIVE_IDENTITY=<A's identity version> \
+FORWARD_ONLY_VAULT=1 PROD_VAULT_SCHEMA=32 \
+  bash scripts/release/prod-job.sh <cloud checkout at the B sha> <B sha> <evidence dir> <staging evidence dir>
+```
+
+`PROD_LIVE=5a69034` makes `check-triggers.sh` compare against Release A, so B carries no route change
+(`bash scripts/release/check-triggers.sh . 5a69034 <B sha>` must print "unchanged" for both workers). On a failure
+after the vault deployed, the job rolls back identity only and exits 5: fix forward on `door/0.9` (below). After B,
+move `PROD_LIVE`'s and `PROD_VAULT_SCHEMA`'s defaults in `prod-job.sh` to B's commit and 35. B adds the vault's `PUSH`
+binding to identity's `Push` entrypoint, which Release A's identity doesn't export; `workers/vault/wrangler.toml`
+explains why that order is inferred to deploy and only fails when called (the outbox retries).
+
 ## A release that moves the vault's schema forward (forward-only vault, T-700 C-2)
 
 C-2's engine moves the vault Durable Object's SQLite schema from 32 to 35. A vault that has booted the new engine is

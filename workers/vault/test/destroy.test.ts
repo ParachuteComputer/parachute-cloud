@@ -131,12 +131,12 @@ describe("POST /api/internal/destroy — the erasure sequence", () => {
     });
     expect(write.status).toBe(410);
 
-    // Ground truth: DO storage is empty and no alarm got re-armed — proves
+    // Ground truth: DO storage holds only the erase mark (T-592) and no alarm got re-armed — proves
     // ensureState() never ran on either follow-up (the 410 short-circuit is
     // what stops maybeArmEmbeddingBackfill from re-persisting/re-arming).
     await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
       const keys = [...(await inst.ctx.storage.list()).keys()];
-      expect(keys).toEqual([]);
+      expect(keys).toEqual(["destroyed_at"]);
       expect(await inst.ctx.storage.getAlarm()).toBeNull();
     });
   });

@@ -49,7 +49,7 @@ import type { OAuthDeps } from "../src/oauth-shared.ts";
 import { eligibleFor } from "../src/drip.ts";
 import { DRIP_CRON, handleScheduled } from "../src/ops.ts";
 import { findActiveSession } from "../src/sessions.ts";
-import { signAccessToken } from "../src/tokens.ts";
+import { ACCESS_TOKEN_TTL_SECONDS, listActiveRevocations, signAccessToken } from "../src/tokens.ts";
 import { getUserById } from "../src/users.ts";
 import { ISSUER, db, decodeJwtPayload, deps, seedSession, seedUser, seedVault } from "./helpers.ts";
 import app from "../src/index.ts";
@@ -790,6 +790,42 @@ describe("A-4 — past the window the sweep really deletes", () => {
     const list = (await (await app.fetch(new Request(`${ISSUER}/.well-known/parachute-revocation.json`), env)).json()) as { jtis: string[] };
     expect(list.jtis).toContain(jti);
     expect(await countRows("app_keys", "user_id", acct.userId)).toBe(0);
+  });
+
+  test("an OAuth row whose access token can still be live outlives the purge on the revocation list, for that long only (T-592 S3-F1)", async () => {
+    const acct = await seedAccount("purge-oauth@example.com", { vaults: ["notes"] });
+    const purgeAt = plus(DELETE_UNDO_WINDOW_MS);
+    const ago = (min: number) => new Date(purgeAt.getTime() - min * 60_000).toISOString();
+    const refreshExp = new Date(purgeAt.getTime() + 30 * 86400_000).toISOString();
+    const row = (jti: string, createdAt: string, expiresAt: string) =>
+      env.DB.prepare(
+        `INSERT INTO tokens (jti, user_id, subject, client_id, scopes, refresh_token_hash, family_id, expires_at, created_at, created_via)
+         VALUES (?, ?, ?, 'some-ai', 'vault:notes:write', ?, 'fam-x', ?, ?, 'oauth_refresh')`,
+      ).bind(jti, acct.userId, acct.userId, `hash-${jti}`, expiresAt, createdAt);
+    await env.DB.batch([
+      row("oauth-live-jti", ago(5), refreshExp), // its 15-minute access JWT is still valid at the purge
+      row("oauth-stale-jti", ago(60), refreshExp), // its access JWT expired; only the refresh (revoked) remains
+      row("oauth-expired-jti", ago(60 * 24 * 40), "2000-01-01T00:00:00.000Z"),
+    ]);
+    const { stripe } = makeStripeStub();
+    await handleAccountDelete(env, deleteReq(acct.token, acct.email), accountDeps(clock(T0)), undefined, billing(stripe));
+    const { vaultFetch } = recordingVaultFetch();
+    const summary = await runAccountDeleteSweep(env, accountDeps(undefined, vaultFetch), purgeAt, billing(stripe));
+    expect(summary.purged).toBe(1);
+    const kept = await env.DB
+      .prepare("SELECT user_id, subject, scopes, refresh_token_hash, family_id, revoked_at, expires_at FROM tokens WHERE jti = 'oauth-live-jti'")
+      .first<Record<string, string | null>>();
+    // Kept, revoked, stripped of everything that named the account or could be looked up again, and on the list only
+    // until its access JWT has expired (not for the refresh token's 30 days).
+    expect(kept).toMatchObject({ user_id: null, subject: null, scopes: "", refresh_token_hash: null, family_id: null });
+    expect(kept?.revoked_at).not.toBeNull();
+    expect(kept?.expires_at).toBe(new Date(purgeAt.getTime() + ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString());
+    expect(await listActiveRevocations(env.DB, purgeAt)).toContain("oauth-live-jti");
+    expect(await listActiveRevocations(env.DB, new Date(purgeAt.getTime() + (ACCESS_TOKEN_TTL_SECONDS + 1) * 1000))).not.toContain("oauth-live-jti");
+    // Nothing it covers can still be valid: deleted as before.
+    for (const jti of ["oauth-stale-jti", "oauth-expired-jti"]) {
+      expect(await env.DB.prepare("SELECT 1 FROM tokens WHERE jti = ?").bind(jti).first(), jti).toBeNull();
+    }
   });
 
   test("tears down billing, destroys every owned vault, and purges the account", async () => {

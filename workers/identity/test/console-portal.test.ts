@@ -138,7 +138,8 @@ describe("the account portal at /console (T-751)", () => {
       }
     }
     const actions = [...new Set([...body.matchAll(/<form[^>]*\saction="([^"]+)"/g)].map((m) => m[1]!))];
-    for (const a of ["/console/display-name", "/console/vaults/delete", "/console/keys", "/console/sign-out-everywhere", "/console/delete", "/console/vaults/export"]) {
+    // The key form lands back on its own card (#keys), where the new key is shown once (T-799).
+    for (const a of ["/console/display-name", "/console/vaults/delete", "/console/keys#keys", "/console/sign-out-everywhere", "/console/delete", "/console/vaults/export"]) {
       expect(actions).toContain(a);
     }
     // Every action is a route this worker serves: without a CSRF token each one refuses in its own way, never the
@@ -350,6 +351,13 @@ describe("API keys from the page", () => {
     const token = html.match(/data-testid="minted-key"[\s\S]*?<pre>([^<]+)<\/pre>/)?.[1];
     expect(token).toMatch(/^[\w-]+\.[\w-]+\.[\w-]+$/);
     expect(html).toContain("shown only this once");
+    // It says where the key works and how to send it (T-799): the vault's REST address and the Bearer header.
+    const use = html.slice(html.indexOf('data-testid="minted-key"'));
+    expect(use).toContain("Authorization: Bearer &lt;key&gt;");
+    expect(use).toMatch(new RegExp(`<pre>https://[^<]+/vault/${vault}/api</pre>`));
+    // The answer lands on the key's own card, not the top of a long page.
+    expect(html).toContain('action="/console/keys#keys"');
+    expect(html).toContain('id="keys"');
     const row = await env.DB.prepare("SELECT vault_name, can, revoked_at FROM app_keys WHERE user_id = ? AND name = ?").bind(p.id, "notes-sync").first<{ vault_name: string; can: string; revoked_at: string | null }>();
     expect(row).toEqual({ vault_name: vault, can: "read", revoked_at: null });
 
@@ -378,7 +386,15 @@ describe("API keys from the page", () => {
       const html = await (await app.fetch(post("/console/keys", fields, sessionId), env)).text();
       expect(html, JSON.stringify(fields)).toContain("The key wasn&#39;t made");
       expect(html).not.toContain('data-testid="minted-key"');
+      // The form returns to #keys, so the refusal sits in that card, where the page opens (T-799).
+      const card = html.slice(html.indexOf('id="keys"'));
+      expect(card).toContain('data-testid="key-alert"');
+      expect(card.indexOf('data-testid="key-alert"')).toBeLessThan(card.indexOf('data-testid="mint-key"'));
     };
+    // An account left with no live vault (another tab deleted the last one) still sees why: that page has no keys card.
+    const none = await person([]);
+    const bare = await (await app.fetch(post("/console/keys", { name: "k0", vault: "gone", can: "read" }, none.sessionId), env)).text();
+    expect(bare).toContain("The key wasn&#39;t made");
     await refuse({ name: "k1", vault, can: "admin" });
     await refuse({ name: "k2", vault: other.vaults[0]!, can: "read" });
     expect((await app.fetch(post("/console/keys", { name: "k3", vault, can: "write" }, p.sessionId), env)).status).toBe(200);

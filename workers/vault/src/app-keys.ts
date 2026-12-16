@@ -25,6 +25,14 @@ export const SEED_PENDING_KEY = "welcome_seed_pending";
 export const KEY_USE_INTERVAL_MS = 60_000;
 const REVOKED_KEY = "app_keys_revoked";
 const USED_KEY = "app_keys_used";
+/**
+ * DO key (T-592 S3-F1): epoch ms of this vault's latest erase (POST /api/internal/destroy). The one key an erase
+ * leaves behind, written right after `deleteAll()`, and kept for good: through a cold wake, and through a later bare
+ * create of the same name by its next owner. Every token issued at or before that second is refused here, on every
+ * door, so a token from before the erase (a 15-minute vault token, an app key whose vault-side revocation the erase
+ * wiped) can neither bring the erased vault back nor reach the next owner's vault of the same name.
+ */
+export const DESTROYED_AT_KEY = "destroyed_at";
 /** DO key (T-446): subjects a handover named, subject → {@link OwnerMark}; see {@link AppKeyLedger.handover}. */
 const OWNER_CUTS_KEY = "owner_cuts";
 interface OwnerMark {
@@ -40,6 +48,7 @@ export class AppKeyLedger {
   private revoked: Record<string, string> | null = null; // jti → expires_at (ISO)
   private cuts: Record<string, OwnerMark> | null = null;
   private used: Record<string, { at: string; exp: number | null }> | null = null; // jti → last use, key's exp (s)
+  private destroyedAt: number | null | undefined = undefined; // epoch ms of the latest erase; null: never erased
 
   constructor(private readonly storage: DurableObjectStorage) {}
 
@@ -132,8 +141,48 @@ export class AppKeyLedger {
     return true;
   }
 
-  /** Whether this vault refuses a token: its key was revoked here, or a handover barred or cut its subject. */
-  async refuses(t: { jti: string | null; actor: string | null; iat?: number | null }): Promise<boolean> {
+  /**
+   * Record an erase at `at` (epoch ms), after the storage it erased is gone: `deleteAll()` dropped this ledger's maps,
+   * so they are forgotten here too. A later erase only moves the cut forward.
+   */
+  async markDestroyed(at: number): Promise<void> {
+    const was = await this.erasedAt();
+    const mark = was !== null && was > at ? was : at;
+    this.revoked = {};
+    this.cuts = {};
+    this.used = {};
+    this.destroyedAt = mark;
+    await this.storage.put(DESTROYED_AT_KEY, mark);
+  }
+
+  /** Epoch ms of this vault's latest erase, or null if it was never erased. */
+  async erasedAt(): Promise<number | null> {
+    if (this.destroyedAt === undefined) this.destroyedAt = (await this.storage.get<number>(DESTROYED_AT_KEY)) ?? null;
+    return this.destroyedAt;
+  }
+
+  /**
+   * Whether a token predates this vault's latest erase: issued at or before the erase's second (JWT `iat` is epoch
+   * SECONDS; the mark is ms), or with no `iat` at all. The operator bearer (test/staging only, no JWT) is exempt.
+   * Whole seconds, on two clocks (identity's for `iat`, this object's for the mark), both Cloudflare's: a token
+   * minted in the erase's own second is refused too (fail closed; the next owner's app mints again), and a skew of a
+   * second or more between the two would let through one minted just before the erase. Identity mints nothing for a
+   * name between the erase and its rows' delete (the account is tombstoned; a deleted vault is no owned vault,
+   * identity vaults.ts userOwnsVault).
+   */
+  async predatesErase(t: { jti: string | null; via?: string | null; iat?: number | null }): Promise<boolean> {
+    if (t.via === "operator" && t.jti === null) return false;
+    const at = await this.erasedAt();
+    if (at === null) return false;
+    return t.iat == null || t.iat <= Math.floor(at / 1000);
+  }
+
+  /**
+   * Whether this vault refuses a token: it predates the vault's erase, its key was revoked here, or a handover
+   * barred or cut its subject.
+   */
+  async refuses(t: { jti: string | null; actor: string | null; iat?: number | null; via?: string | null }): Promise<boolean> {
+    if (await this.predatesErase(t)) return true;
     if (t.jti && (await this.isRevoked(t.jti))) return true;
     if (!t.actor) return false;
     const mark = (await this.cutsMap())[t.actor];

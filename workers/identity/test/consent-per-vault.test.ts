@@ -205,7 +205,7 @@ describe("Connect says what it reads", () => {
       .replace(new RegExp(`${p.A}|${p.B}|${p.C}`, "g"), "<vault>")
       .replace(/\s+/g, " ")
       .trim();
-    expect(text).toMatchInlineSnapshot(`"data-testid="account-vaults"> What this connection can do See the vaults in this connection Listing your vaults is part of connecting — always included. Create new vaults Let this app create new vaults in your account. Uncheck to withhold. Which vaults Any vault — current and future Every vault you own now, plus any you create later, at the access level below. Only the vaults you choose, each at its own level None, read or read & write for each. A vault you create later won&#39;t be part of this connection until you reconnect. <vault> <vault> <vault> “Any vault” is picked, so these levels don't apply. Pick “Only the vaults you choose” to use them, or set them back to Read. Read only is picked under “Any vault”, so no vault here goes above Read. Pick “Any vault” to change it. Access level Read only Read the whole vault: every note, tag and attachment, and its settings. Read & write Read the whole vault, and create, edit and delete its notes, tags and attachments. Read means the whole vault: every note, tag and attachment, and its settings. Read & write reads the whole vault too. What this app reads from your vaults goes to the company that runs it."`);
+    expect(text).toMatchInlineSnapshot(`"data-testid="account-vaults"> What this connection can do See the vaults in this connection Listing your vaults is part of connecting — always included. Create new vaults Let this app create new vaults in your account. Uncheck to withhold. Which vaults Any vault — current and future Every vault you own now, plus any you create later, at the access level below. Only the vaults you choose, each at its own level None, read or read & write for each of your own vaults. A vault you create later won&#39;t be part of this connection until you reconnect. <vault> <vault> <vault> With “Any vault” picked, these levels don't apply. Pick “Only the vaults you choose” to use them, or set them back to Read. With Read only picked under “Any vault”, no vault here goes above Read. Pick “Any vault” to change it. Access level Read only Read the whole vault: every note, tag and attachment, and its settings. Read & write Read the whole vault, and create, edit and delete its notes, tags and attachments. Read means the whole vault: every note, tag and attachment, and its settings. Read & write reads the whole vault too. What this app reads from your vaults goes to the company that runs it."`);
     expect(html).toContain("What this app reads from your vaults goes to the company that runs it.");
   });
 
@@ -281,9 +281,17 @@ describe("multi-vault pure-CSS visibility & form handling (T-799)", () => {
     const at = css.indexOf("@supports selector(:has(*)){");
     expect(at).toBeGreaterThan(0);
     expect(css.slice(0, at)).not.toMatch(/account-vaults-(boxes|access)"\]\{display:none/);
-    // The two server guards show on the page when they apply.
-    expect(html).toContain('data-testid="account-vaults-unused"');
-    expect(html).toContain('data-testid="account-vaults-capped"');
+    // The two server guards show on the page when they apply, as warnings, worded to read true either way.
+    expect(html).toContain('<p class="warn levelnote" data-testid="account-vaults-unused">With “Any vault” picked');
+    expect(html).toContain('<p class="warn levelnote" data-testid="account-vaults-capped">With Read only picked');
+    // Only a browser with :has() hides them (until they apply); one without shows them, never hides them for good.
+    expect(css.slice(0, at)).not.toMatch(/\.levelnote\{[^}]*display:none/);
+    expect(css.slice(at)).toMatch(/fieldset\.vaultinclude \.levelnote\{display:none\}/);
+    // A vault row wraps on a narrow phone: no fixed name width, the select never wider than the box (T-799, 390px).
+    expect(html).toMatch(/<label class="vaultlevel"><span>[^<]+<\/span><select name="vault_level:[^"]+" class="field">/);
+    expect(css).toMatch(/\.vaultlevel\{display:flex;flex-wrap:wrap/);
+    expect(css).toMatch(/\.vaultlevel select\.field\{[^}]*max-width:100%/);
+    expect(html).not.toContain("min-width:8rem");
     expect(html).not.toContain("<script");
     expect(html).not.toContain("never above the access level below");
   });
@@ -325,7 +333,7 @@ describe("single-vault calm consent (T-799)", () => {
     return { id, sessionId: await seedSession(id), vault };
   }
 
-  test("single-vault render names the vault, defaults to Read & write + Create new vaults, offers unchecked future-vaults box, and omits wildcard/per-vault controls", async () => {
+  test("single-vault render names the vault, defaults to Read & write with Create new vaults unticked, offers unchecked future-vaults box, and omits wildcard/per-vault controls", async () => {
     const p = await singlePerson();
     const { clientId } = await seedApprovedClient({ clientName: "ChatGPT" });
     const { challenge } = await makePkce();
@@ -337,7 +345,9 @@ describe("single-vault calm consent (T-799)", () => {
     expect(html).toContain(`<input type="hidden" name="single_vault" value="${p.vault}">`);
     expect(html).toContain('name="access_verb" value="write" checked');
     expect(html).toContain('name="access_verb" value="read"');
-    expect(html).toContain('type="checkbox" name="vault_create" value="1" checked');
+    // Unticked, like "Also include vaults I create later": an app given only this vault can't use a vault it makes.
+    expect(html).toContain('type="checkbox" name="vault_create" value="1">');
+    expect(html).not.toContain('name="vault_create" value="1" checked');
     expect(html).toContain('type="checkbox" name="include_future_vaults" value="1">');
     expect(html).not.toContain('name="include_future_vaults" value="1" checked');
     expect(html).toContain("Also include vaults I create later");
@@ -348,6 +358,11 @@ describe("single-vault calm consent (T-799)", () => {
     expect(body).not.toContain(`name="vault_level:${p.vault}"`);
     expect(body).not.toContain('value="admin"');
     expect(html).not.toContain("<script");
+    // One vault, one vault's words: never "the vaults in your account" or "your vaults".
+    expect(body).toContain(`wants to see and work with your vault <strong>${p.vault}</strong>.`);
+    expect(body).toContain(`Work with your vault ${p.vault}, as you choose below`);
+    expect(body).toContain(`What this app reads from ${p.vault} goes to the company that runs it.`);
+    for (const plural of ["the vaults in your account", "search across the vaults", "from your vaults"]) expect(body).not.toContain(plural);
   });
 
   test("one vault of their own but a vault shared with them: the full page stays, since only \"Any vault\" reaches shared vaults", async () => {
@@ -365,6 +380,12 @@ describe("single-vault calm consent (T-799)", () => {
     const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps())).text();
     expect(html).not.toContain('data-testid="account-vaults-single"');
     expect(html).toContain('name="vault_mode" value="wildcard" checked');
+    // The page names the shared vault and what the AI may do there (read only until the person allows writing),
+    // and "Any vault" says it includes vaults shared with them; "Only the vaults you choose" says it doesn't.
+    const shared$ = html.slice(html.indexOf('data-testid="account-vaults-shared"'));
+    expect(shared$).toMatch(new RegExp(`^data-testid="account-vaults-shared"[^>]*>Shared with you: <strong>${shared}</strong> \\(read only\\)\\. Only “Any vault” reaches them\\.`));
+    expect(html).toContain("plus any you create later, at the access level below; and the vaults shared with you, each up to what you let your AI do there.");
+    expect(html).toContain("Vaults shared with you are not included.");
     const o = await consent(p.sessionId, clientId, asRendered(html));
     expect(sorted((await redeem(o)).scope)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:*:write`]);
   });
@@ -376,11 +397,11 @@ describe("single-vault calm consent (T-799)", () => {
     const q = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "s" };
     const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps())).text();
 
-    // Default submit (as rendered): single vault write + vault-create, NO wildcard.
+    // Default submit (as rendered): that vault at write, no vault-create (it couldn't reach a vault it made), NO wildcard.
     const def = await consent(p.sessionId, clientId, asRendered(html));
     expect(def.code, `${def.status} ${def.location}`).toBeTruthy();
     const defScope = (await redeem(def)).scope;
-    expect(sorted(defScope)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:${p.vault}:write`]);
+    expect(defScope).toBe(`account:${p.id}:vaults:${p.vault}:write`);
     expect(defScope).not.toContain(":vaults:*:");
 
     // Read only, without vault_create, without include_future_vaults.
@@ -388,8 +409,8 @@ describe("single-vault calm consent (T-799)", () => {
     expect(readOnly.code, `${readOnly.status} ${readOnly.location}`).toBeTruthy();
     expect((await redeem(readOnly)).scope).toBe(`account:${p.id}:vaults:${p.vault}:read`);
 
-    // With include_future_vaults=1: wildcard + vault-create.
-    const future = await consent(p.sessionId, clientId, { ...asRendered(html), include_future_vaults: "1" });
+    // With include_future_vaults=1 and Create new vaults ticked: wildcard + vault-create.
+    const future = await consent(p.sessionId, clientId, { ...asRendered(html), include_future_vaults: "1", vault_create: "1" });
     expect(future.code, `${future.status} ${future.location}`).toBeTruthy();
     expect(sorted((await redeem(future)).scope)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:*:write`]);
 

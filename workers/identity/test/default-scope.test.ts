@@ -166,7 +166,7 @@ describe("authorize with no Parachute scope", () => {
       deps(),
     );
     const html = await page.text();
-    expect(html).toContain("wants to see and work with the vaults in your account");
+    expect(html).toContain("wants to see and work with your vault <strong>muse-f</strong>"); // one vault: its own words (T-799)
     expect(html).toContain('name="scope" value="account:vaults"');
   });
 

@@ -344,10 +344,10 @@ describe("GET /__test/purge-check — the staging purge probe", () => {
     const after = await probe(v);
     const never = await probe(freshVault("never"));
     expect(after.r2_objects).toBe(0);
-    expect(after.kv_keys).toEqual([]);
+    expect(after.kv_keys).toEqual(["destroyed_at"]); // only the erase mark (T-592)
     expect(after.alarm).toBeNull();
     expect(after.sql_rows_total).toBeLessThanOrEqual(never.sql_rows_total);
     // Probing must not itself re-persist anything into the destroyed DO.
-    expect((await probe(v)).kv_keys).toEqual([]);
+    expect((await probe(v)).kv_keys).toEqual(["destroyed_at"]);
   });
 });

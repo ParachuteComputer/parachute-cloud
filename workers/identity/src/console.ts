@@ -394,6 +394,8 @@ export async function renderConsoleFor(
     alert?: string;
     /** A key just minted on this page (console-portal.ts): shown once, and the page is then never cached. */
     mintedKey?: { name: string; vault: string; token: string };
+    /** A refused key mint (console-portal.ts), shown in the API keys card where the form returns. */
+    keyAlert?: string;
     /** Optional HTTP status override (e.g. 409 when an operator account attempts immediate self-erase). */
     status?: number;
   } = {},
@@ -506,6 +508,7 @@ export async function renderConsoleFor(
       vaultLimit,
       appKeys,
       mintedKey: opts.mintedKey ?? null,
+      keyAlert: opts.keyAlert,
       deletedVaults,
       csrfToken: csrf.token,
       error: opts.error,

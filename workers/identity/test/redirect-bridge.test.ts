@@ -234,6 +234,136 @@ describe("form-action fix + post-consent contract, end-to-end: the OAuth consent
   });
 });
 
+// --- a Deny or a refused request goes back without "You're connected" (T-799) ---
+
+describe("the bridge after a Deny or a refused request says so (T-799)", () => {
+  async function consentAs(email: string, fields: Record<string, string>, decision: string, vault = `v-${crypto.randomUUID().slice(0, 6)}`) {
+    const { id: userId } = await seedUser(email);
+    await seedVault(vault, userId);
+    const { clientId } = await seedApprovedClient({ clientName: "Test Connector" });
+    const sessionId = await seedSession(userId);
+    const { challenge } = await makePkce();
+    const res = await app.fetch(
+      consentReq(
+        { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", code_challenge: challenge, code_challenge_method: "S256", ...fields },
+        { sessionId, decision },
+      ),
+      env,
+    );
+    expect(res.status).toBe(200);
+    return res.text();
+  }
+
+  test("Deny: 'You denied access', a Return link, never 'You're connected'; the target still carries error=access_denied", async () => {
+    const html = await consentAs("bridge-deny@example.com", { scope: "account:vaults" }, "deny");
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("access_denied");
+    expect(html).toContain("Returning to Test Connector…");
+    expect(html).toContain("You denied access. Test Connector was not connected.");
+    expect(html).toContain(">Return to Test Connector →<");
+    expect(html).not.toContain("You're connected");
+    expect(html).not.toContain("Continue to");
+  });
+
+  test("Allow on an admin-only ask with admin unticked: nothing granted, but never 'You denied access'", async () => {
+    const vault = `v-${crypto.randomUUID().slice(0, 6)}`;
+    const html = await consentAs("bridge-noadmin@example.com", { scope: `vault:${vault}:admin`, admin_choice_shown: "1" }, "approve", vault);
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("access_denied");
+    expect(html).toContain("The request could not be completed. Test Connector was not connected.");
+    expect(html).not.toContain("You denied access");
+    expect(html).not.toContain("You're connected");
+  });
+
+  test("a request refused as invalid_scope: 'could not be completed', never 'You're connected'", async () => {
+    const html = await consentAs("bridge-invalid@example.com", { scope: "account:vaults", single_vault: "no-such-vault", access_verb: "read" }, "approve");
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("invalid_scope");
+    expect(html).toContain("The request could not be completed. Test Connector was not connected.");
+    expect(html).not.toContain("You're connected");
+  });
+
+  test("an approve to a redirect whose own query holds error= still says connected: the issuer's code decides", async () => {
+    const { id: userId } = await seedUser("bridge-own-error@example.com");
+    await seedVault("default", userId);
+    const redirect = "https://app.example/cb?error=none";
+    const { clientId } = await seedApprovedClient({ clientName: "Test Connector", redirectUris: [redirect] });
+    const sessionId = await seedSession(userId);
+    const { challenge } = await makePkce();
+    const res = await app.fetch(
+      consentReq(
+        { client_id: clientId, redirect_uri: redirect, response_type: "code", scope: "vault:default:read", code_challenge: challenge, code_challenge_method: "S256" },
+        { sessionId },
+      ),
+      env,
+    );
+    const html = await res.text();
+    expect(new URL(bridgeTarget(html)!).searchParams.get("code")).toBeTruthy();
+    expect(html).toContain("Taking you back to Test Connector…");
+    expect(html).not.toContain("could not be completed");
+  });
+
+  test("a Deny to a redirect whose own query holds code= still says denied: the refusing code decides, not the URL", async () => {
+    const { id: userId } = await seedUser("bridge-own-code@example.com");
+    await seedVault("default", userId);
+    const redirect = "https://app.example/cb?code=promo";
+    const { clientId } = await seedApprovedClient({ clientName: "Test Connector", redirectUris: [redirect] });
+    const sessionId = await seedSession(userId);
+    const { challenge } = await makePkce();
+    const res = await app.fetch(
+      consentReq(
+        { client_id: clientId, redirect_uri: redirect, response_type: "code", scope: "vault:default:read", code_challenge: challenge, code_challenge_method: "S256" },
+        { sessionId, decision: "deny" },
+      ),
+      env,
+    );
+    const html = await res.text();
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("access_denied");
+    expect(html).toContain("You denied access. Test Connector was not connected.");
+    expect(html).not.toContain("You're connected");
+  });
+
+  test("signing in on the authorize page, then a refused request: the sign-in's rebuilt answer still says could not be completed", async () => {
+    await seedUser("bridge-login@example.com", "correct horse");
+    const { clientId } = await seedApprovedClient({ clientName: "Test Connector" });
+    const res = await app.fetch(
+      new Request(`${ISSUER}/oauth/authorize`, {
+        method: "POST",
+        body: new URLSearchParams({
+          __action: "login",
+          __csrf: CSRF,
+          email: "bridge-login@example.com",
+          password: "correct horse",
+          client_id: clientId,
+          redirect_uri: REDIRECT_URI,
+          response_type: "code",
+          scope: "account:vaults vault:default:read", // refused: account:vaults can't be combined
+          code_challenge: "x".repeat(43),
+          code_challenge_method: "S256",
+        }),
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: ISSUER,
+          "cf-connecting-ip": "10.77.0.9",
+          "sec-fetch-mode": "navigate",
+          "sec-fetch-dest": "document",
+          cookie: `parachute_id_csrf=${CSRF}`,
+        },
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("set-cookie") ?? "").toContain("parachute_id_session=");
+    const html = await res.text();
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("invalid_scope");
+    expect(html).toContain("The request could not be completed. Test Connector was not connected.");
+    expect(html).not.toContain("You're connected");
+  });
+
+  test("an approve still says connected (the positive control)", () => {
+    const html = renderRedirectBridge("https://app.example/cb?code=abc", { clientName: "Claude", outcome: "connected" });
+    expect(html).toContain("You're connected. If nothing happened");
+    expect(renderRedirectBridge("https://app.example/cb?code=abc", { clientName: "Claude" })).toBe(html);
+  });
+});
+
 // --- end-to-end through the real router: the consent-approve leg ------------
 
 describe("form-action fix, end-to-end: OAuth consent approve bridges past the cross-origin redirect_uri", () => {
