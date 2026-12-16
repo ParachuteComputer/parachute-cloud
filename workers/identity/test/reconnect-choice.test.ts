@@ -92,6 +92,7 @@ describe("the Allow page lets the person keep a second install", () => {
   test("the account page says choosing Any vault also replaces an earlier per-vault connection", async () => {
     const { id: userId } = await seedUser("choice-d@example.com");
     await seedVault("notes-d", userId);
+    await seedVault("other-d", userId);
     const sessionId = await seedSession(userId);
     await connect(sessionId, await dcr("Claude", "https://claude.ai/api/mcp/auth_callback"), "https://claude.ai/api/mcp/auth_callback", { scope: "vault:notes-d:read vault:notes-d:write" }, { replace_earlier: "1" });
     const second = await dcr("Claude", "https://claude.ai/api/mcp/auth_callback");
@@ -105,5 +106,40 @@ describe("the Allow page lets the person keep a second install", () => {
     ).text();
     expect(html).toContain("Any vault");
     expect(html).toMatch(/name="replace_earlier"/);
+  });
+
+  test("the single-vault account page says allowing replaces an earlier connection without mentioning Any vault", async () => {
+    const { id: userId } = await seedUser("choice-e@example.com");
+    await seedVault("notes-e", userId);
+    const sessionId = await seedSession(userId);
+    await connect(sessionId, await dcr("Claude", "https://claude.ai/api/mcp/auth_callback"), "https://claude.ai/api/mcp/auth_callback", { scope: "vault:notes-e:read vault:notes-e:write" }, { replace_earlier: "1" });
+    const second = await dcr("Claude", "https://claude.ai/api/mcp/auth_callback");
+    const { challenge } = await makePkce();
+    const html = await (
+      await handleAuthorizeGet(
+        db(),
+        authorizeGetReq({ client_id: second, redirect_uri: "https://claude.ai/api/mcp/auth_callback", response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256" }, sessionId),
+        deps(),
+      )
+    ).text();
+    expect(html).not.toContain("Any vault");
+    expect(html).toContain("If you allow here, disconnect the earlier connection");
+    expect(html).toMatch(/name="replace_earlier"/);
+  });
+
+  test("the single-vault page says an earlier connection to every vault goes only if vaults created later are included (T-799)", async () => {
+    const { id: userId } = await seedUser("choice-f@example.com");
+    await seedVault("notes-f", userId);
+    const sessionId = await seedSession(userId);
+    const cb = "https://claude.ai/api/mcp/auth_callback";
+    await connect(sessionId, await dcr("Claude", cb), cb, { scope: "vault:notes-f:read vault:notes-f:write" }, {});
+    await connect(sessionId, await dcr("Claude", cb), cb, { scope: "account:vaults" }, { single_vault: "notes-f", access_verb: "write", include_future_vaults: "1" });
+    const { challenge } = await makePkce();
+    const html = await (
+      await handleAuthorizeGet(db(), authorizeGetReq({ client_id: await dcr("Claude", cb), redirect_uri: cb, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256" }, sessionId), deps())
+    ).text();
+    expect(html).toContain("already has an earlier connection to every vault");
+    // Allow as it stands replaces the per-vault one; the one to every vault goes only with the box ticked.
+    expect(html).toContain("If you allow here, or include vaults you create later, disconnect the earlier connection");
   });
 });

@@ -214,6 +214,17 @@ const STYLE = `${FONTS_CSS}
   .verbbadge{display:inline-block;background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn-ink);border-radius:var(--pill);font-family:var(--font-sans);font-size:var(--fs-label);font-weight:600;padding:0 8px}
   .vaultopt{display:flex;align-items:center;gap:10px;margin:8px 0 0;font-family:var(--font-sans);font-size:var(--fs-body);font-weight:400;color:var(--ink)}
   .vaultopt input{margin:0;flex:none}
+  /* account consent with 2+ vaults (T-799), in CSS (the page runs no script): each mode shows its own controls. The other
+     mode's controls still post, so the server's two guards stay (Read only caps every vault; the every-vault mode with a
+     level changed is refused), and a note shows when either applies. A browser without :has() shows both modes' controls, as before, and no note. */
+  fieldset.vaultinclude [data-testid="account-vaults-boxes"]{margin:.5rem 0 0 1.7rem;padding:.25rem 0 .25rem .85rem;border-left:2px solid var(--line)}
+  fieldset.vaultinclude .levelnote{display:none;margin:.4rem 0 0}
+  @supports selector(:has(*)){
+    fieldset.vaultinclude:not(:has(input[name=vault_mode][value=specific]:checked)):not(:has(select option:not([value=read]):checked)) [data-testid="account-vaults-boxes"]{display:none}
+    fieldset.vaultinclude:has(input[name=vault_mode][value=wildcard]:checked):has(select option:not([value=read]):checked) [data-testid="account-vaults-unused"]{display:block}
+    fieldset.vaultinclude:has(input[name=vault_mode][value=specific]:checked):has(input[name=access_verb][value=read]:checked) [data-testid="account-vaults-capped"]{display:block}
+    fieldset.vaultinclude:has(input[name=vault_mode][value=specific]:checked) [data-testid="account-vaults-access"]{display:none}
+  }
   .check{list-style:none;padding:0;margin:4px 0 0}
   .check>li{border-top:1px solid var(--line)}
   .check>li:first-child{border-top:0}
@@ -451,24 +462,27 @@ export interface ConsentProps {
    * The account-vaults COMPOSED consent block, or null. Non-null ONLY for an
    * account-vaults request (`account:vaults` / `account:<id>:vaults`) — the sole
    * requestable trigger; the composed forms it EMITS are non-requestable, so this
-   * screen is their sole author (MCP Phase 2 PR3). It composes the grant from
-   * four visible controls (see `renderAccountVaultsBlock`): an always-on "see the
-   * vaults" line (no control), a CHECKED-by-default "Create new vaults" checkbox
-   * (`vault_create`), a vault-set mode radio (`vault_mode` — wildcard DEFAULT vs a
-   * specific set, each vault at its own `vault_level:<vault>` none/read/write), and an access-level radio (`access_verb`
-   * — read | write DEFAULT, NEVER admin: the ceiling). Mutually exclusive with the
-   * vault-picker / verb-selector branch (a mixed account+vault request is refused
-   * upstream). The submit RE-VALIDATES server-side (verb ∈ {read,write}, every
-   * named vault against ownership, id forced to `session.userId`) and emits the
-   * composed scopes via the door-contract builders — so this render is UX, not the
-   * security boundary.
+   * screen is their sole author (MCP Phase 2 PR3). Adapts to the owner's vault
+   * count (see `renderAccountVaultsBlock`): zero vaults offers first-vault creation;
+   * one vault shows that vault by name with `access_verb` (read | write DEFAULT,
+   * NEVER admin), `vault_create` (CHECKED), and an optional `include_future_vaults`
+   * checkbox (unchecked DEFAULT); two or more vaults show the mode radio (`vault_mode`
+   * — wildcard DEFAULT vs specific per-vault `vault_level:<vault>` selects; CSS
+   * with no script shows each mode's own controls, see `renderAccountVaultsBlock`).
+   * Mutually exclusive with the vault-picker / verb-selector branch (a mixed
+   * account+vault request is refused upstream). The submit RE-VALIDATES server-side
+   * (verb ∈ {read,write}, every named vault against ownership, id forced to
+   * `session.userId`) and emits the composed scopes via the door-contract builders —
+   * so this render is UX, not the security boundary.
    */
   accountVaults: AccountVaultsConsent | null;
 }
 
 export interface AccountVaultsConsent {
-  /** The signed-in owner's vault names — one CHECKED checkbox each (the "only these" set). */
+  /** The signed-in owner's active vault names. */
   ownedVaults: string[];
+  /** Vaults others share with the person (here or on another door): with one vault of their own, the full page stays. */
+  sharedWithThem?: boolean;
 }
 
 export interface OwnerVerbSelector {
@@ -574,37 +588,37 @@ function renderVerbSelector(selector: OwnerVerbSelector): string {
 }
 
 /**
- * The account-vaults COMPOSED consent screen (MCP Phase 2 PR3, design spec §2).
- * ONE screen composes the whole grant; nothing here is requestable — consent is
- * the sole author of the composed scopes the submit emits. Four visible controls:
+ * The account-vaults COMPOSED consent screen (MCP Phase 2 PR3, design spec §2;
+ * simplified for single-vault and pure-CSS multi-vault in T-799). ONE screen
+ * composes the whole grant; nothing here is requestable — consent is the sole
+ * author of the composed scopes the submit emits:
  *
- *   1. "See the vaults in this connection" — a visible always-on line, NO
- *      checkbox: listing is inherent to the grant (coverage-resolved), never
- *      opt-out.
- *   2. "Create new vaults" — its own line, a checkbox (`vault_create`) CHECKED by
- *      default (unchecking allowed). Checked → the submit emits
- *      `account:<id>:vault-create`; unchecked → no create scope (the MCP create
- *      tool already refuses without it). Checked-by-default also means a
- *      re-consent PRESERVES the create capability unless the owner unchecks it.
- *   3. Vault set — a mode RADIO (`vault_mode`): "Any vault — current and future"
- *      (wildcard, DEFAULT) vs "Only the vaults you choose" (0.9.1: one select per
- *      vault, `vault_level:<vault>` = none | read | write, posted with
- *      `account_vault_levels=1`). The MODE decides: "only" with every vault at
- *      write emits the SPECIFIC fixed set, NOT the wildcard. The copy states the
- *      future-vaults difference. (The pre-0.9.1 `vault_include` + `access_verb`
- *      form is still accepted, so a page open across the deploy still submits.)
- *   4. Access level — a RADIO (`access_verb`): "Read only" vs "Read & write"
- *      (DEFAULT). NO admin option, EVER — the ceiling (per-vault admin stays the
- *      separate owner-elected tier-3 path). The server also whitelists the verb.
+ *   - 0 vaults (`account-vaults-none`): Allow lets the app make their first vault
+ *     and read/write vaults they create (`vault_mode=wildcard`, `access_verb=write`,
+ *     `vault_create` checked by default).
+ *   - 1 vault (`account-vaults-single` inside `account-vaults`): skips the
+ *     wildcard-vs-specific radio split. Names their vault (`single_vault=<name>`),
+ *     offers `access_verb` (`read` | `write` DEFAULT, NEVER admin), `vault_create`
+ *     (CHECKED by default), and an optional `include_future_vaults` checkbox
+ *     (unchecked by default → grants only that one vault; checked → wildcard).
+ *   - 2+ vaults (`account-vaults`): always-on "See the vaults" line, `vault_create`
+ *     (CHECKED), `vault_mode` radio ("Any vault — current and future" DEFAULT vs
+ *     "Only the vaults you choose, each at its own level" with per-vault
+ *     `vault_level:<vault>` selects posted with `account_vault_levels=1`), and
+ *     `access_verb` (`read` | `write` DEFAULT, NEVER admin). CSS (`:has()`, no
+ *     script) shows each mode's own controls: the selects under "Only the vaults
+ *     you choose" (or under "Any vault" once one is changed, with a note that
+ *     they don't apply), the Access level only under "Any vault" (a Read only picked
+ *     there still caps every vault, and a note says so). Hidden controls still
+ *     post, so the submit's guards are unchanged.
  *
- * NO inline script (the strict consent CSP admits none), so the per-vault selects
- * are always in the DOM under "Only the vaults you choose" — the server simply ignores
- * them when `vault_mode=wildcard`. NO billing / vault-delete / token-mint control
- * ever appears here. The submit RE-VALIDATES everything server-side
- * (`handleConsentSubmit` — verb whitelist, ownership, id=session.userId), so this
- * render is UX, not the boundary. Zero owned vaults renders guidance instead of an
- * empty set — a person needs a vault before the account-MCP surface is useful.
+ * NO billing / vault-delete / token-mint control ever appears here. The submit
+ * RE-VALIDATES everything server-side (`handleConsentSubmit` — verb whitelist,
+ * ownership, id=session.userId), so this render is UX, not the boundary.
  */
+/** One vault of their own and none shared with them: the page names it and needs no "Any vault" choice. */
+const isSingleVault = (c: AccountVaultsConsent): boolean => c.ownedVaults.length === 1 && !c.sharedWithThem;
+
 function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: string): string {
   if (consent.ownedVaults.length === 0) {
     // A person with no vault yet (most often someone new, who signed up from the Parachute app a moment ago): Allow lets
@@ -622,6 +636,29 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
            <p class="verbopt" style="margin:.35rem 0 0"><span class="verbopt-body"><span class="verbopt-title">Read and write your vaults</span><span class="verbopt-desc">Every vault you make, here or on Parachute's website, at read and write: its notes, tags and attachments. What this app reads from your vaults goes to the company that runs it.</span></span></p>
          </fieldset>`;
   }
+  const opt = (type: "checkbox" | "radio", name: string, value: string, title: string, desc: string, checked: boolean): string =>
+    `<label class="verbopt">
+               <input type="${type}" name="${name}" value="${value}"${checked ? " checked" : ""}>
+               <span class="verbopt-body"><span class="verbopt-title">${title}</span><span class="verbopt-desc">${esc(desc)}</span></span>
+             </label>`;
+  if (isSingleVault(consent)) {
+    const vault = consent.ownedVaults[0]!;
+    return `<input type="hidden" name="single_vault" value="${esc(vault)}">
+         <fieldset class="vaultinclude" data-testid="account-vaults">
+           <legend>What this connection can do</legend>
+           <p class="verbopt" data-testid="account-vaults-single" style="margin:.35rem 0 0">
+             <span class="verbopt-body"><span class="verbopt-title">Your vault: ${esc(vault)}</span><span class="verbopt-desc">This connection can see and work with ${esc(vault)}.</span></span>
+           </p>
+           <fieldset class="verbsel" data-testid="account-vaults-access" style="margin-top:1rem">
+             <legend>Access level</legend>
+             ${opt("radio", "access_verb", "read", "Read only", "Read the whole vault: every note, tag and attachment, and its settings.", false)}
+             ${opt("radio", "access_verb", "write", "Read &amp; write", "Read the whole vault, and create, edit and delete its notes, tags and attachments.", true)}
+           </fieldset>
+           ${opt("checkbox", "vault_create", "1", "Create new vaults", "Let this app create new vaults in your account. Uncheck to withhold.", true)}
+           ${opt("checkbox", "include_future_vaults", "1", "Also include vaults I create later", `Left unticked, this app reaches only ${vault}, even a vault it creates. Tick it to include vaults you create or join later, at the access level above.`, false)}
+           <p class="muted" data-testid="account-vaults-reads" style="margin:.8rem 0 0">Read means the whole vault: every note, tag and attachment, and its settings. Read &amp; write reads the whole vault too. What this app reads from your vaults goes to the company that runs it.</p>
+         </fieldset>`;
+  }
   // One row per vault: none, read or write (0.9.1 "one multi-vault door"). Posted as `vault_level:<vault>`; the
   // submit re-checks every name against ownership and every level against none/read/write.
   const rows = consent.ownedVaults
@@ -633,28 +670,26 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
         `</select></label>`,
     )
     .join("\n");
-  const opt = (name: string, value: string, title: string, desc: string, checked: boolean): string =>
-    `<label class="verbopt">
-               <input type="${name === "vault_create" ? "checkbox" : "radio"}" name="${name}" value="${value}"${checked ? " checked" : ""}>
-               <span class="verbopt-body"><span class="verbopt-title">${title}</span><span class="verbopt-desc">${esc(desc)}</span></span>
-             </label>`;
   return `<input type="hidden" name="account_vault_levels" value="1">
          <fieldset class="vaultinclude" data-testid="account-vaults">
            <legend>What this connection can do</legend>
            <p class="verbopt" data-testid="account-vaults-list" style="margin:.35rem 0 0">
              <span class="verbopt-body"><span class="verbopt-title">See the vaults in this connection</span><span class="verbopt-desc">Listing your vaults is part of connecting — always included.</span></span>
            </p>
-           ${opt("vault_create", "1", "Create new vaults", "Let this app create new vaults in your account. Uncheck to withhold.", true)}
+           ${opt("checkbox", "vault_create", "1", "Create new vaults", "Let this app create new vaults in your account. Uncheck to withhold.", true)}
            <div data-testid="account-vaults-set" style="margin:1rem 0 0">
              <p class="verbopt-title" style="margin:0 0 .2rem">Which vaults</p>
-             ${opt("vault_mode", "wildcard", "Any vault — current and future", "Every vault you own now, plus any you create later, at the access level below.", true)}
-             ${opt("vault_mode", "specific", "Only the vaults you choose, each at its own level", "None, read or read & write for each (never above the access level below). A vault you create later won't be part of this connection until you reconnect.", false)}
-             <div data-testid="account-vaults-boxes" style="margin:.5rem 0 0 1.7rem">${rows}</div>
+             ${opt("radio", "vault_mode", "wildcard", "Any vault — current and future", "Every vault you own now, plus any you create later, at the access level below.", true)}
+             ${opt("radio", "vault_mode", "specific", "Only the vaults you choose, each at its own level", "None, read or read & write for each. A vault you create later won't be part of this connection until you reconnect.", false)}
+             <div data-testid="account-vaults-boxes">${rows}
+               <p class="muted levelnote" data-testid="account-vaults-unused">“Any vault” is picked, so these levels don't apply. Pick “Only the vaults you choose” to use them, or set them back to Read.</p>
+               <p class="muted levelnote" data-testid="account-vaults-capped">Read only is picked under “Any vault”, so no vault here goes above Read. Pick “Any vault” to change it.</p>
+             </div>
            </div>
            <fieldset class="verbsel" data-testid="account-vaults-access" style="margin-top:1rem">
              <legend>Access level</legend>
-             ${opt("access_verb", "read", "Read only", "Read the whole vault: every note, tag and attachment, and its settings.", false)}
-             ${opt("access_verb", "write", "Read &amp; write", "Read the whole vault, and create, edit and delete its notes, tags and attachments.", true)}
+             ${opt("radio", "access_verb", "read", "Read only", "Read the whole vault: every note, tag and attachment, and its settings.", false)}
+             ${opt("radio", "access_verb", "write", "Read &amp; write", "Read the whole vault, and create, edit and delete its notes, tags and attachments.", true)}
            </fieldset>
            <p class="muted" data-testid="account-vaults-reads" style="margin:.8rem 0 0">Read means the whole vault: every note, tag and attachment, and its settings. Read &amp; write reads the whole vault too. What this app reads from your vaults goes to the company that runs it.</p>
          </fieldset>`;
@@ -707,7 +742,10 @@ export function renderConsent(props: ConsentProps): string {
          ${verbSelectorField}
          ${adminChoice ? adminChoiceBox() : ""}
          ${accountVaultsField}
-         ${replacesBox(clientName, replaces ?? null, accountVaults?.ownedVaults.length === 0)}
+         ${replacesBox(clientName, replaces ?? null, {
+           noChoice: accountVaults?.ownedVaults.length === 0,
+           singleVault: accountVaults && isSingleVault(accountVaults) ? accountVaults.ownedVaults[0]! : null,
+         })}
          <div class="row">
            <button class="deny" type="submit" name="decision" value="deny">Deny</button>
            ${nothingToPick ? "" : `<button class="primary" type="submit" name="decision" value="approve" style="margin-top:0">Allow</button>`}
@@ -774,8 +812,14 @@ function adminChoiceBox(): string {
  * untick it and keep both; an unticked box, or a form without one, replaces
  * nothing (oauth-authorize.ts handleConsentSubmit).
  */
-function replacesBox(clientName: string, note: ReplacesNote | null, noChoice = false): string {
+function replacesBox(
+  clientName: string,
+  note: ReplacesNote | null,
+  opts: { noChoice?: boolean; singleVault?: string | null } = {},
+): string {
   if (!note) return "";
+  const noChoice = opts.noChoice ?? false;
+  const singleVault = opts.singleVault ?? null;
   const app = esc(clientName);
   const list = (vaults: string[]) => vaults.map(esc).join(", ");
   let lead = "";
@@ -788,11 +832,21 @@ function replacesBox(clientName: string, note: ReplacesNote | null, noChoice = f
     if (note.vaults.length > 0) {
       leads.push(`${app} already has an earlier connection to ${list(note.vaults)}.`);
       const which = note.vaults.length === 1 ? "that vault" : "one of those vaults";
-      ifs.push(noChoice ? "allow here" : note.account ? `include ${which} or choose “Any vault”` : `allow ${which} here`);
+      if (noChoice) {
+        ifs.push("allow here");
+      } else if (singleVault !== null) {
+        // Allow with the box unticked reaches only this vault; an account-wide earlier one needs the box (oauth-connections.ts findSupersededConnections).
+        if (note.vaults.includes(singleVault)) ifs.push("allow here");
+        if (note.vaults.some((v) => v !== singleVault) || (note.accountWide && note.account)) ifs.push("include vaults you create later");
+      } else {
+        ifs.push(note.account ? `include ${which} or choose “Any vault”` : `allow ${which} here`);
+      }
     }
     if (note.accountWide && note.account) {
       leads.push(`${app} already has an earlier connection to every vault.`);
-      if (note.vaults.length === 0) ifs.push(noChoice ? "allow here" : "choose “Any vault”");
+      if (note.vaults.length === 0) {
+        ifs.push(noChoice ? "allow here" : singleVault !== null ? "include vaults you create later" : "choose “Any vault”");
+      }
     }
     if (leads.length === 0) return "";
     lead = `<p class="muted" style="margin:.2rem 0 .4rem">${leads.join(" ")}</p>`;

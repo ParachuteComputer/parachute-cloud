@@ -32,6 +32,8 @@ import {
 } from "./oauth-connections.ts";
 import { findGrant, GrantWriteConflictError, isCoveredByGrant, recordGrant } from "./grants.ts";
 import { listActiveVaultsForOwner, namedVaultsInScopes, unreachableNamedVaults, userOwnsVault } from "./vaults.ts";
+import { sharedHereFor } from "./vault-words.ts";
+import { doorMembershipsFor } from "./door-shares.ts";
 import {
   SESSION_COOKIE,
   buildSessionCookie,
@@ -534,6 +536,11 @@ async function authorizeCore(
     const extra: Record<string, string> = csrf.setCookie ? { "set-cookie": csrf.setCookie } : {};
     const consentUser = await getUserById(db, session.userId);
     const ownedVaults = (await listActiveVaultsForOwner(db, session.userId)).map((v) => v.name);
+    // The one-vault page (T-799) grants that vault alone unless its box is ticked; "Any vault" also reaches vaults
+    // shared with the person (account-mcp.ts sharedTarget, the same sharedHereFor), so a member keeps the page that offers it.
+    const sharedWithThem =
+      ownedVaults.length === 1 &&
+      ((await sharedHereFor(db, session.userId)).length > 0 || (await doorMembershipsFor(db, deps, session.userId)).length > 0);
     // The vaults are chosen on this page, so name the same app's earlier
     // connections and say which choices replace them (Codex r1/r2 on #383).
     const earlier = await earlierSameAppReach(db, session.userId, client);
@@ -549,7 +556,7 @@ async function authorizeCore(
         needsVaultPick: false,
         ownedVaults: [],
         verbSelector: null,
-        accountVaults: { ownedVaults },
+        accountVaults: { ownedVaults, sharedWithThem },
         replaces,
         issuerHost: consentIssuedByHost(req, params.resource, deps),
         email: consentUser?.email ?? "",
@@ -959,6 +966,55 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
   if (accountVaultsScopes.length > 0) {
     const refused = denyMixedOrForeignAccountVaults(accountVaultsScopes, scopes, session.userId, params);
     if (refused) return refused;
+
+    // Single-vault simplified consent (T-799): names the one vault (`single_vault`), offers `access_verb`
+    // (read | write only, never admin), `vault_create` (optional checkbox), and `include_future_vaults`
+    // (optional checkbox, unchecked by default → strictly that one vault; checked → wildcard).
+    // Re-verifies ownership against active vaults server-side; refuses ambiguous mixed forms fail-closed.
+    if (form.has("single_vault")) {
+      const hasMultiFields =
+        form.has("account_vault_levels") ||
+        form.has("vault_mode") ||
+        form.has("vault_include") ||
+        [...form.keys()].some((k) => k.startsWith(VAULT_LEVEL_FIELD));
+      if (hasMultiFields) {
+        return htmlError("Invalid request", "Ambiguous vault selection.", 400);
+      }
+      const singleVaultValues = form.getAll("single_vault");
+      const singleVault =
+        singleVaultValues.length === 1 && typeof singleVaultValues[0] === "string" ? singleVaultValues[0] : "";
+      if (!singleVault) {
+        return htmlError("Invalid request", "Choose a valid vault.", 400);
+      }
+      const verbValues = form.getAll("access_verb");
+      const verb = verbValues.length === 1 && typeof verbValues[0] === "string" ? verbValues[0] : "";
+      if (verb !== "read" && verb !== "write") {
+        return htmlError("Invalid request", "Choose a valid access level (read or read & write).", 400);
+      }
+      const includeFutureValues = form.getAll("include_future_vaults");
+      if (includeFutureValues.length > 1 || (includeFutureValues.length === 1 && includeFutureValues[0] !== "1")) {
+        return htmlError("Invalid request", "Invalid future-vaults option.", 400);
+      }
+      const includeFuture = includeFutureValues.length === 1;
+      const owned = (await listActiveVaultsForOwner(db, session.userId)).map((v) => v.name);
+      if (!new Set(owned).has(singleVault)) {
+        return oauthErrorRedirect(
+          params.redirectUri,
+          "invalid_scope",
+          `you do not own the vault: ${singleVault}`,
+          params.state,
+        );
+      }
+      const composedScopes: string[] = [
+        includeFuture
+          ? composedWildcardVaultsScope(session.userId, verb)
+          : composedVaultScope(session.userId, singleVault, verb),
+      ];
+      if (form.get("vault_create") !== null) {
+        composedScopes.push(composedVaultCreateScope(session.userId));
+      }
+      return recordGrantAndRedirect(db, params, composedScopes, session.userId, client, session.id, deps, replaceEarlier);
+    }
 
     // Per-vault levels (0.9.1 "one multi-vault door"): each vault at none, read or write, chosen on this page.
     // Taken when the form says so (`account_vault_levels=1`) and the person did not pick "Any vault".

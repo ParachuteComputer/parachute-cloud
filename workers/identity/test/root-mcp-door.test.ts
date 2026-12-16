@@ -384,9 +384,22 @@ describe("connecting at /mcp", () => {
     expect((await call(c.env, c.token, "list-vaults", {})).text).toContain(name);
   });
 
+  test("a person with one vault: the calm single-vault consent (that vault, read and write, create), aud=account", async () => {
+    const v = `solo-${crypto.randomUUID().slice(0, 6)}`;
+    const c = await connectAt({ resource: `${MY}/mcp`, vaults: [v] });
+    expect(c.consent).toContain(`Your vault: ${v}`);
+    expect(c.consent).toContain("Also include vaults I create later");
+    expect(c.consent).not.toContain("Any vault — current and future");
+    expect(c.aud).toBe("account");
+    expect(c.scope).toContain(`:vaults:${v}:write`);
+    expect(c.scope).not.toContain(":vaults:*:");
+    expect((await call(c.env, c.token, "list-vaults", {})).text).toContain(v);
+  });
+
   test("a person with vaults: the multi-vault consent (every vault, read and write, create), aud=account", async () => {
     const v = `mine-${crypto.randomUUID().slice(0, 6)}`;
-    const c = await connectAt({ resource: `${MY}/mcp`, vaults: [v] });
+    const v2 = `more-${crypto.randomUUID().slice(0, 6)}`;
+    const c = await connectAt({ resource: `${MY}/mcp`, vaults: [v, v2] });
     expect(c.consent).toContain("Any vault — current and future");
     expect(c.aud).toBe("account");
     expect((await call(c.env, c.token, "list-vaults", {})).text).toContain(v);
