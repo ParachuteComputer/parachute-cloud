@@ -84,6 +84,10 @@ async function main() {
   const jwks = await probe("/.well-known/jwks.json");
   assert(jwks.status === 200 && jwks.contentType.includes("json") && jwks.body.includes('"keys"'), "/.well-known/jwks.json → worker JSON", `status ${jwks.status}`);
 
+  // T-797: the agent guide is plain text from the worker, never the SPA shell.
+  const llms = await probe("/llms.txt");
+  assert(llms.status === 200 && llms.contentType.includes("text/plain") && !llms.body.includes('id="root"') && llms.body.includes("/mcp"), "/llms.txt → worker text/plain (not the SPA shell)", `status ${llms.status} ${llms.contentType}`);
+
   const authorize = await probe("/oauth/authorize");
   assert(authorize.csp && !sameCsp(authorize.cspText, spaPolicy) && !authorize.body.includes('id="root"'), "/oauth/authorize → server HTML (CSP present, not the SPA shell)", `status ${authorize.status}`);
 

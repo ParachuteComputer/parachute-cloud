@@ -226,6 +226,9 @@ describe("my.parachute.computer topology — committed routes vs the paths disco
     // vacuously... loud, actually — but one that matched EVERYTHING would make
     // them vacuously green. Pin both directions.
     expect(matchingPatterns(new URL(`https://${MY_HOST}/vault/demo/mcp`))).toContain(`${MY_HOST}/vault/*`);
+    expect(matchingPatterns(new URL(`https://${MY_HOST}/vault/demo/api`))).toContain(`${MY_HOST}/vault/*`);
+    expect(matchingPatterns(new URL(`https://${MY_HOST}/vault/demo/api/`))).toContain(`${MY_HOST}/vault/*`);
+    expect(matchingPatterns(new URL(`https://${MY_HOST}/llms.txt`))).toEqual([]);
     expect(matchingPatterns(new URL(`https://${MY_HOST}/definitely/not/routed`))).toEqual([]);
   });
 

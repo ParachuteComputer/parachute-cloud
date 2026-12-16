@@ -95,6 +95,7 @@ import {
   type OAuthDeps,
   depsForEnv,
   frontDoorOrigin,
+  vaultAdvertisedUrl,
   oauthPreflight,
   parseOwnerPubkey,
   withReflectedCors,
@@ -147,6 +148,7 @@ import { handleSharedHereAi, handleSharedVaultGet, handleSharedVaultPost, handle
 import { handleVaultListing } from "./vault-listing.ts";
 import { hostedCspAsked, spaCspFor } from "./spa-csp.ts";
 import { serveFont } from "./fonts.ts";
+import { handleLlmsTxt, llmsTxtPreflight } from "./llms-txt.ts";
 
 // The rate-limiter DO class (#30) — the runtime resolves it from this module
 // (wrangler.toml [[durable_objects.bindings]] class_name = "RateLimiterDO").
@@ -233,6 +235,11 @@ app.get("/health", (c) => c.json({ status: "ok", service: "identity", version: c
 app.get("/console/fonts/:file", (c) => serveFont(c.req.param("file")));
 
 // --- discovery (public, wildcard CORS) ---
+app.options("/llms.txt", () => llmsTxtPreflight());
+app.on(["GET", "HEAD"], "/llms.txt", (c) => {
+  const deps = depsFor(c.env);
+  return handleLlmsTxt(c.req.raw, frontDoorOrigin(deps), vaultAdvertisedUrl("<vault>", deps));
+});
 app.options("/.well-known/*", () => corsPreflight());
 app.get("/.well-known/oauth-authorization-server", (c) => authorizationServerMetadata(depsFor(c.env)));
 app.get("/.well-known/oauth-protected-resource", (c) => protectedResourceMetadata(depsFor(c.env)));
