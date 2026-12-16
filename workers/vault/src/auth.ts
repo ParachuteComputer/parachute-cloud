@@ -835,7 +835,9 @@ export async function authenticateVaultRequest(
   // box's admin-only routes name admin there; this names the method's verb. Only the scope named differs, and no
   // mint path makes such a token.)
   if (result.reason === "insufficient_scope") {
-    const mcp = /\/mcp(\/|$)/.test(new URL(req.url).pathname);
+    // The MCP door itself (the DO sees /vault/<v>/mcp; the router rewrites a root /mcp there), never a REST path with a
+    // segment named mcp (a note id, a type).
+    const mcp = /^(\/vault\/[^/]+)?\/mcp(\/|$)/.test(new URL(req.url).pathname);
     // On MCP without `docs`, as a box's MCP door answers it; on REST with them, as a box's route gate does (T-797).
     return { error: insufficientScope(mcp ? "read" : verbForMethod(req.method), vaultName, result.scopes, { docs: !mcp }) };
   }

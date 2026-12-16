@@ -35,6 +35,7 @@ if (!existsSync(source)) {
 }
 const version = (JSON.parse(readFileSync(source, "utf8")) as { version?: unknown }).version;
 if (typeof version !== "string" || version === "") {
+  rmSync(target, { force: true });
   console.error(`engine-version-file: no version in ${source}`);
   process.exit(1);
 }

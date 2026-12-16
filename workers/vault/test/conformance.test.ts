@@ -653,6 +653,10 @@ describe("auth matrix", () => {
     const rest = await SELF.fetch(`${base(v)}/api/notes`, { headers: { Authorization: `Bearer ${token}` } });
     expect(rest.status).toBe(403);
     expect(((await rest.json()) as any).docs).toMatch(/^http:\/\/127\.0\.0\.1:9\//);
+    // A REST path with a segment named mcp is still REST.
+    const restMcp = await SELF.fetch(`${base(v)}/api/notes/mcp`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(restMcp.status).toBe(403);
+    expect(((await restMcp.json()) as any).docs).toMatch(/^http:\/\/127\.0\.0\.1:9\//);
     const mcp = await SELF.fetch(`${base(v)}/mcp`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
