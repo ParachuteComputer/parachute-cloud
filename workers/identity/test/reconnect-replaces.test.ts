@@ -256,10 +256,18 @@ describe("reconnecting the same app replaces its earlier connection", () => {
     const firstHtml = await (await handleAuthorizeGet(db(), authorizeGetReq(q, sessionId), deps())).text();
     expect(firstHtml).not.toContain('data-testid="consent-reconnect"');
 
-    // Record an active grant for this exact client_id, then re-authorize.
+    // A grant left with only the create capability (disconnected from every vault) reaches nothing: still reads as new.
+    await recordGrant(env.DB, userId, clientId, [`account:${userId}:vault-create`]);
+    const createOnly = await (await handleAuthorizeGet(db(), authorizeGetReq(q, sessionId), deps())).text();
+    expect(createOnly).not.toContain('data-testid="consent-reconnect"');
+    expect(createOnly).toContain('data-testid="consent-unverified"');
+
+    // A grant that reaches a vault: one reconnect line, with the host, in place of "New connection" (never both).
     await recordGrant(env.DB, userId, clientId, [`account:${userId}:vaults:notes-f6:read`]);
     const againHtml = await (await handleAuthorizeGet(db(), authorizeGetReq(q, sessionId), deps())).text();
     expect(againHtml).toContain('data-testid="consent-reconnect"');
-    expect(againHtml).toContain("You already connected <strong>ChatGPT</strong>. Allowing replaces that connection&#39;s permissions.");
+    expect(againHtml).toContain("You already connected <strong>ChatGPT</strong> (from <strong>chatgpt.com</strong>). Allowing changes what that connection may do.");
+    expect(againHtml).not.toContain('data-testid="consent-unverified"');
+    expect(againHtml).not.toContain("New connection");
   });
 });

@@ -783,8 +783,7 @@ export function renderConsent(props: ConsentProps): string {
     `<h1>Connect ${esc(clientName)}</h1>
      ${signedInAsLine(email, csrfToken, notYouNext)}
      <div class="card">
-       ${unverified ? unverifiedLabel(params.redirectUri) : ""}
-       ${alreadyConnected ? reconnectNotice(clientName, accountVaults !== null) : ""}
+       ${alreadyConnected ? reconnectNotice(clientName, unverified ? returnHost(params.redirectUri) : null) : unverified ? unverifiedLabel(params.redirectUri) : ""}
        <p class="lead" data-testid="consent-ask">${ask}</p>
        ${adminChoice && listed.length === 0 ? `<p class="muted" data-testid="consent-admin-only">It asks only to manage the vault: without the tick below, Allow connects nothing.</p>` : `<ul class="scopes">${scopeList}</ul>`}
        ${!accountVaults && scopeDescriptions.some((d) => /^vault:/.test(d.scope)) ? `<p class="muted" data-testid="consent-reads-go" style="margin:.4rem 0 0">What this app reads from your vault goes to the company that runs it.</p>` : ""}
@@ -832,30 +831,35 @@ function returnsToLine(redirectUri: string): string {
   return `<p class="muted" data-testid="consent-returns-to">After you allow, you go to <code>${esc(u.origin)}</code>.</p>`;
 }
 
-/**
- * The label for an app that registered itself: plain words naming the redirect host (P3, T-592), no warning box
- * and no OAuth jargon ("Self-registered").
- */
-function unverifiedLabel(redirectUri: string): string {
-  let host: string | null = null;
+/** The host an app's return address names, for the consent page's plain labels; null when it doesn't parse. */
+function returnHost(redirectUri: string): string | null {
   try {
     const u = new URL(redirectUri);
-    host = isNativeAppRedirect(redirectUri)
-      ? u.host ? `${u.protocol}//${u.host}` : `${u.protocol}${u.pathname}`
-      : u.host || null;
+    if (isNativeAppRedirect(redirectUri)) return u.host ? `${u.protocol}//${u.host}` : `${u.protocol}${u.pathname}`;
+    return u.host || null;
   } catch {
-    host = null;
+    return null;
   }
+}
+
+/**
+ * The label for an app that registered itself (every AI connector does; T-476): plain words naming where it returns
+ * (T-592 P3), no warning box and no "Self-registered".
+ */
+function unverifiedLabel(redirectUri: string): string {
+  const host = returnHost(redirectUri);
   const from = host ? ` from <strong>${esc(host)}</strong>` : "";
   return `<p class="muted" data-testid="consent-unverified" style="margin:0 0 .8rem">New connection${from} &mdash; allow only if you just started this.</p>`;
 }
 
 /**
- * Plain one-line notice when this exact `client_id` already has an active grant for the user (F6, T-592).
+ * This client_id already holds a grant that reaches a vault (T-592 F6): one line in place of "New connection", so a
+ * reconnect never reads as new. "Changes": what Allow does to the grant depends on the page (recordGrant replaces
+ * the vault choices and keeps other scopes), so it promises neither replace nor add.
  */
-function reconnectNotice(clientName: string, replacesGrant: boolean): string {
-  const verb = replacesGrant ? "replaces" : "updates";
-  return `<p class="muted" data-testid="consent-reconnect" style="margin:0 0 .8rem">You already connected <strong>${esc(clientName)}</strong>. Allowing ${verb} that connection&#39;s permissions.</p>`;
+function reconnectNotice(clientName: string, host: string | null): string {
+  const from = host ? ` (from <strong>${esc(host)}</strong>)` : "";
+  return `<p class="muted" data-testid="consent-reconnect" style="margin:0 0 .8rem">You already connected <strong>${esc(clientName)}</strong>${from}. Allowing changes what that connection may do.</p>`;
 }
 
 /** `vault:admin` or `vault:<name>:admin`. */
@@ -1522,8 +1526,8 @@ export interface ConsoleSharedVault {
   name: string;
   /** Role the vault's owner granted this user ("read" | "write"). */
   role: "read" | "write";
-  /** Effective AI access level ("read" | "write"). */
-  aiAccess: "read" | "write";
+  /** What the person's AI may do there (account door: aiLevelHere / aiLevel); "none" when the door gives it nothing. */
+  aiAccess: "read" | "write" | "none";
   /** Optional sharer label (`from_name`), when set. */
   from?: string | null;
   /** Deep link to open this vault in the Parachute app. */
@@ -1802,7 +1806,7 @@ function sharedWithYouSection(sharedVaults: ConsoleSharedVault[]): string {
   const rows = sharedVaults
     .map((s) => {
       const roleLabel = s.role === "write" ? "Read &amp; write" : "Read only";
-      const aiLabel = s.aiAccess === "write" ? "AI: read &amp; write" : "AI: read only";
+      const aiLabel = s.aiAccess === "write" ? "AI: read &amp; write" : s.aiAccess === "read" ? "AI: read only" : "AI: no access";
       const from = s.from ? `shared by ${esc(s.from)} &middot; ` : "";
       return `<li data-testid="shared-vault-row">
         <strong>${esc(s.name)}</strong>

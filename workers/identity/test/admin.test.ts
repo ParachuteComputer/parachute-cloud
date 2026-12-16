@@ -159,6 +159,8 @@ describe("GET /admin/users — the accounts table", () => {
       env.DB.prepare("INSERT INTO user_checklist (user_id, item, done_at) VALUES (?, 'write-note', ?)").bind(id, now),
       // The reserved dismissal row must NOT count as progress.
       env.DB.prepare("INSERT INTO user_checklist (user_id, item, done_at) VALUES (?, 'hidden', ?)").bind(id, now),
+      // Nor a retired item Cloud no longer shows (import-notes, T-592 P2).
+      env.DB.prepare("INSERT INTO user_checklist (user_id, item, done_at) VALUES (?, 'import-notes', ?)").bind(id, now),
       env.DB.prepare("UPDATE users SET drip_unsubscribed = ? WHERE id = ?").bind(now, id),
     ]);
 
@@ -166,7 +168,7 @@ describe("GET /admin/users — the accounts table", () => {
     expect(html).toContain("table-user@example.com");
     expect(html).toContain(">Trial<"); // seedUser → the no-card trial default
     expect(html).toContain(">2</td>"); // vault count
-    expect(html).toContain(">2/5</td>"); // checklist progress, hidden excluded
+    expect(html).toContain(">2/4</td>"); // checklist progress over the four shown items, hidden and retired excluded
     expect(html).toContain("drip-unsub");
     expect(html).toContain(now.slice(0, 10));
   });

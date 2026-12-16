@@ -30,7 +30,7 @@ import {
   isVouchedClient,
   retireSupersededConnections,
 } from "./oauth-connections.ts";
-import { findGrant, GrantWriteConflictError, isCoveredByGrant, recordGrant } from "./grants.ts";
+import { findGrant, GrantWriteConflictError, grantReachesVaults, isCoveredByGrant, recordGrant } from "./grants.ts";
 import { listActiveVaultsForOwner, namedVaultsInScopes, unreachableNamedVaults, userOwnsVault } from "./vaults.ts";
 import { aiLevelHere, sharedHereFor } from "./vault-words.ts";
 import { aiLevel, doorMembershipsFor, doorVaultRef } from "./door-shares.ts";
@@ -551,7 +551,7 @@ async function authorizeCore(
     const earlier = await earlierSameAppReach(db, session.userId, client);
     const replaces: ReplacesNote | null =
       earlier.vaults.length > 0 || earlier.accountWide ? { kind: "if-chosen", ...earlier, account: true } : null;
-    const alreadyConnected = ((await findGrant(db, session.userId, client.clientId))?.scopes.length ?? 0) > 0;
+    const alreadyConnected = grantReachesVaults((await findGrant(db, session.userId, client.clientId))?.scopes ?? []);
     return htmlResponse(
       renderConsent({
         params,
@@ -644,7 +644,7 @@ async function authorizeCore(
     if (superseded.length > 0) replaces = { kind: "exact", vaults: vaults.length > 0 ? vaults : ["every vault"] };
   }
   // The same client_id already holds a grant: say Allow changes that connection (T-592 F6).
-  const alreadyConnected = ((await findGrant(db, session.userId, client.clientId))?.scopes.length ?? 0) > 0;
+  const alreadyConnected = grantReachesVaults((await findGrant(db, session.userId, client.clientId))?.scopes ?? []);
   return htmlResponse(
     renderConsent({
       params,

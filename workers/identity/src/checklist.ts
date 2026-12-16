@@ -11,20 +11,25 @@
  * step, never just describes it); guidance is dismissible, never a modal wall.
  */
 
-/** The five checklist items, in render order. Keys are stable API surface. */
+/** The four checklist items Cloud shows, in render order. Keys are stable API surface. */
 export const CHECKLIST_ITEMS = [
   "open-notes",
   "write-note",
   "connect-ai",
   "add-phone",
-  "import-notes",
 ] as const;
 export type ChecklistItem = (typeof CHECKLIST_ITEMS)[number];
+
+/**
+ * Items no longer shown but still accepted, so an old page's click and the rows already written stay valid:
+ * `import-notes` (Notion import is the box's, not Cloud's; T-592 P2). admin-growth.ts still reads its rows.
+ */
+const RETIRED_ITEMS = ["import-notes"] as const;
 
 /** Reserved item key: the user dismissed the whole checklist card. */
 export const CHECKLIST_HIDDEN = "hidden";
 
-const VALID_ITEMS: ReadonlySet<string> = new Set([...CHECKLIST_ITEMS, CHECKLIST_HIDDEN]);
+const VALID_ITEMS: ReadonlySet<string> = new Set([...CHECKLIST_ITEMS, ...RETIRED_ITEMS, CHECKLIST_HIDDEN]);
 
 export function isChecklistItem(raw: string): boolean {
   return VALID_ITEMS.has(raw);

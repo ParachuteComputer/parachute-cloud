@@ -473,7 +473,8 @@ export async function renderConsoleFor(
       return {
         name: v.name,
         role: v.level,
-        aiAccess: m ? aiLevelHere(m) : ("read" as const),
+        // No sharedHereFor row (an unverified email, say): the account door gives the AI nothing there, so say so.
+        aiAccess: m ? aiLevelHere(m) : ("none" as const),
         from: v.from,
         openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(v.url)}`,
         manageUrl: sharedVaultPage(deps, v.name),
@@ -1283,8 +1284,8 @@ export async function restoreSnapshotCore(
 // --- the getting-started checklist ------------------------------------------
 
 /**
- * Where each checklist door goes after the mark-done write. Doors ① ② ⑤
- * navigate out to the Notes PWA; the expandables (③ ④) and the dismissal
+ * Where each checklist door goes after the mark-done write. Doors ① ② (and the
+ * retired import-notes, from an old page) navigate out to the Notes PWA; the expandables (③ ④) and the dismissal
  * land back on the console. Computed against the user's FIRST vault (the one
  * the checklist card renders for).
  */
