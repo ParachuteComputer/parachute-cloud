@@ -164,6 +164,11 @@ export class AppKeyLedger {
   /**
    * Whether a token predates this vault's latest erase: issued at or before the erase's second (JWT `iat` is epoch
    * SECONDS; the mark is ms), or with no `iat` at all. The operator bearer (test/staging only, no JWT) is exempt.
+   * Whole seconds, on two clocks (identity's for `iat`, this object's for the mark), both Cloudflare's: a token
+   * minted in the erase's own second is refused too (fail closed; the next owner's app mints again), and a skew of a
+   * second or more between the two would let through one minted just before the erase. Identity mints nothing for a
+   * name between the erase and its rows' delete (the account is tombstoned; a deleted vault is no owned vault,
+   * identity vaults.ts userOwnsVault).
    */
   async predatesErase(t: { jti: string | null; via?: string | null; iat?: number | null }): Promise<boolean> {
     if (t.via === "operator" && t.jti === null) return false;

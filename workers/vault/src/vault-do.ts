@@ -3882,6 +3882,11 @@ export class VaultDO extends DurableObject {
     const deleted = await this.ctx.blockConcurrencyWhile(async () => {
       // The operator's abort (T-379), with other events held off: a write can't slip in after this.
       if (body.if_unwritten === true && (await this.isWritten())) return null;
+      // A repeat of an erase on a name that holds nothing since (identity's retry, a cold wake) keeps that erase's
+      // time: moving it to now would refuse tokens minted after the erase for nothing. An erase of a vault made under
+      // the name since moves it forward.
+      const earlier = await this.appKeys.erasedAt();
+      const markAt = earlier !== null && !(await this.holdsMoreThanEraseMark()) ? earlier : Date.now();
       for (const ws of this.ctx.getWebSockets()) this.closeWs(ws, 1001, "vault destroyed");
 
       const n = await purgePrefix(this.env.ATTACHMENTS, `vault-${vaultName}/`);
@@ -3891,7 +3896,7 @@ export class VaultDO extends DurableObject {
       // T-592 S3-F1: the one key an erase leaves. `this.destroyed` lives only as long as this instance; this mark
       // outlives it (and a later create of the name), so a token from before now can't make the vault again on a
       // cold wake, nor reach the next owner's vault of the same name (app-keys.ts DESTROYED_AT_KEY).
-      await this.appKeys.markDestroyed(Date.now());
+      await this.appKeys.markDestroyed(markAt);
 
       this.destroyed = true;
       return n;

@@ -271,6 +271,26 @@ describe("the bridge after a Deny or a refused request says so (T-799)", () => {
     expect(html).not.toContain("You're connected");
   });
 
+  test("an approve to a redirect whose own query holds error= still says connected: the issuer's code decides", async () => {
+    const { id: userId } = await seedUser("bridge-own-error@example.com");
+    await seedVault("default", userId);
+    const redirect = "https://app.example/cb?error=none";
+    const { clientId } = await seedApprovedClient({ clientName: "Test Connector", redirectUris: [redirect] });
+    const sessionId = await seedSession(userId);
+    const { challenge } = await makePkce();
+    const res = await app.fetch(
+      consentReq(
+        { client_id: clientId, redirect_uri: redirect, response_type: "code", scope: "vault:default:read", code_challenge: challenge, code_challenge_method: "S256" },
+        { sessionId },
+      ),
+      env,
+    );
+    const html = await res.text();
+    expect(new URL(bridgeTarget(html)!).searchParams.get("code")).toBeTruthy();
+    expect(html).toContain("Taking you back to Test Connector…");
+    expect(html).not.toContain("could not be completed");
+  });
+
   test("an approve still says connected (the positive control)", () => {
     const html = renderRedirectBridge("https://app.example/cb?code=abc", { clientName: "Claude", outcome: "connected" });
     expect(html).toContain("You're connected. If nothing happened");

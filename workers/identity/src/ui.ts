@@ -639,7 +639,7 @@ const isSingleVault = (c: AccountVaultsConsent): boolean => c.ownedVaults.length
 /** The vaults shared with the person, by name, each at what their AI may do there; "" when none (T-799). */
 function sharedVaultsLine(shared: SharedOnConsent[] | undefined, how: string): string {
   if (!shared?.length) return "";
-  const list = shared.map((v) => `<strong>${esc(v.name)}</strong> (${v.aiWrite ? "read &amp; write" : "read only"})`).join(", ");
+  const list = shared.map((v) => `<strong>${esc(v.name)}</strong> (${v.aiWrite ? "up to read &amp; write" : "read only"})`).join(", ");
   return `<p class="muted" data-testid="account-vaults-shared" style="margin:.5rem 0 0">Shared with you: ${list}. ${how} Never above what you let your AI do in that vault: read only until you allow writing there.</p>`;
 }
 
@@ -733,7 +733,7 @@ export function renderConsent(props: ConsentProps): string {
   const singleVault = accountVaults && isSingleVault(accountVaults) ? accountVaults.ownedVaults[0]! : null;
   const described = singleVault === null
     ? scopeDescriptions
-    : scopeDescriptions.map((d) => (isAccountVaultsScope(d.scope) ? { ...d, label: `See and search your vault ${singleVault}` } : d));
+    : scopeDescriptions.map((d) => (isAccountVaultsScope(d.scope) ? { ...d, label: `See and search your vault ${singleVault}, plus what you tick below` } : d));
   const listed = adminElsewhere ? described.filter((s) => !isVaultAdminScope(s.scope)) : described;
   const scopeList = listed.map((s) => `<li><strong>${esc(s.label)}</strong></li>`).join("\n");
   const rawScopes = scopeDescriptions.map((s) => `<li><code>${esc(s.scope)}</code></li>`).join("");

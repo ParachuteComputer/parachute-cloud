@@ -68,6 +68,7 @@ import { type PurgeReceipt, buildPurgeReceipt, sendPurgeReceiptEmail, verifyPurg
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import { frontDoorOrigin, htmlResponse, isSameOriginRequest, resolveBoundOrigins } from "./oauth-shared.ts";
 import { humanUtc, renderUndoConfirm, renderUndoDone, renderUndoProblem } from "./account-delete-ui.ts";
+import { ACCESS_TOKEN_TTL_SECONDS } from "./tokens.ts";
 
 /** The ratified undo window: 24 hours from the delete REQUEST (`deleted_at`). */
 export const DELETE_UNDO_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -1005,15 +1006,19 @@ async function purgeAccountRows(
   const userId = user.id;
   const email = user.email.trim().toLowerCase();
   const nowIso = now.toISOString();
+  // An access JWT minted with an OAuth row lives ACCESS_TOKEN_TTL_SECONDS from the row's creation (tokens.ts).
+  const accessLiveUntil = new Date(now.getTime() + ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
+  const accessIssuedAfter = new Date(now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
   await db.batch([
     db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId),
     // T-414: an app key lives up to a year, and the vault knows it only by vault name, which a later account can
     // reuse. So its registry row is NOT deleted: it is revoked and detached from the account (user_id NULL), and
     // its jti stays on the public revocation list until the key would have expired anyway.
-    // T-592 S3-F1: the same holds for EVERY unexpired row the account had (OAuth access and refresh rows, vault
-    // tokens with a registry row), not only app keys: a deleted row drops its jti off the revocation list while the
-    // JWT itself is still within its `exp`. The vault's own erase mark (vault app-keys.ts DESTROYED_AT_KEY) refuses them too;
-    // the list is the second fence, and the one an app key's vault-side ledger loses when the vault is erased.
+    // T-592 S3-F1: the same holds for an OAuth row whose access JWT (it carries the row's jti, 15 minutes) can still be
+    // live, not only app keys: a deleted row drops its jti off the revocation list while the JWT is within its `exp`.
+    // Such a row is kept only that long (its `expires_at` capped at now + the access TTL), not for its refresh life,
+    // so the list every vault reads doesn't grow with deletions. The vault's own erase mark (vault app-keys.ts
+    // DESTROYED_AT_KEY) refuses them too; the list is the second fence.
     // NEVER delete an unexpired, revoked row anywhere else (a cleanup job, a retention sweep): the vault knows the
     // token only by vault name, and that row is what keeps it refused if the name is reused.
     // Scrub user-identifying columns (`subject`, `scopes`, `permissions`) on detach (T-751 Step 3): the revocation
@@ -1022,11 +1027,12 @@ async function purgeAccountRows(
     // refresh row can't be looked up again: a purged account's refresh still answers `refresh_token not found`.
     db
       .prepare(
-        `UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?), user_id = NULL, subject = NULL, scopes = '', permissions = NULL,
-            refresh_token_hash = NULL, family_id = NULL, rotated_to = NULL
-          WHERE user_id = ? AND expires_at > ?`,
+        `UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?1), user_id = NULL, subject = NULL, scopes = '', permissions = NULL,
+            refresh_token_hash = NULL, family_id = NULL, rotated_to = NULL,
+            expires_at = CASE WHEN created_via = 'app_key' THEN expires_at ELSE MIN(expires_at, ?3) END
+          WHERE user_id = ?2 AND expires_at > ?1 AND (created_via = 'app_key' OR created_at > ?4)`,
       )
-      .bind(nowIso, userId, nowIso),
+      .bind(nowIso, userId, accessLiveUntil, accessIssuedAfter),
     db.prepare("DELETE FROM tokens WHERE user_id = ?").bind(userId),
     // T-414: the account's app keys (named rows of the tokens above) and its linked Nostr keys, so a key it
     // linked can't sign in as whoever claims a reused id, and a freed npub can own another account.

@@ -360,7 +360,7 @@ describe("single-vault calm consent (T-799)", () => {
     expect(html).not.toContain("<script");
     // One vault, one vault's words: never "the vaults in your account" or "your vaults".
     expect(body).toContain(`wants to see and work with your vault <strong>${p.vault}</strong>.`);
-    expect(body).toContain(`See and search your vault ${p.vault}`);
+    expect(body).toContain(`See and search your vault ${p.vault}, plus what you tick below`);
     expect(body).toContain(`What this app reads from ${p.vault} goes to the company that runs it.`);
     for (const plural of ["the vaults in your account", "search across the vaults", "from your vaults"]) expect(body).not.toContain(plural);
   });

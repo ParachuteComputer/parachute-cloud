@@ -95,7 +95,10 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
       expect((await mcpList(cold, v, owner)).status).toBe(401);
       // Nothing was made: no config, no schema, no seed marker. Only the erase mark.
       expect(await storageOf(ctx)).toEqual({ kv: [DESTROYED_AT_KEY], tables: [] });
-      // A repeat of the erase (identity's retry after a lost answer, with the token it already held) still answers 200.
+      // A repeat of the erase (identity's retry after a lost answer, with the token it already held) still answers 200,
+      // and keeps the first erase's time (moving it would refuse tokens minted after the erase for nothing).
+      const markBefore = await ctx.storage.get<number>(DESTROYED_AT_KEY);
+      expect(typeof markBefore).toBe("number");
       const again = await cold.fetch(
         req(v, "/api/internal/destroy", await firstParty(v, Math.floor(Date.now() / 1000) - 1), {
           method: "POST",
@@ -104,6 +107,7 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
       );
       expect(again.status).toBe(200);
       expect(await storageOf(ctx)).toEqual({ kv: [DESTROYED_AT_KEY], tables: [] });
+      expect(await ctx.storage.get<number>(DESTROYED_AT_KEY)).toBe(markBefore);
     });
   });
 
