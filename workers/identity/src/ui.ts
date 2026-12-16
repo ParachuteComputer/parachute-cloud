@@ -438,9 +438,14 @@ export interface ConsentProps {
   /**
    * The app registered itself (RFC 7591) and Parachute can't vouch for it: not
    * a reserved Parachute client id, whatever its return addresses
-   * (oauth-connections.ts `isVouchedClient`). Shows the "Self-registered" label.
+   * (oauth-connections.ts `isVouchedClient`). Shows the "New connection from <host>" label.
    */
   unverified: boolean;
+  /**
+   * True when this exact `client_id` already has an active grant for this user (F6, T-592):
+   * renders a plain one-line reconnect disclosure so re-authorizing isn't ambiguous.
+   */
+  alreadyConnected?: boolean;
   /**
    * The app asked for a vault's admin (T-476 claudereal: an AI connector asks for every scope it can). Admin is then an
    * unticked box in the form, marked powerful, and granted only when ticked (oauth-authorize.ts handleConsentSubmit).
@@ -644,7 +649,30 @@ function sharedVaultsLine(shared: SharedOnConsent[] | undefined, how: string): s
 }
 
 function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: string): string {
+  const opt = (type: "checkbox" | "radio", name: string, value: string, title: string, desc: string, checked: boolean): string =>
+    `<label class="verbopt">
+               <input type="${type}" name="${name}" value="${value}"${checked ? " checked" : ""}>
+               <span class="verbopt-body"><span class="verbopt-title">${title}</span><span class="verbopt-desc">${esc(desc)}</span></span>
+             </label>`;
   if (consent.ownedVaults.length === 0) {
+    if (consent.sharedVaults?.length) {
+      // No vault of their own, but vaults shared with them (T-592 B2): "You don't have a vault yet" would hide that
+      // Allow reaches those vaults at once. Name them with what the AI may do in each, and let the person pick the
+      // level, as the page does for a person with vaults (wildcard: only "Any vault" reaches shared vaults).
+      return `<input type="hidden" name="vault_mode" value="wildcard">
+         <fieldset class="vaultinclude" data-testid="account-vaults-shared-only">
+           <legend>What this connection can do</legend>
+           <p style="margin:.35rem 0 .2rem">Allow, and ${esc(clientName)} can work in the ${consent.sharedVaults.length === 1 ? "vault" : "vaults"} shared with you, and in any vault you make or join later.</p>
+           ${sharedVaultsLine(consent.sharedVaults, "This connection reaches them.")}
+           <fieldset class="verbsel" data-testid="account-vaults-access" style="margin-top:1rem">
+             <legend>Access level</legend>
+             ${opt("radio", "access_verb", "read", "Read only", "Read the whole vault: every note, tag and attachment, and its settings.", false)}
+             ${opt("radio", "access_verb", "write", "Read &amp; write", "Read the whole vault, and create, edit and delete its notes, tags and attachments.", true)}
+           </fieldset>
+           ${opt("checkbox", "vault_create", "1", "Create new vaults", "Let this app make vaults in your account. Uncheck to withhold.", true)}
+           <p class="muted" data-testid="account-vaults-reads" style="margin:.8rem 0 0">What this app reads from your vaults goes to the company that runs it.</p>
+         </fieldset>`;
+    }
     // A person with no vault yet (most often someone new, who signed up from the Parachute app a moment ago): Allow lets
     // the app make their first vault and then read and write the vaults they have, which is this page's own default
     // for a person with vaults ("Any vault", "Read & write", "Create new vaults" ticked). Before T-476 this said
@@ -658,14 +686,8 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
              <span class="verbopt-body"><span class="verbopt-title">Create new vaults</span><span class="verbopt-desc">Let this app make vaults in your account. Uncheck to withhold.</span></span>
            </label>
            <p class="verbopt" style="margin:.35rem 0 0"><span class="verbopt-body"><span class="verbopt-title">Read and write your vaults</span><span class="verbopt-desc">Every vault you make, here or on Parachute's website, at read and write: its notes, tags and attachments. What this app reads from your vaults goes to the company that runs it.</span></span></p>
-           ${sharedVaultsLine(consent.sharedVaults, "This connection reaches them too.")}
          </fieldset>`;
   }
-  const opt = (type: "checkbox" | "radio", name: string, value: string, title: string, desc: string, checked: boolean): string =>
-    `<label class="verbopt">
-               <input type="${type}" name="${name}" value="${value}"${checked ? " checked" : ""}>
-               <span class="verbopt-body"><span class="verbopt-title">${title}</span><span class="verbopt-desc">${esc(desc)}</span></span>
-             </label>`;
   if (isSingleVault(consent)) {
     const vault = consent.ownedVaults[0]!;
     return `<input type="hidden" name="single_vault" value="${esc(vault)}">
@@ -722,7 +744,7 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
 }
 
 export function renderConsent(props: ConsentProps): string {
-  const { params, csrfToken, clientName, scopeDescriptions, lockedVault, needsVaultPick, ownedVaults, issuerHost, email, notYouNext, verbSelector, accountVaults, replaces, unverified, adminChoice } = props;
+  const { params, csrfToken, clientName, scopeDescriptions, lockedVault, needsVaultPick, ownedVaults, issuerHost, email, notYouNext, verbSelector, accountVaults, replaces, unverified, alreadyConnected, adminChoice } = props;
   // The plain sentence is the list (T-318 #15: raw `vault:<name>:read` under it
   // read as jargon). A scope with no sentence keeps its raw string here, so no
   // requested scope is ever only in the closed "Technical details" below.
@@ -761,7 +783,8 @@ export function renderConsent(props: ConsentProps): string {
     `<h1>Connect ${esc(clientName)}</h1>
      ${signedInAsLine(email, csrfToken, notYouNext)}
      <div class="card">
-       ${unverified ? unverifiedLabel() : ""}
+       ${unverified ? unverifiedLabel(params.redirectUri) : ""}
+       ${alreadyConnected ? reconnectNotice(clientName, accountVaults !== null) : ""}
        <p class="lead" data-testid="consent-ask">${ask}</p>
        ${adminChoice && listed.length === 0 ? `<p class="muted" data-testid="consent-admin-only">It asks only to manage the vault: without the tick below, Allow connects nothing.</p>` : `<ul class="scopes">${scopeList}</ul>`}
        ${!accountVaults && scopeDescriptions.some((d) => /^vault:/.test(d.scope)) ? `<p class="muted" data-testid="consent-reads-go" style="margin:.4rem 0 0">What this app reads from your vault goes to the company that runs it.</p>` : ""}
@@ -810,12 +833,29 @@ function returnsToLine(redirectUri: string): string {
 }
 
 /**
- * The label for an app that registered itself: the app named itself and Parachute can't vouch for it. Plain words, no
- * warning box (T-476: every AI connector registers itself, and "Unverified" read as a warning about Claude). The same
- * words as the box's consent page.
+ * The label for an app that registered itself: plain words naming the redirect host (P3, T-592), no warning box
+ * and no OAuth jargon ("Self-registered").
  */
-function unverifiedLabel(): string {
-  return `<p class="muted" data-testid="consent-unverified" style="margin:0 0 .8rem"><strong>Self-registered.</strong> It registered itself when you connected it. Allow if you started this connection.</p>`;
+function unverifiedLabel(redirectUri: string): string {
+  let host: string | null = null;
+  try {
+    const u = new URL(redirectUri);
+    host = isNativeAppRedirect(redirectUri)
+      ? u.host ? `${u.protocol}//${u.host}` : `${u.protocol}${u.pathname}`
+      : u.host || null;
+  } catch {
+    host = null;
+  }
+  const from = host ? ` from <strong>${esc(host)}</strong>` : "";
+  return `<p class="muted" data-testid="consent-unverified" style="margin:0 0 .8rem">New connection${from} &mdash; allow only if you just started this.</p>`;
+}
+
+/**
+ * Plain one-line notice when this exact `client_id` already has an active grant for the user (F6, T-592).
+ */
+function reconnectNotice(clientName: string, replacesGrant: boolean): string {
+  const verb = replacesGrant ? "replaces" : "updates";
+  return `<p class="muted" data-testid="consent-reconnect" style="margin:0 0 .8rem">You already connected <strong>${esc(clientName)}</strong>. Allowing ${verb} that connection&#39;s permissions.</p>`;
 }
 
 /** `vault:admin` or `vault:<name>:admin`. */
@@ -1420,7 +1460,10 @@ export interface ConsoleVaultCard {
   writeUrl: string;
   /** Notes-PWA connect deep link that lands on /import after connecting. */
   importUrl: string;
+  /** The account's MCP address (`<front door>/mcp`, T-592 F1): one URL for every vault, the one an AI connects to. */
   mcpUrl: string;
+  /** This vault's REST address (`<vault>/api`): where an API key minted for it is sent. */
+  apiUrl: string;
   connectCmd: string;
   /**
    * Latest recorded storage usage (the daily rollup's `vault_usage` row), kept
@@ -1474,6 +1517,21 @@ export interface FirstRunValues {
   name?: string;
 }
 
+/** One active vault shared with this account (F2, T-592), shown in /console. */
+export interface ConsoleSharedVault {
+  name: string;
+  /** Role the vault's owner granted this user ("read" | "write"). */
+  role: "read" | "write";
+  /** Effective AI access level ("read" | "write"). */
+  aiAccess: "read" | "write";
+  /** Optional sharer label (`from_name`), when set. */
+  from?: string | null;
+  /** Deep link to open this vault in the Parachute app. */
+  openUrl: string;
+  /** Link to manage AI access / leave (`/account/shared-vault?vault=<name>`). */
+  manageUrl: string;
+}
+
 export interface ConsoleProps {
   email: string;
   /** The name the person goes by (users.display_name, PUT /account/display-name), or null: the overview's name field. */
@@ -1487,6 +1545,8 @@ export interface ConsoleProps {
   /** A refused key mint: shown in the API keys card, where the form's #keys return lands (not at the top). */
   keyAlert?: string;
   vaults: ConsoleVaultCard[];
+  /** Active vaults shared with this account (F2, T-592): rendered in a "Shared with you" section whenever non-empty. */
+  sharedVaults?: ConsoleSharedVault[];
   /** Soft-deleted vaults (T-700 F3), shown apart from the live ones, each with its undo time and button. */
   deletedVaults?: { name: string; undoUntil: string; erasing?: boolean }[];
   csrfToken: string;
@@ -1592,18 +1652,15 @@ export interface ConsoleProps {
 }
 
 /**
- * The Connect-your-AI walkthrough — your vault's MCP URL up top (copy it once,
- * paste it into any AI), then a stepped path for Claude and one for ChatGPT, the
- * "any MCP client" line, the CLI one-liner as the nerd footnote, and a link out
- * to the fuller guide. Shared between each vault card's disclosure and checklist
- * item ③ so the two can never drift.
- *
- * ChatGPT's connector menu naming varies by plan and moves often, so its steps
- * stay deliberately generic ("your connector settings") rather than pinning an
- * exact label we'd have to chase.
+ * The Connect-your-AI walkthrough — the account-level MCP URL up top (copy it
+ * once, paste it into any AI), then a stepped path for Claude and one for
+ * ChatGPT (`Plugins › Add › Add custom MCP server`, F1), the "any MCP client"
+ * line, the CLI one-liner as the nerd footnote, and a link out to the fuller
+ * guide. Shared between each vault card's disclosure and checklist item ③ so
+ * the two can never drift.
  */
 function connectAiContent(v: ConsoleVaultCard): string {
-  return `<p class="muted" style="margin:.2rem 0 .3rem">Your vault&#39;s connection URL — copy it, then paste it into any AI below:</p>
+  return `<p class="muted" style="margin:.2rem 0 .3rem">Your Parachute connection URL — copy it, then paste it into any AI below:</p>
     <div class="copyrow"><pre>${esc(v.mcpUrl)}</pre><button type="button" class="copybtn" data-copy="${esc(v.mcpUrl)}">Copy</button></div>
     <div class="connect-block">
       <h4>Claude</h4>
@@ -1617,9 +1674,9 @@ function connectAiContent(v: ConsoleVaultCard): string {
     <div class="connect-block">
       <h4>ChatGPT</h4>
       <ol class="steps">
-        <li>Open ChatGPT&#39;s <strong>Settings</strong> and find <strong>Apps &amp; Connectors</strong> (custom connectors need a paid plan, and may need Developer mode turned on)</li>
-        <li>Create a custom connector / MCP server</li>
-        <li>Paste the URL above and connect</li>
+        <li>Open <strong>Plugins</strong> › <strong>Add</strong> › <strong>Add custom MCP server</strong></li>
+        <li>Name it Parachute and paste the URL above</li>
+        <li>Connect and allow access when Parachute asks</li>
       </ol>
     </div>
     <p class="muted" style="margin:.65rem 0 0">To disconnect an AI later, use Connected apps on this page.</p>
@@ -1737,6 +1794,30 @@ function connectedSection(v: ConsoleVaultCard, csrfToken: string, anchor: boolea
       <p style="margin:0;font-size:var(--fs-small);font-weight:600">Connected to ${esc(v.name)}</p>
       ${body}
     </div>`;
+}
+
+/** Active vaults shared with this user (F2, T-592), shown in /console for both collaborators and vault owners. */
+function sharedWithYouSection(sharedVaults: ConsoleSharedVault[]): string {
+  if (sharedVaults.length === 0) return "";
+  const rows = sharedVaults
+    .map((s) => {
+      const roleLabel = s.role === "write" ? "Read &amp; write" : "Read only";
+      const aiLabel = s.aiAccess === "write" ? "AI: read &amp; write" : "AI: read only";
+      const from = s.from ? `shared by ${esc(s.from)} &middot; ` : "";
+      return `<li data-testid="shared-vault-row">
+        <strong>${esc(s.name)}</strong>
+        <span class="muted">${from}${roleLabel} &middot; ${aiLabel}</span>
+        <span style="display:flex;gap:.85rem;flex-wrap:wrap;margin-top:.2rem">
+          <a href="${esc(s.openUrl)}" target="_blank" rel="noopener" data-testid="shared-vault-open">Open in Parachute &rarr;</a>
+          <a href="${esc(s.manageUrl)}" data-testid="shared-vault-manage">Manage AI access</a>
+        </span>
+      </li>`;
+    })
+    .join("\n");
+  return `<div class="card" id="shared-vaults" data-testid="shared-vaults">
+    <h2>Shared with you</h2>
+    <ul class="conn">${rows}</ul>
+  </div>`;
 }
 
 /** The owner's deleted vaults inside their 24-hour window (T-700 F3): one line each, with Undo. Empty → nothing. */
@@ -1902,23 +1983,21 @@ function checklistExpand(item: string, label: string, done: boolean, body: strin
 }
 
 /**
- * The getting-started checklist: five doors, each one an action — never just
- * an instruction. Dismissible ("hide this", persisted), never a modal wall.
+ * The getting-started checklist: four Cloud doors, each one an action — never
+ * just an instruction. Dismissible ("hide this", persisted), never a modal wall.
  * The 2FA nudge rides the footer so it dismisses with the card; 2FA remains a
- * surfaced option, not a gate.
+ * surfaced option, not a gate. (P2, T-592: self-host-only Notion import omitted.)
  */
 function checklistCard(c: ConsoleChecklistProps, csrfToken: string): string {
   const d = (item: string) => c.done.has(item);
-  const optional = `<span class="muted" style="font-weight:400;margin-left:.35rem">(optional)</span>`;
   return `<div class="card" data-testid="checklist">
     <h2 style="margin-bottom:.1rem">Getting started</h2>
-    <p class="muted" style="margin:0 0 .3rem">Five small steps and this place is yours.</p>
+    <p class="muted" style="margin:0 0 .3rem">Four small steps and this place is yours.</p>
     <ul class="check">
       ${checklistDoor("open-notes", "Open your notes", d("open-notes"), csrfToken)}
       ${checklistDoor("write-note", "Write a note", d("write-note"), csrfToken)}
       ${checklistExpand("connect-ai", "Connect your AI", d("connect-ai"), connectAiContent(c.vault))}
       ${checklistExpand("add-phone", "Open it on your phone", d("add-phone"), addToPhoneContent(c.vault))}
-      ${checklistDoor("import-notes", "Bring in your Notion workspace", d("import-notes"), csrfToken, optional)}
     </ul>
     <div class="check-foot">
       ${c.showTwoFactorNudge ? `<span class="muted">Secure your account: <a href="/console/security">add 2FA &rarr;</a></span>` : ""}
@@ -2022,6 +2101,8 @@ function consoleScript(csrfToken: string): string {
       var fd=new FormData(form);
       var stash=[];
       for(var i=0;i<card.children.length;i++){var el=card.children[i];stash.push([el,el.style.display]);el.style.display="none";}
+      var danger=document.querySelector('[data-testid="section-danger"]');
+      if(danger){stash.push([danger,danger.style.display]);danger.style.display="none";}
       var panel=buildPanel(name);
       card.appendChild(panel);
       var t0=Date.now();
@@ -2272,9 +2353,8 @@ function appsSection(o: {
   csrfToken: string;
 }): string {
   const groups = o.vaults.map((v, i) => connectedSection(v, o.csrfToken, i === 0)).join("\n");
-  // Where the key works: the vault's REST address (its MCP address with /api for /mcp), sent as a Bearer header.
-  const mintedCard = o.mintedKey ? o.vaults.find((v) => v.name === o.mintedKey!.vault) : undefined;
-  const apiUrl = mintedCard?.mcpUrl.endsWith("/mcp") ? `${mintedCard.mcpUrl.slice(0, -"/mcp".length)}/api` : null;
+  // Where the key works: the vault's REST address, sent as a Bearer header.
+  const apiUrl = o.mintedKey ? (o.vaults.find((v) => v.name === o.mintedKey!.vault)?.apiUrl ?? null) : null;
   const minted = o.mintedKey
     ? `<div class="notice" data-testid="minted-key" role="status">
          <p style="margin:0 0 .4rem"><strong>Your key “${esc(o.mintedKey.name)}” for ${esc(o.mintedKey.vault)} is ready.</strong> Copy it now: it is shown only this once.</p>
@@ -2459,9 +2539,10 @@ export function renderConsole(props: ConsoleProps): string {
   // route exists (it answers 404 to them anyway; admin.ts).
   // The app's top bar: "‹ Parachute" back to the app's Settings › Account, where people come from (#482), and the
   // page's name. Not on the first-vault page: a newcomer hasn't been in the app yet, and the one step they need is here.
+  const sharedVaults = props.sharedVaults ?? [];
   const bar = accountBar({
     title: "Account",
-    back: appOrigin && vaults.length > 0 ? { href: `${appOrigin}/settings#account`, label: "Parachute", testid: "back-to-app" } : null,
+    back: appOrigin && (vaults.length > 0 || sharedVaults.length > 0) ? { href: `${appOrigin}/settings#account`, label: "Parachute", testid: "back-to-app" } : null,
   });
   const header = (title: string) => `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem">
        <h1 style="margin:0">${esc(title)}</h1>
@@ -2472,15 +2553,15 @@ export function renderConsole(props: ConsoleProps): string {
      ${promoHtml}`;
 
   if (vaults.length === 0) {
-    // The hero stays the primary top action (name + create the first vault); the
-    // plan cards sit BELOW it so a fresh user can actually pick a tier and the
-    // header's trial banner "Change plan" / #plans anchor resolves — before this
-    // the zero-vault screen linked to a #plans that never rendered (FIX 1).
+    // The hero stays the primary top action for newcomers with no vaults at all;
+    // when an invited collaborator has active shared vault(s) (F2, T-592), surface
+    // "Shared with you" first so they are never trapped on an empty "Name your vault" screen.
     return page(
       "Your account — Parachute",
-      `${header("Name your vault")}
+      `${header(sharedVaults.length > 0 ? "Your account" : "Name your vault")}
        ${notice ? `<div class="notice">${esc(notice)}</div>` : ""}
        ${props.alert ?? props.keyAlert ? `<div class="warn" role="alert" data-testid="portal-alert">${esc((props.alert ?? props.keyAlert)!)}</div>` : ""}
+       ${sharedWithYouSection(sharedVaults)}
        ${firstRunHero(csrfToken, firstRun ?? {}, error)}
        ${deletedVaultsSection(props.deletedVaults ?? [], csrfToken)}
        ${plansSectionHtml}
@@ -2540,6 +2621,7 @@ export function renderConsole(props: ConsoleProps): string {
      <section id="vaults" data-testid="section-vaults">
        <div class="section-head"><h2>Vaults</h2><span class="muted" data-testid="vault-count">${esc(count)}</span></div>
        ${list}
+       ${sharedWithYouSection(sharedVaults)}
        ${createCard}
        ${deletedVaultsSection(props.deletedVaults ?? [], csrfToken)}
      </section>

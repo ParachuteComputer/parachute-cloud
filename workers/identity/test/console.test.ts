@@ -1800,12 +1800,9 @@ describe("console — vaults", () => {
     );
     const html = await consoleRes.text();
     expect(html).toContain("my-notes");
-    expect(html).toContain("claude mcp add --transport http parachute-my-notes");
-    // Path URL form: VAULT_PUBLIC_ORIGIN is set in the toml (the advertised
-    // my. one-origin door, A3 URL coherence — the wire-level services catalog
-    // stays on VAULT_ORIGIN/u., covered by the conformance "happy path"
-    // services-catalog assertion).
-    expect(html).toContain("https://my.parachute.computer/vault/my-notes/mcp");
+    expect(html).toContain("claude mcp add --transport http parachute https://my.parachute.computer/mcp");
+    // Account-level MCP door URL (F1): my.parachute.computer/mcp.
+    expect(html).toContain("https://my.parachute.computer/mcp");
     expect(html).toContain("is ready");
     // Primary door: the app connect deep-link with the url-encoded vault URL,
     // opening in a new tab.
@@ -1876,11 +1873,13 @@ describe("console — vaults", () => {
     // Claude stepped path.
     expect(html).toContain("Claude");
     expect(html).toContain("Add custom connector");
-    // ChatGPT stepped path (kept generic where the menu naming is uncertain).
+    // ChatGPT stepped path (F1: current live Plugins › Add › Add custom MCP server flow).
     expect(html).toContain("ChatGPT");
-    expect(html).toContain("custom connector / MCP server");
-    // Copy-to-clipboard for the vault MCP URL (the existing affordance pattern).
-    expect(html).toContain('data-copy="https://my.parachute.computer/vault/connect-box/mcp"');
+    expect(html).toContain("Add custom MCP server");
+    expect(html).not.toContain("Developer mode");
+    expect(html).not.toContain("Apps &amp; Connectors");
+    // Copy-to-clipboard for the account-level MCP URL (F1).
+    expect(html).toContain('data-copy="https://my.parachute.computer/mcp"');
     // Deep guidance links out to parachute.computer rather than living inline.
     expect(html).toContain("https://parachute.computer/guides/connect-your-ai/");
   });

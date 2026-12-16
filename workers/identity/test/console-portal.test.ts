@@ -28,7 +28,7 @@ import { findActiveSession } from "../src/sessions.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { getUserById } from "../src/users.ts";
 import { getVault } from "../src/vaults.ts";
-import { CSRF, ISSUER, db, deps, seedSession, seedUser, seedVault } from "./helpers.ts";
+import { CSRF, ISSUER, db, deps, seedApprovedClient, seedSession, seedUser, seedVault } from "./helpers.ts";
 
 const APP_ORIGIN = "https://app.parachute.computer";
 let seq = 0;
@@ -403,5 +403,111 @@ describe("API keys from the page", () => {
     await refuse({ name: "k4", vault, can: "read" });
     const names = (await env.DB.prepare("SELECT name FROM app_keys WHERE user_id = ? ORDER BY name").bind(p.id).all<{ name: string }>()).results.map((r) => r.name);
     expect(names).toEqual(["k3"]);
+  });
+});
+
+describe("T-592 /console polish (F1, F2, P2, P3)", () => {
+  async function shareVaultWith(ownerId: string, vault: string, memberId: string, opts: { can?: "read" | "write"; aiCan?: "read" | "write"; ended?: boolean } = {}) {
+    const row = await env.DB.prepare("SELECT vault_id FROM vaults WHERE name = ?").bind(vault).first<{ vault_id: string }>();
+    await env.DB.prepare(
+      "INSERT INTO vault_members (vault_id, vault_name, user_id, owner_user_id, name, can, ai_can, created_at, ended_at) VALUES (?, ?, ?, ?, 'Member', ?, ?, ?, ?)",
+    )
+      .bind(
+        row!.vault_id,
+        vault,
+        memberId,
+        ownerId,
+        opts.can ?? "write",
+        opts.aiCan ?? "read",
+        new Date().toISOString(),
+        opts.ended ? new Date().toISOString() : null,
+      )
+      .run();
+  }
+
+  test("F1: Connect your AI uses account-level /mcp and current ChatGPT Plugins › Add › Add custom MCP server steps (no Developer mode or Apps & Connectors)", async () => {
+    const p = await person([uniq("f1v")]);
+    const { html } = await consolePage(p.sessionId);
+    expect(html).toContain("<pre>https://my.parachute.computer/mcp</pre>");
+    expect(html).toContain('data-copy="https://my.parachute.computer/mcp"');
+    expect(html).not.toContain(`/vault/${p.vaults[0]!}/mcp`);
+    expect(html).toContain("<strong>Plugins</strong> › <strong>Add</strong> › <strong>Add custom MCP server</strong>");
+    expect(html).not.toContain("Developer mode");
+    expect(html).not.toContain("Apps &amp; Connectors");
+    expect(html).not.toContain("Apps & Connectors");
+  });
+
+  test("F2: 0-owned-vault collaborator sees 'Shared with you' with role/AI access summary, Parachute link, and working /account/shared-vault link", async () => {
+    const owner = await person([uniq("f2sh")]);
+    const collab = await person([]);
+    const shared = owner.vaults[0]!;
+    await shareVaultWith(owner.id, shared, collab.id, { can: "write", aiCan: "read" });
+
+    const { res, html } = await consolePage(collab.sessionId);
+    expect(res.status).toBe(200);
+    expect(html).toContain('data-testid="shared-vaults"');
+    expect(html).toContain("<h2>Shared with you</h2>");
+    expect(html).toContain(`<strong>${shared}</strong>`);
+    expect(html).toContain("Read &amp; write &middot; AI: read only");
+    expect(html).toMatch(new RegExp(`href="https://[^"]+/account/shared-vault\\?vault=${encodeURIComponent(shared)}"`));
+    expect(html).toContain('data-testid="shared-vault-open"');
+    expect(html).not.toContain(">Name your vault</h1>");
+    expect(html).toContain(">Your account</h1>");
+    // The manage link itself answers 200 for the signed-in collaborator.
+    const manageRes = await app.fetch(
+      new Request(`${ISSUER}/account/shared-vault?vault=${encodeURIComponent(shared)}`, { headers: { cookie: cookie(collab.sessionId) } }),
+      env,
+    );
+    expect(manageRes.status).toBe(200);
+    await manageRes.body?.cancel();
+  });
+
+  test("F2: 1+-owned-vault user with an active shared vault sees both their owned vault and 'Shared with you' (ended memberships excluded)", async () => {
+    const owner = await person([uniq("f2live"), uniq("f2ended")]);
+    const member = await person([uniq("f2own")]);
+    const [liveShared, endedShared] = owner.vaults as [string, string];
+    await shareVaultWith(owner.id, liveShared, member.id, { can: "write", aiCan: "write" });
+    await shareVaultWith(owner.id, endedShared, member.id, { can: "read", aiCan: "read", ended: true });
+
+    const { html } = await consolePage(member.sessionId);
+    expect(html).toContain(member.vaults[0]!);
+    expect(html).toContain('data-testid="shared-vaults"');
+    expect(html).toContain(`<strong>${liveShared}</strong>`);
+    expect(html).toContain("Read &amp; write &middot; AI: read &amp; write");
+    expect(html).toMatch(new RegExp(`href="https://[^"]+/account/shared-vault\\?vault=${encodeURIComponent(liveShared)}"`));
+    expect(html).not.toContain(endedShared);
+  });
+
+  test("P2: Connect your AI checklist item ticks when any vault has an active OAuth connection or API key, and Notion import bullet is omitted on Cloud", async () => {
+    const p = await person([uniq("p2a"), uniq("p2b")]);
+    const [, secondVault] = p.vaults as [string, string];
+
+    // Before any AI connection or API key: connect-ai is unchecked, and Notion bullet is absent.
+    const before = (await consolePage(p.sessionId)).html;
+    expect(before).toContain('data-item="connect-ai" data-done="0"');
+    expect(before).not.toContain("Bring in your Notion workspace");
+    expect(before).not.toContain('data-item="import-notes"');
+
+    // Grant a third-party OAuth app access ONLY to the second vault: connect-ai ticks across multi-vault accounts.
+    const { clientId: appClientId } = await seedApprovedClient({ clientName: "Claude" });
+    await env.DB.prepare("INSERT INTO grants (user_id, client_id, scopes, granted_at) VALUES (?, ?, ?, ?)")
+      .bind(p.id, appClientId, `vault:${secondVault}:read`, new Date().toISOString())
+      .run();
+    const withOauth = (await consolePage(p.sessionId)).html;
+    expect(withOauth).toContain('data-item="connect-ai" data-done="1"');
+
+    // Remove the OAuth grant and test with an active API key on the second vault instead.
+    await env.DB.prepare("DELETE FROM grants WHERE user_id = ? AND client_id = ?").bind(p.id, appClientId).run();
+    expect((await consolePage(p.sessionId)).html).toContain('data-item="connect-ai" data-done="0"');
+    const minted = await app.fetch(post("/console/keys", { name: "multi-key", vault: secondVault, can: "read" }, p.sessionId), env);
+    expect(minted.status).toBe(200);
+    expect((await consolePage(p.sessionId)).html).toContain('data-item="connect-ai" data-done="1"');
+  });
+
+  test("P3: Preparing spinner script hides Danger Zone while creating a vault", async () => {
+    const p = await person([]);
+    const { html } = await consolePage(p.sessionId);
+    expect(html).toContain('document.querySelector(\'[data-testid="section-danger"]\')');
+    expect(html).toContain('danger.style.display="none"');
   });
 });

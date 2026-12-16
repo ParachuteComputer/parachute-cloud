@@ -134,7 +134,11 @@ import { latestUsageForVaults } from "./usage.ts";
 import { listConnectionsForVaults } from "./oauth-connections.ts";
 import { appKeyRowsFresh } from "./account-keys.ts";
 import { isTotpEnrolled } from "./two-factor.ts";
+import { sharedVaultsFor } from "./vault-members.ts";
+import { aiLevelHere, sharedHereFor, sharedVaultPage } from "./vault-words.ts";
+import { aiLevel, doorMembershipsFor, doorSharePage, doorVaultRef } from "./door-shares.ts";
 import {
+  type ConsoleSharedVault,
   type ConsoleVaultCard,
   type FirstRunValues,
   renderConsole,
@@ -356,6 +360,7 @@ export async function handleLogoutPost(db: D1Database, req: Request, deps: OAuth
  */
 function cardFor(name: string, deps: OAuthDeps): ConsoleVaultCard {
   const base = vaultAdvertisedUrl(name, deps);
+  const accountMcp = `${frontDoorOrigin(deps)}/mcp`;
   const app = deps.appOrigin;
   // The app chooses no bundle at a sign-in any more (T-476, 11-30: no choice means
   // its own starting layout), so a door no longer says whether the account has
@@ -367,11 +372,12 @@ function cardFor(name: string, deps: OAuthDeps): ConsoleVaultCard {
     // The app reads a `redirect` companion (the Parachute app's docs/HOSTING.md):
     // sign in for the vault (or skip if this browser holds it), then land there.
     // write-note lands on a new note, ready to type in (/new); import-notes lands
-    // on the vault's types and tables, where Import from Notion is (/import).
+    // on the vault's types and tables (/import).
     writeUrl: `${add}&redirect=${encodeURIComponent("/new")}`,
     importUrl: `${add}&redirect=${encodeURIComponent("/import")}`,
-    mcpUrl: `${base}/mcp`,
-    connectCmd: `claude mcp add --transport http parachute-${name} ${base}/mcp`,
+    mcpUrl: accountMcp,
+    apiUrl: `${base}/api`,
+    connectCmd: `claude mcp add --transport http parachute ${accountMcp}`,
   };
 }
 
@@ -446,16 +452,60 @@ export async function renderConsoleFor(
   const recorded = [...usage.values()];
   const totalUsedBytes =
     recorded.length > 0 ? recorded.reduce((sum, r) => sum + r.dbBytes + r.r2Bytes, 0) : null;
+  // The account's API keys (account-keys.ts), newest last, each with its live state (revoked/expired read live) and its
+  // last use asked of its vault, as GET /account/keys does (bounded by that call's timeout; a sleeping vault keeps D1's).
+  // Read before building the checklist so active API keys across any vault tick "Connect your AI" (P2, T-592).
+  const now = deps.now?.() ?? new Date();
+  const nowIso = now.toISOString();
+  const appKeys = (await appKeyRowsFresh(db, deps, user.id, now)).map((r) => ({
+    name: r.name,
+    reach: keyReach(r),
+    status: r.revoked_at ? ("revoked" as const) : r.expires_at <= nowIso ? ("expired" as const) : ("active" as const),
+    createdAt: r.created_at,
+    lastUsedAt: r.last_used_at,
+  }));
+  // Active vaults shared with this user (F2, T-592): reuse the same queries `/account/shared` uses so both
+  // 0-owned-vault collaborators and vault owners have a direct path to open each shared vault and manage AI access.
+  const hereShared = new Map((await sharedHereFor(db, user.id)).map((m) => [m.vault, m]));
+  const sharedVaults: ConsoleSharedVault[] = [
+    ...(await sharedVaultsFor(db, deps, user.id)).map((v) => {
+      const m = hereShared.get(v.name);
+      return {
+        name: v.name,
+        role: v.level,
+        aiAccess: m ? aiLevelHere(m) : ("read" as const),
+        from: v.from,
+        openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(v.url)}`,
+        manageUrl: sharedVaultPage(deps, v.name),
+      };
+    }),
+    ...(await doorMembershipsFor(db, deps, user.id)).map((m) => {
+      return {
+        name: doorVaultRef(m),
+        role: m.can,
+        aiAccess: aiLevel(m),
+        from: m.from_name,
+        openUrl: `${deps.appOrigin}/?add=${encodeURIComponent(`${m.door}/vault/${m.vault}`)}`,
+        manageUrl: doorSharePage(deps, m),
+      };
+    }),
+  ];
   // The checklist card renders once a vault exists, until dismissed. Its doors
   // open the FIRST (oldest) vault — the one the first-run flow created.
+  // P2 (T-592): `connect-ai` also ticks whenever the user has any active OAuth app or active API key across ANY vault.
   let checklist = null;
   let checklistHidden = false;
   if (cards.length > 0) {
     const state = await getChecklistState(db, user.id);
     checklistHidden = state.hidden;
     if (!state.hidden) {
+      const hasActiveAi =
+        cards.some((c) => (c.connections?.length ?? 0) > 0) ||
+        appKeys.some((k) => k.status === "active");
+      const done = new Set(state.done);
+      if (hasActiveAi) done.add("connect-ai");
       checklist = {
-        done: state.done,
+        done,
         vault: cards[0]!,
         // Quiet one-liner in the card footer; dismissed with the card. 2FA
         // stays a surfaced OPTION, never a wall.
@@ -478,24 +528,13 @@ export async function renderConsoleFor(
     const effective = entitlementPlanFor(user.plan, user.pendingPlan, billingModeOf(deps));
     const isDefault = !isPaidTier(effective);
     const currentTier = isPaidTier(effective) ? effective : "plus";
-    const nowMs = (deps.now?.() ?? new Date()).getTime();
+    const nowMs = now.getTime();
     const daysLeft = user.planDowngradeAt
       ? Math.max(0, Math.ceil((Date.parse(user.planDowngradeAt) - nowMs) / 86_400_000))
       : null;
     trial = { tierLabel: PLAN_SPECS[currentTier].label, isDefault, daysLeft, currentTier };
   }
   const csrf = ensureCsrfToken(req);
-  // The account's API keys (account-keys.ts), newest last, each with its live state (revoked/expired read live) and its
-  // last use asked of its vault, as GET /account/keys does (bounded by that call's timeout; a sleeping vault keeps D1's).
-  const now = deps.now?.() ?? new Date();
-  const nowIso = now.toISOString();
-  const appKeys = (await appKeyRowsFresh(db, deps, user.id, now)).map((r) => ({
-    name: r.name,
-    reach: keyReach(r),
-    status: r.revoked_at ? ("revoked" as const) : r.expires_at <= nowIso ? ("expired" as const) : ("active" as const),
-    createdAt: r.created_at,
-    lastUsedAt: r.last_used_at,
-  }));
   const vaultLimit = vaultLimitFor(user, billingModeOf(deps), doorOf(deps));
   const headers: Record<string, string> = csrfExtra(csrf.setCookie);
   // A key is shown once: the page that holds it is never stored by a browser or a cache.
@@ -505,6 +544,7 @@ export async function renderConsoleFor(
       email: user.email,
       displayName: user.displayName,
       vaults: cards,
+      sharedVaults,
       vaultLimit,
       appKeys,
       mintedKey: opts.mintedKey ?? null,

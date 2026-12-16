@@ -165,9 +165,19 @@ describe("owner write evolves types over REST (/api/types/*)", () => {
     expect((await req(v, a, "POST", "tags/formula/migrate", { field: "servings", transform: { kind: "to_string" } })).status).toBe(403);
     expect((await req(v, a, "DELETE", "tags/formula")).status).toBe(403);
 
-    // Read token: refused.
+    // Read token: refused on /api/types/:name citing vault:write (F5, T-592), not vault:admin.
     const r = await keyFor(v, "reader", "read");
-    expect((await put(v, r, "types/note-kind", { fields: { x: { type: "string" } } })).status).toBe(403);
+    const readTypePut = await put(v, r, "types/note-kind", { fields: { x: { type: "string" } } });
+    expect(readTypePut.status).toBe(403);
+    const readTypeBody = (await readTypePut.json()) as { error_type?: string; required_scope?: string; message?: string };
+    expect(readTypeBody.error_type).toBe("insufficient_scope");
+    expect(readTypeBody.required_scope).toBe("vault:write");
+    expect(readTypeBody.message).toContain("vault:write");
+    expect(readTypeBody.message).not.toContain("vault:admin");
+    // Legacy /api/tags/:name still cites vault:admin for a read token.
+    const readTagPut = await put(v, r, "tags/note-kind", { fields: { x: { type: "string" } } });
+    expect(readTagPut.status).toBe(403);
+    expect(((await readTagPut.json()) as { required_scope?: string }).required_scope).toBe("vault:admin");
 
     // Admin still may do all of it.
     expect((await put(v, admin0, "types/formula", { fields: { diet: { type: "string", required: true } } })).status).toBe(200);

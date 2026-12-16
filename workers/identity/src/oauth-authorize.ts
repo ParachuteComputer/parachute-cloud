@@ -551,6 +551,7 @@ async function authorizeCore(
     const earlier = await earlierSameAppReach(db, session.userId, client);
     const replaces: ReplacesNote | null =
       earlier.vaults.length > 0 || earlier.accountWide ? { kind: "if-chosen", ...earlier, account: true } : null;
+    const alreadyConnected = ((await findGrant(db, session.userId, client.clientId))?.scopes.length ?? 0) > 0;
     return htmlResponse(
       renderConsent({
         params,
@@ -562,6 +563,7 @@ async function authorizeCore(
         ownedVaults: [],
         verbSelector: null,
         accountVaults: { ownedVaults, sharedVaults },
+        alreadyConnected,
         replaces,
         issuerHost: consentIssuedByHost(req, params.resource, deps),
         email: consentUser?.email ?? "",
@@ -641,6 +643,8 @@ async function authorizeCore(
     const vaults = [...new Set(superseded.flatMap((x) => (x.vaults === "all" ? [] : x.vaults)))].sort();
     if (superseded.length > 0) replaces = { kind: "exact", vaults: vaults.length > 0 ? vaults : ["every vault"] };
   }
+  // The same client_id already holds a grant: say Allow changes that connection (T-592 F6).
+  const alreadyConnected = ((await findGrant(db, session.userId, client.clientId))?.scopes.length ?? 0) > 0;
   return htmlResponse(
     renderConsent({
       params,
@@ -654,6 +658,7 @@ async function authorizeCore(
       accountVaults: null,
       // Admin the app asked for is a box the person ticks, never a line Allow grants (T-476).
       adminChoice: askedAdmin && verbSelector === null,
+      alreadyConnected,
       replaces,
       // The "issued by <host>" trust line — the DOOR the user came through (the
       // bound request/resource origin, e.g. my.parachute.computer for a my./mcp
