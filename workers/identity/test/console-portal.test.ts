@@ -391,6 +391,10 @@ describe("API keys from the page", () => {
       expect(card).toContain('data-testid="key-alert"');
       expect(card.indexOf('data-testid="key-alert"')).toBeLessThan(card.indexOf('data-testid="mint-key"'));
     };
+    // An account left with no live vault (another tab deleted the last one) still sees why: that page has no keys card.
+    const none = await person([]);
+    const bare = await (await app.fetch(post("/console/keys", { name: "k0", vault: "gone", can: "read" }, none.sessionId), env)).text();
+    expect(bare).toContain("The key wasn&#39;t made");
     await refuse({ name: "k1", vault, can: "admin" });
     await refuse({ name: "k2", vault: other.vaults[0]!, can: "read" });
     expect((await app.fetch(post("/console/keys", { name: "k3", vault, can: "write" }, p.sessionId), env)).status).toBe(200);

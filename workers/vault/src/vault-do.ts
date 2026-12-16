@@ -3880,13 +3880,14 @@ export class VaultDO extends DurableObject {
     if (this.destroyed) return json({ destroyed: true, r2_objects_deleted: 0 });
 
     const deleted = await this.ctx.blockConcurrencyWhile(async () => {
+      // A token from before the erase whose name was made again while this request's body arrived reaches nothing:
+      // not even the operator's abort below, which would answer about the next owner's vault.
+      if (repeatOfErase && (await this.holdsMoreThanEraseMark())) return "refused" as const;
       // The operator's abort (T-379), with other events held off: a write can't slip in after this.
       if (body.if_unwritten === true && (await this.isWritten())) return null;
       // A true retry of the erase (its token predates the mark, and the name holds nothing since) keeps that erase's
       // time: moving it to now would refuse tokens minted after the erase for nothing. Any other erase, a fresh one of
       // a vault made under the name since (even one never touched), moves it to now.
-      // The name may have been made again while this request's body arrived: then the old token reaches nothing.
-      if (repeatOfErase && (await this.holdsMoreThanEraseMark())) return "refused" as const;
       const markAt = (repeatOfErase ? await this.appKeys.erasedAt() : null) ?? Date.now();
       for (const ws of this.ctx.getWebSockets()) this.closeWs(ws, 1001, "vault destroyed");
 

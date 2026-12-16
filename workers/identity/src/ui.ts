@@ -2480,7 +2480,7 @@ export function renderConsole(props: ConsoleProps): string {
       "Your account — Parachute",
       `${header("Name your vault")}
        ${notice ? `<div class="notice">${esc(notice)}</div>` : ""}
-       ${props.alert ? `<div class="warn" role="alert" data-testid="portal-alert">${esc(props.alert)}</div>` : ""}
+       ${props.alert ?? props.keyAlert ? `<div class="warn" role="alert" data-testid="portal-alert">${esc((props.alert ?? props.keyAlert)!)}</div>` : ""}
        ${firstRunHero(csrfToken, firstRun ?? {}, error)}
        ${deletedVaultsSection(props.deletedVaults ?? [], csrfToken)}
        ${plansSectionHtml}
