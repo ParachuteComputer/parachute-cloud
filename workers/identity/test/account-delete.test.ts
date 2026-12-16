@@ -792,6 +792,38 @@ describe("A-4 — past the window the sweep really deletes", () => {
     expect(await countRows("app_keys", "user_id", acct.userId)).toBe(0);
   });
 
+  test("every unexpired token row outlives the purge on the revocation list, not only app keys (T-592 S3-F1)", async () => {
+    const acct = await seedAccount("purge-oauth@example.com", { vaults: ["notes"] });
+    const now = new Date().toISOString();
+    const exp = new Date(Date.now() + 30 * 86400_000).toISOString();
+    const gone = "2000-01-01T00:00:00.000Z";
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO tokens (jti, user_id, subject, client_id, scopes, refresh_token_hash, family_id, expires_at, created_at, created_via)
+         VALUES ('oauth-refresh-jti', ?, ?, 'some-ai', 'vault:notes:write', 'hash-x', 'fam-x', ?, ?, 'oauth_refresh')`,
+      ).bind(acct.userId, acct.userId, exp, now),
+      env.DB.prepare(
+        `INSERT INTO tokens (jti, user_id, subject, client_id, scopes, expires_at, created_at, created_via)
+         VALUES ('oauth-expired-jti', ?, ?, 'some-ai', 'vault:notes:write', ?, ?, 'oauth_refresh')`,
+      ).bind(acct.userId, acct.userId, gone, now),
+    ]);
+    const { stripe } = makeStripeStub();
+    await handleAccountDelete(env, deleteReq(acct.token, acct.email), accountDeps(clock(T0)), undefined, billing(stripe));
+    const { vaultFetch } = recordingVaultFetch();
+    const summary = await runAccountDeleteSweep(env, accountDeps(undefined, vaultFetch), plus(DELETE_UNDO_WINDOW_MS), billing(stripe));
+    expect(summary.purged).toBe(1);
+    const row = await env.DB
+      .prepare("SELECT user_id, subject, scopes, refresh_token_hash, family_id, revoked_at FROM tokens WHERE jti = 'oauth-refresh-jti'")
+      .first<Record<string, string | null>>();
+    // Kept, revoked, and stripped of everything that named the account or could be looked up again.
+    expect(row).toMatchObject({ user_id: null, subject: null, scopes: "", refresh_token_hash: null, family_id: null });
+    expect(row?.revoked_at).not.toBeNull();
+    const list = (await (await app.fetch(new Request(`${ISSUER}/.well-known/parachute-revocation.json`), env)).json()) as { jtis: string[] };
+    expect(list.jtis).toContain("oauth-refresh-jti");
+    // An already-expired row is no use on the list (its JWT's own exp refuses it): deleted as before.
+    expect(await env.DB.prepare("SELECT 1 FROM tokens WHERE jti = 'oauth-expired-jti'").first()).toBeNull();
+  });
+
   test("tears down billing, destroys every owned vault, and purges the account", async () => {
     const acct = await seedAccount("purge-happy@example.com", {
       vaults: ["alpha", "beta"],

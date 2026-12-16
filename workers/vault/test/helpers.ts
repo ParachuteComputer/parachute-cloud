@@ -44,6 +44,8 @@ export async function mintToken(opts: {
   keyLabel?: unknown;
   /** Raw top-level `member` claim (T-476): identity signs `true` for a subject that isn't the vault's owner. */
   member?: unknown;
+  /** `iat` (epoch seconds); now when absent. */
+  issuedAt?: number;
 }): Promise<string> {
   const key = await importJWK(TEST_PRIVATE_JWK as any, "RS256");
   return new SignJWT({
@@ -60,7 +62,7 @@ export async function mintToken(opts: {
     .setAudience(opts.aud ?? `vault.${opts.vault}`)
     .setSubject(opts.sub ?? "user-1")
     .setJti(`jti-${Math.random().toString(36).slice(2)}`)
-    .setIssuedAt()
+    .setIssuedAt(opts.issuedAt)
     .setExpirationTime(opts.expiresIn ?? "15m")
     .sign(key);
 }

@@ -159,7 +159,7 @@ import {
   type FilesSidecar,
 } from "./file-release.js";
 import { HOLDS_FILE, type FileReleaseMode } from "./store-do.js";
-import { APP_KEY_CLIENT_ID, AppKeyLedger, SEED_PENDING_KEY } from "./app-keys.js";
+import { APP_KEY_CLIENT_ID, AppKeyLedger, DESTROYED_AT_KEY, SEED_PENDING_KEY } from "./app-keys.js";
 import { digestNotes, finishRun, graftBatch, graftStatus } from "./history-graft.js";
 import { GRAFT_MAX_BODY_BYTES, GRAFT_OUTCOMES, HISTORY_IMPORT_CAP_SHARE, parseDigestQuery, parseGraftBatch } from "./history-graft-shared.js";
 import { WELCOME_SEEDED_KEY, withCloudGuideText } from "./welcome.js";
@@ -736,11 +736,14 @@ export class VaultDO extends DurableObject {
    * `fetch()` checks this BEFORE `ensureState()` — see that call site's
    * comment for why the ordering matters (it's what stops a later request on
    * this same warm instance from re-arming alarms or re-persisting config
-   * into a DO whose storage was just deleted). Never persisted: it only needs
-   * to hold for the rest of THIS warm instance's life — a later cold wake
-   * (post-eviction) boots a fresh instance with `destroyed = false`, which is
-   * the documented residue (an `idFromName`-addressed empty-schema DO, same
-   * property any never-created vault name already has).
+   * into a DO whose storage was just deleted). Not itself persisted: it only
+   * needs to hold for the rest of THIS warm instance's life — a later cold wake
+   * (post-eviction) boots a fresh instance with `destroyed = false`, an
+   * `idFromName`-addressed empty-schema DO like any never-created name. What
+   * persists is the erase mark (app-keys.ts `DESTROYED_AT_KEY`, T-592 S3-F1):
+   * every token issued before the erase is refused on that cold instance, so
+   * it can't materialize the vault again, and the name stays free for a new
+   * owner's tokens.
    *
    * Also checked, explicitly, at the top of every OTHER entry point that can
    * fire on a warm instance: `webSocketMessage`, `webSocketClose`,
@@ -1277,8 +1280,11 @@ export class VaultDO extends DurableObject {
       if ("error" in destroyAuth) return destroyAuth.error;
       const destroyForbidden = this.internalForbidden(destroyAuth, vaultName);
       if (destroyForbidden) return destroyForbidden;
-      // A delete the previous owner started just before a handover (T-446) must not land after it.
-      if (await this.appKeys.refuses(destroyAuth)) {
+      // A delete the previous owner started just before a handover (T-446) must not land after it. A token from
+      // before this vault's erase (T-592) may repeat that erase (identity's retry after a lost answer) while the name
+      // holds nothing else, but never reach a vault made under the name since.
+      const repeatOfErase = (await this.appKeys.predatesErase(destroyAuth)) && !(await this.holdsMoreThanEraseMark());
+      if (!repeatOfErase && (await this.appKeys.refuses(destroyAuth))) {
         return json({ error: "Unauthorized", message: "this token's account no longer owns this vault" }, 401);
       }
       return this.handleDestroy(request, vaultName);
@@ -1358,12 +1364,20 @@ export class VaultDO extends DurableObject {
     return json({ error: "Gone", error_type: "vault_destroyed" }, 410);
   }
 
-  /** Clear the alarm and DO storage again, other events held off (the steps {@link handleDestroy} ran). */
+  /** Clear the alarm and DO storage again, other events held off (the steps {@link handleDestroy} ran), erase mark kept. */
   private async wipeStorageAgain(): Promise<void> {
     await this.ctx.blockConcurrencyWhile(async () => {
+      const mark = (await this.appKeys.erasedAt()) ?? Date.now();
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
+      await this.appKeys.markDestroyed(mark);
     });
+  }
+
+  /** Whether DO key-value storage holds anything besides the erase mark: a vault was made (or bare-created) here since. */
+  private async holdsMoreThanEraseMark(): Promise<boolean> {
+    for (const key of (await this.ctx.storage.list({ limit: 2 })).keys()) if (key !== DESTROYED_AT_KEY) return true;
+    return false;
   }
 
   private async handleLive(request: Request, url: URL, vaultName: string, rest: string): Promise<Response> {
@@ -2075,8 +2089,8 @@ export class VaultDO extends DurableObject {
     if (!request.headers.has("Authorization") && extractApiKey(request) === null) return;
     const auth = await authenticateVaultRequest(request, this.env, vaultName);
     if ("error" in auth) return;
-    // The same key-value checks `authenticate` runs (no engine needed): a revoked key, or a bar from a handover or a
-    // member's end, makes nothing either.
+    // The same key-value checks `authenticate` runs (no engine needed): a revoked key, a bar from a handover or a
+    // member's end, or a token from before this name's erase (T-592), makes nothing either.
     if (auth.jti && (await this.appKeys.isRevoked(auth.jti))) return;
     if (await this.appKeys.refuses(auth)) return;
     await this.ensureState(vaultName, true);
@@ -3820,6 +3834,8 @@ export class VaultDO extends DurableObject {
    *   3. `deleteAlarm()` THEN `deleteAll()` — `deleteAll()` does NOT clear a
    *      pending alarm, and this DO arms transcription/embedding alarms that
    *      must not fire against a destroyed vault.
+   *      Then the erase mark (`appKeys.markDestroyed`, T-592): the one key
+   *      left, so tokens from before now stay refused after a cold wake.
    *   4. Set `this.destroyed` LAST — `fetch()` checks this on every later
    *      request to this warm instance and short-circuits to 410 before
    *      `ensureState()` can re-persist anything. Setting it any earlier
@@ -3872,6 +3888,10 @@ export class VaultDO extends DurableObject {
 
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
+      // T-592 S3-F1: the one key an erase leaves. `this.destroyed` lives only as long as this instance; this mark
+      // outlives it (and a later create of the name), so a token from before now can't make the vault again on a
+      // cold wake, nor reach the next owner's vault of the same name (app-keys.ts DESTROYED_AT_KEY).
+      await this.appKeys.markDestroyed(Date.now());
 
       this.destroyed = true;
       return n;

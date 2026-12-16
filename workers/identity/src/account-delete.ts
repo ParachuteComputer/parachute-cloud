@@ -1010,15 +1010,21 @@ async function purgeAccountRows(
     // T-414: an app key lives up to a year, and the vault knows it only by vault name, which a later account can
     // reuse. So its registry row is NOT deleted: it is revoked and detached from the account (user_id NULL), and
     // its jti stays on the public revocation list until the key would have expired anyway.
-    // NEVER delete an unexpired, revoked app-key row anywhere else (a cleanup job, a retention sweep): the vault
-    // knows the key only by vault name, and that row is what keeps it refused if the name is reused.
+    // T-592 S3-F1: the same holds for EVERY unexpired row the account had (OAuth access and refresh rows, vault
+    // tokens with a registry row), not only app keys: a deleted row drops its jti off the revocation list while the
+    // JWT itself is still within its `exp`. The vault's own erase mark (vault app-keys.ts DESTROYED_AT_KEY) refuses them too;
+    // the list is the second fence, and the one an app key's vault-side ledger loses when the vault is erased.
+    // NEVER delete an unexpired, revoked row anywhere else (a cleanup job, a retention sweep): the vault knows the
+    // token only by vault name, and that row is what keeps it refused if the name is reused.
     // Scrub user-identifying columns (`subject`, `scopes`, `permissions`) on detach (T-751 Step 3): the revocation
     // list reads only `jti`, `revoked_at` and `expires_at`, so keeping vault names or `account:<userId>:` in
-    // `scopes` left real PII/residue behind in `buildPurgeReport`.
+    // `scopes` left real PII/residue behind in `buildPurgeReport`. The refresh hash and family go too, so a kept
+    // refresh row can't be looked up again: a purged account's refresh still answers `refresh_token not found`.
     db
       .prepare(
-        `UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?), user_id = NULL, subject = NULL, scopes = '', permissions = NULL
-          WHERE user_id = ? AND created_via = 'app_key' AND expires_at > ?`,
+        `UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?), user_id = NULL, subject = NULL, scopes = '', permissions = NULL,
+            refresh_token_hash = NULL, family_id = NULL, rotated_to = NULL
+          WHERE user_id = ? AND expires_at > ?`,
       )
       .bind(nowIso, userId, nowIso),
     db.prepare("DELETE FROM tokens WHERE user_id = ?").bind(userId),

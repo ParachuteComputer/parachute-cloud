@@ -277,7 +277,9 @@ async function main(): Promise<void> {
   const never = await probe(`never-${STAMP}`);
   const gone = await probe(VAULT_NAME);
   store("Vault DO SQLite", gone.sql_rows_total <= never.sql_rows_total, `${liveProbe.sql_rows_total} → ${gone.sql_rows_total} rows (never-created baseline ${never.sql_rows_total})`);
-  store("Vault DO key-value + alarm", gone.kv_keys.length === 0 && gone.alarm === null, `keys ${JSON.stringify(gone.kv_keys)} alarm ${gone.alarm}`);
+  // The erase leaves exactly one key, its own time (T-592 S3-F1: tokens from before it stay refused): no user data.
+  const keysLeft = gone.kv_keys.filter((k: string) => k !== "destroyed_at");
+  store("Vault DO key-value + alarm", keysLeft.length === 0 && gone.alarm === null, `keys ${JSON.stringify(gone.kv_keys)} alarm ${gone.alarm}`);
   store(`R2 ${gone.r2_prefix} (attachments, snapshots, exports)`, gone.r2_objects === 0, `${liveProbe.r2_objects} → ${gone.r2_objects} objects`);
 
   const requested = after.audit.filter((a: any) => a.action === "delete_requested").length;

@@ -106,7 +106,7 @@ NEW_SCHEMA="$(sed -n 's/^export const SCHEMA_VERSION = \([0-9][0-9]*\);.*/\1/p' 
 if [ "$NEW_SCHEMA" -gt "$PROD_VAULT_SCHEMA" ] && [ "$FWD" != 1 ]; then
   refuse "the vault engine schema goes $PROD_VAULT_SCHEMA -> $NEW_SCHEMA, one way: an older vault worker can't read a migrated vault, so this release runs only with FORWARD_ONLY_VAULT=1 (the vault is never rolled back; it fixes forward)"
 fi
-[ "$FWD" = 1 ] && [ "${CUTOVER_DROP_MCP_ROUTES:-0}" = "1" ] && refuse "FORWARD_ONLY_VAULT=1 and CUTOVER_DROP_MCP_ROUTES=1 don't go together"
+[ "$FWD" = 1 ] && [ "${CUTOVER_DROP_MCP_ROUTES:-0}" = "1" ] && refuse "FORWARD_ONLY_VAULT=1 and CUTOVER_DROP_MCP_ROUTES=1 don't go together: ship them as two releases (A: the route cutover at schema 32; then a format 2 backup of every vault, kept aside; B: FORWARD_ONLY_VAULT=1 with PROD_LIVE=A). See scripts/release/README.md, \"Production from b77fc25 to schema 35: two releases\""
 HUB_WANT="$(. "$CLOUD/scripts/door-contract-source.env"; echo "$DOOR_CONTRACT_HUB_REF")"
 [ "$(git -C "$CLOUD/../parachute-hub" rev-parse HEAD)" = "$HUB_WANT" ] || refuse "hub checkout is not the door-contract pin"
 SPA_REF="$(. "$CLOUD/scripts/spa-source.env"; echo "$SPA_APP_REF")"; SPA_WANT="$(. "$CLOUD/scripts/spa-source.env"; echo "$SPA_APP_VERSION")"

@@ -129,7 +129,7 @@ describe("an upload in flight across an account close or a vault destroy", () =>
     expect({ upload: res.status, r2_objects: probe.r2_objects, kv_keys: probe.kv_keys }).toEqual({
       upload: 410,
       r2_objects: 0,
-      kv_keys: [],
+      kv_keys: ["destroyed_at"], // only the erase mark (T-592)
     });
   });
 
@@ -147,7 +147,7 @@ describe("an upload in flight across an account close or a vault destroy", () =>
     expect({ upload: res.status, r2_objects: probe.r2_objects, kv_keys: probe.kv_keys }).toEqual({
       upload: 410,
       r2_objects: 0,
-      kv_keys: [],
+      kv_keys: ["destroyed_at"], // only the erase mark (T-592)
     });
   });
 
@@ -173,6 +173,6 @@ describe("an upload in flight across an account close or a vault destroy", () =>
     release();
     const res = await done;
     const probe = await purgeCheck(v);
-    expect({ patch: res.status, kv_keys: probe.kv_keys, alarm: probe.alarm }).toEqual({ patch: 410, kv_keys: [], alarm: null });
+    expect({ patch: res.status, kv_keys: probe.kv_keys, alarm: probe.alarm }).toEqual({ patch: 410, kv_keys: ["destroyed_at"], // only the erase mark (T-592) alarm: null });
   });
 });

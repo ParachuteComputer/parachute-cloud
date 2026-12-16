@@ -1034,6 +1034,10 @@ describe("prod-job.sh forward-only vault mode (FORWARD_ONLY_VAULT=1)", () => {
     const r = runJob(fx, { ...FWD, CUTOVER_DROP_MCP_ROUTES: "1" });
     expect(r.exitCode, out(r)).toBe(2);
     expect(r.stderr.toString()).toContain("don't go together");
+    // It says what to do instead: the two-release section of the release README (T-592 S7-1), which must exist.
+    const heading = "Production from b77fc25 to schema 35: two releases";
+    expect(r.stderr.toString()).toContain(`scripts/release/README.md, "${heading}"`);
+    expect(readFileSync(join(import.meta.dir, "../scripts/release/README.md"), "utf8")).toContain(`## ${heading}`);
     expect(fx.events()).toEqual([]);
   }, 60_000);
 });
