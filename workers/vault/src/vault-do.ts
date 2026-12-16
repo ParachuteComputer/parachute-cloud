@@ -1742,7 +1742,13 @@ export class VaultDO extends DurableObject {
       ? "admin"
       : isDeletedList ? "write" : verbForMethod(request.method);
     if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
-      return insufficientScope(requiredVerb, vaultName, auth.scopes);
+      // A key without write asking to change a type on the record door is a write short, not an admin short: the
+      // owner's write key may define a type there (typeWriteOnly). Only for the owner's unscoped key; a member's or a
+      // tag-scoped key may change no type. The engine's rule from T-797 H4 (core routing.ts `typeWriteShort`, on core
+      // next; the box at this pin still names admin), so a read key learns what it lacks (T-592 F5).
+      const typeWriteShort = records?.kind === "types" && isTagSchemaMutation(request.method, apiPath) &&
+        !hasScopeForVault(auth.scopes, vaultName, "write") && auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0);
+      return insufficientScope(typeWriteShort ? "write" : requiredVerb, vaultName, auth.scopes);
     }
 
     // Everything but the platform's own hop (first-party admin, the operator's

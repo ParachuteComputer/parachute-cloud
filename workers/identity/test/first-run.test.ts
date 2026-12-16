@@ -538,11 +538,11 @@ describe("getting-started checklist (POST /console/checklist)", () => {
 // --- the Connect-your-AI card -------------------------------------------------
 
 describe("Connect-your-AI card", () => {
-  test("renders the Claude walkthrough, the MCP URL with a copy button, the other-AIs line, and the CLI footnote", async () => {
+  test("renders the Claude and ChatGPT walkthroughs, the account MCP URL with a copy button, the other-AIs line, and the CLI footnote", async () => {
     const { id: userId } = await seedUser("connect@example.com");
     await seedVault("connectme", userId);
     const html = await consoleHtml(await seedSession(userId));
-    const mcpUrl = "https://my.parachute.computer/vault/connectme/mcp";
+    const mcpUrl = "https://my.parachute.computer/mcp";
     // Numbered Claude-first steps.
     expect(html).toContain("claude.ai");
     // claude.ai's menus move (Customize, now Plugins; T-476): the step links straight to its connectors page.
@@ -557,7 +557,7 @@ describe("Connect-your-AI card", () => {
     expect(html).toContain(`data-copy="${mcpUrl}"`);
     // Other AIs + the nerd footnote.
     expect(html).toContain("Other AIs:");
-    expect(html).toContain(`claude mcp add --transport http parachute-connectme ${mcpUrl}`);
+    expect(html).toContain(`claude mcp add --transport http parachute ${mcpUrl}`);
     // Present in BOTH the checklist expansion and the vault card disclosure.
     expect(html).toContain('data-check="connect-ai"');
     expect((html.match(/Add custom connector/g) ?? []).length).toBe(2);

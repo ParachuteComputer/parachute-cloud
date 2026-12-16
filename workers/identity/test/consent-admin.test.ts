@@ -160,10 +160,11 @@ describe("admin waits for the person's tick (T-476)", () => {
     expect((await allow((v) => `vault:${v}:read vault:${v}:admin`, [], { noMarker: true })).scope).toBe("admin read");
   });
 
-  test("an app that registered itself is labelled in plain words, not as a warning", async () => {
+  test("an app that registered itself is labelled in plain words naming its host, not OAuth jargon or a warning (P3)", async () => {
     const { html } = await allow((v) => `vault:${v}:read`);
     expect(html).toContain('data-testid="consent-unverified"');
-    expect(html).toContain("<strong>Self-registered.</strong> It registered itself when you connected it. Allow if you started this connection.");
+    expect(html).toContain("New connection from <strong>claude.ai</strong> &mdash; allow only if you just started this.");
+    expect(html).not.toContain("Self-registered");
     expect(html).not.toContain("Unverified app");
   });
 });

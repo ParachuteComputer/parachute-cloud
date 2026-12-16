@@ -48,6 +48,19 @@ function isAccountVaultsFamilyScope(scope: string): boolean {
   return kind !== undefined && kind !== "module";
 }
 
+/**
+ * Whether a grant still reaches a vault: a vault scope, or an account scope naming vaults (not only the create
+ * capability or a module). The consent page's "You already connected" line (T-592 F6) keys on this, so an app the
+ * person disconnected from every vault, whose grant keeps only `vault-create`, reads as new.
+ */
+export function grantReachesVaults(scopes: readonly string[]): boolean {
+  return scopes.some((s) => {
+    if (s.startsWith("vault:")) return true;
+    const kind = parseComposedAccountScope(s)?.kind;
+    return kind !== undefined && kind !== "module" && kind !== "vault-create";
+  });
+}
+
 export interface Grant {
   userId: string;
   clientId: string;

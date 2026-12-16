@@ -24,6 +24,7 @@
  * was the ancestor; its queries were harvested, its v1 bearer auth replaced by
  * the real session + role model.
  */
+import { CHECKLIST_ITEMS } from "./checklist.ts";
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import { sessionUser } from "./session-user.ts";
 import { deleteSessionsForUser } from "./sessions.ts";
@@ -193,15 +194,15 @@ export async function handleAdminUsersGet(db: D1Database, req: Request, deps: OA
   const page = pageParam(req, totalPages);
 
   // One page of accounts, newest first, with the per-user aggregates the table
-  // shows (vault count, checklist progress excluding the reserved `hidden`
-  // dismissal row). Correlated subqueries keep it one round-trip; fine at
+  // shows (vault count, checklist progress over the items shown: not the reserved
+  // `hidden` dismissal row, nor a retired item). Correlated subqueries keep it one round-trip; fine at
   // page-size 50.
   const res = await db
     .prepare(
       `SELECT u.id, u.email, u.plan, u.role, u.created_at, u.suspended_at, u.drip_unsubscribed,
          u.payment_failed_at, u.payment_failed_count, u.pending_plan, u.deleted_at, u.vault_limit_override,
          (SELECT COUNT(*) FROM vaults v WHERE v.owner_user_id = u.id) AS vault_count,
-         (SELECT COUNT(*) FROM user_checklist c WHERE c.user_id = u.id AND c.item <> 'hidden') AS checklist_done
+         (SELECT COUNT(*) FROM user_checklist c WHERE c.user_id = u.id AND c.item IN (${CHECKLIST_ITEMS.map((i) => `'${i}'`).join(", ")})) AS checklist_done
        FROM users u
        ORDER BY u.created_at DESC, u.id DESC
        LIMIT ? OFFSET ?`,
