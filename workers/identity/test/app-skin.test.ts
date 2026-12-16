@@ -70,7 +70,15 @@ describe("the app's skin on Cloud's own pages", () => {
     const q = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "s" };
     const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, sessionId), deps())).text();
     expect(sheet(html)).toContain("input[type=checkbox]:checked{border-color:var(--accent)");
-    for (const f of ['name="__csrf"', 'name="__action" value="consent"', 'type="checkbox" name="vault_create"', 'name="vault_mode"', 'name="access_verb"', 'name="decision" value="approve"']) expect(html).toContain(f);
+    for (const f of ['name="__csrf"', 'name="__action" value="consent"', 'name="single_vault"', 'type="checkbox" name="vault_create"', 'type="checkbox" name="include_future_vaults"', 'name="access_verb"', 'name="decision" value="approve"']) expect(html).toContain(f);
+
+    // Multi-vault consent keeps vault_mode and pure-CSS visibility rules in the sheet.
+    const { id: multiId } = await seedUser(`skin-multi-${crypto.randomUUID().slice(0, 8)}@example.com`);
+    await seedVault(`skin-a-${crypto.randomUUID().slice(0, 6)}`, multiId);
+    await seedVault(`skin-b-${crypto.randomUUID().slice(0, 6)}`, multiId);
+    const multiHtml = await (await handleAuthorizeGet(db(), authorizeGetReq(q, await seedSession(multiId)), deps())).text();
+    expect(sheet(multiHtml)).toContain('fieldset.vaultinclude:has(input[name=vault_mode][value=specific]:checked)');
+    for (const f of ['name="__csrf"', 'name="__action" value="consent"', 'type="checkbox" name="vault_create"', 'name="vault_mode"', 'name="access_verb"', 'name="decision" value="approve"']) expect(multiHtml).toContain(f);
   });
 
   test("the admin pages keep their chart bars apart from the top bar (two classes, two rules)", async () => {

@@ -13,6 +13,7 @@
  *
  * Real D1, the real authorize / token handlers; nothing of Parachute's is stubbed.
  */
+import { env } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
 import { handleAuthorizeGet, handleAuthorizePost } from "../src/oauth-authorize.ts";
 import { handleToken } from "../src/oauth-token.ts";
@@ -204,7 +205,7 @@ describe("Connect says what it reads", () => {
       .replace(new RegExp(`${p.A}|${p.B}|${p.C}`, "g"), "<vault>")
       .replace(/\s+/g, " ")
       .trim();
-    expect(text).toMatchInlineSnapshot(`"data-testid="account-vaults"> What this connection can do See the vaults in this connection Listing your vaults is part of connecting — always included. Create new vaults Let this app create new vaults in your account. Uncheck to withhold. Which vaults Any vault — current and future Every vault you own now, plus any you create later, at the access level below. Only the vaults you choose, each at its own level None, read or read & write for each (never above the access level below). A vault you create later won&#39;t be part of this connection until you reconnect. <vault> <vault> <vault> Access level Read only Read the whole vault: every note, tag and attachment, and its settings. Read & write Read the whole vault, and create, edit and delete its notes, tags and attachments. Read means the whole vault: every note, tag and attachment, and its settings. Read & write reads the whole vault too. What this app reads from your vaults goes to the company that runs it."`);
+    expect(text).toMatchInlineSnapshot(`"data-testid="account-vaults"> What this connection can do See the vaults in this connection Listing your vaults is part of connecting — always included. Create new vaults Let this app create new vaults in your account. Uncheck to withhold. Which vaults Any vault — current and future Every vault you own now, plus any you create later, at the access level below. Only the vaults you choose, each at its own level None, read or read & write for each. A vault you create later won&#39;t be part of this connection until you reconnect. <vault> <vault> <vault> “Any vault” is picked, so these levels don't apply. Pick “Only the vaults you choose” to use them, or set them back to Read. Read only is picked under “Any vault”, so no vault here goes above Read. Pick “Any vault” to change it. Access level Read only Read the whole vault: every note, tag and attachment, and its settings. Read & write Read the whole vault, and create, edit and delete its notes, tags and attachments. Read means the whole vault: every note, tag and attachment, and its settings. Read & write reads the whole vault too. What this app reads from your vaults goes to the company that runs it."`);
     expect(html).toContain("What this app reads from your vaults goes to the company that runs it.");
   });
 
@@ -265,5 +266,173 @@ describe("a person with no vault yet (T-476: a new person who starts in the Para
     expect(o.code, `${o.status} ${o.location}`).toBeTruthy();
     // unticked: no making vaults, and the read and write the page says still stands (review r1)
     expect((await redeem(o)).scope).toBe(`account:${id}:vaults:*:write`);
+  });
+});
+
+describe("multi-vault pure-CSS visibility & form handling (T-799)", () => {
+  test("multi-vault render hides per-vault selects until specific is checked, hides Access level in specific mode, and has zero inline scripts", async () => {
+    const p = await person();
+    const { clientId } = await seedApprovedClient({ clientName: "ChatGPT" });
+    const { challenge } = await makePkce();
+    const q = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "s" };
+    const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps())).text();
+    const css = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? "";
+    // Hidden only where :has() works; elsewhere both modes' controls show, as before (the server's guards hold either way).
+    const at = css.indexOf("@supports selector(:has(*)){");
+    expect(at).toBeGreaterThan(0);
+    expect(css.slice(0, at)).not.toMatch(/account-vaults-(boxes|access)"\]\{display:none/);
+    // The two server guards show on the page when they apply.
+    expect(html).toContain('data-testid="account-vaults-unused"');
+    expect(html).toContain('data-testid="account-vaults-capped"');
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("never above the access level below");
+  });
+
+  test("multi-vault POST as rendered (wildcard) grants wildcard write + create, and specific mode with hidden default access_verb=write grants exact per-vault levels", async () => {
+    const p = await person();
+    const { clientId } = await seedApprovedClient({ clientName: "ChatGPT" });
+    const { challenge } = await makePkce();
+    const q = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "s" };
+    const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps())).text();
+
+    // As rendered: wildcard + access_verb=write + vault_create=1 + default read selects.
+    const wild = await consent(p.sessionId, clientId, asRendered(html));
+    expect(wild.code, `${wild.status} ${wild.location}`).toBeTruthy();
+    expect(sorted((await redeem(wild)).scope)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:*:write`]);
+
+    // Switching to specific: browser posts hidden default access_verb=write alongside per-vault selects.
+    const specForm = { ...asRendered(html), vault_mode: "specific", [`vault_level:${p.A}`]: "read", [`vault_level:${p.B}`]: "write", [`vault_level:${p.C}`]: "none" };
+    const spec = await consent(p.sessionId, clientId, specForm);
+    expect(spec.code, `${spec.status} ${spec.location}`).toBeTruthy();
+    expect(sorted((await redeem(spec)).scope)).toEqual([
+      `account:${p.id}:vault-create`,
+      `account:${p.id}:vaults:${p.A}:read`,
+      `account:${p.id}:vaults:${p.B}:write`,
+    ].sort());
+
+    // "Any vault" with a level changed (shown on the page, never guessed): still fails closed with 400.
+    const conflict = await consent(p.sessionId, clientId, { ...asRendered(html), vault_mode: "wildcard", [`vault_level:${p.B}`]: "write" });
+    expect(conflict.status).toBe(400);
+    expect(conflict.code).toBeNull();
+  });
+});
+
+describe("single-vault calm consent (T-799)", () => {
+  async function singlePerson() {
+    const { id } = await seedUser(`solo-${crypto.randomUUID().slice(0, 8)}@example.com`);
+    const vault = `notes-${crypto.randomUUID().slice(0, 6)}`;
+    await seedVault(vault, id);
+    return { id, sessionId: await seedSession(id), vault };
+  }
+
+  test("single-vault render names the vault, defaults to Read & write + Create new vaults, offers unchecked future-vaults box, and omits wildcard/per-vault controls", async () => {
+    const p = await singlePerson();
+    const { clientId } = await seedApprovedClient({ clientName: "ChatGPT" });
+    const { challenge } = await makePkce();
+    const q = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "s" };
+    const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps())).text();
+    expect(html).toContain('data-testid="account-vaults"');
+    expect(html).toContain('data-testid="account-vaults-single"');
+    expect(html).toContain(`Your vault: ${p.vault}`);
+    expect(html).toContain(`<input type="hidden" name="single_vault" value="${p.vault}">`);
+    expect(html).toContain('name="access_verb" value="write" checked');
+    expect(html).toContain('name="access_verb" value="read"');
+    expect(html).toContain('type="checkbox" name="vault_create" value="1" checked');
+    expect(html).toContain('type="checkbox" name="include_future_vaults" value="1">');
+    expect(html).not.toContain('name="include_future_vaults" value="1" checked');
+    expect(html).toContain("Also include vaults I create later");
+    const body = html.slice(html.indexOf("</style>"));
+    expect(body).not.toContain("Any vault — current and future");
+    expect(body).not.toContain('name="vault_mode"');
+    expect(body).not.toContain('name="account_vault_levels"');
+    expect(body).not.toContain(`name="vault_level:${p.vault}"`);
+    expect(body).not.toContain('value="admin"');
+    expect(html).not.toContain("<script");
+  });
+
+  test("one vault of their own but a vault shared with them: the full page stays, since only \"Any vault\" reaches shared vaults", async () => {
+    const p = await singlePerson();
+    const { id: owner } = await seedUser(`sharer-${crypto.randomUUID().slice(0, 8)}@example.com`);
+    const shared = `shared-${crypto.randomUUID().slice(0, 6)}`;
+    await seedVault(shared, owner);
+    const v = await env.DB.prepare("SELECT vault_id FROM vaults WHERE name = ?").bind(shared).first<{ vault_id: string }>();
+    await env.DB.prepare("INSERT INTO vault_members (vault_id, vault_name, user_id, owner_user_id, name, can, created_at) VALUES (?, ?, ?, ?, 'Dee', 'write', ?)")
+      .bind(v!.vault_id, shared, p.id, owner, new Date().toISOString())
+      .run();
+    const { clientId } = await seedApprovedClient({ clientName: "ChatGPT" });
+    const { challenge } = await makePkce();
+    const q = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "s" };
+    const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps())).text();
+    expect(html).not.toContain('data-testid="account-vaults-single"');
+    expect(html).toContain('name="vault_mode" value="wildcard" checked');
+    const o = await consent(p.sessionId, clientId, asRendered(html));
+    expect(sorted((await redeem(o)).scope)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:*:write`]);
+  });
+
+  test("single-vault POST without include_future_vaults grants ONLY that specific vault (never wildcard); with include_future_vaults=1 grants wildcard", async () => {
+    const p = await singlePerson();
+    const { clientId } = await seedApprovedClient({ clientName: "ChatGPT" });
+    const { challenge } = await makePkce();
+    const q = { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", scope: "account:vaults", code_challenge: challenge, code_challenge_method: "S256", state: "s" };
+    const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, p.sessionId), deps())).text();
+
+    // Default submit (as rendered): single vault write + vault-create, NO wildcard.
+    const def = await consent(p.sessionId, clientId, asRendered(html));
+    expect(def.code, `${def.status} ${def.location}`).toBeTruthy();
+    const defScope = (await redeem(def)).scope;
+    expect(sorted(defScope)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:${p.vault}:write`]);
+    expect(defScope).not.toContain(":vaults:*:");
+
+    // Read only, without vault_create, without include_future_vaults.
+    const readOnly = await consent(p.sessionId, clientId, { single_vault: p.vault, access_verb: "read" });
+    expect(readOnly.code, `${readOnly.status} ${readOnly.location}`).toBeTruthy();
+    expect((await redeem(readOnly)).scope).toBe(`account:${p.id}:vaults:${p.vault}:read`);
+
+    // With include_future_vaults=1: wildcard + vault-create.
+    const future = await consent(p.sessionId, clientId, { ...asRendered(html), include_future_vaults: "1" });
+    expect(future.code, `${future.status} ${future.location}`).toBeTruthy();
+    expect(sorted((await redeem(future)).scope)).toEqual([`account:${p.id}:vault-create`, `account:${p.id}:vaults:*:write`]);
+
+    // With include_future_vaults=1 + read only, no vault_create.
+    const futureRead = await consent(p.sessionId, clientId, { single_vault: p.vault, access_verb: "read", include_future_vaults: "1" });
+    expect(futureRead.code, `${futureRead.status} ${futureRead.location}`).toBeTruthy();
+    expect((await redeem(futureRead)).scope).toBe(`account:${p.id}:vaults:*:read`);
+  });
+
+  test("single-vault POST refuses tampered vault names, admin/invalid verbs, bad future-vaults values, and ambiguous mixed forms", async () => {
+    const p = await singlePerson();
+    const { id: other } = await seedUser(`solo-other-${crypto.randomUUID().slice(0, 6)}@example.com`);
+    const theirs = `theirs-${crypto.randomUUID().slice(0, 6)}`;
+    await seedVault(theirs, other);
+    const { clientId } = await seedApprovedClient();
+
+    // Tampered single_vault (unowned / nonexistent / colon / wildcard), even if include_future_vaults=1 is set.
+    for (const [why, form] of Object.entries<Record<string, string>>({
+      theirs: { single_vault: theirs, access_verb: "write" },
+      theirsWithFuture: { single_vault: theirs, access_verb: "write", include_future_vaults: "1" },
+      unknown: { single_vault: "no-such-vault", access_verb: "read" },
+      colon: { single_vault: `${p.vault}:write`, access_verb: "read" },
+      star: { single_vault: "*", access_verb: "write" },
+    })) {
+      const o = await consent(p.sessionId, clientId, form);
+      expect(o.code, why).toBeNull();
+      expect(o.location ? new URL(o.location).searchParams.get("error") : null, why).toBe("invalid_scope");
+    }
+
+    // Invalid verb / admin / empty vault / bad include_future_vaults / mixed multi-vault fields → 400, no code.
+    for (const [why, form] of Object.entries<Record<string, string>>({
+      adminVerb: { single_vault: p.vault, access_verb: "admin" },
+      emptyVerb: { single_vault: p.vault, access_verb: "" },
+      missingVerb: { single_vault: p.vault },
+      emptyVault: { single_vault: "", access_verb: "read" },
+      badFutureVal: { single_vault: p.vault, access_verb: "read", include_future_vaults: "0" },
+      mixedMode: { single_vault: p.vault, access_verb: "write", vault_mode: "wildcard" },
+      mixedLevels: { single_vault: p.vault, access_verb: "write", account_vault_levels: "1" },
+      mixedVaultLevel: { single_vault: p.vault, access_verb: "write", [`vault_level:${p.vault}`]: "write" },
+    })) {
+      const o = await consent(p.sessionId, clientId, form);
+      expect(o.status, why).toBe(400);
+      expect(o.code, why).toBeNull();
+    }
   });
 });
