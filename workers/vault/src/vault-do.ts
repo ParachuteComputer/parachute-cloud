@@ -60,6 +60,8 @@ import { handleFindPath } from "@openparachute/core/src/rest/find-path.js";
 import { handleAppletCheck } from "@openparachute/core/src/rest/applets.js";
 import { handleVault, descriptionNeedsAdmin } from "@openparachute/core/src/rest/vault.js";
 import { handleRecordsRest } from "@openparachute/core/src/rest/records.js";
+import { handleApiBrief } from "@openparachute/core/src/rest/api-brief.js";
+import { json as restJson, setRestDocs } from "@openparachute/core/src/rest/json.js";
 import { notesDeprecationHeaders, recordsRoute, type RecordsRoute } from "@openparachute/core/src/rest-records.js";
 import { NO_PRIVATE_TAGS, scopeQueryParams, tagScopeFor } from "./cloud-scope.js";
 import { createCloudDoorHost } from "./cloud-door-host.js";
@@ -98,7 +100,7 @@ import { cloudDocs } from "./docs.js";
 import { HealthSink, NameCounts, clientOf, errorClass, responseOutcome, routeOf, utcDay, versionLabel } from "./health.js";
 import { restRouteName, typesRouteName } from "@openparachute/core/src/name-routes.js";
 import { logServerError } from "./error-log.js";
-import { mcpWwwAuthenticate } from "./discovery.js";
+import { mcpWwwAuthenticate, publicOrigin } from "./discovery.js";
 import { handleSubscribe } from "./live/subscribe.js";
 import { SubscriptionManager, type SubscriptionHandle } from "./live/subscriptions.js";
 import {
@@ -250,8 +252,10 @@ function safeDecode(s: string): string | null {
   }
 }
 
+/** The engine's JSON answer (core rest/json.ts): an error with an `error_type` also carries `docs`, the page with its
+ *  fix, from the docs context the DO registers (setRestDocs(cloudDocs)), as a box's REST errors do (T-797). */
 function json(data: unknown, status = 200): Response {
-  return Response.json(data, { status });
+  return restJson(data, status);
 }
 
 /** `PUT …/transcript` onto a row the engine still has queued or running: a box's exact refusal (core rest/notes.ts). */
@@ -835,6 +839,9 @@ export class VaultDO extends DurableObject {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.env = env;
+    // REST errors name the same docs pages as MCP refusals and the API brief: this door's docs (T-797; a box registers
+    // boxDocs). The engine keeps it per isolate; every DO of this worker has the same env.
+    setRestDocs(() => cloudDocs(env));
     this.attachmentTickets = new DoAttachmentTicketProvider(ctx.storage);
     this.appKeys = new AppKeyLedger(ctx.storage);
     this.pendingFiles = new PendingFileRelease(ctx.storage.sql);
@@ -1662,6 +1669,37 @@ export class VaultDO extends DurableObject {
     // checked before any route runs, so a refused request writes nothing. On-behalf-of never opens access.
     const stamp = restWriteStamp(request, apiPath, auth);
     if ("refusal" in stamp) return stamp.refusal;
+    // GET/HEAD /api (and /api/): the HTTP API brief for this key (T-797, core rest/api-brief.ts, as a box routes it).
+    // Read scope; a typed key gets it through its own scope (its brief leaves out what it can't call), so it runs before
+    // the typed-key gate, which would refuse a route that names no record. The base URL is the one the request arrived
+    // on (publicOrigin), never a forwarded host.
+    if (apiPath === "" || apiPath === "/") {
+      if (request.method === "GET" || request.method === "HEAD") {
+        if (!hasScopeForVault(auth.scopes, vaultName, "read")) return insufficientScope("read", vaultName, auth.scopes);
+      }
+      return handleApiBrief(
+        request,
+        {
+          store: this.store,
+          host: this.doorHost(vaultName),
+          tagScope: this.scopeOf(auth),
+          writeCtx: { actor: stamp.by, via: auth.via },
+          auth: {
+            actor: stamp.by,
+            via: auth.via,
+            scopes: auth.scopes,
+            scopedTags: auth.scoped_tags ?? null,
+            skillsPin: auth.skills_pin ?? null,
+            admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
+            write: hasScopeForVault(auth.scopes, vaultName, "write"),
+            member: auth.member === true,
+            grant: Boolean(auth.grant),
+            person: auth.person ?? null,
+          },
+        },
+        { origin: publicOrigin(request), docs: cloudDocs(this.env) },
+      );
+    }
     // A typed key (T-476): it reaches only the routes that are narrowed to its types; every other route acts on the
     // whole vault and refuses it (deny by default, the box's tag-scoped refusal).
     // T-641 C3: scopeOf(auth) also carries skillsPin + noHistory for any pinned session.

@@ -93,7 +93,7 @@ describe("a rename's repair writes reach live subscribers", () => {
     const sse = sseReader(res);
     expect((await sse.next()).event).toBe("snapshot");
 
-    const renamed = await op(v, `/api/notes/${project.id}`, { method: "PATCH", ...json({ path: "Projects/New", force: true, update_links: true }) });
+    const renamed = await op(v, `/api/notes/${project.id}`, { method: "PATCH", ...json({ path: "Projects/New", force: true }) });
     expect(renamed.status).toBe(200);
     // The cascade committed: REST reads the rewritten link.
     expect(((await (await op(v, `/api/notes/${task.id}`)).json()) as any).content).toBe("see [[Projects/New]]");

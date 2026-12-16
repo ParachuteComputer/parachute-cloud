@@ -960,6 +960,8 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
       error: "this attachment is still being transcribed; write the transcript once it is done or failed",
       error_type: "transcription_pending",
       field: "attachmentId",
+      // A box's refusal names its fix page (core rest/json.ts, T-797): the pool's docs origin.
+      docs: "http://127.0.0.1:9/docs/v/0.9/fix/refusals/",
     });
     release();
     await alarmDone;

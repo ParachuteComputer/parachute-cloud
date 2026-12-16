@@ -707,12 +707,16 @@ describe("review round 3 (#439): a typed key searches, and can't unpublish by re
     // a state transition on `published` sets the flag directly: refused both ways, at both REST doors
     const priv = await createNote(v, { path: "food/priv", content: "private soup", tags: ["recipe"] });
     for (const [door, id, from, to] of [["notes", pub.id, true, false], ["records", pub.id, true, false], ["notes", priv.id, null, true], ["records", priv.id, null, true]] as const) {
+      // A `notes` decoy is a key a PATCH doesn't take: since core #303 the engine refuses it (400 unknown_parameter),
+      // which on /records comes before the typed-key gate and on /notes after it (403). Refused either way; the
+      // reads below hold that nothing changed. Without it, the publish gate answers 403.
       for (const decoy of [{}, { notes: [] }]) {
+        const want = "notes" in decoy ? [400, 403] : [403];
         const r = await rest(v, k, `/${door}/${id}`, { method: "PATCH", body: JSON.stringify({ state_transition: { field: "published", from, to }, ...decoy }) });
-        expect(r.status, `${door} ${from}->${to} ${JSON.stringify(decoy)}`).toBe(403);
+        expect(want, `${door} ${from}->${to} ${JSON.stringify(decoy)}`).toContain(r.status);
+        const m = await rest(v, k, `/${door}/${id}`, { method: "PATCH", body: JSON.stringify({ metadata: { published: to }, force: true, ...decoy }) });
+        expect(want, `${door} metadata ${JSON.stringify(decoy)}`).toContain(m.status);
       }
-      const m = await rest(v, k, `/${door}/${id}`, { method: "PATCH", body: JSON.stringify({ metadata: { published: to }, force: true, notes: [] }) });
-      expect(m.status, `${door} metadata with a notes decoy`).toBe(403);
     }
     expect(((await (await op(v, `/api/notes/${pub.id}`)).json()) as any).metadata?.published).toBe(true);
     expect(((await (await op(v, `/api/notes/${priv.id}`)).json()) as any).metadata?.published).toBeUndefined();

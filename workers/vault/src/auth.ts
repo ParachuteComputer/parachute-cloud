@@ -30,6 +30,7 @@ import type { Env } from "./env.js";
 import { APP_KEY_CLIENT_ID } from "./app-keys.js";
 import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, parsePersonClaim, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
 import { MalformedSkillsPinError, parseSkillsPin } from "@openparachute/core/src/skills-rev.js";
+import { json } from "@openparachute/core/src/rest/json.js";
 
 export const SCOPE_READ = "vault:read";
 export const SCOPE_WRITE = "vault:write";
@@ -851,10 +852,10 @@ export function vaultVerbRank(scopes: string[], vaultName: string): number {
   return -1;
 }
 
-/** Insufficient-scope 403 envelope (parachute-vault HTTP_API.md). */
+/** Insufficient-scope 403 envelope (parachute-vault HTTP_API.md), with its fix page in `docs` as a box's (T-797). */
 export function insufficientScope(requiredVerb: VaultVerb, vaultName: string, granted: string[]): Response {
   const broad = `vault:${requiredVerb}`;
-  return Response.json(
+  return json(
     {
       error: "Forbidden",
       error_type: "insufficient_scope",
@@ -862,7 +863,7 @@ export function insufficientScope(requiredVerb: VaultVerb, vaultName: string, gr
       required_scope: broad,
       granted_scopes: granted,
     },
-    { status: 403 },
+    403,
   );
 }
 

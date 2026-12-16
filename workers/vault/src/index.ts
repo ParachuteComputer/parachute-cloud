@@ -14,6 +14,13 @@
  * CORS is wildcard on every response (`Access-Control-Allow-Origin: *`) so
  * static sites on any origin can call the API; writes still require a token.
  */
+// FIRST, before anything reaches the engine's notes.ts (core 854ab8b1). notes → links → wikilinks → links is a cycle
+// since core #301 (notes.ts imports links.ts for getLinkCounts). Entered through notes, wikilinks.ts runs before
+// links.ts has and reads its `linkOps.WIKILINK_RELATIONSHIP` as undefined, so every body link is written with no
+// relationship (NOT NULL: a 500 on any record with a [[wikilink]]). Entered through wikilinks, links.ts finishes
+// first. A box enters the engine elsewhere and never sees it. Drop this once core reads the constant from a module
+// outside the cycle. Without it test/link-resolution-parity.test.ts and long-wikilink.test.ts go red (500s).
+import "@openparachute/core/src/wikilinks.js";
 import type { Env } from "./env.js";
 import { handleDiscovery, rootMcpWwwAuthenticate } from "./discovery.js";
 import { KEY_IN_URL_MESSAGE, deriveVaultFromToken, extractApiKey, keyInUrl } from "./auth.js";
@@ -26,7 +33,9 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name",
-  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, X-Next-Cursor",
+  // As a box exposes them (core start-vault.ts), plus Cloud's X-Next-Cursor: a browser app reads the warnings on a
+  // misspelt parameter (T-797) and the /api/notes Deprecation + Link.
+  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, X-Next-Cursor, Deprecation, Link, X-Parachute-Warnings",
 };
 
 function withCors(res: Response): Response {

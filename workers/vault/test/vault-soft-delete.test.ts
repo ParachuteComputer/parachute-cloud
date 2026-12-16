@@ -109,7 +109,8 @@ describe("a deleted vault refuses every tenant door with 410 vault_deleted, and 
 
     const read = await asTenant(v, tok, `/api/notes/${note.id}`);
     expect(read.status).toBe(410);
-    expect(await body(read)).toEqual({ error: "Gone", error_type: "vault_deleted", message: "This vault has been deleted.", undo_until: UNTIL });
+    // Every refusal with an error_type names its fix page (T-797, core rest/json.ts), the pool's docs origin here.
+    expect(await body(read)).toEqual({ error: "Gone", error_type: "vault_deleted", message: "This vault has been deleted.", undo_until: UNTIL, docs: "http://127.0.0.1:9/docs/v/0.9/fix/refusals/" });
     const write = await asTenant(v, tok, "/api/notes", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -142,7 +143,7 @@ describe("a deleted vault refuses every tenant door with 410 vault_deleted, and 
     const member = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write`, sub: "member-1", member: true });
     const res = await asTenant(v, member, "/api/notes");
     expect(res.status).toBe(410);
-    expect(await body(res)).toEqual({ error: "Gone", error_type: "vault_deleted", message: "This vault has been deleted." });
+    expect(await body(res)).toEqual({ error: "Gone", error_type: "vault_deleted", message: "This vault has been deleted.", docs: "http://127.0.0.1:9/docs/v/0.9/fix/refusals/" });
     // No credential: the same 401 an open vault gives.
     const stranger = await SELF.fetch(`${base(v)}/api/notes`);
     expect(stranger.status).toBe(401);

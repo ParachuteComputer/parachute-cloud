@@ -154,7 +154,12 @@ describe("the token's stamp claims", () => {
     const reserved = await mintToken({ vault: V, scopes, vaultScope: [V], clientId: "parachute-app-key", key: { name: "nostr", kind: "app" }, permissions: { acts_for: "nostr" } });
     expect((await rest(reserved, "POST", "/api/notes", { content: "x", path: "OB/res" })).status).toBe(401);
     const g = await granted();
-    expect((await rest(g, "POST", "/api/notes", { content: "x", path: "OB/via", created_via: "operator", via: "operator" })).status).toBe(201);
+    // Since core #303 a body key the route doesn't take is refused (400 unknown_parameter), so a client naming `via`
+    // writes nothing; without it, the write is stamped with the key's own via.
+    const named = await rest(g, "POST", "/api/notes", { content: "x", path: "OB/via", created_via: "operator", via: "operator" });
+    expect(named.status).toBe(400);
+    expect(((await named.json()) as any).error_type).toBe("unknown_parameter");
+    expect((await rest(g, "POST", "/api/notes", { content: "x", path: "OB/via" })).status).toBe(201);
     expect((await read("OB/via")).createdVia).toBe("key:fernhill-portal");
   });
 

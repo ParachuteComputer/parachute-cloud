@@ -102,14 +102,14 @@ describe("GET /vault/<v>/api forwarding (with and without trailing slash, T-797)
       expect(deniedBody.required_scope, `${path} scopeless`).toBe("vault:read");
     }
 
-    // With read scope, both forms reach the engine's REST dispatcher and answer JSON: 404 on a core pin
-    // without GET /api, 200 once the companion core PR is pinned.
+    // With read scope, both forms reach the engine's API brief (core 854ab8b1): JSON, as the Accept header ranks it
+    // level with markdown (api-brief.test.ts holds the brief itself).
     const readToken = await mintToken({ vault: v, scopes: `vault:${v}:read` });
     for (const path of [`/vault/${v}/api`, `/vault/${v}/api/`]) {
       const res = await SELF.fetch(`https://my.parachute.computer${path}`, {
         headers: { Authorization: `Bearer ${readToken}`, Accept: "text/markdown, application/json, text/html" },
       });
-      expect([200, 404], `${path} read`).toContain(res.status);
+      expect(res.status, `${path} read`).toBe(200);
       expect(res.headers.get("content-type") ?? "", `${path} read`).toContain("application/json");
       const text = await res.text();
       expect(text, `${path} read`).not.toMatch(/<!doctype\s+html/i);

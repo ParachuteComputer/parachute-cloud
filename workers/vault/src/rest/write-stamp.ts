@@ -11,6 +11,7 @@
  * On-behalf-of never opens access: the call runs with the token's own scopes.
  */
 import { ON_BEHALF_HEADER, ON_BEHALF_PARAM, resolveBy } from "@openparachute/core/src/write-stamp.js";
+import { json } from "@openparachute/core/src/rest/json.js";
 import type { McpToolDef } from "@openparachute/core/src/mcp.js";
 import type { AuthResult } from "../auth.js";
 
@@ -29,7 +30,8 @@ function stampsWriter(method: string, apiPath: string): boolean {
 export function restWriteStamp(req: Request, apiPath: string, auth: AuthResult): { by: string | null } | { refusal: Response } {
   const supplied = req.headers.get(ON_BEHALF_HEADER) ?? undefined;
   const r = resolveBy(supplied, auth.acts_for ?? null, auth.actor, "rest");
-  const refuse = (status: number, body: Record<string, unknown>) => ({ refusal: Response.json({ error: body.message, ...body }, { status }) });
+  // The engine's json: the refusal names its fix page in `docs`, as a box's restWriteStamp does (T-797).
+  const refuse = (status: number, body: Record<string, unknown>) => ({ refusal: json({ error: body.message, ...body }, status) });
   if ("refusal" in r) return refuse(r.refusal.status, { ...r.refusal });
   if (supplied !== undefined && !stampsWriter(req.method, apiPath)) {
     return refuse(400, {
