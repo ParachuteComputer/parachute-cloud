@@ -70,7 +70,7 @@ describe("MCP — transport rules", () => {
     expect(body.result.protocolVersion).toBe("2025-06-18"); // echoed (supported)
     expect(body.result.capabilities).toHaveProperty("tools");
     expect(body.result.serverInfo.name).toBe(`parachute-vault/${v}`);
-    // The engine's version (core #232 PARACHUTE_VERSION; test-bun/core-version.test.ts holds the copy to it), not "0.1.0".
+    // The engine's version (core #232 PARACHUTE_VERSION, re-exported by src/parachute-version.ts since core #305), not "0.1.0".
     expect(body.result.serverInfo.version).toBe(PARACHUTE_VERSION);
     expect(typeof body.result.instructions).toBe("string");
   });
