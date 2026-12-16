@@ -20,8 +20,12 @@ if (!existsSync(engineLink)) {
   console.warn("engine-version-file: no node_modules/@openparachute/core; run scripts/materialize-vault-core.sh, then bun install");
   process.exit(0);
 }
-const coreRepo = process.env.PARACHUTE_CORE_REPO ?? resolve(root, "../parachute-core");
-const source = resolve(coreRepo, "packages/vault/package.json");
+// The checkout bun copied the engine from: the `file:` dependency's own fixed path, whatever PARACHUTE_CORE_REPO says.
+const source = resolve(root, "../parachute-core/packages/vault/package.json");
+if (!existsSync(source)) {
+  console.warn(`engine-version-file: no ${source}; run scripts/materialize-vault-core.sh, then bun install`);
+  process.exit(0);
+}
 const version = (JSON.parse(readFileSync(source, "utf8")) as { version?: unknown }).version;
 if (typeof version !== "string" || version === "") {
   console.error(`engine-version-file: no version in ${source}`);

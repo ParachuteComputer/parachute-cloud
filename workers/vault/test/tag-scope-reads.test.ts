@@ -4,7 +4,7 @@
  *   R4: `order_by=link_count` ranked by the vault-wide degree, so a key's order told it about links to records it
  *       can't see.
  *   R6: `/types/<name>/effective` listed indexed fields declared by types outside the key's scope. On Cloud a typed key
- *       is refused that route (403), so this holds the leak closed, not the box's narrowed answer.
+ *       is refused that route (403), so this holds that refusal, not the box's narrowed answer.
  * The others are covered elsewhere: G1 is Cloud's read gate (read-gate.test.ts: a token with no read scope is refused
  * at every door, /view included), G6 is the door contracts' typed-keys suite (Cloud's tag holders always read its
  * grants), and R7 is `private_tags`, which Cloud has none of.
@@ -88,13 +88,13 @@ describe("T-292 R6: /types/<name>/effective names only what the key's types decl
     expect(JSON.stringify(((await all.json()) as any).indexed_fields)).toContain("hiddenfield");
 
     await fileGrant(v, "r6-reader", { [SEEN]: ["read"] });
+    // Cloud's typed-key gate (grantedRestGate) doesn't open /effective to a typed key at all: 403, stricter than a box,
+    // which answers it narrowed. This holds that refusal; if the gate ever opens the route, it goes red here, and the
+    // narrowing (only seenfield, nothing of HIDDEN) is what to assert instead.
     for (const door of ["types", "tags"]) {
       const r = await get(v, await readKey(v, "r6-reader"), `/${door}/${SEEN}/effective`);
       const text = await r.text();
-      // Cloud's typed-key gate (grantedRestGate) doesn't open /effective to a typed key: 403, stricter than a box,
-      // which answers it narrowed. Either way the answer names nothing of the other type.
-      expect([200, 403], `${door}: ${text.slice(0, 200)}`).toContain(r.status);
-      if (r.status === 200) expect(JSON.stringify(JSON.parse(text).indexed_fields)).toContain("seenfield");
+      expect(r.status, `${door}: ${text.slice(0, 200)}`).toBe(403);
       expect(text, door).not.toContain("hiddenfield");
       expect(text, door).not.toContain(HIDDEN);
     }

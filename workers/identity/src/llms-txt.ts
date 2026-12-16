@@ -41,7 +41,7 @@ For agents and scripts without custom MCP support:
 1. Ask the vault owner to create a scoped single-vault key (read or write) at \`${o}/console\`.
 2. Send \`Authorization: Bearer <key>\` on every request under \`${v}/api\`.
 
-Start with \`GET ${v}/api\`: the vault describes its HTTP API for your key (markdown; JSON with \`Accept: application/json\`), with every route you may call. A refusal's \`docs\` is its fix page. Key endpoints:
+Start with \`GET ${v}/api\`: the vault describes its HTTP API for your key (markdown; JSON with \`Accept: application/json\`), with every route you may call (a vault that answers it 404 is older: use the endpoints below). A refusal's \`docs\` is its fix page. Key endpoints:
 
 - \`GET ${v}/api/vault?include_stats=true\` — vault info, description, and stats
 - \`GET ${v}/api/types?include_schema=true\` — record types and field schemas
