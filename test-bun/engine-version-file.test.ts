@@ -44,3 +44,9 @@ test("without ../parachute-core it removes a stale version, so the build can't n
   expect(r.stderr.toString()).toContain("../parachute-core");
   expect(existsSync(s.target)).toBe(false);
 });
+
+test("a checkout with no readable version fails the install and removes the stale version", () => {
+  const s = scratch("", "0.0.1-stale");
+  expect(s.run().exitCode).toBe(1);
+  expect(existsSync(s.target)).toBe(false);
+});

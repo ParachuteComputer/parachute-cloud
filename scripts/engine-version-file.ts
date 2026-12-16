@@ -33,7 +33,14 @@ if (!existsSync(source)) {
   console.warn(`engine-version-file: no ${source}. The engine dependency is copied from ../parachute-core: put the pinned checkout there (scripts/materialize-vault-core.sh with PARACHUTE_CORE_REPO unset), then bun install`);
   process.exit(0);
 }
-const version = (JSON.parse(readFileSync(source, "utf8")) as { version?: unknown }).version;
+// A linked (not copied) engine reads the checkout's own file: nothing to place, and never anything to remove there.
+if (resolve(target) === resolve(source)) process.exit(0);
+let version: unknown;
+try {
+  version = (JSON.parse(readFileSync(source, "utf8")) as { version?: unknown }).version;
+} catch {
+  version = undefined;
+}
 if (typeof version !== "string" || version === "") {
   rmSync(target, { force: true });
   console.error(`engine-version-file: no version in ${source}`);
