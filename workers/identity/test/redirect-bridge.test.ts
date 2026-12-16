@@ -234,6 +234,50 @@ describe("form-action fix + post-consent contract, end-to-end: the OAuth consent
   });
 });
 
+// --- a Deny or a refused request goes back without "You're connected" (T-799) ---
+
+describe("the bridge after a Deny or a refused request says so (T-799)", () => {
+  async function consentAs(email: string, fields: Record<string, string>, decision: string) {
+    const { id: userId } = await seedUser(email);
+    await seedVault(`v-${crypto.randomUUID().slice(0, 6)}`, userId);
+    const { clientId } = await seedApprovedClient({ clientName: "Test Connector" });
+    const sessionId = await seedSession(userId);
+    const { challenge } = await makePkce();
+    const res = await app.fetch(
+      consentReq(
+        { client_id: clientId, redirect_uri: REDIRECT_URI, response_type: "code", code_challenge: challenge, code_challenge_method: "S256", ...fields },
+        { sessionId, decision },
+      ),
+      env,
+    );
+    expect(res.status).toBe(200);
+    return res.text();
+  }
+
+  test("Deny: 'You denied access', a Return link, never 'You're connected'; the target still carries error=access_denied", async () => {
+    const html = await consentAs("bridge-deny@example.com", { scope: "account:vaults" }, "deny");
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("access_denied");
+    expect(html).toContain("Returning to Test Connector…");
+    expect(html).toContain("You denied access. Test Connector was not connected.");
+    expect(html).toContain(">Return to Test Connector →<");
+    expect(html).not.toContain("You're connected");
+    expect(html).not.toContain("Continue to");
+  });
+
+  test("a request refused as invalid_scope: 'could not be completed', never 'You're connected'", async () => {
+    const html = await consentAs("bridge-invalid@example.com", { scope: "account:vaults", single_vault: "no-such-vault", access_verb: "read" }, "approve");
+    expect(new URL(bridgeTarget(html)!).searchParams.get("error")).toBe("invalid_scope");
+    expect(html).toContain("The request could not be completed. Test Connector was not connected.");
+    expect(html).not.toContain("You're connected");
+  });
+
+  test("an approve still says connected (the positive control)", () => {
+    const html = renderRedirectBridge("https://app.example/cb?code=abc", { clientName: "Claude", outcome: "connected" });
+    expect(html).toContain("You're connected. If nothing happened");
+    expect(renderRedirectBridge("https://app.example/cb?code=abc", { clientName: "Claude" })).toBe(html);
+  });
+});
+
 // --- end-to-end through the real router: the consent-approve leg ------------
 
 describe("form-action fix, end-to-end: OAuth consent approve bridges past the cross-origin redirect_uri", () => {

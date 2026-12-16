@@ -212,14 +212,19 @@ const STYLE = `${FONTS_CSS}
   .verbopt-title{font-family:var(--font-sans);font-size:var(--fs-body);font-weight:600;display:flex;align-items:center;gap:6px;color:var(--ink)}
   .verbopt-desc{color:var(--muted);font-size:var(--fs-small)}
   .verbbadge{display:inline-block;background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn-ink);border-radius:var(--pill);font-family:var(--font-sans);font-size:var(--fs-label);font-weight:600;padding:0 8px}
-  .vaultopt{display:flex;align-items:center;gap:10px;margin:8px 0 0;font-family:var(--font-sans);font-size:var(--fs-body);font-weight:400;color:var(--ink)}
-  .vaultopt input{margin:0;flex:none}
   /* account consent with 2+ vaults (T-799), in CSS (the page runs no script): each mode shows its own controls. The other
      mode's controls still post, so the server's two guards stay (Read only caps every vault; the every-vault mode with a
-     level changed is refused), and a note shows when either applies. A browser without :has() shows both modes' controls, as before, and no note. */
-  fieldset.vaultinclude [data-testid="account-vaults-boxes"]{margin:.5rem 0 0 1.7rem;padding:.25rem 0 .25rem .85rem;border-left:2px solid var(--line)}
-  fieldset.vaultinclude .levelnote{display:none;margin:.4rem 0 0}
+     level changed is refused), and a note shows when either applies. A browser without :has() shows both modes' controls, as before, and both
+     notes (worded "With … picked", so they read true either way). */
+  fieldset.vaultinclude [data-testid="account-vaults-boxes"]{margin:.5rem 0 0 1.7rem;padding:.25rem 0 .25rem .85rem;border-left:2px solid var(--line);min-width:0}
+  /* one row per vault: the name, then its select; on a narrow phone the select wraps under the name, never past the box (T-799) */
+  .vaultlevel{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:8px 0 0;font-family:var(--font-sans);font-size:var(--fs-body);font-weight:400;color:var(--ink)}
+  .vaultlevel>span{flex:1 1 7rem;min-width:0;overflow-wrap:anywhere}
+  .vaultlevel select.field{width:auto;max-width:100%;min-width:0;margin:0;flex:0 1 auto}
+  fieldset.vaultinclude .levelnote{margin:.5rem 0 0}
+  @media (max-width:480px){fieldset.vaultinclude [data-testid="account-vaults-boxes"]{margin-left:.4rem;padding-left:.7rem}}
   @supports selector(:has(*)){
+    fieldset.vaultinclude .levelnote{display:none}
     fieldset.vaultinclude:not(:has(input[name=vault_mode][value=specific]:checked)):not(:has(select option:not([value=read]):checked)) [data-testid="account-vaults-boxes"]{display:none}
     fieldset.vaultinclude:has(input[name=vault_mode][value=wildcard]:checked):has(select option:not([value=read]):checked) [data-testid="account-vaults-unused"]{display:block}
     fieldset.vaultinclude:has(input[name=vault_mode][value=specific]:checked):has(input[name=access_verb][value=read]:checked) [data-testid="account-vaults-capped"]{display:block}
@@ -242,7 +247,7 @@ const STYLE = `${FONTS_CSS}
   .check-foot .hide{margin-left:auto}
   ol.steps{margin:8px 0 12px;padding-left:1.35rem}
   ol.steps li{margin:4px 0}
-  .copyrow{display:flex;gap:8px;align-items:stretch}
+  .copyrow{display:flex;gap:8px;align-items:flex-start}
   .copyrow pre{flex:1;margin:0}
   .copybtn{flex:none;background:var(--card);border:1px solid var(--line);border-radius:var(--pill);padding:0 16px;font-size:var(--fs-small);font-weight:600;color:var(--ink)}
   .copybtn:hover{background:var(--fill-2)}
@@ -481,8 +486,17 @@ export interface ConsentProps {
 export interface AccountVaultsConsent {
   /** The signed-in owner's active vault names. */
   ownedVaults: string[];
-  /** Vaults others share with the person (here or on another door): with one vault of their own, the full page stays. */
-  sharedWithThem?: boolean;
+  /**
+   * Vaults others share with the person, here (by name) or on another door (`vault@host`), with what the person lets
+   * their AI do there (`aiWrite`: read & write; else read only). Only "Any vault" reaches them (account-mcp.ts
+   * sharedTarget, doorTarget), so with one vault of their own the full page stays, and the page names them.
+   */
+  sharedVaults?: SharedOnConsent[];
+}
+
+export interface SharedOnConsent {
+  name: string;
+  aiWrite: boolean;
 }
 
 export interface OwnerVerbSelector {
@@ -514,6 +528,9 @@ function signedInAsLine(email: string, csrfToken: string, next?: string, margin 
   return `<div class="muted" data-testid="signed-in-as" style="margin:${margin}">Signed in as <strong>${esc(email)}</strong> &middot; <form class="inline" method="post" action="/logout"><input type="hidden" name="__csrf" value="${esc(csrfToken)}">${next ? `<input type="hidden" name="next" value="${esc(next)}">` : ""}<button class="linkbtn" type="submit">Not you?</button></form></div>`;
 }
 
+/** The account-vaults connection scope: the request form (`account:vaults`) or the consent-bound blanket (`account:<id>:vaults`). */
+const isAccountVaultsScope = (scope: string): boolean => scope === "account:vaults" || /^account:[^:]+:vaults$/.test(scope);
+
 function scopeLabel(scope: string): string {
   // A scope that names a vault says which one: the raw string sits in the
   // closed "Technical details", so the sentence is where a person reads it.
@@ -527,7 +544,7 @@ function scopeLabel(scope: string): string {
   if (scope === "vault:admin" || named?.[2] === "admin") return `Full administrative access to your vault${inVault}`;
   // Wave A account-vaults connection scope: the un-narrowed request form
   // (`account:vaults`) and the consent-bound blanket (`account:<id>:vaults`).
-  if (scope === "account:vaults" || /^account:[^:]+:vaults$/.test(scope)) {
+  if (isAccountVaultsScope(scope)) {
     return "List, create, and search across the vaults in your account";
   }
   return scope;
@@ -617,7 +634,14 @@ function renderVerbSelector(selector: OwnerVerbSelector): string {
  * ownership, id=session.userId), so this render is UX, not the boundary.
  */
 /** One vault of their own and none shared with them: the page names it and needs no "Any vault" choice. */
-const isSingleVault = (c: AccountVaultsConsent): boolean => c.ownedVaults.length === 1 && !c.sharedWithThem;
+const isSingleVault = (c: AccountVaultsConsent): boolean => c.ownedVaults.length === 1 && !c.sharedVaults?.length;
+
+/** The vaults shared with the person, by name, each at what their AI may do there; "" when none (T-799). */
+function sharedVaultsLine(shared: SharedOnConsent[] | undefined, how: string): string {
+  if (!shared?.length) return "";
+  const list = shared.map((v) => `<strong>${esc(v.name)}</strong> (${v.aiWrite ? "read &amp; write" : "read only"})`).join(", ");
+  return `<p class="muted" data-testid="account-vaults-shared" style="margin:.5rem 0 0">Shared with you: ${list}. ${how} Never above what you let your AI do in that vault: read only until you allow writing there.</p>`;
+}
 
 function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: string): string {
   if (consent.ownedVaults.length === 0) {
@@ -634,6 +658,7 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
              <span class="verbopt-body"><span class="verbopt-title">Create new vaults</span><span class="verbopt-desc">Let this app make vaults in your account. Uncheck to withhold.</span></span>
            </label>
            <p class="verbopt" style="margin:.35rem 0 0"><span class="verbopt-body"><span class="verbopt-title">Read and write your vaults</span><span class="verbopt-desc">Every vault you make, here or on Parachute's website, at read and write: its notes, tags and attachments. What this app reads from your vaults goes to the company that runs it.</span></span></p>
+           ${sharedVaultsLine(consent.sharedVaults, "This connection reaches them too.")}
          </fieldset>`;
   }
   const opt = (type: "checkbox" | "radio", name: string, value: string, title: string, desc: string, checked: boolean): string =>
@@ -654,9 +679,9 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
              ${opt("radio", "access_verb", "read", "Read only", "Read the whole vault: every note, tag and attachment, and its settings.", false)}
              ${opt("radio", "access_verb", "write", "Read &amp; write", "Read the whole vault, and create, edit and delete its notes, tags and attachments.", true)}
            </fieldset>
-           ${opt("checkbox", "vault_create", "1", "Create new vaults", "Let this app create new vaults in your account. Uncheck to withhold.", true)}
+           ${opt("checkbox", "vault_create", "1", "Create new vaults", "Let this app create new vaults in your account. It can use a vault it creates only if you also tick the box below.", false)}
            ${opt("checkbox", "include_future_vaults", "1", "Also include vaults I create later", `Left unticked, this app reaches only ${vault}, even a vault it creates. Tick it to include vaults you create or join later, at the access level above.`, false)}
-           <p class="muted" data-testid="account-vaults-reads" style="margin:.8rem 0 0">Read means the whole vault: every note, tag and attachment, and its settings. Read &amp; write reads the whole vault too. What this app reads from your vaults goes to the company that runs it.</p>
+           <p class="muted" data-testid="account-vaults-reads" style="margin:.8rem 0 0">Read means the whole vault: every note, tag and attachment, and its settings. Read &amp; write reads the whole vault too. What this app reads from ${esc(vault)} goes to the company that runs it.</p>
          </fieldset>`;
   }
   // One row per vault: none, read or write (0.9.1 "one multi-vault door"). Posted as `vault_level:<vault>`; the
@@ -664,8 +689,8 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
   const rows = consent.ownedVaults
     .map(
       (name) =>
-        `<label class="vaultopt" style="display:flex;gap:.6rem;align-items:center"><span style="min-width:8rem">${esc(name)}</span>` +
-        `<select name="vault_level:${esc(name)}" class="field" style="width:auto;margin:0">` +
+        `<label class="vaultlevel"><span>${esc(name)}</span>` +
+        `<select name="vault_level:${esc(name)}" class="field">` +
         `<option value="none">None</option><option value="read" selected>Read</option><option value="write">Read &amp; write</option>` +
         `</select></label>`,
     )
@@ -679,12 +704,13 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
            ${opt("checkbox", "vault_create", "1", "Create new vaults", "Let this app create new vaults in your account. Uncheck to withhold.", true)}
            <div data-testid="account-vaults-set" style="margin:1rem 0 0">
              <p class="verbopt-title" style="margin:0 0 .2rem">Which vaults</p>
-             ${opt("radio", "vault_mode", "wildcard", "Any vault — current and future", "Every vault you own now, plus any you create later, at the access level below.", true)}
-             ${opt("radio", "vault_mode", "specific", "Only the vaults you choose, each at its own level", "None, read or read & write for each. A vault you create later won't be part of this connection until you reconnect.", false)}
+             ${opt("radio", "vault_mode", "wildcard", "Any vault — current and future", consent.sharedVaults?.length ? "Every vault you own now, plus any you create later, and the vaults shared with you, at the access level below." : "Every vault you own now, plus any you create later, at the access level below.", true)}
+             ${opt("radio", "vault_mode", "specific", "Only the vaults you choose, each at its own level", `None, read or read & write for each of your own vaults. A vault you create later won't be part of this connection until you reconnect.${consent.sharedVaults?.length ? " Vaults shared with you are not included." : ""}`, false)}
              <div data-testid="account-vaults-boxes">${rows}
-               <p class="muted levelnote" data-testid="account-vaults-unused">“Any vault” is picked, so these levels don't apply. Pick “Only the vaults you choose” to use them, or set them back to Read.</p>
-               <p class="muted levelnote" data-testid="account-vaults-capped">Read only is picked under “Any vault”, so no vault here goes above Read. Pick “Any vault” to change it.</p>
+               <p class="warn levelnote" data-testid="account-vaults-unused">With “Any vault” picked, these levels don't apply. Pick “Only the vaults you choose” to use them, or set them back to Read.</p>
+               <p class="warn levelnote" data-testid="account-vaults-capped">With Read only picked under “Any vault”, no vault here goes above Read. Pick “Any vault” to change it.</p>
              </div>
+             ${sharedVaultsLine(consent.sharedVaults, "Only “Any vault” reaches them.")}
            </div>
            <fieldset class="verbsel" data-testid="account-vaults-access" style="margin-top:1rem">
              <legend>Access level</legend>
@@ -703,7 +729,12 @@ export function renderConsent(props: ConsentProps): string {
   // An admin the app asked for is the box below, not a line here: it is granted only when ticked (T-476).
   // The same when the level selector is the admin control: it names admin among what was asked.
   const adminElsewhere = adminChoice || verbSelector?.askedAdmin === true;
-  const listed = adminElsewhere ? scopeDescriptions.filter((s) => !isVaultAdminScope(s.scope)) : scopeDescriptions;
+  // One vault of their own (T-799): the page speaks of that vault, never "the vaults in your account".
+  const singleVault = accountVaults && isSingleVault(accountVaults) ? accountVaults.ownedVaults[0]! : null;
+  const described = singleVault === null
+    ? scopeDescriptions
+    : scopeDescriptions.map((d) => (isAccountVaultsScope(d.scope) ? { ...d, label: `See and search your vault ${singleVault}` } : d));
+  const listed = adminElsewhere ? described.filter((s) => !isVaultAdminScope(s.scope)) : described;
   const scopeList = listed.map((s) => `<li><strong>${esc(s.label)}</strong></li>`).join("\n");
   const rawScopes = scopeDescriptions.map((s) => `<li><code>${esc(s.scope)}</code></li>`).join("");
   const vaultField = lockedVault
@@ -718,11 +749,12 @@ export function renderConsent(props: ConsentProps): string {
   // Say what Allow gives as drawn: an admin the app asked for waits for the person's choice below (T-476).
   const ask = consentAsk({
     clientName,
-    scopes: (listed.length > 0 ? listed : scopeDescriptions).map((s) => s.scope),
+    scopes: (listed.length > 0 ? listed : described).map((s) => s.scope),
     adminOnly: adminElsewhere && listed.length === 0,
     lockedVault,
     needsVaultPick,
     account: accountVaults !== null,
+    singleVault,
   });
   return page(
     `Connect ${clientName} — Parachute`,
@@ -742,10 +774,7 @@ export function renderConsent(props: ConsentProps): string {
          ${verbSelectorField}
          ${adminChoice ? adminChoiceBox() : ""}
          ${accountVaultsField}
-         ${replacesBox(clientName, replaces ?? null, {
-           noChoice: accountVaults?.ownedVaults.length === 0,
-           singleVault: accountVaults && isSingleVault(accountVaults) ? accountVaults.ownedVaults[0]! : null,
-         })}
+         ${replacesBox(clientName, replaces ?? null, { noChoice: accountVaults?.ownedVaults.length === 0, singleVault })}
          <div class="row">
            <button class="deny" type="submit" name="decision" value="deny">Deny</button>
            ${nothingToPick ? "" : `<button class="primary" type="submit" name="decision" value="approve" style="margin-top:0">Allow</button>`}
@@ -872,8 +901,11 @@ export function consentAsk(opts: {
   account: boolean;
   /** The app asked only for admin, which waits for the person's tick (T-476): the ask says "manage". */
   adminOnly?: boolean;
+  /** The account page for a person with one vault of their own (T-799): the ask names it. */
+  singleVault?: string | null;
 }): string {
   const who = `<strong>${esc(opts.clientName)}</strong>`;
+  if (opts.account && opts.singleVault) return `${who} wants to see and work with your vault <strong>${esc(opts.singleVault)}</strong>.`;
   if (opts.account) return `${who} wants to see and work with the vaults in your account.`;
   const verbs = new Set<string>();
   const named = new Set<string>();
@@ -956,7 +988,10 @@ export function renderError(opts: { title: string; message: string; action?: { h
  * consent-approve leg (oauth-authorize.ts `bridgeIfCrossOrigin`) opts into
  * the enhanced screen.
  */
-export function renderRedirectBridge(url: string, opts: { clientName?: string } = {}): string {
+export function renderRedirectBridge(
+  url: string,
+  opts: { clientName?: string; outcome?: "connected" | "denied" | "failed" } = {},
+): string {
   const scriptSafeUrl = JSON.stringify(url).replace(/</g, "\\u003c");
   const { clientName } = opts;
   if (!clientName) {
@@ -969,14 +1004,24 @@ export function renderRedirectBridge(url: string, opts: { clientName?: string } 
        <script ${NONCE_ATTR}>location.replace(${scriptSafeUrl});</script>`,
     );
   }
-  const continueLabel = `Continue to ${clientName} →`;
-  const watchdogText = `You're connected. If nothing happened, switch back to ${clientName} — or close this tab; your authorization is complete.`;
+  // A Deny or a refused request goes back too (T-799), with words that never say it connected.
+  const outcome = opts.outcome ?? "connected";
+  const continueLabel = outcome === "connected" ? `Continue to ${clientName} →` : `Return to ${clientName} →`;
+  const said =
+    outcome === "denied"
+      ? `You denied access. ${clientName} was not connected.`
+      : outcome === "failed"
+        ? `The request could not be completed. ${clientName} was not connected.`
+        : null;
+  const watchdogText = said
+    ? `${said} If nothing happened, switch back to ${clientName}, or close this tab.`
+    : `You're connected. If nothing happened, switch back to ${clientName} — or close this tab; your authorization is complete.`;
   const watchdogSafe = JSON.stringify(watchdogText).replace(/</g, "\\u003c");
   return page(
     "Redirecting…",
-    `<h1>Taking you back to ${esc(clientName)}…</h1>
+    `<h1>${said ? "Returning" : "Taking you back"} to ${esc(clientName)}…</h1>
      <div class="card">
-       <p class="muted" id="pcb-p">Finishing up — you can close this tab once it says you're connected.</p>
+       <p class="muted" id="pcb-p" data-testid="bridge-outcome" data-outcome="${outcome}">${said ? esc(said) : "Finishing up — you can close this tab once it says you're connected."}</p>
        <p style="margin-top:1.1rem"><a href="${esc(url)}">${esc(continueLabel)}</a></p>
      </div>
      <script ${NONCE_ATTR}>setTimeout(function(){var p=document.getElementById("pcb-p");if(p)p.textContent=${watchdogSafe};},3000);location.replace(${scriptSafeUrl});</script>`,
@@ -2224,10 +2269,15 @@ function appsSection(o: {
   csrfToken: string;
 }): string {
   const groups = o.vaults.map((v, i) => connectedSection(v, o.csrfToken, i === 0)).join("\n");
+  // Where the key works: the vault's REST address (its MCP address with /api for /mcp), sent as a Bearer header.
+  const mintedCard = o.mintedKey ? o.vaults.find((v) => v.name === o.mintedKey!.vault) : undefined;
+  const apiUrl = mintedCard?.mcpUrl.endsWith("/mcp") ? `${mintedCard.mcpUrl.slice(0, -"/mcp".length)}/api` : null;
   const minted = o.mintedKey
     ? `<div class="notice" data-testid="minted-key" role="status">
          <p style="margin:0 0 .4rem"><strong>Your key “${esc(o.mintedKey.name)}” for ${esc(o.mintedKey.vault)} is ready.</strong> Copy it now: it is shown only this once.</p>
          <div class="copyrow"><pre>${esc(o.mintedKey.token)}</pre><button type="button" class="copybtn" data-copy="${esc(o.mintedKey.token)}">Copy</button></div>
+         ${apiUrl ? `<p style="margin:.6rem 0 .3rem" data-testid="minted-key-use">Send it as <code>Authorization: Bearer &lt;key&gt;</code> to the vault's API:</p>
+         <div class="copyrow"><pre>${esc(apiUrl)}</pre><button type="button" class="copybtn" data-copy="${esc(apiUrl)}">Copy</button></div>` : ""}
        </div>`
     : "";
   const list =
@@ -2249,7 +2299,7 @@ function appsSection(o: {
          ${list}
          <details data-testid="mint-key">
            <summary>Make a key</summary>
-           <form method="post" action="/console/keys">
+           <form method="post" action="/console/keys#keys">
              <input type="hidden" name="__csrf" value="${esc(o.csrfToken)}">
              <label for="key-name">Name</label>
              <input id="key-name" name="name" type="text" maxlength="80" placeholder="e.g. notes-sync" autocapitalize="none" autocorrect="off" spellcheck="false" required>
