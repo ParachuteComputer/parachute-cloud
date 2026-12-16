@@ -140,6 +140,11 @@ export async function deleteDevicesForUser(db: D1Database, userId: string): Prom
   return (await db.prepare("DELETE FROM push_devices WHERE user_id = ?").bind(userId).run()).meta.changes ?? 0;
 }
 
+/** The same delete, unexecuted, for a caller that puts it in one D1 batch (console-portal.ts sign out everywhere). */
+export function prepareDeleteDevicesForUser(db: D1Database, userId: string): D1PreparedStatement {
+  return db.prepare("DELETE FROM push_devices WHERE user_id = ?").bind(userId);
+}
+
 /** After a 2xx: the device works. Its life runs at least 60 days on from now. */
 export async function markDeviceOk(db: D1Database, id: string, now = Date.now()): Promise<void> {
   await db

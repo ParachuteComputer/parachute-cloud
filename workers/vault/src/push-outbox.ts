@@ -1,6 +1,13 @@
 /**
  * The vault's notification outbox on Cloud (T-668 3.1, plan §4.1): one key per entry in the DO's key-value storage,
- * `push:out:<time>:<n>`, so the vault's SQLite keeps the tables it had (CR:116; the box keeps a table instead).
+ * `push:due:<next>:<n>`, so the vault's SQLite keeps the tables it had (CR:116; the box keeps a table instead).
+ *
+ * KEYED BY WHEN IT IS NEXT DUE (T-668 S2-F1). The key starts with the entry's `next` (zero-padded ms), so the DO's
+ * ordered key list is the queue: the first key is the earliest entry ({@link earliestDue} reads one key), and the
+ * drain reads only keys up to now ({@link drainOutbox}). A retry moves its entry to a new key at its new time. Before
+ * this, keys were by write time (`push:out:<time>:<n>`) and the drain looked at the first 1,000 only, so 1,000 future
+ * reminders held back every push behind them. A vault still holding keys of that kind has them moved into due order
+ * by its next drain ({@link migrateLegacy}); until then {@link earliestDue} reads them as due now, so the vault wakes.
  *
  * WRITTEN INSIDE THE RECORD'S WRITE (Gate G1). The engine calls the store's `onNotification` synchronously inside the
  * write's `transactionSync` (core store.ts); {@link enqueueNotification} puts the entry there with the DO's `put`,
@@ -20,7 +27,12 @@
 import type { NotificationEvent } from "@openparachute/core/src/notifications.js";
 import type { Note } from "@openparachute/core/src/types.js";
 
-export const OUTBOX_PREFIX = "push:out:";
+/** The outbox: keys in the order their entries come due. */
+export const OUTBOX_PREFIX = "push:due:";
+/** Keys written before T-668 S2-F1, in write order; moved into {@link OUTBOX_PREFIX} by the next drain. */
+export const LEGACY_OUTBOX_PREFIX = "push:out:";
+/** Keys read, moved or deleted per storage call. */
+const PAGE = 128;
 /** Retry delays after a failed hand-over (plan §4.1 item 4). */
 export const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000] as const;
 /** An entry this long past its due time is dropped: the push's own TTL. */
@@ -52,16 +64,18 @@ export interface PushSender {
 export interface OutboxStorage {
   put(key: string, value: unknown): Promise<void>;
   put(entries: Record<string, unknown>): Promise<void>;
-  list<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>;
+  list<T = unknown>(options?: { prefix?: string; start?: string; end?: string; limit?: number }): Promise<Map<string, T>>;
   delete(keys: string[]): Promise<number>;
 }
 
 let counter = 0;
 
-/** The entry's key: its write time then a counter, so keys sort in the vault's own order. Never a caller's value. */
-function entryKey(now: number): string {
+const pad = (ms: number): string => String(Math.max(0, Math.floor(ms))).padStart(15, "0");
+
+/** The entry's key: when it is next due, then a counter, so keys sort in due order. Never a caller's value. */
+function entryKey(next: number): string {
   counter = (counter + 1) % 1_000_000;
-  return `${OUTBOX_PREFIX}${String(now).padStart(15, "0")}:${String(counter).padStart(6, "0")}`;
+  return `${OUTBOX_PREFIX}${pad(next)}:${String(counter).padStart(6, "0")}`;
 }
 
 /**
@@ -77,27 +91,54 @@ export function enqueueNotification(storage: OutboxStorage, ev: NotificationEven
     if (Number.isFinite(at) && at > now) due = at;
   }
   const entry: OutboxEntry = { kind: ev.kind, id: ev.id, for: ev.for, due, attempts: 0, next: due };
-  const key = entryKey(now);
+  const key = entryKey(due);
   void storage.put(key, entry).catch(() => {});
   return due;
 }
 
-export async function listOutbox(storage: OutboxStorage, limit = 1000): Promise<Map<string, OutboxEntry>> {
-  return storage.list<OutboxEntry>({ prefix: OUTBOX_PREFIX, limit });
+/** The entries due by `now` (all of them when omitted), earliest first, at most `limit`. */
+export async function listOutbox(storage: OutboxStorage, limit = 1000, now?: number): Promise<Map<string, OutboxEntry>> {
+  // `push:due:<pad(now+1)>` sorts after every key due at or before now, and before every key due later.
+  const end = now === undefined ? undefined : `${OUTBOX_PREFIX}${pad(now + 1)}`;
+  return storage.list<OutboxEntry>({ prefix: OUTBOX_PREFIX, limit, ...(end ? { end } : {}) });
 }
 
-/** The earliest time an entry comes due, or null for an empty outbox. */
+/**
+ * Move every write-ordered key left from before T-668 S2-F1 to its due-ordered key, a page at a time. Each page's
+ * put and delete are issued together, so the DO commits them as one write: an entry is never in both places or in
+ * neither. Returns how many moved.
+ */
+export async function migrateLegacy(storage: OutboxStorage): Promise<number> {
+  let moved = 0;
+  for (;;) {
+    const page = await storage.list<OutboxEntry>({ prefix: LEGACY_OUTBOX_PREFIX, limit: PAGE });
+    if (page.size === 0) return moved;
+    const put: Record<string, OutboxEntry> = {};
+    for (const e of page.values()) put[entryKey(Number.isFinite(e?.next) ? e.next : 0)] = e;
+    await Promise.all([storage.put(put), storage.delete([...page.keys()])]);
+    moved += page.size;
+  }
+}
+
+/** The earliest time an entry comes due, or null for an empty outbox. Keys not yet moved into due order read as due
+ *  at once (0), so the vault wakes and its drain moves them. */
 export async function earliestDue(storage: OutboxStorage): Promise<number | null> {
-  let min: number | null = null;
-  for (const e of (await listOutbox(storage)).values()) if (min === null || e.next < min) min = e.next;
-  return min;
+  if ((await storage.list({ prefix: LEGACY_OUTBOX_PREFIX, limit: 1 })).size > 0) return 0;
+  const [first] = (await listOutbox(storage, 1)).values();
+  return first ? first.next : null;
 }
 
-/** Empty the outbox: a restored or imported vault never sends what was queued in it. */
+/** Empty the outbox, both key kinds, however many entries it holds: a restored or imported vault never sends what
+ *  was queued in it. */
 export async function clearOutbox(storage: OutboxStorage): Promise<number> {
-  const keys = [...(await listOutbox(storage, 10_000)).keys()];
   let n = 0;
-  for (let i = 0; i < keys.length; i += 128) n += await storage.delete(keys.slice(i, i + 128));
+  for (const prefix of [LEGACY_OUTBOX_PREFIX, OUTBOX_PREFIX]) {
+    for (;;) {
+      const keys = [...(await storage.list({ prefix, limit: PAGE })).keys()];
+      if (keys.length === 0) break;
+      n += await storage.delete(keys);
+    }
+  }
   return n;
 }
 
@@ -164,8 +205,9 @@ async function eventFor(entry: OutboxEntry, deps: DrainDeps): Promise<Record<str
  */
 export async function drainOutbox(deps: DrainDeps): Promise<DrainResult> {
   const now = deps.now?.() ?? Date.now();
-  const all = await listOutbox(deps.storage);
-  const due = [...all.entries()].filter(([, e]) => e.next <= now).slice(0, DRAIN_BATCH);
+  await migrateLegacy(deps.storage);
+  // Only keys due by now are read, earliest first: entries due later, however many, are never in the way.
+  const due = [...(await listOutbox(deps.storage, DRAIN_BATCH, now)).entries()];
   const out: DrainResult = { handed: 0, dropped: 0, retried: 0, next: null };
   const drop: string[] = [];
   const handed: { key: string; entry: OutboxEntry; ev: Record<string, unknown> }[] = [];
@@ -216,14 +258,18 @@ export async function drainOutbox(deps: DrainDeps): Promise<DrainResult> {
         out.dropped++;
         continue;
       }
-      later[h.key] = { ...h.entry, attempts, next: now + delay };
+      // A retry moves to the key of its new time; its old key is deleted in the same write, below.
+      later[entryKey(now + delay)] = { ...h.entry, attempts, next: now + delay };
+      drop.push(h.key);
       out.retried++;
     }
-    if (Object.keys(later).length > 0) await deps.storage.put(later);
+    // Issued together, so a retry's new key and its old key's delete commit as one write.
+    if (Object.keys(later).length > 0) {
+      await Promise.all([deps.storage.put(later), deps.storage.delete(drop.splice(0, drop.length))]);
+    }
   }
-  if (drop.length > 0) {
-    for (let i = 0; i < drop.length; i += 128) await deps.storage.delete(drop.slice(i, i + 128));
-  }
+  // At most DRAIN_BATCH keys: one call.
+  if (drop.length > 0) await deps.storage.delete(drop);
   out.next = await earliestDue(deps.storage);
   return out;
 }

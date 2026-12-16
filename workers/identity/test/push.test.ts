@@ -28,7 +28,7 @@ import { signAccessToken } from "../src/tokens.ts";
 import { deleteVaultD1Rows } from "../src/vaults.ts";
 import { DRIP_CRON, handleScheduled } from "../src/ops.ts";
 import app from "../src/index.ts";
-import { ISSUER, REDIRECT_URI, db, deps, mintInitialPair, seedApprovedClient, seedOwnWebClient, seedUser, seedVault } from "./helpers.ts";
+import { CSRF, ISSUER, REDIRECT_URI, db, deps, mintInitialPair, seedApprovedClient, seedOwnWebClient, seedSession, seedUser, seedVault } from "./helpers.ts";
 
 let PENV: Env;
 let VAPID_PUBLIC: string;
@@ -601,6 +601,35 @@ describe("deleting leaves no push row", () => {
     expect(await count("push_devices")).toBe(0);
     await runAccountDeleteSweep(env as unknown as Env, { ...deps(), vaultFetch }, new Date(Date.now() + DELETE_UNDO_WINDOW_MS + 60_000), { onlyUserId: owner.id });
     expect([await count("push_devices"), await count("push_mutes")]).toEqual([0, 0]);
+  });
+
+  test("sign out everywhere: every device of the account goes at once, so a lost phone gets nothing; anyone else's stay (T-668 S2-F2)", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    const lost = await register(owner.token);
+    const other = await register(owner.token, { platform: "web", endpoint: `https://fcm.googleapis.com/fcm/send/${crypto.randomUUID()}` });
+    const bystander = await person("by");
+    const theirs = await register(bystander.token);
+    const net = pushService();
+    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch)).results[0]!.sent).toBe(2);
+    const sessionId = await seedSession(owner.id);
+    const res = await app.fetch(
+      new Request(`${ISSUER}/console/sign-out-everywhere`, {
+        method: "POST",
+        body: new URLSearchParams({ __csrf: CSRF }),
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: ISSUER, cookie: `parachute_id_csrf=${CSRF}; parachute_id_session=${sessionId}` },
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect([await row(lost.id), await row(other.id)]).toEqual([null, null]);
+    expect(await row(theirs.id)).not.toBeNull();
+    const after = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch);
+    expect(after.results[0]).toMatchObject({ sent: 0, skipped: "no_devices" });
+    expect(net.sent).toHaveLength(2);
+    // signed in again, the app registers its device as it does after any sign-in, and pushes go to it
+    const back = await register(owner.token);
+    expect(back.res.status).toBe(201);
+    expect((await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch)).results[0]!.sent).toBe(1);
   });
 
   test("the hourly tick removes devices past their 60 days, and only those", async () => {
