@@ -1,7 +1,7 @@
 // The version both workers say (MCP serverInfo.version; T-476: the brief's Docs line, the docs tool's pages, every
 // refusal's `docs` address) is the engine's own PARACHUTE_VERSION (core version.ts, core #232), read here from the pinned
-// checkout beside this repository (scripts/materialize-vault-core.sh). A pin that moves the version fails here until both
-// workers' src/parachute-version.ts move with it.
+// checkout beside this repository (scripts/materialize-vault-core.sh). Both workers' src/parachute-version.ts re-export it
+// (core #305); a pin that moves the version fails here until PARACHUTE_CORE_VERSION in scripts/core-source.env moves too.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
