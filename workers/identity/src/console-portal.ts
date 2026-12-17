@@ -8,8 +8,9 @@
  *   POST /console/keys                 {name, vault, can}      → mintAppKeyForOwner (POST /account/keys's mint);
  *                                                                the key is shown once, on a no-store page
  *   POST /console/keys/revoke          {name}                  → revokeAppKey (DELETE /account/keys/<name>)
- *   POST /console/sign-out-everywhere  {}                      → every session deleted and every token Parachute's own
- *                                                                clients hold revoked; this browser's cookie cleared
+ *   POST /console/sign-out-everywhere  {}                      → every session deleted, every token Parachute's own
+ *                                                                clients hold revoked and every push device removed;
+ *                                                                this browser's cookie cleared
  *
  * Undo beside a deleted vault, Disconnect, and Delete my account are console-leave.ts's.
  */
@@ -26,6 +27,7 @@ import {
   redirectResponse,
   resolveBoundOrigins,
 } from "./oauth-shared.ts";
+import { prepareDeleteDevicesForUser } from "./push-store.ts";
 import { clearSessionCookie, prepareDeleteSessionsForUser } from "./sessions.ts";
 import { sessionUser } from "./session-user.ts";
 import { renderSignedOutEverywhere } from "./ui.ts";
@@ -123,7 +125,9 @@ export async function handleConsoleKeyRevokePost(db: D1Database, req: Request, d
 /**
  * POST /console/sign-out-everywhere: every sign-in of this account ends: every browser session (this one too) and
  * every token row Parachute's own clients hold (the app on the web and on a phone), so a lost phone's app stops at its
- * next refresh and its access token joins the revocation document. An account token has no row: it runs out in ten
+ * next refresh and its access token joins the revocation document. Every push device of the account goes too (T-668
+ * S2-F2), so a lost phone stops getting notifications at once; a device signed back into registers again, as the app
+ * does after any sign-in. An account token has no row: it runs out in ten
  * minutes, and a vault token it minted in fifteen more, so the page says "within half an hour". A linked Nostr key
  * mints without a session and stays until it is removed under Security; the page says so. One batch, so it
  * never half-happens. Connected apps and API keys hold their own access and are ended from their own lists; the page
@@ -135,6 +139,7 @@ export async function handleConsoleSignOutEverywherePost(db: D1Database, req: Re
   const now = deps.now?.() ?? new Date();
   await db.batch([
     prepareDeleteSessionsForUser(db, w.user.id),
+    prepareDeleteDevicesForUser(db, w.user.id),
     ...[...FIRST_PARTY_CLIENTS].map((clientId) => prepareRevokeClientTokens(db, w.user.id, clientId, now)),
   ]);
   console.log(`event=signed_out_everywhere user=${w.user.id}`);

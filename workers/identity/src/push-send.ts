@@ -1,7 +1,7 @@
 /**
  * Cloud as a push sender (T-668 3.1): what a vault's outbox hands over, sealed and sent to a person's devices.
  *
- * A vault DO's alarm drains its outbox (`push:out:<seq>` in the DO's key-value storage, vault push-outbox.ts) and
+ * A vault DO's alarm drains its outbox (`push:due:<next>:<written>:<n>` in the DO's key-value storage, vault push-outbox.ts) and
  * calls the `Push` entrypoint (push-entrypoint.ts) over a service binding with the events whose time has come, the
  * record's words read at send time. For each event this module:
  *

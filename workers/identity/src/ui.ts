@@ -2413,7 +2413,7 @@ function appsSection(o: {
 function sessionsSection(csrfToken: string): string {
   return `<section id="sessions" class="card" data-testid="section-sessions">
        <h2>Sign out everywhere</h2>
-       <p class="muted" style="margin:0">Ends every sign-in to your account: every browser at once, and Parachute on every device within half an hour, this one too. Connected apps, API keys and a sign-in key linked under Security keep their own access until you disconnect, end or remove them.</p>
+       <p class="muted" style="margin:0">Ends every sign-in to your account: every browser at once, and Parachute on every device within half an hour, this one too. Notifications stop on every device at once. Connected apps, API keys and a sign-in key linked under Security keep their own access until you disconnect, end or remove them.</p>
        <form method="post" action="/console/sign-out-everywhere">
          <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
          <button class="secondary" type="submit">Sign out everywhere</button>
@@ -2436,7 +2436,7 @@ export function renderSignedOutEverywhere(o: { signInUrl: string }): string {
     "Signed out everywhere — Parachute",
     `<h1>You're signed out everywhere</h1>
      <div class="card" data-testid="signed-out-everywhere">
-       <p style="margin:0">Every sign-in to your account has ended: every browser now, and Parachute on every device within half an hour.</p>
+       <p style="margin:0">Every sign-in to your account has ended: every browser now, and Parachute on every device within half an hour. Notifications have stopped on every device; one you sign in on again gets them again.</p>
        <p class="muted" style="margin:.5rem 0 0">Connected apps and API keys keep their own access until you disconnect them or end them on your account page.</p>
        <a class="primary" href="${esc(o.signInUrl)}">Sign in again</a>
      </div>`,

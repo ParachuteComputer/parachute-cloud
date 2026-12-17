@@ -1,7 +1,7 @@
 /**
  * T-668 3.1: the vault's notification outbox (push-outbox.ts), end to end under workerd.
  *
- * Gate G1: the record and its outbox entry (`push:out:*` in the DO's own key-value storage, no new SQLite table)
+ * Gate G1: the record and its outbox entry (`push:due:*` in the DO's own key-value storage, no new SQLite table)
  * commit together and roll back together. Then the drain: what it hands the sender, what it deletes, what it retries,
  * what it drops; the alarm (`armAt`) never moves an earlier alarm later; an import empties the outbox.
  *
@@ -12,7 +12,7 @@ import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
 import { toTar } from "../src/export.ts";
-import { OUTBOX_PREFIX, RETRY_DELAYS_MS, type OutboxEntry, type PushSender } from "../src/push-outbox.ts";
+import { clearOutbox, enqueueNotification, LEGACY_OUTBOX_PREFIX, OUTBOX_PREFIX, resetKeyCounterForTest, RETRY_DELAYS_MS, type OutboxEntry, type PushSender } from "../src/push-outbox.ts";
 import { base, freshVault, mintToken, OP } from "./helpers.ts";
 
 const NT = "parachute/notification";
@@ -69,6 +69,25 @@ function capture(): Capture {
   };
   return c;
 }
+
+const keyAt = (ms: number, n: number | string = "999999") => `${OUTBOX_PREFIX}${String(ms).padStart(15, "0")}:${n}`;
+
+/** Move the outbox's only entry to `next` (its key says when it is due, so the key moves with it). */
+const moveOnly = (v: string, patch: Partial<OutboxEntry>) => inDO(v, async (inst) => {
+  const [[key, e]] = [...(await inst.ctx.storage.list({ prefix: OUTBOX_PREFIX })).entries()] as [string, OutboxEntry][];
+  const moved = { ...e, ...patch };
+  await inst.ctx.storage.delete(key);
+  await inst.ctx.storage.put(keyAt(moved.next), moved);
+});
+
+/** Put `n` entries due at `at` straight into storage, keyed as `prefix` keys them (records not needed: never due). */
+const putMany = (v: string, n: number, at: number, key: (i: number) => string) => inDO(v, async (inst) => {
+  for (let i = 0; i < n; i += 128) {
+    const page: Record<string, OutboxEntry> = {};
+    for (let j = i; j < Math.min(n, i + 128); j++) page[key(j)] = { kind: "notice", id: `future-${j}`, for: "user-alice", due: at, attempts: 0, next: at };
+    await inst.ctx.storage.put(page);
+  }
+});
 
 /** Run the drain once, now, as the alarm does. */
 const drain = (v: string) => inDO(v, async (inst) => {
@@ -170,26 +189,21 @@ describe("the drain", () => {
     });
     const before = Date.now();
     const next = await drain(v);
-    let [[, entry]] = await outbox(v);
+    let [[key, entry]] = await outbox(v);
     expect(entry).toMatchObject({ id: made.id, attempts: 1 });
     expect(entry!.next).toBeGreaterThanOrEqual(before + RETRY_DELAYS_MS[0]);
+    expect(key.startsWith(keyAt(entry!.next, ""))).toBe(true); // re-keyed at its new time
     expect(next).toBe(entry!.next);
     // a sender that can't be reached is a retry too
     c.answer = async () => {
       throw new Error("unreachable");
     };
-    await inDO(v, async (inst) => {
-      const [[key, e]] = [...(await inst.ctx.storage.list({ prefix: OUTBOX_PREFIX })).entries()] as [string, OutboxEntry][];
-      await inst.ctx.storage.put(key, { ...e, next: Date.now() });
-    });
+    await moveOnly(v, { next: Date.now() });
     await drain(v);
     [[, entry]] = await outbox(v);
     expect(entry!.attempts).toBe(2);
     // after the fourth retry, the entry is dropped
-    await inDO(v, async (inst) => {
-      const [[key, e]] = [...(await inst.ctx.storage.list({ prefix: OUTBOX_PREFIX })).entries()] as [string, OutboxEntry][];
-      await inst.ctx.storage.put(key, { ...e, attempts: RETRY_DELAYS_MS.length, next: Date.now() });
-    });
+    await moveOnly(v, { attempts: RETRY_DELAYS_MS.length, next: Date.now() });
     expect(await drain(v)).toBeNull();
     expect(await outbox(v)).toEqual([]);
   });
@@ -228,6 +242,106 @@ describe("the drain", () => {
     await notify(v, t, { title: "No binding" });
     await drain(v); // testPushSender = null, as a worker with no PUSH binding
     expect(await outbox(v)).toEqual([]);
+  });
+});
+
+describe("due order (T-668 S2-F1): entries due later never hold back one due now", () => {
+  const MONTH = 30 * 24 * 60 * 60_000;
+
+  it("1,200 reminders a month out, then one notice now: the next drain sends it, and the alarm is armed for the month", async () => {
+    const { v, t } = await heldVault("pob-starve");
+    const written = Date.now() - 60_000;
+    const later = written + MONTH;
+    // queued a minute ago through the outbox's own enqueue, as a write a minute ago would have
+    await inDO(v, async (inst) => {
+      for (let i = 0; i < 1200; i++) {
+        enqueueNotification(inst.ctx.storage, { kind: "notice", id: `future-${i}`, for: "user-alice", deliverAt: new Date(later).toISOString() } as never, written);
+      }
+      await inst.ctx.storage.get("flush"); // the puts above are queued; a read waits behind them
+    });
+    expect((await outbox(v)).length).toBe(1200);
+    const made = await notify(v, t, { title: "Now, not next month" });
+    const c = capture();
+    await inDO(v, async (inst) => void (inst.testPushSender = c));
+    expect(await drain(v)).toBe(later);
+    expect(c.calls.length).toBe(1);
+    expect(c.calls[0]!.events.map((e) => e.id)).toEqual([made.id]);
+    const left = await outbox(v);
+    expect(left.length).toBe(1200);
+    expect(left.every(([, e]) => e.next === later)).toBe(true);
+  });
+
+  it("a retry moves to its new time and never holds back an entry due before it", async () => {
+    const { v, t } = await heldVault("pob-retry-order");
+    const a = await notify(v, t, { title: "A, refused once" });
+    const c = capture();
+    c.answer = async (events) => ({ pushing: true, results: events.map((e) => ({ id: e.id, kind: e.kind, retry: e.id === a.id })) });
+    await inDO(v, async (inst) => void (inst.testPushSender = c));
+    await drain(v);
+    const [[aKey, aEntry]] = await outbox(v);
+    expect(aEntry).toMatchObject({ id: a.id, attempts: 1 });
+    expect(aKey.startsWith(keyAt(aEntry.next, ""))).toBe(true);
+    const b = await notify(v, t, { title: "B, due now" });
+    const next = await drain(v);
+    expect(c.calls.length).toBe(2);
+    expect(c.calls[1]!.events.map((e) => e.id)).toEqual([b.id]); // A is not due yet, B goes past it
+    expect(next).toBe(aEntry.next);
+    expect((await outbox(v)).map(([, e]) => e.id)).toEqual([a.id]);
+  });
+
+  it("keys written before (by write time, `push:out:`) move into due order on the next drain; a notice behind 1,100 of them still goes", async () => {
+    const { v, t } = await heldVault("pob-legacy");
+    const made = await notify(v, t, { title: "Queued before the upgrade" });
+    const later = Date.now() + MONTH;
+    const writtenAt = (ms: number, n: number) => `${LEGACY_OUTBOX_PREFIX}${String(ms).padStart(15, "0")}:${String(n).padStart(6, "0")}`;
+    // the old layout: 1,100 future reminders written first, the notice due now written after them
+    const t0 = Date.now() - 60_000;
+    await putMany(v, 1100, later, (i) => writtenAt(t0, i));
+    await inDO(v, async (inst) => {
+      const [[key, e]] = [...(await inst.ctx.storage.list({ prefix: OUTBOX_PREFIX })).entries()] as [string, OutboxEntry][];
+      await inst.ctx.storage.delete(key);
+      await inst.ctx.storage.put(writtenAt(t0 + 1, 0), e);
+    });
+    // before the drain, the vault reads as due now, so its alarm wakes it to move them
+    expect(await inDO(v, async (inst) => {
+      await inst.ctx.storage.deleteAlarm();
+      inst.pushDraining = false;
+      await inst.rearmFromPending(v, false, 0);
+      inst.pushDraining = true;
+      return inst.ctx.storage.getAlarm();
+    })).toBeLessThanOrEqual(Date.now());
+    const c = capture();
+    await inDO(v, async (inst) => void (inst.testPushSender = c));
+    expect(await drain(v)).toBe(later);
+    expect(c.calls.length).toBe(1);
+    expect(c.calls[0]!.events.map((e) => e.id)).toEqual([made.id]);
+    expect(await inDO(v, async (inst) => (await inst.ctx.storage.list({ prefix: LEGACY_OUTBOX_PREFIX })).size)).toBe(0);
+    const left = await outbox(v);
+    expect(left.length).toBe(1100);
+    expect(left.every(([k, e]) => k.startsWith(keyAt(later, "")) && e.next === later)).toBe(true);
+  });
+
+  it("two reminders for the same time, queued by two lives of the object (the counter starts again), are two entries", async () => {
+    const { v } = await heldVault("pob-restart");
+    const at = new Date(Date.now() + MONTH).toISOString();
+    await inDO(v, async (inst) => {
+      resetKeyCounterForTest();
+      enqueueNotification(inst.ctx.storage, { kind: "notice", id: "first-life", for: "user-alice", deliverAt: at } as never, Date.now() - 60_000);
+      resetKeyCounterForTest(); // evicted, then woken in a fresh isolate
+      enqueueNotification(inst.ctx.storage, { kind: "notice", id: "second-life", for: "user-alice", deliverAt: at } as never);
+      await inst.ctx.storage.get("flush");
+    });
+    expect((await outbox(v)).map(([, e]) => e.id)).toEqual(["first-life", "second-life"]);
+  });
+
+  it("an import empties both kinds of key, however many there are", async () => {
+    const { v } = await heldVault("pob-clear");
+    const later = Date.now() + MONTH;
+    await putMany(v, 300, later, (i) => keyAt(later, String(i).padStart(6, "0")));
+    await putMany(v, 300, later, (i) => `${LEGACY_OUTBOX_PREFIX}${String(Date.now()).padStart(15, "0")}:${String(i).padStart(6, "0")}`);
+    expect(await inDO(v, async (inst) => clearOutbox(inst.ctx.storage))).toBe(600);
+    expect(await outbox(v)).toEqual([]);
+    expect(await inDO(v, async (inst) => (await inst.ctx.storage.list({ prefix: LEGACY_OUTBOX_PREFIX })).size)).toBe(0);
   });
 });
 
@@ -279,7 +393,7 @@ describe("the end-of-wake re-arm", () => {
       // a write lands while the wake is busy after its drain (a transcription, the embeddings)
       inst.drainPushOutbox = async (name: string) => {
         const r = await real(name);
-        await inst.ctx.storage.put(`${OUTBOX_PREFIX}${String(Date.now()).padStart(15, "0")}:999999`, { kind: "notice", id: "later", for: "user-alice", due: at, attempts: 0, next: at });
+        await inst.ctx.storage.put(keyAt(at), { kind: "notice", id: "later", for: "user-alice", due: at, attempts: 0, next: at });
         return r;
       };
       await inst.alarm();
