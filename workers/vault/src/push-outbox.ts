@@ -1,6 +1,6 @@
 /**
  * The vault's notification outbox on Cloud (T-668 3.1, plan §4.1): one key per entry in the DO's key-value storage,
- * `push:due:<next>:<n>`, so the vault's SQLite keeps the tables it had (CR:116; the box keeps a table instead).
+ * `push:due:<next>:<written>:<n>`, so the vault's SQLite keeps the tables it had (CR:116; the box keeps a table instead).
  *
  * KEYED BY WHEN IT IS NEXT DUE (T-668 S2-F1). The key starts with the entry's `next` (zero-padded ms), so the DO's
  * ordered key list is the queue: the first key is the earliest entry ({@link earliestDue} reads one key), and the
@@ -72,10 +72,20 @@ let counter = 0;
 
 const pad = (ms: number): string => String(Math.max(0, Math.floor(ms))).padStart(15, "0");
 
-/** The entry's key: when it is next due, then a counter, so keys sort in due order. Never a caller's value. */
-function entryKey(next: number): string {
+/**
+ * The entry's key: when it is next due, then when it was written, then a counter, so keys sort in due order (and in
+ * write order within one due time). Never a caller's value. The write time keeps keys apart across a restart, when
+ * the counter starts again at 0: two reminders for the same minute, queued by two lives of the object, never share a
+ * key (a shared key would overwrite one).
+ */
+function entryKey(next: number, now = Date.now()): string {
   counter = (counter + 1) % 1_000_000;
-  return `${OUTBOX_PREFIX}${pad(next)}:${String(counter).padStart(6, "0")}`;
+  return `${OUTBOX_PREFIX}${pad(next)}:${pad(now)}:${String(counter).padStart(6, "0")}`;
+}
+
+/** Tests only: the counter as a fresh isolate starts it. */
+export function resetKeyCounterForTest(): void {
+  counter = 0;
 }
 
 /**
@@ -91,7 +101,7 @@ export function enqueueNotification(storage: OutboxStorage, ev: NotificationEven
     if (Number.isFinite(at) && at > now) due = at;
   }
   const entry: OutboxEntry = { kind: ev.kind, id: ev.id, for: ev.for, due, attempts: 0, next: due };
-  const key = entryKey(due);
+  const key = entryKey(due, now);
   void storage.put(key, entry).catch(() => {});
   return due;
 }
@@ -114,7 +124,11 @@ export async function migrateLegacy(storage: OutboxStorage): Promise<number> {
     const page = await storage.list<OutboxEntry>({ prefix: LEGACY_OUTBOX_PREFIX, limit: PAGE });
     if (page.size === 0) return moved;
     const put: Record<string, OutboxEntry> = {};
-    for (const e of page.values()) put[entryKey(Number.isFinite(e?.next) ? e.next : 0)] = e;
+    for (const e of page.values()) {
+      // An entry without a usable time is due now: the drain sends or drops it.
+      const next = Number.isFinite(e?.next) ? e.next : 0;
+      put[entryKey(next)] = { ...e, next };
+    }
     await Promise.all([storage.put(put), storage.delete([...page.keys()])]);
     moved += page.size;
   }
@@ -259,7 +273,7 @@ export async function drainOutbox(deps: DrainDeps): Promise<DrainResult> {
         continue;
       }
       // A retry moves to the key of its new time; its old key is deleted in the same write, below.
-      later[entryKey(now + delay)] = { ...h.entry, attempts, next: now + delay };
+      later[entryKey(now + delay, now)] = { ...h.entry, attempts, next: now + delay };
       drop.push(h.key);
       out.retried++;
     }

@@ -12,7 +12,7 @@ import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
 import { toTar } from "../src/export.ts";
-import { clearOutbox, enqueueNotification, LEGACY_OUTBOX_PREFIX, OUTBOX_PREFIX, RETRY_DELAYS_MS, type OutboxEntry, type PushSender } from "../src/push-outbox.ts";
+import { clearOutbox, enqueueNotification, LEGACY_OUTBOX_PREFIX, OUTBOX_PREFIX, resetKeyCounterForTest, RETRY_DELAYS_MS, type OutboxEntry, type PushSender } from "../src/push-outbox.ts";
 import { base, freshVault, mintToken, OP } from "./helpers.ts";
 
 const NT = "parachute/notification";
@@ -319,6 +319,19 @@ describe("due order (T-668 S2-F1): entries due later never hold back one due now
     const left = await outbox(v);
     expect(left.length).toBe(1100);
     expect(left.every(([k, e]) => k.startsWith(keyAt(later, "")) && e.next === later)).toBe(true);
+  });
+
+  it("two reminders for the same time, queued by two lives of the object (the counter starts again), are two entries", async () => {
+    const { v } = await heldVault("pob-restart");
+    const at = new Date(Date.now() + MONTH).toISOString();
+    await inDO(v, async (inst) => {
+      resetKeyCounterForTest();
+      enqueueNotification(inst.ctx.storage, { kind: "notice", id: "first-life", for: "user-alice", deliverAt: at } as never, Date.now() - 60_000);
+      resetKeyCounterForTest(); // evicted, then woken in a fresh isolate
+      enqueueNotification(inst.ctx.storage, { kind: "notice", id: "second-life", for: "user-alice", deliverAt: at } as never);
+      await inst.ctx.storage.get("flush");
+    });
+    expect((await outbox(v)).map(([, e]) => e.id)).toEqual(["first-life", "second-life"]);
   });
 
   it("an import empties both kinds of key, however many there are", async () => {
