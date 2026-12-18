@@ -45,11 +45,10 @@ EOF
   exit 1
 fi
 
-# packages/vault/package.json too: core's version.ts reads PARACHUTE_VERSION from it, and both workers say that version
-# (test-bun/core-version.test.ts holds workers/*/src/parachute-version.ts to it).
-if [ -n "$(git -C "$CORE_REPO" status --porcelain -- "$CORE_ENGINE_DIR" packages/vault/package.json)" ]; then
+# Core's version.ts reads packages/vault/core/package.json (inside $CORE_ENGINE_DIR, since core #305).
+if [ -n "$(git -C "$CORE_REPO" status --porcelain -- "$CORE_ENGINE_DIR")" ]; then
   echo "error: pinned parachute-core engine package has local modifications: $PACKAGE_DIR" >&2
-  git -C "$CORE_REPO" status --short -- "$CORE_ENGINE_DIR" packages/vault/package.json >&2
+  git -C "$CORE_REPO" status --short -- "$CORE_ENGINE_DIR" >&2
   exit 1
 fi
 
@@ -64,7 +63,7 @@ json_field() {
 
 # The engine and the workspace root are BOTH named @openparachute/core (and carry the same release version since
 # core #305); make sure the file: dep resolves to the engine library, not the workspace root / CLI program.
-if [ "$(cd "$PACKAGE_DIR" && pwd -P)" = "$(cd "$CORE_REPO" && pwd -P)" ]; then
+if [ "$(cd "$PACKAGE_DIR" && pwd -P)" = "$(cd "$CORE_REPO" && pwd -P)" ] || [ -n "$(json_field "$PACKAGE_DIR/package.json" workspaces)" ]; then
   echo "error: CORE_ENGINE_DIR points at the workspace root, not the engine package: $PACKAGE_DIR" >&2
   exit 1
 fi

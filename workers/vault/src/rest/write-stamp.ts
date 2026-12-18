@@ -30,6 +30,7 @@ function stampsWriter(method: string, apiPath: string): boolean {
 export function restWriteStamp(req: Request, apiPath: string, auth: AuthResult): { by: string | null } | { refusal: Response } {
   const supplied = req.headers.get(ON_BEHALF_HEADER) ?? undefined;
   const r = resolveBy(supplied, auth.acts_for ?? null, auth.actor, "rest");
+  // The engine's json: the refusal names its fix page in `docs`, as a box's restWriteStamp does (T-797).
   const refuse = (status: number, body: Record<string, unknown>) => ({ refusal: json({ error: body.message, ...body }, status) });
   if ("refusal" in r) return refuse(r.refusal.status, { ...r.refusal });
   if (supplied !== undefined && !stampsWriter(req.method, apiPath)) {
@@ -46,11 +47,11 @@ export function restWriteStamp(req: Request, apiPath: string, auth: AuthResult):
 /** The MCP endpoint never reads the REST header, so it is refused rather than dropped (the box's dispatchScopedMcp). */
 export function mcpHeaderRefusal(req: Request): Response | null {
   if (!req.headers.has(ON_BEHALF_HEADER)) return null;
-  return json({
+  return Response.json({
     error: `${ON_BEHALF_HEADER} is the REST header; on MCP, pass on_behalf_of on the write tool (shown to a key the vault's owner let write on behalf of others). Nothing was done.`,
     error_type: "on_behalf_not_recorded",
     field: ON_BEHALF_HEADER,
-  }, 400);
+  }, { status: 400 });
 }
 
 /** The MCP tools whose writes carry the write stamp, by the action that writes (manage-types: only rename does). */

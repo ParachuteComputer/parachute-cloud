@@ -80,8 +80,9 @@ describe("engine pin (parachute-core)", () => {
     expect(result.stderr.toString()).toContain("engine package has local modifications");
   });
 
-  // The parachute-core workspace root is ALSO named @openparachute/core (the CLI program). A pin that points the
-  // engine dir at the root, or at the vault server package, must not pass.
+  // The parachute-core workspace root is ALSO named @openparachute/core (the CLI program), and since core #305 carries
+  // the same release version as the engine. A pin that points the engine dir at the root, or at the vault server
+  // package, must not pass.
   test("refuses an engine dir that is the workspace root (same npm name, wrong package)", () => {
     const result = runHelper(pinnedCoreClone("cloud-core-root-"), sourceFileWith({ CORE_ENGINE_DIR: "." }));
     expect(result.exitCode).not.toBe(0);

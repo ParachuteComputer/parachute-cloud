@@ -64,9 +64,9 @@ import { handleRecordsRest } from "@openparachute/core/src/rest/records.js";
 import { handleApiBrief } from "@openparachute/core/src/rest/api-brief.js";
 import { json, setRestDocs } from "@openparachute/core/src/rest/json.js";
 import { notesDeprecationHeaders, recordsRoute, type RecordsRoute } from "@openparachute/core/src/rest-records.js";
-import { NO_PRIVATE_TAGS, scopeQueryParams, tagScopeFor } from "./cloud-scope.js";
+import { isTagScoped, NO_PRIVATE_TAGS, scopeQueryParams, tagScopeFor } from "./cloud-scope.js";
 import { createCloudDoorHost } from "./cloud-door-host.js";
-import { appletWriteRefusal } from "./rest/applet-refusal.js";
+import { appletWriteRefusal, skillWriteRefusal } from "./rest/applet-refusal.js";
 import type { ProviderAvailability as TranscriptionAvailability } from "@openparachute/core/src/transcription/provider.js";
 import { handleView, VIEW_PATH, viewMethodNotAllowed, viewNotFound } from "./view.js";
 import { normalizePath } from "@openparachute/core/src/paths.js";
@@ -1754,7 +1754,7 @@ export class VaultDO extends DurableObject {
       // tag-scoped key may change no type. The engine's rule from T-797 H4 (core routing.ts `typeWriteShort`, on core
       // as the box names it at this pin), so a read key learns what it lacks (T-592 F5).
       const typeWriteShort = records?.kind === "types" && isTagSchemaMutation(request.method, apiPath) &&
-        !hasScopeForVault(auth.scopes, vaultName, "write") && auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0);
+        !hasScopeForVault(auth.scopes, vaultName, "write") && auth.member !== true && !isTagScoped(auth.scoped_tags);
       return { refusal: insufficientScope(typeWriteShort ? "write" : requiredVerb, vaultName, auth.scopes, { typeWriteShort }) };
     }
     return { requiredVerb, typeWriteOnly, isReadOnlyPost, isDeletedList };
@@ -1834,7 +1834,7 @@ export class VaultDO extends DurableObject {
     if (!apiPath.startsWith("/internal/") && requiredVerb !== "read" && request.method !== "GET" && !platform) await this.markWritten();
 
     const isAdmin = hasScopeForVault(auth.scopes, vaultName, "admin");
-    const isScoped = !!(auth.scoped_tags && auth.scoped_tags.length > 0);
+    const isScoped = isTagScoped(auth.scoped_tags);
     const writeVisible = buildNoteVisibility(this.store.db, scope.allowed, scope.raw, scope.skillsPin);
     const writeCtx: WriteCtx = {
       actor: stamp.by,
@@ -4186,15 +4186,7 @@ export class VaultDO extends DurableObject {
       return note;
     };
 
-    const skillForbidden = () =>
-      json(
-        {
-          error: "Forbidden",
-          error_type: "skill_needs_admin",
-          message: "Adding an attachment to a skill requires admin permission on this vault.",
-        },
-        403,
-      );
+    const skillForbidden = () => skillWriteRefusal("add an attachment to a skill");
     const appletForbidden = () => appletWriteRefusal("add an attachment to an applet", scope.raw !== null);
 
     // 1. POST /api/attachments/staged — Call 1 of Claude io.modelcontextprotocol/files upload.
@@ -4440,14 +4432,7 @@ export class VaultDO extends DurableObject {
         if (gated) return drop(gated);
         // Fail-closed K0 skillAuthority: both mint-time and live finalize-time callers must have admin standing for skills/applets.
         if (!allowsSkillWrite(effectiveSkillAuthority)) {
-          if (isSkillTags(note.tags, skillTypeNames(this.store.db))) {
-            return drop(
-              json(
-                { error: "Forbidden", error_type: "skill_needs_admin", message: "Adding an attachment to a skill requires admin permission on this vault." },
-                403,
-              ),
-            );
-          }
+          if (isSkillTags(note.tags, skillTypeNames(this.store.db))) return drop(skillForbidden());
           if (hasAppletType(note.tags)) return drop(appletForbidden());
         }
         // The vault may have closed while the digest ran: nothing lands after the close (refuseLateWrite drops the bytes).
@@ -4504,9 +4489,7 @@ export class VaultDO extends DurableObject {
         }
         // Not written: registerUpload already deleted the bytes.
         this.attachmentTickets.deleteStaged(ticketId);
-        if (e && e.code === "SKILL_NEEDS_ADMIN") {
-          return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
-        }
+        if (e && e.code === "SKILL_NEEDS_ADMIN") return skillWriteRefusal(e);
         if (e && e.code === "APPLET_NEEDS_ADMIN") return appletForbidden();
         throw e;
       }
@@ -4723,9 +4706,7 @@ export class VaultDO extends DurableObject {
       try {
         attachment = await registerUpload(ticket, relativePath, actualSize, key, uploadStoreDeps);
       } catch (e: any) {
-        if (e && e.code === "SKILL_NEEDS_ADMIN") {
-          return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
-        }
+        if (e && e.code === "SKILL_NEEDS_ADMIN") return skillWriteRefusal(e);
         if (e && e.code === "APPLET_NEEDS_ADMIN") return appletForbidden();
         throw e;
       }
@@ -6795,12 +6776,7 @@ export class VaultDO extends DurableObject {
     const noteIsSkill = isSkillTags(note.tags, skillTypeNames(this.store.db));
     const noteIsApplet = hasAppletType(note.tags);
     if (!allowsSkillWrite(callerSkillAuthority)) {
-      if (noteIsSkill) {
-        return json(
-          { error: "Forbidden", error_type: "skill_needs_admin", message: "Writing a transcript on a skill requires admin permission on this vault." },
-          403,
-        );
-      }
+      if (noteIsSkill) return skillWriteRefusal("update a transcript on a skill");
       if (noteIsApplet) return appletWriteRefusal("update a transcript on an applet", scope.raw !== null);
     }
 

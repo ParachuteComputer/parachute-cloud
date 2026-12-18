@@ -819,14 +819,15 @@ export async function authenticateVaultRequest(
 
   if (result.reason === "vault_scope_mismatch") {
     return {
-      error: json(
+      // Byte for byte a box's (core packages/vault/src/auth.ts: no `docs`); it also answers the MCP door.
+      error: Response.json(
         {
           error: "Forbidden",
           error_type: "vault_scope_mismatch",
           message: `token's vault_scope (${result.vaultScope.join(", ")}) does not include the requested vault '${vaultName}'`,
           required_vault: vaultName,
         },
-        403,
+        { status: 403 },
       ),
     };
   }
@@ -835,8 +836,11 @@ export async function authenticateVaultRequest(
   // box's admin-only routes name admin there; this names the method's verb. Only the scope named differs, and no
   // mint path makes such a token.)
   if (result.reason === "insufficient_scope") {
-    const mcp = /\/mcp(\/|$)/.test(new URL(req.url).pathname);
-    return { error: insufficientScope(mcp ? "read" : verbForMethod(req.method), vaultName, result.scopes) };
+    // The MCP door itself (the DO sees /vault/<v>/mcp; the router rewrites a root /mcp there), never a REST path with a
+    // segment named mcp (a note id, a type).
+    const mcp = /^(\/vault\/[^/]+)?\/mcp(\/|$)/.test(new URL(req.url).pathname);
+    // On MCP without `docs` or `hint`, as a box's MCP door answers it; on REST with them, as a box's route gate does (T-797).
+    return { error: insufficientScope(mcp ? "read" : verbForMethod(req.method), vaultName, result.scopes, { docs: !mcp }) };
   }
   return unauthorized(result.message);
 }
@@ -853,31 +857,35 @@ export function vaultVerbRank(scopes: string[], vaultName: string): number {
   return -1;
 }
 
-/** Insufficient-scope 403 envelope (parachute-vault HTTP_API.md, T-797 M6/H4). */
+/**
+ * Insufficient-scope 403 envelope (parachute-vault HTTP_API.md, T-797 M6/H4). On REST it names its fix page in `docs`
+ * and what to do next in `hint`, as a box's route gate does (core routing.ts); `docs: false` gives the bare body a
+ * box's MCP door sends.
+ */
 export function insufficientScope(
   requiredVerb: VaultVerb,
   vaultName: string,
   granted: string[],
-  { typeWriteShort = false, hint: withHint = true }: { typeWriteShort?: boolean; hint?: boolean } = {},
+  { typeWriteShort = false, hint: withHint = true, docs = true }: { typeWriteShort?: boolean; hint?: boolean; docs?: boolean } = {},
 ): Response {
   const broad = `vault:${requiredVerb}`;
-  const hint =
-    requiredVerb === "admin"
-      ? "this needs an admin key for this vault; ask the vault's owner for one, or for the change"
-      : typeWriteShort
-        ? "this needs a write key for this vault: it may define a type and add fields; changing an existing field's rules needs admin"
-        : `this needs a key with ${requiredVerb} on this vault; ask the vault's owner for one`;
-  return json(
-    {
-      error: "Forbidden",
-      error_type: "insufficient_scope",
-      message: `This endpoint requires the '${broad}' scope (or 'vault:${vaultName}:${requiredVerb}').`,
-      required_scope: broad,
-      granted_scopes: granted,
-      ...(withHint ? { hint } : {}),
-    },
-    403,
-  );
+  const body: Record<string, unknown> = {
+    error: "Forbidden",
+    error_type: "insufficient_scope",
+    message: `This endpoint requires the '${broad}' scope (or 'vault:${vaultName}:${requiredVerb}').`,
+    required_scope: broad,
+    granted_scopes: granted,
+  };
+  if (!docs) return Response.json(body, { status: 403 });
+  if (withHint) {
+    body.hint =
+      requiredVerb === "admin"
+        ? "this needs an admin key for this vault; ask the vault's owner for one, or for the change"
+        : typeWriteShort
+          ? "this needs a write key for this vault: it may define a type and add fields; changing an existing field's rules needs admin"
+          : `this needs a key with ${requiredVerb} on this vault; ask the vault's owner for one`;
+  }
+  return json(body, 403);
 }
 
 /**

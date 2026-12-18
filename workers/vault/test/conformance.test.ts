@@ -641,7 +641,34 @@ describe("auth matrix", () => {
     const token = await mintToken({ vault: v, scopes: `vault:${v}:read`, vaultScope: ["someone-else"] });
     const res = await SELF.fetch(`${base(v)}/api/notes`, { headers: { Authorization: `Bearer ${token}` } });
     expect(res.status).toBe(403);
-    expect((await res.json() as any).error_type).toBe("vault_scope_mismatch");
+    const body = (await res.json()) as any;
+    expect(body.error_type).toBe("vault_scope_mismatch");
+    // A box's refusal (core packages/vault/src/auth.ts) carries no `docs`; this one answers MCP too, so it stays the same.
+    expect(body.docs).toBeUndefined();
+  });
+
+  it("a token without read scope: insufficient_scope names its fix page on REST, not on MCP (as a box's doors do)", async () => {
+    const v = freshVault();
+    const token = await mintToken({ vault: v, scopes: "" });
+    const rest = await SELF.fetch(`${base(v)}/api/notes`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(rest.status).toBe(403);
+    const restBody = (await rest.json()) as any;
+    expect(restBody.docs).toMatch(/^http:\/\/127\.0\.0\.1:9\//);
+    expect(restBody.hint).toBe("this needs a key with read on this vault; ask the vault's owner for one");
+    // A REST path with a segment named mcp is still REST.
+    const restMcp = await SELF.fetch(`${base(v)}/api/notes/mcp`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(restMcp.status).toBe(403);
+    expect(((await restMcp.json()) as any).docs).toMatch(/^http:\/\/127\.0\.0\.1:9\//);
+    const mcp = await SELF.fetch(`${base(v)}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(mcp.status).toBe(403);
+    const body = (await mcp.json()) as any;
+    expect(body.error_type).toBe("insufficient_scope");
+    expect(body.docs).toBeUndefined();
+    expect(body.hint).toBeUndefined();
   });
 });
 

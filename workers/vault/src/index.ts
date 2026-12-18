@@ -26,6 +26,8 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name",
+  // As a box exposes them (core start-vault.ts), plus Cloud's X-Next-Cursor: a browser app reads the warnings on a
+  // misspelt parameter (T-797) and the /api/notes Deprecation + Link.
   "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, X-Next-Cursor, Deprecation, Link, X-Parachute-Warnings",
 };
 
