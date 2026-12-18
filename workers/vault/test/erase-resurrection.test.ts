@@ -202,12 +202,174 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
       expect(erase.status).toBe(200);
       await sleep(1100);
       // A third owner makes the name again: the second owner's token (from before the second erase) is refused.
+      // (Read storage + take nextSecond() because workerd doesn't advance Date.now() across setTimeout without I/O.)
+      const mark2 = await ctx.storage.get<number>(DESTROYED_AT_KEY);
+      const after = Math.max(nextSecond(), Math.floor((mark2 ?? 0) / 1000) + 1);
       const colder = coldWake(inst, ctx);
-      expect((await colder.fetch(req(v, "/api/internal/bare", await firstParty(v), { method: "POST" }))).status).toBe(200);
-      const third = await person(v, "owner-c");
+      expect((await colder.fetch(req(v, "/api/internal/bare", await firstParty(v, after), { method: "POST" }))).status).toBe(200);
+      const third = await person(v, "owner-c", after);
       expect((await write(colder, v, third, "the third owner's note")).status).toBe(201);
       expect((await read(colder, v, second)).status).toBe(401);
       expect((await write(colder, v, second, "into someone else's vault")).status).toBe(401);
+    });
+  });
+
+  it("refuses pre-erase /api/internal/bare, /member-cut, and /handover-cut on a cold wake without writing KV keys, keeping destroy retry and Owner B reclaim working", async () => {
+    const v = freshVault("erase-internal");
+    const preSec = Math.floor(Date.now() / 1000) - 5;
+    const oldOwner = await person(v, "owner-a", preSec);
+    const preFirstParty = await mintToken({
+      vault: v,
+      scopes: `vault:${v}:admin`,
+      vaultScope: [v],
+      clientId: FIRST_PARTY_CLIENT_ID,
+      sub: "owner-a",
+      issuedAt: preSec,
+    });
+    expect((await write(SELF, v, oldOwner, "before the erase")).status).toBe(201);
+    await destroy(v);
+
+    // Warm: all three early-dispatched internal routes answer 410.
+    const nowIso = new Date().toISOString();
+    expect((await SELF.fetch(req(v, "/api/internal/bare", preFirstParty, { method: "POST" }))).status).toBe(410);
+    expect(
+      (
+        await SELF.fetch(
+          req(v, "/api/internal/member-cut", preFirstParty, {
+            method: "POST",
+            body: JSON.stringify({ subject: "owner-b", barred: true, at: nowIso }),
+          }),
+        )
+      ).status,
+    ).toBe(410);
+    expect(
+      (
+        await SELF.fetch(
+          req(v, "/api/internal/handover-cut", preFirstParty, {
+            method: "POST",
+            body: JSON.stringify({ from: "owner-b", to: "owner-a", at: nowIso }),
+          }),
+        )
+      ).status,
+    ).toBe(410);
+
+    await runInDurableObject(stubFor(v), async (inst, ctx) => {
+      const cold = coldWake(inst, ctx);
+      const markBefore = await ctx.storage.get<number>(DESTROYED_AT_KEY);
+      expect(typeof markBefore).toBe("number");
+
+      // Cold wake: pre-erase first-party tokens are refused 401 on all three routes and write nothing to storage.
+      expect((await cold.fetch(req(v, "/api/internal/bare", preFirstParty, { method: "POST" }))).status).toBe(401);
+      expect(
+        (
+          await cold.fetch(
+            req(v, "/api/internal/member-cut", preFirstParty, {
+              method: "POST",
+              body: JSON.stringify({ subject: "owner-b", barred: true, at: nowIso }),
+            }),
+          )
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await cold.fetch(
+            req(v, "/api/internal/handover-cut", preFirstParty, {
+              method: "POST",
+              body: JSON.stringify({ from: "owner-b", to: "owner-a", at: nowIso }),
+            }),
+          )
+        ).status,
+      ).toBe(401);
+      expect(await storageOf(ctx)).toEqual({ kv: [DESTROYED_AT_KEY], tables: [] });
+
+      // /api/internal/destroy retry with the pre-erase token still succeeds (200) because storage holds only the mark.
+      const retryDestroy = await cold.fetch(
+        req(v, "/api/internal/destroy", preFirstParty, { method: "POST", body: JSON.stringify({ confirm: v }) }),
+      );
+      expect(retryDestroy.status).toBe(200);
+      expect(await storageOf(ctx)).toEqual({ kv: [DESTROYED_AT_KEY], tables: [] });
+      expect(await ctx.storage.get<number>(DESTROYED_AT_KEY)).toBe(markBefore);
+
+      // Reclaim on a fresh cold wake: Owner B creates and uses the vault cleanly with post-erase tokens.
+      const reclaimed = coldWake(inst, ctx);
+      const after = nextSecond();
+      const postFirstPartyB = await mintToken({
+        vault: v,
+        scopes: `vault:${v}:admin`,
+        vaultScope: [v],
+        clientId: FIRST_PARTY_CLIENT_ID,
+        sub: "owner-b",
+        issuedAt: after,
+      });
+      expect((await reclaimed.fetch(req(v, "/api/internal/bare", postFirstPartyB, { method: "POST" }))).status).toBe(200);
+      const ownerB = await person(v, "owner-b", after);
+      expect((await write(reclaimed, v, ownerB, "owner-b note")).status).toBe(201);
+
+      // Stale pre-erase cuts still cannot poison Owner B's reclaimed vault.
+      expect(
+        (
+          await reclaimed.fetch(
+            req(v, "/api/internal/member-cut", preFirstParty, {
+              method: "POST",
+              body: JSON.stringify({ subject: "owner-b", barred: true, at: new Date().toISOString() }),
+            }),
+          )
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await reclaimed.fetch(
+            req(v, "/api/internal/handover-cut", preFirstParty, {
+              method: "POST",
+              body: JSON.stringify({ from: "owner-b", to: "owner-a", at: new Date().toISOString() }),
+            }),
+          )
+        ).status,
+      ).toBe(401);
+      expect((await read(reclaimed, v, ownerB)).status).toBe(200);
+
+      // Legitimate post-erase handover and hand-back on the reclaimed vault still work.
+      const postFirstPartyC = await mintToken({
+        vault: v,
+        scopes: `vault:${v}:admin`,
+        vaultScope: [v],
+        clientId: FIRST_PARTY_CLIENT_ID,
+        sub: "owner-c",
+        issuedAt: after,
+      });
+      const tHand = new Date(after * 1000).toISOString();
+      expect(
+        (
+          await reclaimed.fetch(
+            req(v, "/api/internal/handover-cut", postFirstPartyC, {
+              method: "POST",
+              body: JSON.stringify({ from: "owner-b", to: "owner-c", at: tHand }),
+            }),
+          )
+        ).status,
+      ).toBe(200);
+      expect((await read(reclaimed, v, ownerB)).status).toBe(401);
+      // Hand back to owner-b (currently barred in owner_cuts, but post-erase): handover-cut must still allow it.
+      const tBack = new Date((after + 1) * 1000).toISOString();
+      const postBackB = await mintToken({
+        vault: v,
+        scopes: `vault:${v}:admin`,
+        vaultScope: [v],
+        clientId: FIRST_PARTY_CLIENT_ID,
+        sub: "owner-b",
+        issuedAt: after + 2,
+      });
+      expect(
+        (
+          await reclaimed.fetch(
+            req(v, "/api/internal/handover-cut", postBackB, {
+              method: "POST",
+              body: JSON.stringify({ from: "owner-c", to: "owner-b", at: tBack }),
+            }),
+          )
+        ).status,
+      ).toBe(200);
+      expect((await read(reclaimed, v, await person(v, "owner-b", after + 2))).status).toBe(200);
     });
   });
 });

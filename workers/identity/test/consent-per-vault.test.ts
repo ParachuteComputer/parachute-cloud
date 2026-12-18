@@ -473,7 +473,36 @@ describe("0-owned-vault collaborator consent with shared vault(s) (B2, T-592)", 
     return { userId, sessionId: await seedSession(userId), shared };
   }
 
-  test("0 owned + 1 shared (read-only AI cap): names the shared vault with 'read only', never says 'You don't have a vault yet', and submits cleanly", async () => {
+  test("0 owned + 1 shared (read-only collaborator): defaults access_verb to read and leaves vault_create unchecked (NEW-5)", async () => {
+    const c = await seedCollaborator({ can: "read", aiCan: "read" });
+    const { clientId } = await seedApprovedClient({ clientName: "Claude AI" });
+    const { challenge } = await makePkce();
+    const q = {
+      client_id: clientId,
+      redirect_uri: REDIRECT_URI,
+      response_type: "code",
+      scope: "account:vaults",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "s",
+    };
+    const html = await (await handleAuthorizeGet(db(), authorizeGetReq(q, c.sessionId), deps())).text();
+    expect(html).not.toContain("You don't have a vault yet");
+    expect(html).not.toContain('data-testid="account-vaults-none"');
+    expect(html).toContain('data-testid="account-vaults-shared-only"');
+    expect(html).toContain(`<strong>${c.shared}</strong> (read only)`);
+    expect(html).toContain('name="access_verb" value="read" checked');
+    expect(html).not.toContain('name="access_verb" value="write" checked');
+    expect(html).toContain('type="checkbox" name="vault_create" value="1">');
+    expect(html).not.toContain('name="vault_create" value="1" checked');
+
+    // Submitting as rendered grants ONLY wildcard read (no write, no vault-create).
+    const approved = await consent(c.sessionId, clientId, asRendered(html));
+    expect(approved.code, `${approved.status} ${approved.location}`).toBeTruthy();
+    expect((await redeem(approved)).scope).toBe(`account:${c.userId}:vaults:*:read`);
+  });
+
+  test("0 owned + 1 shared (read-only AI cap): names the shared vault with 'read only', defaults to read without vault_create, and still allows opting into write", async () => {
     const c = await seedCollaborator({ can: "write", aiCan: "read" });
     const { clientId } = await seedApprovedClient({ clientName: "ChatGPT" });
     const { challenge } = await makePkce();
@@ -491,25 +520,24 @@ describe("0-owned-vault collaborator consent with shared vault(s) (B2, T-592)", 
     expect(html).not.toContain('data-testid="account-vaults-none"');
     expect(html).toContain('data-testid="account-vaults-shared-only"');
     expect(html).toContain(`<strong>${c.shared}</strong> (read only)`);
-    expect(html).toContain('name="access_verb" value="read"');
-    expect(html).toContain('name="access_verb" value="write" checked');
+    expect(html).toContain('name="access_verb" value="read" checked');
+    expect(html).not.toContain('name="access_verb" value="write" checked');
+    expect(html).not.toContain('name="vault_create" value="1" checked');
     expect(html).toContain('value="deny"');
     expect(html).toContain('value="approve"');
 
-    // Submitting as rendered grants wildcard write + vault-create (effective shared access stays read-capped at runtime).
-    const approved = await consent(c.sessionId, clientId, asRendered(html));
-    expect(approved.code, `${approved.status} ${approved.location}`).toBeTruthy();
-    expect(sorted((await redeem(approved)).scope)).toEqual([
+    // Submitting as rendered grants ONLY wildcard read (no write, no vault-create).
+    const readDefault = await consent(c.sessionId, clientId, asRendered(html));
+    expect(readDefault.code, `${readDefault.status} ${readDefault.location}`).toBeTruthy();
+    expect((await redeem(readDefault)).scope).toBe(`account:${c.userId}:vaults:*:read`);
+
+    // Explicitly opting into Read & write and Create new vaults still grants both.
+    const optedIn = await consent(c.sessionId, clientId, { ...asRendered(html), access_verb: "write", vault_create: "1" });
+    expect(optedIn.code, `${optedIn.status} ${optedIn.location}`).toBeTruthy();
+    expect(sorted((await redeem(optedIn)).scope)).toEqual([
       `account:${c.userId}:vault-create`,
       `account:${c.userId}:vaults:*:write`,
     ]);
-
-    // Choosing Read only and unchecking Create new vaults grants ONLY wildcard read.
-    const form = asRendered(html);
-    delete form.vault_create;
-    const readOnly = await consent(c.sessionId, clientId, { ...form, access_verb: "read" });
-    expect(readOnly.code, `${readOnly.status} ${readOnly.location}`).toBeTruthy();
-    expect((await redeem(readOnly)).scope).toBe(`account:${c.userId}:vaults:*:read`);
 
     // Explicit Deny redirects with access_denied.
     const denied = await handleAuthorizePost(
@@ -521,7 +549,7 @@ describe("0-owned-vault collaborator consent with shared vault(s) (B2, T-592)", 
     expect(new URL(target!).searchParams.get("error")).toBe("access_denied");
   });
 
-  test("0 owned + 1 shared (AI write allowed): names the shared vault with 'up to read & write'", async () => {
+  test("0 owned + 1 shared (AI write allowed): names the shared vault with 'up to read & write' and keeps write + vault_create checked by default", async () => {
     const c = await seedCollaborator({ can: "write", aiCan: "write" });
     const { clientId } = await seedApprovedClient({ clientName: "Claude" });
     const { challenge } = await makePkce();
@@ -538,5 +566,15 @@ describe("0-owned-vault collaborator consent with shared vault(s) (B2, T-592)", 
     expect(html).not.toContain("You don't have a vault yet");
     expect(html).toContain('data-testid="account-vaults-shared-only"');
     expect(html).toContain(`<strong>${c.shared}</strong> (up to read &amp; write)`);
+    expect(html).toContain('name="access_verb" value="write" checked');
+    expect(html).not.toContain('name="access_verb" value="read" checked');
+    expect(html).toContain('name="vault_create" value="1" checked');
+
+    const approved = await consent(c.sessionId, clientId, asRendered(html));
+    expect(approved.code, `${approved.status} ${approved.location}`).toBeTruthy();
+    expect(sorted((await redeem(approved)).scope)).toEqual([
+      `account:${c.userId}:vault-create`,
+      `account:${c.userId}:vaults:*:write`,
+    ]);
   });
 });

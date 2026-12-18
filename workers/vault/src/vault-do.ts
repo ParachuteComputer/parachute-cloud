@@ -1238,6 +1238,12 @@ export class VaultDO extends DurableObject {
       if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
       // A destroyed instance (e.g. a failed bare create's undo, then a quick retry) stays gone, as everywhere else.
       if (this.destroyed) return json({ error: "Gone", error_type: "vault_destroyed" }, 410);
+      // After a cold wake `destroyed` is false and only the erase mark is left (T-668 P0-2): a token from before the
+      // erase must not plant the bare marker, which would make a later erase retry 401 (the name no longer holds only
+      // the mark). The next owner's token, minted after the erase, passes.
+      if (await this.appKeys.predatesErase(bareAuth)) {
+        return json({ error: "Unauthorized", message: "this token's account no longer owns this vault" }, 401);
+      }
       // Bare is allowed while nothing has been seeded: a vault never woken, or one only woken (seed pending,
       // e.g. by a stranger's request). A vault that was seeded, or written to, is refused and left as it is.
       const hasConfig = (await this.ctx.storage.get("config")) !== undefined;
@@ -1265,6 +1271,12 @@ export class VaultDO extends DurableObject {
       const memberForbidden = this.internalForbidden(memberAuth, vaultName);
       if (memberForbidden) return memberForbidden;
       if (this.destroyed) return json({ error: "Gone", error_type: "vault_destroyed" }, 410);
+      // Cold wake after erase (T-668 P0-2): a token from before the erase must not write `owner_cuts`, which would
+      // break an erase retry and could bar the next owner of the name. Only the erase check: the cut is minted for the
+      // current owner, who may still be marked barred while a hand-back's own cut is in flight.
+      if (await this.appKeys.predatesErase(memberAuth)) {
+        return json({ error: "Unauthorized", message: "this token's account no longer owns this vault" }, 401);
+      }
       return this.handleMemberCut(request, memberAuth.actor);
     }
     if (rest === "/api/internal/handover-cut") {
@@ -1273,6 +1285,11 @@ export class VaultDO extends DurableObject {
       const cutForbidden = this.internalForbidden(cutAuth, vaultName);
       if (cutForbidden) return cutForbidden;
       if (this.destroyed) return json({ error: "Gone", error_type: "vault_destroyed" }, 410);
+      // Cold wake after erase (T-668 P0-2): the erase check only (not `refuses`: a hand-back is minted for the
+      // returning owner, whom `owner_cuts` still bars), so a token from before the erase can't write `owner_cuts`.
+      if (await this.appKeys.predatesErase(cutAuth)) {
+        return json({ error: "Unauthorized", message: "this token's account no longer owns this vault" }, 401);
+      }
       return this.handleHandoverCut(request);
     }
     if (rest === "/api/internal/destroy") {
