@@ -15,7 +15,7 @@ export const HINT_TRANSITION_CONFLICT =
 export const HINT_SCHEMA_VALIDATION = "fix every field listed in `violations` and retry — none of this write was applied";
 /** On an update: the note keeps its path if none is given. */
 export const HINT_PATH_CONFLICT = "pass a different `path`, or omit it to leave the existing path unchanged";
-/** On a create (single or batch): with no path the vault assigns one. */
+/** On a create (single or batch): with no path the vault assigns one, or `if_exists` decides what to do (core #304). */
 export const HINT_PATH_CONFLICT_ON_CREATE =
   "pass a different `path`, omit it to let the vault assign one, or pass `if_exists`: ignore (keep the record), update (merge into it) or replace (overwrite it)";
 export const HINT_PRECONDITION =

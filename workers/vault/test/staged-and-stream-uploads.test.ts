@@ -355,6 +355,111 @@ describe("Vault DO staged uploads (Claude io.modelcontextprotocol/files)", () =>
     expect((await apiPost(v, admin, "/attachments/staged", file)).status).toBe(201);
   });
 
+  it("skill refusals on Cloud's attachment and transcript routes match Core's SkillWriteError wording", async () => {
+    const v = freshVault("stgskl");
+    await createNote(v, { content: "materialize" });
+    const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
+    const writer = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
+    const member = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read`, member: true });
+
+    const skill = (await (await apiPost(v, admin, "/notes", {
+      path: "Skills/AttachGuard",
+      content: "Rules",
+      tags: ["parachute/skill"],
+      metadata: { description: "s" },
+    })).json()) as any;
+    const ownerAtt = (await (await apiPost(v, admin, `/notes/${encodeURIComponent(skill.id)}/attachments`, {
+      path: "2026-01-01/audio.webm",
+      mimeType: "audio/webm",
+    })).json()) as any;
+
+    // Ground truth: Core's own REST attach route refusal for a skill.
+    const engineRes = await apiPost(v, writer, `/notes/${encodeURIComponent(skill.id)}/attachments`, {
+      path: "2026-01-01/a.txt",
+      mimeType: "text/plain",
+    });
+    expect(engineRes.status).toBe(403);
+    const engineSkill = (await engineRes.json()) as Record<string, unknown>;
+    expect(engineSkill.error).toBe("Forbidden");
+    expect(engineSkill.error_type).toBe("skill_needs_admin");
+    expect(engineSkill.message).toBe(
+      "Only an admin key can add an attachment to a skill: a skill is instructions every AI connected to this vault may follow.",
+    );
+    expect(typeof engineSkill.hint).toBe("string");
+    expect(String(engineSkill.hint)).toContain("admin key");
+
+    const file = { record: skill.id, filename: "a.txt", mime_type: "text/plain", size_bytes: 3 };
+    const same = async (r: Response, want: Record<string, unknown>, label: string) => {
+      expect(r.status, label).toBe(403);
+      expect(await r.json(), label).toEqual(want);
+    };
+
+    for (const [label, tok] of [["writer", writer], ["member", member]] as const) {
+      await same(await apiPost(v, tok, "/attachments/staged", file), engineSkill, `staged, ${label}`);
+      await same(await apiPost(v, tok, "/attachments/preflight", file), engineSkill, `preflight, ${label}`);
+      const streamRes = await SELF.fetch(`${base(v)}/api/attachments/stream`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tok}`,
+          "x-parachute-record": encodeURIComponent(skill.id),
+          "x-parachute-filename": encodeURIComponent("a.txt"),
+          "x-parachute-mime-type": "text/plain",
+          "content-length": "3",
+        },
+        body: new Uint8Array([1, 2, 3]),
+      });
+      await same(streamRes, engineSkill, `stream, ${label}`);
+
+      // Transcript PUT on a skill must also match Core's SkillWriteError("update a transcript on a skill") wording.
+      const trRes = await SELF.fetch(
+        `${base(v)}/api/notes/${encodeURIComponent(skill.id)}/attachments/${encodeURIComponent(ownerAtt.id)}/transcript`,
+        {
+          method: "PUT",
+          headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" },
+          body: JSON.stringify({ text: "hello" }),
+        },
+      );
+      expect(trRes.status, `transcript, ${label}`).toBe(403);
+      const trBody = (await trRes.json()) as Record<string, unknown>;
+      expect(trBody, `transcript, ${label}`).toEqual({
+        ...engineSkill,
+        message:
+          "Only an admin key can update a transcript on a skill: a skill is instructions every AI connected to this vault may follow.",
+      });
+    }
+
+    // Staged finalize race: staged while plain, promoted to skill before finalize.
+    const soonSkill = (await (await apiPost(v, admin, "/notes", { path: "Notes/SoonSkillFin", content: "plain" })).json()) as any;
+    const bytes = new Uint8Array([1, 2, 3]);
+    const stg = await apiPost(v, writer, "/attachments/staged", {
+      record: soonSkill.id,
+      filename: "late.txt",
+      mime_type: "text/plain",
+      size_bytes: bytes.byteLength,
+    });
+    expect(stg.status).toBe(201);
+    const { ticket_id, upload_path } = (await stg.json()) as { ticket_id: string; upload_path: string };
+    expect(
+      (
+        await SELF.fetch(`https://vault.test${upload_path}`, {
+          method: "PUT",
+          headers: { "content-type": "text/plain", "content-length": String(bytes.byteLength) },
+          body: bytes,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await SELF.fetch(`${base(v)}/api/notes/${encodeURIComponent(soonSkill.id)}`, {
+          method: "PATCH",
+          headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+          body: JSON.stringify({ tags: { add: ["parachute/skill"] }, metadata: { description: "promoted" }, force: true }),
+        })
+      ).status,
+    ).toBe(200);
+    await same(await apiPost(v, writer, `/attachments/staged/${ticket_id}/finalize`, {}), engineSkill, "finalize race");
+  });
+
   it("refuses active content extensions/MIME and Entry-tier / quota-exceeded vaults at stage time", async () => {
     const v = freshVault("stgpol");
     const note = await createNote(v, { content: "n" });

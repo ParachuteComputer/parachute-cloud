@@ -70,8 +70,8 @@ function coldWake(inst: unknown, ctx: DurableObjectState): Fetcher {
   return new VaultDO(ctx, (inst as { env: never }).env) as unknown as Fetcher;
 }
 
-const nextSecond = () => Math.floor(Date.now() / 1000) + 1;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const secBefore = (markMs: number) => Math.floor(markMs / 1000) - 1;
+const secAfter = (markMs: number) => Math.max(Math.floor(Date.now() / 1000) + 1, Math.floor(markMs / 1000) + 1);
 
 describe("T-592 S3-F1: a token from before an erase never brings the vault back", () => {
   it("refused warm (410) and on a cold wake (401), on REST and MCP, and nothing is written", async () => {
@@ -101,7 +101,7 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
       const markBefore = await ctx.storage.get<number>(DESTROYED_AT_KEY);
       expect(typeof markBefore).toBe("number");
       const again = await cold.fetch(
-        req(v, "/api/internal/destroy", await firstParty(v, Math.floor(Date.now() / 1000) - 1), {
+        req(v, "/api/internal/destroy", await firstParty(v, secBefore(markBefore!)), {
           method: "POST",
           body: JSON.stringify({ confirm: v }),
         }),
@@ -122,7 +122,8 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
     await runInDurableObject(stubFor(v), async (inst, ctx) => {
       // A minute later, someone else creates a vault of the same name: identity's bare create, then their own token.
       const cold = coldWake(inst, ctx);
-      const after = nextSecond();
+      const mark = (await ctx.storage.get<number>(DESTROYED_AT_KEY))!;
+      const after = secAfter(mark);
       const bare = await cold.fetch(req(v, "/api/internal/bare", await firstParty(v, after), { method: "POST" }));
       expect(bare.status).toBe(200);
       const newOwner = await person(v, "owner-b", after);
@@ -136,7 +137,7 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
       expect((await mcpList(cold, v, oldOwner)).status).toBe(401);
       // An erase the old owner's side started before can't destroy the new owner's vault either.
       const lateDestroy = await cold.fetch(
-        req(v, "/api/internal/destroy", await firstParty(v, Math.floor(Date.now() / 1000) - 1), {
+        req(v, "/api/internal/destroy", await firstParty(v, secBefore(mark)), {
           method: "POST",
           body: JSON.stringify({ confirm: v }),
         }),
@@ -162,19 +163,20 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
     await destroy(v);
     await runInDurableObject(stubFor(v), async (inst, ctx) => {
       const cold = coldWake(inst, ctx);
+      const mark = (await ctx.storage.get<number>(DESTROYED_AT_KEY))!;
       // The retry arrives while the name holds only the mark; its body is still on the way.
       let send!: ReadableStreamDefaultController<Uint8Array>;
       const body = new ReadableStream<Uint8Array>({ start: (c) => void (send = c) });
       const retry = cold.fetch(
         new Request(`${base(v)}/api/internal/destroy`, {
           method: "POST",
-          headers: { authorization: `Bearer ${await firstParty(v, Math.floor(Date.now() / 1000) - 1)}`, "content-type": "application/json" },
+          headers: { authorization: `Bearer ${await firstParty(v, secBefore(mark))}`, "content-type": "application/json" },
           body,
           duplex: "half",
         } as RequestInit),
       );
       // Meanwhile the next owner makes the name again and writes.
-      const after = nextSecond();
+      const after = secAfter(mark);
       expect((await cold.fetch(req(v, "/api/internal/bare", await firstParty(v, after), { method: "POST" }))).status).toBe(200);
       const newOwner = await person(v, "owner-b", after);
       expect((await write(cold, v, newOwner, "the new owner's note")).status).toBe(201);
@@ -191,20 +193,24 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
     const v = freshVault("untouched");
     expect((await write(SELF, v, await person(v, "owner-a"), "the first owner's note")).status).toBe(201);
     await destroy(v);
-    await sleep(1100);
-    // The next owner is given the name and a token, and never sends a request: storage still holds only the mark.
-    const second = await person(v, "owner-b");
     await runInDurableObject(stubFor(v), async (inst, ctx) => {
+      // Place the first erase 10s in the past so the test is immune to wall-clock jitter and workerd's
+      // non-advancing Date.now() across setTimeout without I/O.
+      const rawMark1 = (await ctx.storage.get<number>(DESTROYED_AT_KEY))!;
+      const mark1 = rawMark1 - 10_000;
+      await ctx.storage.put(DESTROYED_AT_KEY, mark1);
+      const mark1Sec = Math.floor(mark1 / 1000);
+      // The next owner is given the name and a token issued after mark1, and never sends a request: storage still holds only the mark.
+      const second = await person(v, "owner-b", mark1Sec + 2);
       const cold = coldWake(inst, ctx);
       const erase = await cold.fetch(
-        req(v, "/api/internal/destroy", await firstParty(v), { method: "POST", body: JSON.stringify({ confirm: v }) }),
+        req(v, "/api/internal/destroy", await firstParty(v, mark1Sec + 3), { method: "POST", body: JSON.stringify({ confirm: v }) }),
       );
       expect(erase.status).toBe(200);
-      await sleep(1100);
       // A third owner makes the name again: the second owner's token (from before the second erase) is refused.
-      // (Read storage + take nextSecond() because workerd doesn't advance Date.now() across setTimeout without I/O.)
-      const mark2 = await ctx.storage.get<number>(DESTROYED_AT_KEY);
-      const after = Math.max(nextSecond(), Math.floor((mark2 ?? 0) / 1000) + 1);
+      const mark2 = (await ctx.storage.get<number>(DESTROYED_AT_KEY))!;
+      expect(mark2).toBeGreaterThan(mark1);
+      const after = secAfter(mark2);
       const colder = coldWake(inst, ctx);
       expect((await colder.fetch(req(v, "/api/internal/bare", await firstParty(v, after), { method: "POST" }))).status).toBe(200);
       const third = await person(v, "owner-c", after);
@@ -292,7 +298,7 @@ describe("T-592 S3-F1: a token from before an erase never brings the vault back"
 
       // Reclaim on a fresh cold wake: Owner B creates and uses the vault cleanly with post-erase tokens.
       const reclaimed = coldWake(inst, ctx);
-      const after = nextSecond();
+      const after = secAfter(markBefore!);
       const postFirstPartyB = await mintToken({
         vault: v,
         scopes: `vault:${v}:admin`,

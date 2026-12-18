@@ -13,6 +13,7 @@
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
+import { DoAttachmentTicketProvider } from "../src/attachment-tickets.ts";
 import { r2Key } from "../src/rest/storage-constants.ts";
 import { base, createNote, freshVault, mintToken, op, OP, refused } from "./helpers.ts";
 
@@ -641,5 +642,115 @@ describe("attachment tickets — DO-storage provider (direct unit coverage)", ()
     expect(streamRes.status).toBe(201);
     const listed = (await (await op(v, `/api/notes/${note.id}/attachments`)).json()) as any[];
     expect(listed.map((a) => a.metadata?.original_name)).toContain("clip.png");
+  });
+
+  it("an empty-tag-list scope ([]) stays scoped (never elevated to unscoped) on ticket spend and REST scope gates", async () => {
+    const v = freshVault("tkempty");
+    const plain = await createNote(v, { content: "plain record", tags: ["work"] });
+    const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
+    const skill = (await (await SELF.fetch(`${base(v)}/api/notes`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ path: "Skills/EmptyScope", content: "Rules", tags: ["parachute/skill"], metadata: { description: "s" } }),
+    })).json()) as any;
+    const applet = (await (await SELF.fetch(`${base(v)}/api/notes`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ path: "Notes/EmptyApplet", content: "export default () => null;", tags: ["parachute/applet"], metadata: { contract: 2, slug: "empty-app", name: "Empty" } }),
+    })).json()) as any;
+
+    // Seed an attachment on the plain note so we can also test an empty-scope download ticket.
+    const seedBytes = new TextEncoder().encode("hello");
+    const seedMint = toolResult(
+      await callTool(v, "request-attachment-upload", {
+        note: plain.id,
+        filename: "seed.txt",
+        size_bytes: seedBytes.length,
+        mime_type: "text/plain",
+      }),
+    );
+    const seedSpend = await SELF.fetch(`https://vault.test${new URL(seedMint.url).pathname}`, {
+      method: "PUT",
+      headers: { "content-length": String(seedBytes.length), "content-type": "text/plain" },
+      body: seedBytes,
+    });
+    expect(seedSpend.status).toBe(201);
+    const seededAtt = (await seedSpend.json()) as { id: string };
+
+    // Persist upload tickets (for plain, skill, applet) and a download ticket with scopedTags: [] (empty allowlist).
+    const now = Date.now();
+    await runInDurableObject(doStub(v), async (_inst, ctx) => {
+      const provider = new DoAttachmentTicketProvider(ctx.storage);
+      for (const [id, noteId] of [
+        ["empty-up-plain", plain.id],
+        ["empty-up-skill", skill.id],
+        ["empty-up-applet", applet.id],
+      ] as const) {
+        await provider.put({
+          id,
+          kind: "upload",
+          vaultName: v,
+          createdAt: now,
+          expiresAt: now + 60_000,
+          noteId,
+          filename: "blocked.txt",
+          mimeType: "text/plain",
+          sizeBytes: 3,
+          scopedTags: [],
+          skillAuthority: "caller-may-not",
+        });
+      }
+      await provider.put({
+        id: "empty-down-plain",
+        kind: "download",
+        vaultName: v,
+        createdAt: now,
+        expiresAt: now + 60_000,
+        attachmentId: seededAtt.id,
+        scopedTags: [],
+      });
+    });
+
+    // Empty-tag-list upload tickets must all be refused (404), never treated as unscoped. (A regression guard: `[]` was
+    // already truthy on the ticket paths. The gate below is the part that was wrong before T-668.)
+    for (const id of ["empty-up-plain", "empty-up-skill", "empty-up-applet"]) {
+      const res = await SELF.fetch(`${base(v)}/tickets/${id}`, {
+        method: "PUT",
+        headers: { "content-type": "text/plain", "content-length": "3" },
+        body: new Uint8Array([1, 2, 3]),
+      });
+      expect(res.status, id).toBe(404);
+      expect(((await res.json()) as any).error_type, id).toBe("not_found");
+    }
+
+    // Empty-tag-list download ticket must also be refused (404), never treated as unscoped.
+    const downRes = await SELF.fetch(`${base(v)}/tickets/empty-down-plain`, { method: "GET" });
+    expect(downRes.status).toBe(404);
+    expect(((await downRes.json()) as any).error_type).toBe("not_found");
+
+    // REST scope gate must treat scoped_tags: [] as scoped (not unscoped): a read-only empty-scoped key
+    // attempting PUT /api/types/foo must NOT get typeWriteShort (vault:write), because only unscoped owner keys
+    // may define types with write.
+    await runInDurableObject<DurableObject, void>(doStub(v), async (inst: any) => {
+      const gate = await inst.restScopeGate(
+        new Request(`${base(v)}/api/types/foo`, { method: "PUT" }),
+        "/tags/foo",
+        v,
+        {
+          permission: "read",
+          scopes: [`vault:${v}:read`],
+          scoped_tags: [],
+          actor: "owner",
+          via: "key:empty",
+          clientId: null,
+          exp: null,
+          jti: null,
+        },
+        { kind: "types" },
+      );
+      expect("refusal" in gate).toBe(true);
+      const body = (await gate.refusal.json()) as { required_scope?: string };
+      expect(body.required_scope).toBe("vault:admin");
+    });
   });
 });

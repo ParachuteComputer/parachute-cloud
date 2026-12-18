@@ -23,7 +23,7 @@
  * `curl` must be able to spend it.
  */
 import { noteVisibleWithSkillsPin } from "@openparachute/core/src/rest/scope.js";
-import { tagScopeFor } from "./cloud-scope.js";
+import { isTagScoped, tagScopeFor } from "./cloud-scope.js";
 import { noteIdHiddenBySkillsPin } from "@openparachute/core/src/skills-rev.js";
 import type {
   AttachmentTicket,
@@ -39,7 +39,7 @@ import {
 } from "@openparachute/core/src/attachment/policy.js";
 import { hasAppletType, isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import { json } from "@openparachute/core/src/rest/json.js";
-import { appletWriteRefusal } from "./rest/applet-refusal.js";
+import { appletWriteRefusal, skillWriteRefusal } from "./rest/applet-refusal.js";
 import type { ProviderAvailability } from "@openparachute/core/src/transcription/provider.js";
 import type { Attachment, Store } from "@openparachute/core/src/types.js";
 import {
@@ -168,7 +168,7 @@ function rowToStaged(r: StagedUploadRow): StagedUploadRecord {
     transcribe: r.transcribe === 1 ? true : r.transcribe === 2 ? undefined : false,
     transcribeDiarize: decodeDiarizeCol(r.transcribe_diarize),
     grantId: r.grant_id,
-    scopedTags: r.scoped_tags ? (JSON.parse(r.scoped_tags) as string[]) : null,
+    scopedTags: r.scoped_tags !== null ? (JSON.parse(r.scoped_tags) as string[]) : null,
     skillAuthority: r.skill_authority === "caller-may" ? "caller-may" : "caller-may-not",
     state: r.state === "uploaded" || r.state === "finalizing" || r.state === "finalized" ? r.state : "pending",
     attachmentJson: r.attachment_json,
@@ -196,7 +196,7 @@ function rowToTicket(r: TicketRow): CloudAttachmentTicket {
     ...(r.transcribe !== null ? { transcribe: r.transcribe === 1 } : {}),
     ...(r.attachment_id !== null ? { attachmentId: r.attachment_id } : {}),
     ...(r.grant_id ? { grant: r.grant_id } : {}),
-    ...(r.scoped_tags ? { scopedTags: JSON.parse(r.scoped_tags) as string[] } : {}),
+    ...(r.scoped_tags !== null ? { scopedTags: JSON.parse(r.scoped_tags) as string[] } : {}),
     ...(skillAuthority ? { skillAuthority } : {}),
     ...(r.skills_pin ? { skillsPin: r.skills_pin } : {}),
     ...(typeof r.segment_index === "number" ? { segmentIndex: r.segment_index } : {}),
@@ -308,7 +308,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       ticket.transcribe === undefined ? null : ticket.transcribe ? 1 : 0,
       ticket.attachmentId ?? null,
       ticket.grant ?? null,
-      ticket.scopedTags ? JSON.stringify(ticket.scopedTags) : null,
+      ticket.scopedTags != null ? JSON.stringify(ticket.scopedTags) : null,
       ticket.skillAuthority ?? null,
       ticket.skillsPin ?? null,
       typeof ticket.segmentIndex === "number" && Number.isInteger(ticket.segmentIndex) && ticket.segmentIndex >= 0
@@ -383,7 +383,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.filename,
         rec.transcribe === undefined ? null : rec.transcribe ? 1 : 0,
         rec.grantId,
-        rec.scopedTags ? JSON.stringify(rec.scopedTags) : null,
+        rec.scopedTags != null ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
         rec.skillsPin ?? null,
       );
@@ -401,7 +401,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.transcribe === true ? 1 : rec.transcribe === false ? 0 : 2,
         encodeDiarizeCol(rec.transcribeDiarize),
         rec.grantId,
-        rec.scopedTags ? JSON.stringify(rec.scopedTags) : null,
+        rec.scopedTags != null ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
         rec.createdAt,
         rec.stateExpiresAt,
@@ -562,7 +562,7 @@ async function takeValidTicket(
     const noteId = ticket.noteId ?? (ticket.attachmentId && deps?.store ? (await deps.store.getAttachment(ticket.attachmentId))?.noteId : undefined);
     const note = noteId && deps?.store ? await deps.store.getNote(noteId) : null;
     if (!note || !deps?.store) return null;
-    const allowed = ticket.scopedTags ? tagScopeFor(deps.store, ticket.scopedTags).allowed : null;
+    const allowed = isTagScoped(ticket.scopedTags) ? tagScopeFor(deps.store, ticket.scopedTags).allowed : null;
     if (!noteVisibleWithSkillsPin(deps.store.db as never, note, allowed, ticket.scopedTags ?? null, ticket.skillsPin ?? null)) return null;
   }
   return ticket;
@@ -747,10 +747,8 @@ async function handleUploadSpend(req: Request, ticketId: string, deps: TicketSpe
   try {
     attachment = await registerUpload(ticket, relativePath, contentLength, key, deps);
   } catch (e: any) {
-    if (e && e.code === "SKILL_NEEDS_ADMIN") {
-      return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
-    }
-    if (e && e.code === "APPLET_NEEDS_ADMIN") return appletWriteRefusal("add an attachment to an applet", (ticket.scopedTags?.length ?? 0) > 0);
+    if (e && e.code === "SKILL_NEEDS_ADMIN") return skillWriteRefusal(e);
+    if (e && e.code === "APPLET_NEEDS_ADMIN") return appletWriteRefusal("add an attachment to an applet", isTagScoped(ticket.scopedTags));
     throw e;
   }
   return json(attachment, 201);

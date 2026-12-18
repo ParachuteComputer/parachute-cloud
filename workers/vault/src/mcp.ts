@@ -58,7 +58,7 @@ import { publicOrigin } from "./discovery.js";
 import { applyOnBehalf } from "./rest/write-stamp.js";
 import { tagVisibleInScope, scopedCountFilterWithSkillsPin } from "@openparachute/core/src/rest/scope.js";
 import type { TagScopeCtx } from "@openparachute/core/src/rest/host.js";
-import { idVisibility, NO_PRIVATE_TAGS, scopeVisibility, tagScopeFor } from "./cloud-scope.js";
+import { idVisibility, isTagScoped, NO_PRIVATE_TAGS, scopeVisibility, tagScopeFor } from "./cloud-scope.js";
 import { hiddenTypeNames } from "@openparachute/core/src/tag-kind.js";
 import { isBuiltinTypeName } from "@openparachute/core/src/builtin-types.js";
 import { skillsHiddenForPin } from "@openparachute/core/src/skills-rev.js";
@@ -644,7 +644,7 @@ function visibleTools(
   const wrappedStoreUpload = attachmentTickets.storeUpload
     ? (ticket: AttachmentTicket, bytes: Uint8Array) => attachmentTickets.storeUpload!(withTriState(ticket), bytes)
     : undefined;
-  const maySkills = mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member === true });
+  const maySkills = mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: isTagScoped(auth.scoped_tags), member: auth.member === true });
   const toolOpts: Parameters<typeof generateMcpTools>[1] = {
     writeContext,
     // The caller's standing for the built-in record types: the engine's own default for these options (core mcp.ts

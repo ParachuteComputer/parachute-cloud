@@ -31,6 +31,14 @@ export function idVisibility(db: Store["db"], scope: TagScopeCtx): ((noteId: str
 }
 
 /**
+ * Whether a key or ticket carries a tag scope. An empty allowlist (`[]`) IS scoped (permits zero tags) and must
+ * never be treated as unscoped (`null`/`undefined`).
+ */
+export function isTagScoped(scopedTags: readonly string[] | null | undefined): scopedTags is readonly string[] {
+  return Array.isArray(scopedTags);
+}
+
+/**
  * The scope for a typed key's `roots`, read from the vault's tag hierarchy now: the engine's expansion (each root,
  * its subtypes, the legacy aliases). A Cloud vault has no `private_tags`, so none are carved out.
  */

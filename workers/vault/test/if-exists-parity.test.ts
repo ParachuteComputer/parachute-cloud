@@ -296,7 +296,7 @@ describe("B8 if_exists parity", () => {
       existed: true,
     });
   });
-  it("P17 unknown enum is refused 400 invalid_request (core #304)", async () => {
+  it("P17 unknown enum is refused 400 invalid_request without writing (T-797 M2, core #304)", async () => {
     const f = await fixture();
     const r = await post(f.v, { path: f.path, if_exists: "bogus" });
     expect(r.status).toBe(400);
