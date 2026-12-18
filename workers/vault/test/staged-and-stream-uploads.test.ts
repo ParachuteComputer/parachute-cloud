@@ -326,7 +326,7 @@ describe("Vault DO staged uploads (Claude io.modelcontextprotocol/files)", () =>
         expect(typeof b.docs, label).toBe("string");
         delete b.docs; // the docs page follows the code's case on the engine's side
       }
-      expect(JSON.stringify(b), label).toBe(JSON.stringify(want));
+      expect(b, label).toEqual(want);
     };
     await same(await spend(writerTicket), engineWriter, "ticket spend, writer");
     await same(await spend(scopedTicket), engineScoped, "ticket spend, scoped");

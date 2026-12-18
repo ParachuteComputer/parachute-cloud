@@ -7,17 +7,19 @@
  * (rest/helpers.ts conflictResponse) writes a BuiltinRecordError's upper-case `code` there instead; that is core's to
  * fix, and test/staged-and-stream-uploads.test.ts compares the rest of this answer with the engine's route.
  */
-import { BuiltinRecordError } from "@openparachute/core/src/builtin-types.js";
 import { json } from "@openparachute/core/src/rest/json.js";
 import { AppletWriteError } from "@openparachute/core/src/skills.js";
 
 export function appletWriteRefusal(what: string, tagScoped: boolean): Response {
   if (tagScoped) {
-    const e = new BuiltinRecordError(
-      "A tag-scoped key cannot write this record: it is a Parachute app record, and those need an unscoped key.",
-      { error_type: "builtin_class_forbidden", status: 403 },
+    return json(
+      {
+        error: "Forbidden",
+        error_type: "builtin_class_forbidden",
+        message: "A tag-scoped key cannot write this record: it is a Parachute app record, and those need an unscoped key.",
+      },
+      403,
     );
-    return json({ error: "Forbidden", error_type: e.error_type, message: e.message }, 403);
   }
   const e = new AppletWriteError(what);
   return json({ error: "Forbidden", error_type: e.error_type, message: e.message, hint: e.hint }, 403);

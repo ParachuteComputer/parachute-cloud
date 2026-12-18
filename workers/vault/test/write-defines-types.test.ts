@@ -169,7 +169,8 @@ describe("owner write evolves types over REST (/api/types/*)", () => {
     const promoteByWrite = await req(v, a, "POST", "tags/loose/promote", {});
     expect(promoteByWrite.status).toBe(403);
     expect(((await promoteByWrite.json()) as any).required_scope).toBe("vault:admin");
-    expect((await req(v, admin0, "POST", "tags/loose/promote", {})).status).toBeLessThan(300);
+    expect((await req(v, admin0, "POST", "tags/loose/promote", {})).status).toBe(200);
+    expect((await req(v, admin0, "GET", "types/loose")).status).toBe(200);
 
     // Read token: refused on /api/types/:name citing vault:write (F5, T-592), not vault:admin.
     const r = await keyFor(v, "reader", "read");
