@@ -623,6 +623,9 @@ function renderVerbSelector(selector: OwnerVerbSelector): string {
  *     offers `access_verb` (`read` | `write` DEFAULT, NEVER admin), `vault_create`
  *     (CHECKED by default), and an optional `include_future_vaults` checkbox
  *     (unchecked by default → grants only that one vault; checked → wildcard).
+ *   - 0 vaults, some shared with them (`account-vaults-shared-only`, T-592 B2): wildcard; `access_verb` and
+ *     `vault_create` default to write and checked when their AI may write in a shared vault, else to read and
+ *     unchecked (T-668 NEW-5).
  *   - 2+ vaults (`account-vaults`): always-on "See the vaults" line, `vault_create`
  *     (CHECKED), `vault_mode` radio ("Any vault — current and future" DEFAULT vs
  *     "Only the vaults you choose, each at its own level" with per-vault
@@ -659,17 +662,20 @@ function renderAccountVaultsBlock(consent: AccountVaultsConsent, clientName: str
       // No vault of their own, but vaults shared with them (T-592 B2): "You don't have a vault yet" would hide that
       // Allow reaches those vaults at once. Name them with what the AI may do in each, and let the person pick the
       // level, as the page does for a person with vaults (wildcard: only "Any vault" reaches shared vaults).
+      // When the AI may write in none of them (T-668 NEW-5), the defaults are Read only and Create new vaults
+      // unchecked: a read-only collaborator who just presses Allow grants no more than read.
+      const hasWritable = consent.sharedVaults.some((v) => v.aiWrite);
       return `<input type="hidden" name="vault_mode" value="wildcard">
          <fieldset class="vaultinclude" data-testid="account-vaults-shared-only">
            <legend>What this connection can do</legend>
-           <p style="margin:.35rem 0 .2rem">Allow, and ${esc(clientName)} can work in the ${consent.sharedVaults.length === 1 ? "vault" : "vaults"} shared with you, and in any vault you make or join later.</p>
+           <p style="margin:.35rem 0 .2rem">Allow, and ${esc(clientName)} can ${hasWritable ? "work in" : "read"} the ${consent.sharedVaults.length === 1 ? "vault" : "vaults"} shared with you, and ${hasWritable ? "in " : ""}any vault you make or join later.</p>
            ${sharedVaultsLine(consent.sharedVaults, "This connection reaches them.")}
            <fieldset class="verbsel" data-testid="account-vaults-access" style="margin-top:1rem">
              <legend>Access level</legend>
-             ${opt("radio", "access_verb", "read", "Read only", "Read the whole vault: every note, tag and attachment, and its settings.", false)}
-             ${opt("radio", "access_verb", "write", "Read &amp; write", "Read the whole vault, and create, edit and delete its notes, tags and attachments.", true)}
+             ${opt("radio", "access_verb", "read", "Read only", "Read the whole vault: every note, tag and attachment, and its settings.", !hasWritable)}
+             ${opt("radio", "access_verb", "write", "Read &amp; write", "Read the whole vault, and create, edit and delete its notes, tags and attachments.", hasWritable)}
            </fieldset>
-           ${opt("checkbox", "vault_create", "1", "Create new vaults", "Let this app make vaults in your account. Uncheck to withhold.", true)}
+           ${opt("checkbox", "vault_create", "1", "Create new vaults", hasWritable ? "Let this app make vaults in your account. Uncheck to withhold." : "Let this app make vaults in your account.", hasWritable)}
            <p class="muted" data-testid="account-vaults-reads" style="margin:.8rem 0 0">What this app reads from your vaults goes to the company that runs it.</p>
          </fieldset>`;
     }

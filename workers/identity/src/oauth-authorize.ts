@@ -1093,7 +1093,8 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
       return htmlError("Invalid request", "Choose which vaults to include.", 400);
     }
 
-    // Create new vaults — a checkbox CHECKED by default; present ⇒ grant it.
+    // Create new vaults — a checkbox, checked by default unless the person owns no vault and their AI may only read
+    // the vaults shared with them (ui.ts renderAccountVaultsBlock); present ⇒ grant it.
     if (form.get("vault_create") !== null) {
       composedScopes.push(composedVaultCreateScope(session.userId));
     }
