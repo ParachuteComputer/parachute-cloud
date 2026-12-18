@@ -1691,7 +1691,7 @@ export class VaultDO extends DurableObject {
     // REST scope gate — mirrors bun's routing.ts: GET/HEAD/OPTIONS → read,
     // other methods → write, EXCEPT the enumerated tag-schema mutations
     // (isTagSchemaMutation: PUT/DELETE /tags/:name, POST /tags/merge, POST
-    // /tags/:name/rename, POST /tags/:name/migrate) AND seed-pack application (isPackApply: POST
+    // /tags/:name/rename, POST /tags/:name/migrate, POST /tags/:name/promote) AND seed-pack application (isPackApply: POST
     // /packs/:name — applySeedPack reaches the SAME upsertTagRecord core call
     // as PUT /tags/:name, so it carries the identical tag-schema-mutation risk
     // and MUST be gated identically; adversarial review of cloud#134 A.1 found
@@ -4507,7 +4507,7 @@ export class VaultDO extends DurableObject {
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
         }
-        if (e && e.code === "APPLET_NEEDS_ADMIN") return appletWriteRefusal("add an attachment to an applet", scope.raw !== null);
+        if (e && e.code === "APPLET_NEEDS_ADMIN") return appletForbidden();
         throw e;
       }
 
@@ -4726,7 +4726,7 @@ export class VaultDO extends DurableObject {
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
         }
-        if (e && e.code === "APPLET_NEEDS_ADMIN") return appletWriteRefusal("add an attachment to an applet", scope.raw !== null);
+        if (e && e.code === "APPLET_NEEDS_ADMIN") return appletForbidden();
         throw e;
       }
 

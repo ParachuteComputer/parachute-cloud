@@ -166,7 +166,10 @@ describe("owner write evolves types over REST (/api/types/*)", () => {
     expect((await req(v, a, "DELETE", "tags/formula")).status).toBe(403);
     // Promoting a plain tag to a type changes the schema: admin on /api/tags, as on a box (routing.ts isTagSchemaMutation).
     expect((await req(v, admin0, "POST", "records", { path: "Notes/Tagged", tags: ["loose"] })).status).toBe(201);
-    expect((await req(v, a, "POST", "tags/loose/promote", {})).status).toBe(403);
+    const promoteByWrite = await req(v, a, "POST", "tags/loose/promote", {});
+    expect(promoteByWrite.status).toBe(403);
+    expect(((await promoteByWrite.json()) as any).required_scope).toBe("vault:admin");
+    expect((await req(v, admin0, "POST", "tags/loose/promote", {})).status).toBeLessThan(300);
 
     // Read token: refused on /api/types/:name citing vault:write (F5, T-592), not vault:admin.
     const r = await keyFor(v, "reader", "read");
