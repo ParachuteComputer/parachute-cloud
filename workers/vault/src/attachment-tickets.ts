@@ -37,7 +37,9 @@ import {
   sanitizeAttachmentExtension,
   sanitizeOriginalName,
 } from "@openparachute/core/src/attachment/policy.js";
-import { isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
+import { hasAppletType, isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
+import { json } from "@openparachute/core/src/rest/json.js";
+import { appletWriteRefusal } from "./rest/applet-refusal.js";
 import type { ProviderAvailability } from "@openparachute/core/src/transcription/provider.js";
 import type { Attachment, Store } from "@openparachute/core/src/types.js";
 import {
@@ -64,10 +66,6 @@ function decodeDiarizeCol(v: string | null | undefined): DiarizeHint | undefined
   if (v === "false") return false;
   if (v === "auto") return "auto";
   return undefined;
-}
-
-function json(data: unknown, status = 200): Response {
-  return Response.json(data, { status });
 }
 
 function errText(e: unknown): string {
@@ -752,6 +750,7 @@ async function handleUploadSpend(req: Request, ticketId: string, deps: TicketSpe
     if (e && e.code === "SKILL_NEEDS_ADMIN") {
       return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
     }
+    if (e && e.code === "APPLET_NEEDS_ADMIN") return appletWriteRefusal("add an attachment to an applet", (ticket.scopedTags?.length ?? 0) > 0);
     throw e;
   }
   return json(attachment, 201);
@@ -831,9 +830,9 @@ export async function registerUpload(ticket: CloudAttachmentTicket, relativePath
   if (decision.action === "enqueue") {
     if (decision.origin === "legacy") {
       const note = await deps.store.getNote(noteId);
-      // T-641: a skill's body never takes a transcript (the alarm skips it; the transcript stays on the attachment),
-      // so never stamp `transcribe_stub` on a skill record.
-      if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db))) {
+      // T-641 / T-685: a skill's or applet's body never takes a transcript (the alarm skips it; the transcript stays
+      // on the attachment), so never stamp `transcribe_stub` on a skill or applet record.
+      if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db)) && !hasAppletType(note.tags)) {
         const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
         if (noteMeta.transcribe_stub !== true) {
           await deps.store.updateNote(noteId, {
@@ -848,7 +847,7 @@ export async function registerUpload(ticket: CloudAttachmentTicket, relativePath
   } else if (decision.action === "fail") {
     if (decision.origin === "legacy") {
       const note = await deps.store.getNote(noteId);
-      if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db))) {
+      if (note && !isSkillTags(note.tags, skillTypeNames(deps.store.db)) && !hasAppletType(note.tags)) {
         const part = ticket.segmentIndex !== undefined ? ticket.segmentIndex + 1 : undefined;
         const nextContent = bodyWithFailureMarker(note.content, unavailableMarker(part), part);
         if (nextContent !== note.content) {

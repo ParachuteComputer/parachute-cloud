@@ -388,9 +388,24 @@ describe("REST writes of parachute/applet records surface non-blocking warnings"
   it("POST /api/notes and PATCH /api/notes/:id land and emit applet_manifest warnings until fixed", async () => {
     const v = freshVault("applet-warn");
     const write = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write` });
+    const admin = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write vault:${v}:admin` });
 
-    // POST /api/notes with broken applet code lands (201) and surfaces applet_manifest warning
-    const createdRes = await rest(v, write, "/api/notes", {
+    // Core #317: non-admin write keys cannot create parachute/applet records (403 applet_needs_admin)
+    const refusedWrite = await rest(v, write, "/api/notes", {
+      method: "POST",
+      body: JSON.stringify({
+        path: "Applets/broken-post",
+        extension: "tsx",
+        tags: ["parachute/applet"],
+        metadata: MANIFEST("broken-post"),
+        content: UNKNOWN_PART_TSX,
+      }),
+    });
+    expect(refusedWrite.status).toBe(403);
+    expect(((await refusedWrite.json()) as any).error_type).toBe("applet_needs_admin");
+
+    // Admin POST /api/notes with broken applet code lands (201) and surfaces applet_manifest warning
+    const createdRes = await rest(v, admin, "/api/notes", {
       method: "POST",
       body: JSON.stringify({
         path: "Applets/broken-post",
@@ -408,7 +423,7 @@ describe("REST writes of parachute/applet records surface non-blocking warnings"
     expect(postAppletWarn.problems.join(" | ")).toMatch(/"Modal" from "parachute"/);
     expect(postAppletWarn.problems.join(" | ")).toMatch(/"lucide-react"/);
 
-    // POST /api/applets/check { id } matches the same findings
+    // POST /api/applets/check { id } matches the same findings (write/read keys still check applets)
     const checkedBroken = await rest(v, write, "/api/applets/check", {
       method: "POST",
       body: JSON.stringify({ id: created.id }),
@@ -418,8 +433,8 @@ describe("REST writes of parachute/applet records surface non-blocking warnings"
     expect(checkedBrokenBody.ok).toBe(false);
     expect(checkedBrokenBody.errors).toEqual(postAppletWarn.problems);
 
-    // PATCH /api/notes/:id with still-broken JSX lands (200) and surfaces updated warnings
-    const patchedBrokenRes = await rest(v, write, `/api/notes/${created.id}`, {
+    // Admin PATCH /api/notes/:id with still-broken JSX lands (200) and surfaces updated warnings
+    const patchedBrokenRes = await rest(v, admin, `/api/notes/${created.id}`, {
       method: "PATCH",
       body: JSON.stringify({
         if_updated_at: created.updatedAt,
@@ -433,8 +448,8 @@ describe("REST writes of parachute/applet records surface non-blocking warnings"
     expect(patchAppletWarn).toBeDefined();
     expect(patchAppletWarn.problems.join(" | ")).toMatch(/doesn't compile:/);
 
-    // PATCH /api/notes/:id fixing the code clears applet_manifest warnings
-    const patchedFixedRes = await rest(v, write, `/api/notes/${created.id}`, {
+    // Admin PATCH /api/notes/:id fixing the code clears applet_manifest warnings
+    const patchedFixedRes = await rest(v, admin, `/api/notes/${created.id}`, {
       method: "PATCH",
       body: JSON.stringify({
         if_updated_at: patchedBroken.updatedAt,

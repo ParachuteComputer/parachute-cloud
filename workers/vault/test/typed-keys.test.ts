@@ -685,6 +685,20 @@ describe("review round 3 (#439): a typed key searches, and can't unpublish by re
     expect(nearCursor.text).toContain("held to some types");
   });
 
+  it("the record door checks the key's scope before it reads the body, as a box does", async () => {
+    const { v } = await world("tkorder");
+    const note = await createNote(v, { path: "food/order", content: "soup", tags: ["recipe"] });
+    const reader = await mintToken({ vault: v, scopes: `vault:${v}:read` });
+    for (const door of ["notes", "records"]) {
+      const r = await rest(v, reader, `/${door}/${note.id}`, { method: "PATCH", body: JSON.stringify({ body: "x", content: "x", notes: [] }) });
+      expect(r.status, door).toBe(403);
+      expect(((await r.json()) as any).error_type, door).toBe("insufficient_scope");
+    }
+    const t = await rest(v, reader, "/types/recipe", { method: "PUT", body: JSON.stringify({ description: "d", nonsense: 1 }) });
+    expect(t.status).toBe(403);
+    expect(((await t.json()) as any).required_scope).toBe("vault:write");
+  });
+
   it("a typed key can't unpublish a record by replacing it", async () => {
     const { v } = await world("tkunpub");
     const pub = await createNote(v, { path: "food/pub", content: "public soup", tags: ["recipe"], metadata: { published: true } });
@@ -707,12 +721,17 @@ describe("review round 3 (#439): a typed key searches, and can't unpublish by re
     // a state transition on `published` sets the flag directly: refused both ways, at both REST doors
     const priv = await createNote(v, { path: "food/priv", content: "private soup", tags: ["recipe"] });
     for (const [door, id, from, to] of [["notes", pub.id, true, false], ["records", pub.id, true, false], ["notes", priv.id, null, true], ["records", priv.id, null, true]] as const) {
-      for (const decoy of [{}, { notes: [] }]) {
-        const r = await rest(v, k, `/${door}/${id}`, { method: "PATCH", body: JSON.stringify({ state_transition: { field: "published", from, to }, ...decoy }) });
-        expect(r.status, `${door} ${from}->${to} ${JSON.stringify(decoy)}`).toBe(403);
-      }
+      // Without unknown decoy keys: refused 403 by the tag-scope publish gate on both doors.
+      const r0 = await rest(v, k, `/${door}/${id}`, { method: "PATCH", body: JSON.stringify({ state_transition: { field: "published", from, to } }) });
+      expect(r0.status, `${door} ${from}->${to}`).toBe(403);
+      // With a `{ notes: [] }` decoy: `/notes` refuses 403 at grantedRestGate; `/records` refuses 400 unknown_parameter
+      // in handleRecordsRest (core #303) before restDispatch. Either way the transition never lands.
+      const r1 = await rest(v, k, `/${door}/${id}`, { method: "PATCH", body: JSON.stringify({ state_transition: { field: "published", from, to }, notes: [] }) });
+      expect(r1.status, `${door} ${from}->${to} {"notes":[]}`).toBe(door === "records" ? 400 : 403);
+      const m0 = await rest(v, k, `/${door}/${id}`, { method: "PATCH", body: JSON.stringify({ metadata: { published: to }, force: true }) });
+      expect(m0.status, `${door} metadata`).toBe(403);
       const m = await rest(v, k, `/${door}/${id}`, { method: "PATCH", body: JSON.stringify({ metadata: { published: to }, force: true, notes: [] }) });
-      expect(m.status, `${door} metadata with a notes decoy`).toBe(403);
+      expect(m.status, `${door} metadata with a notes decoy`).toBe(door === "records" ? 400 : 403);
     }
     expect(((await (await op(v, `/api/notes/${pub.id}`)).json()) as any).metadata?.published).toBe(true);
     expect(((await (await op(v, `/api/notes/${priv.id}`)).json()) as any).metadata?.published).toBeUndefined();
@@ -761,7 +780,7 @@ describe("links into the person's Parachute app (core #181) on this door", () =>
 
   it("vault-info names the app's origin; a write's reply carries its link there; an applet's opens the applet and the record it claims", async () => {
     const { v, r1 } = await world("tklinks");
-    const owner = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write` });
+    const owner = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write vault:${v}:admin` });
     const info = await tool(v, owner, "vault-info", {});
     expect(info.out.coordinates.app).toBe("https://app.test.example");
     expect(info.out.coordinates.record_link).toBe(`https://app.test.example/v/${v}/n/<id>`);
@@ -810,8 +829,8 @@ describe("the engine's applet_manifest warning (core #180) and a typed key", () 
     // the owner tags the recipe `applet` too: a record the app can't run as an applet (not tsx; schema 34's built-in
     // `parachute/applet` requires its manifest's contract, slug and name, so those are given)
     expect((await op(v, `/api/notes/${r1}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tags: { add: ["parachute/applet"] }, metadata: { contract: 2, slug: "soup", name: "Soup" }, force: true }) })).status).toBe(200);
-    // the owner's write key: the write's reply says so (the engine's warning reaches this door)
-    const owner = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write` });
+    // the owner's admin key (core #317: applet writes require admin): the write's reply says so (the engine's warning reaches this door)
+    const owner = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write vault:${v}:admin` });
     const told = await tool(v, owner, "update-note", { id: r1, content: "soup, by the owner", force: true });
     expect(told.ok, told.text).toBe(true);
     expect((told.out.warnings ?? []).map((w: any) => w.code)).toContain("applet_manifest");

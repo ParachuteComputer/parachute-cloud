@@ -12,7 +12,7 @@
  * fts) so the spike conformance suite (test/spike.test.ts) keeps passing — they
  * exercise the shim + the four DO SQLite unknowns and are cheap to keep.
  */
-import { allowsSkillWrite, isSkillTags, mayWriteSkills, skillAuthorityFromMay, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
+import { allowsSkillWrite, hasAppletType, isSkillTags, mayWriteSkills, skillAuthorityFromMay, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import {
   buildSkillsSnapshot,
   noteIdHiddenBySkillsPin,
@@ -39,6 +39,7 @@ import {
   vaultVerbRank,
   verbForMethod,
   type AuthResult,
+  type VaultVerb,
 } from "./auth.js";
 import { grantInForce, handleGrants, narrowToGrant } from "./grants.js";
 import { afterCommit } from "@openparachute/core/src/txn.js";
@@ -60,9 +61,12 @@ import { handleFindPath } from "@openparachute/core/src/rest/find-path.js";
 import { handleAppletCheck } from "@openparachute/core/src/rest/applets.js";
 import { handleVault, descriptionNeedsAdmin } from "@openparachute/core/src/rest/vault.js";
 import { handleRecordsRest } from "@openparachute/core/src/rest/records.js";
+import { handleApiBrief } from "@openparachute/core/src/rest/api-brief.js";
+import { json, setRestDocs } from "@openparachute/core/src/rest/json.js";
 import { notesDeprecationHeaders, recordsRoute, type RecordsRoute } from "@openparachute/core/src/rest-records.js";
 import { NO_PRIVATE_TAGS, scopeQueryParams, tagScopeFor } from "./cloud-scope.js";
 import { createCloudDoorHost } from "./cloud-door-host.js";
+import { appletWriteRefusal } from "./rest/applet-refusal.js";
 import type { ProviderAvailability as TranscriptionAvailability } from "@openparachute/core/src/transcription/provider.js";
 import { handleView, VIEW_PATH, viewMethodNotAllowed, viewNotFound } from "./view.js";
 import { normalizePath } from "@openparachute/core/src/paths.js";
@@ -98,7 +102,7 @@ import { cloudDocs } from "./docs.js";
 import { HealthSink, NameCounts, clientOf, errorClass, responseOutcome, routeOf, utcDay, versionLabel } from "./health.js";
 import { restRouteName, typesRouteName } from "@openparachute/core/src/name-routes.js";
 import { logServerError } from "./error-log.js";
-import { mcpWwwAuthenticate } from "./discovery.js";
+import { mcpWwwAuthenticate, publicOrigin } from "./discovery.js";
 import { handleSubscribe } from "./live/subscribe.js";
 import { SubscriptionManager, type SubscriptionHandle } from "./live/subscriptions.js";
 import {
@@ -248,10 +252,6 @@ function safeDecode(s: string): string | null {
   } catch {
     return null;
   }
-}
-
-function json(data: unknown, status = 200): Response {
-  return Response.json(data, { status });
 }
 
 /** `PUT …/transcript` onto a row the engine still has queued or running: a box's exact refusal (core rest/notes.ts). */
@@ -835,6 +835,7 @@ export class VaultDO extends DurableObject {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.env = env;
+    setRestDocs(() => cloudDocs(this.env));
     this.attachmentTickets = new DoAttachmentTicketProvider(ctx.storage);
     this.appKeys = new AppKeyLedger(ctx.storage);
     this.pendingFiles = new PendingFileRelease(ctx.storage.sql);
@@ -1192,6 +1193,7 @@ export class VaultDO extends DurableObject {
   }
 
   private async handleFetch(request: Request): Promise<Response> {
+    setRestDocs(() => cloudDocs(this.env));
     if (this.bootError) {
       // The platform's health read still answers: its counters live outside
       // the engine, and they carry this instance's `do:boot` count.
@@ -1662,6 +1664,12 @@ export class VaultDO extends DurableObject {
     // engine's handleRecordsRest, as a box runs them). Every gate below runs on the twin, in note words.
     const records = recordsRoute(apiPath);
     if (records) {
+      // The write stamp and the scope gate first, as a box runs them before handleRecordsRest: a key without the
+      // verb is refused 403 before the engine reads the body (its unknown_parameter 400 comes after, as on a box).
+      const stampFirst = restWriteStamp(request, records.twin, auth);
+      if ("refusal" in stampFirst) return stampFirst.refusal;
+      const gate = await this.restScopeGate(request, records.twin, vaultName, auth, records);
+      if ("refusal" in gate) return gate.refusal;
       return handleRecordsRest(request, records, `/vault/${vaultName}/api`, { store: this.store, tagScope: this.scopeOf(auth) }, (twin) =>
         this.restDispatch(twin, records.twin, vaultName, auth, records));
     }
@@ -1669,39 +1677,21 @@ export class VaultDO extends DurableObject {
   }
 
   /**
-   * The REST routes past sign-in: the write stamp, the typed-key gate, name use, the scope gate, the cap gate, then the
-   * route. `records` says the request is a `/api/records` or `/api/types` twin (its words were already moved).
+   * The REST scope gate (the verb a route needs, and the refusal when the token lacks it). Reads only the method, the
+   * path, the query and, for PATCH /vault, the body; no side effects, so the records door also runs it before the
+   * engine's record-word handling (fetch), the order a box keeps.
    */
-  private async restDispatch(request: Request, apiPath: string, vaultName: string, auth: AuthResult, records: RecordsRoute | null): Promise<Response> {
-    // The write stamp, decided once for every route below (core write-stamp.ts, rest/write-stamp.ts): `by` is the
-    // token's subject unless the request names who the write is for (Parachute-On-Behalf-Of) and the token holds the
-    // owner's on-behalf-of permission. Refused, never ignored, when it doesn't or when the route records no writer;
-    // checked before any route runs, so a refused request writes nothing. On-behalf-of never opens access.
-    const stamp = restWriteStamp(request, apiPath, auth);
-    if ("refusal" in stamp) return stamp.refusal;
-    // A typed key (T-476): it reaches only the routes that are narrowed to its types; every other route acts on the
-    // whole vault and refuses it (deny by default, the box's tag-scoped refusal).
-    // T-641 C3: scopeOf(auth) also carries skillsPin + noHistory for any pinned session.
-    let scope: TagScopeCtx = this.scopeOf(auth);
-    if (auth.scoped_tags) {
-      const gated = await this.grantedRestGate(request, apiPath, auth, scope);
-      if (gated instanceof Response) return gated;
-      if (gated) request = gated;
-    }
-    // Name use (T-456), the routes a box counts: /api/notes is the old name, /api/records and /api/types the new.
-    if (records?.kind === "types") await this.countNameUse(typesRouteName(request.method, apiPath), "new", request, auth);
-    else {
-      const route = restRouteName(request.method, apiPath);
-      if (route) {
-        if (records?.kind === "records") await this.countNameUse(route.replace(" /api/notes", " /api/records"), "new", request, auth);
-        else await this.countNameUse(route, "old", request, auth);
-      }
-    }
-
+  private async restScopeGate(
+    request: Request,
+    apiPath: string,
+    vaultName: string,
+    auth: AuthResult,
+    records: RecordsRoute | null,
+  ): Promise<{ requiredVerb: VaultVerb; typeWriteOnly: boolean; isReadOnlyPost: boolean; isDeletedList: boolean } | { refusal: Response }> {
     // REST scope gate — mirrors bun's routing.ts: GET/HEAD/OPTIONS → read,
     // other methods → write, EXCEPT the enumerated tag-schema mutations
     // (isTagSchemaMutation: PUT/DELETE /tags/:name, POST /tags/merge, POST
-    // /tags/:name/rename, POST /tags/:name/migrate) AND seed-pack application (isPackApply: POST
+    // /tags/:name/rename, POST /tags/:name/migrate, POST /tags/:name/promote) AND seed-pack application (isPackApply: POST
     // /packs/:name — applySeedPack reaches the SAME upsertTagRecord core call
     // as PUT /tags/:name, so it carries the identical tag-schema-mutation risk
     // and MUST be gated identically; adversarial review of cloud#134 A.1 found
@@ -1739,7 +1729,7 @@ export class VaultDO extends DurableObject {
       );
     // A member (T-476, T-573): the description is the owner's, and no level a member can hold changes that.
     if (isDescriptionWrite && namesDescription && auth.member === true) {
-      return json({ error: "Forbidden", error_type: "insufficient_scope", message: VAULT_DESCRIPTION_MEMBER, hint: MEMBER_HINT, granted_scopes: auth.scopes }, 403);
+      return { refusal: json({ error: "Forbidden", error_type: "insufficient_scope", message: VAULT_DESCRIPTION_MEMBER, hint: MEMBER_HINT, granted_scopes: auth.scopes }, 403) };
     }
     // T-476 / T-581 (docs/contracts/write-defines-types.md, "REST"): `/api/types/*` (the record door) takes the rule
     // MCP's manage-types has: an unscoped owner write credential without admin may perform lossless schema evolution
@@ -1762,11 +1752,81 @@ export class VaultDO extends DurableObject {
       // A key without write asking to change a type on the record door is a write short, not an admin short: the
       // owner's write key may define a type there (typeWriteOnly). Only for the owner's unscoped key; a member's or a
       // tag-scoped key may change no type. The engine's rule from T-797 H4 (core routing.ts `typeWriteShort`, on core
-      // next; the box at this pin still names admin), so a read key learns what it lacks (T-592 F5).
+      // as the box names it at this pin), so a read key learns what it lacks (T-592 F5).
       const typeWriteShort = records?.kind === "types" && isTagSchemaMutation(request.method, apiPath) &&
         !hasScopeForVault(auth.scopes, vaultName, "write") && auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0);
-      return insufficientScope(typeWriteShort ? "write" : requiredVerb, vaultName, auth.scopes);
+      return { refusal: insufficientScope(typeWriteShort ? "write" : requiredVerb, vaultName, auth.scopes, { typeWriteShort }) };
     }
+    return { requiredVerb, typeWriteOnly, isReadOnlyPost, isDeletedList };
+  }
+
+  /**
+   * The REST routes past sign-in: the write stamp, the typed-key gate, name use, the scope gate, the cap gate, then the
+   * route. `records` says the request is a `/api/records` or `/api/types` twin (its words were already moved).
+   */
+  private async restDispatch(request: Request, apiPath: string, vaultName: string, auth: AuthResult, records: RecordsRoute | null): Promise<Response> {
+    // The write stamp, decided once for every route below (core write-stamp.ts, rest/write-stamp.ts): `by` is the
+    // token's subject unless the request names who the write is for (Parachute-On-Behalf-Of) and the token holds the
+    // owner's on-behalf-of permission. Refused, never ignored, when it doesn't or when the route records no writer;
+    // checked before any route runs, so a refused request writes nothing. On-behalf-of never opens access.
+    const stamp = restWriteStamp(request, apiPath, auth);
+    if ("refusal" in stamp) return stamp.refusal;
+    // GET/HEAD /api (and /api/): self-describing HTTP API brief (T-797), scope-filtered to the caller's level and tag
+    // scope so nothing leaks. Handled before grantedRestGate so tag-scoped read keys can read their scoped brief.
+    if (apiPath === "" || apiPath === "/") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        const res = json({ error: "Method not allowed", error_type: "method_not_allowed", hint: "use GET to read the HTTP API brief" }, 405);
+        res.headers.set("Allow", "GET, HEAD");
+        return res;
+      }
+      if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
+        return insufficientScope("read", vaultName, auth.scopes, { hint: false }); // the box's brief refusal has no hint
+      }
+      const briefScope = this.scopeOf(auth);
+      const briefAuth: RestAuth = {
+        actor: stamp.by,
+        via: auth.via,
+        scopes: auth.scopes,
+        scopedTags: auth.scoped_tags ?? null,
+        skillsPin: auth.skills_pin ?? null,
+        admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
+        write: hasScopeForVault(auth.scopes, vaultName, "write"),
+        member: auth.member === true,
+        grant: Boolean(auth.grant),
+        person: auth.person ?? null,
+      };
+      return handleApiBrief(
+        request,
+        { store: this.store, host: this.doorHost(vaultName), tagScope: briefScope, writeCtx: { actor: stamp.by, via: auth.via }, auth: briefAuth },
+        {
+          origin: publicOrigin(request),
+          docs: cloudDocs(this.env),
+          description: typeof this.config?.description === "string" ? currentStarterDescription(this.config.description) : null,
+        },
+      );
+    }
+    // A typed key (T-476): it reaches only the routes that are narrowed to its types; every other route acts on the
+    // whole vault and refuses it (deny by default, the box's tag-scoped refusal).
+    // T-641 C3: scopeOf(auth) also carries skillsPin + noHistory for any pinned session.
+    let scope: TagScopeCtx = this.scopeOf(auth);
+    if (auth.scoped_tags) {
+      const gated = await this.grantedRestGate(request, apiPath, auth, scope);
+      if (gated instanceof Response) return gated;
+      if (gated) request = gated;
+    }
+    // Name use (T-456), the routes a box counts: /api/notes is the old name, /api/records and /api/types the new.
+    if (records?.kind === "types") await this.countNameUse(typesRouteName(request.method, apiPath), "new", request, auth);
+    else {
+      const route = restRouteName(request.method, apiPath);
+      if (route) {
+        if (records?.kind === "records") await this.countNameUse(route.replace(" /api/notes", " /api/records"), "new", request, auth);
+        else await this.countNameUse(route, "old", request, auth);
+      }
+    }
+
+    const gate = await this.restScopeGate(request, apiPath, vaultName, auth, records);
+    if ("refusal" in gate) return gate.refusal;
+    const { requiredVerb, typeWriteOnly, isReadOnlyPost, isDeletedList } = gate;
 
     // Everything but the platform's own hop (first-party admin, the operator's
     // description at /finish) counts as the person writing (T-379).
@@ -4135,6 +4195,7 @@ export class VaultDO extends DurableObject {
         },
         403,
       );
+    const appletForbidden = () => appletWriteRefusal("add an attachment to an applet", scope.raw !== null);
 
     // 1. POST /api/attachments/staged — Call 1 of Claude io.modelcontextprotocol/files upload.
     if (subpath === "/staged") {
@@ -4202,8 +4263,9 @@ export class VaultDO extends DurableObject {
       if (!note) {
         return json({ error: `Note not found: "${recordRef}"`, error_type: "not_found", field: "record" }, 404);
       }
-      if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
-        return skillForbidden();
+      if (!allowsSkillWrite(callerSkillAuthority)) {
+        if (isSkillTags(note.tags, skillTypeNames(this.store.db))) return skillForbidden();
+        if (hasAppletType(note.tags)) return appletForbidden();
       }
 
       const validated = validateAttachmentNameAndMime(rawName, rawMime);
@@ -4376,14 +4438,17 @@ export class VaultDO extends DurableObject {
         }
         const gated = this.attachmentMintGate(size, ticketId);
         if (gated) return drop(gated);
-        // Fail-closed K0 skillAuthority: both mint-time and live finalize-time callers must have skill standing.
-        if (!allowsSkillWrite(effectiveSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
-          return drop(
-            json(
-              { error: "Forbidden", error_type: "skill_needs_admin", message: "Adding an attachment to a skill requires admin permission on this vault." },
-              403,
-            ),
-          );
+        // Fail-closed K0 skillAuthority: both mint-time and live finalize-time callers must have admin standing for skills/applets.
+        if (!allowsSkillWrite(effectiveSkillAuthority)) {
+          if (isSkillTags(note.tags, skillTypeNames(this.store.db))) {
+            return drop(
+              json(
+                { error: "Forbidden", error_type: "skill_needs_admin", message: "Adding an attachment to a skill requires admin permission on this vault." },
+                403,
+              ),
+            );
+          }
+          if (hasAppletType(note.tags)) return drop(appletForbidden());
         }
         // The vault may have closed while the digest ran: nothing lands after the close (refuseLateWrite drops the bytes).
         const late = await this.refuseLateWrite(vaultName, r2KeyStaged);
@@ -4442,6 +4507,7 @@ export class VaultDO extends DurableObject {
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
         }
+        if (e && e.code === "APPLET_NEEDS_ADMIN") return appletForbidden();
         throw e;
       }
 
@@ -4475,8 +4541,9 @@ export class VaultDO extends DurableObject {
       if (!note) {
         return json({ error: `Note not found: "${recordRef}"`, error_type: "not_found", field: "record" }, 404);
       }
-      if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
-        return skillForbidden();
+      if (!allowsSkillWrite(callerSkillAuthority)) {
+        if (isSkillTags(note.tags, skillTypeNames(this.store.db))) return skillForbidden();
+        if (hasAppletType(note.tags)) return appletForbidden();
       }
 
       const rawName = typeof body.filename === "string" ? body.filename : undefined;
@@ -4531,8 +4598,9 @@ export class VaultDO extends DurableObject {
       if (!note) {
         return json({ error: `Note not found: "${recordRef}"`, error_type: "not_found", field: "record" }, 404);
       }
-      if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(this.store.db))) {
-        return skillForbidden();
+      if (!allowsSkillWrite(callerSkillAuthority)) {
+        if (isSkillTags(note.tags, skillTypeNames(this.store.db))) return skillForbidden();
+        if (hasAppletType(note.tags)) return appletForbidden();
       }
 
       const validated = validateAttachmentNameAndMime(rawFilename, rawMime);
@@ -4658,6 +4726,7 @@ export class VaultDO extends DurableObject {
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
         }
+        if (e && e.code === "APPLET_NEEDS_ADMIN") return appletForbidden();
         throw e;
       }
 
@@ -6162,12 +6231,14 @@ export class VaultDO extends DurableObject {
     // caller's body). It governs this attachment's status writes; note body writes always pass "caller-may-not", so
     // a recording never writes into a skill's instructions.
     const attSkillAuthority: SkillAuthority = meta.transcribe_skill_authority === "caller-may" ? "caller-may" : "caller-may-not";
-    // A recording on a skill from someone without skill standing (attached before T-641, or before the record became
-    // a skill) is not transcribed: mark it failed so it leaves the pending queue and the provider is never called.
+    // A recording on a skill or applet from someone without admin standing (attached before T-641/T-685, or before the
+    // record became a skill/applet) is not transcribed: mark it failed so it leaves the pending queue and the provider is never called.
     if (attSkillAuthority === "caller-may-not") {
       const owner = await this.store.getNote(fresh.noteId);
-      if (owner && isSkillTags(owner.tags, skillTypeNames(this.store.db))) {
-        await this.markSkillRefused(attachment, meta);
+      const ownerIsSkill = owner ? isSkillTags(owner.tags, skillTypeNames(this.store.db)) : false;
+      const ownerIsApplet = owner ? hasAppletType(owner.tags) : false;
+      if (owner && (ownerIsSkill || ownerIsApplet)) {
+        await this.markAdminBodyRefused(attachment, meta, ownerIsSkill ? "skill" : "applet");
         return;
       }
     }
@@ -6350,8 +6421,8 @@ export class VaultDO extends DurableObject {
           { skillAuthority: attSkillAuthority },
         );
       } catch (e: any) {
-        if (e?.code === "SKILL_NEEDS_ADMIN") {
-          await this.markSkillRefused(attachment, meta);
+        if (e?.code === "SKILL_NEEDS_ADMIN" || e?.code === "APPLET_NEEDS_ADMIN") {
+          await this.markAdminBodyRefused(attachment, meta, e.code === "APPLET_NEEDS_ADMIN" ? "applet" : "skill");
           return;
         }
         throw e;
@@ -6377,10 +6448,12 @@ export class VaultDO extends DurableObject {
     const isAutoOrigin = meta.transcribe_origin === "auto";
     let canPatchBody = !isAutoOrigin;
     const ownerForWrite = await this.store.getNote(attachment.noteId);
-    const ownerIsSkill = Boolean(ownerForWrite && isSkillTags(ownerForWrite.tags, skillTypeNames(this.store.db)));
+    const ownerIsProtected = Boolean(
+      ownerForWrite && (isSkillTags(ownerForWrite.tags, skillTypeNames(this.store.db)) || hasAppletType(ownerForWrite.tags)),
+    );
     if (canPatchBody) {
       const ownerMeta = (ownerForWrite?.metadata as Record<string, unknown> | undefined) ?? {};
-      canPatchBody = Boolean(ownerForWrite && !ownerIsSkill && ownerMeta.transcribe_stub === true);
+      canPatchBody = Boolean(ownerForWrite && !ownerIsProtected && ownerMeta.transcribe_stub === true);
     }
 
     let display = text;
@@ -6440,7 +6513,7 @@ export class VaultDO extends DurableObject {
     // whenever segments are present and the caller has standing to write attachments on the note.
     if (await yieldIfNoLongerPending()) return;
     let segmentsPointer: TranscriptSegmentsPointer | undefined;
-    if (segments.length > 0 && (!ownerIsSkill || attSkillAuthority === "caller-may")) {
+    if (segments.length > 0 && (!ownerIsProtected || attSkillAuthority === "caller-may")) {
       try {
         segmentsPointer = await this.writeTranscriptSegmentsAttachment(
           vaultName,
@@ -6463,7 +6536,7 @@ export class VaultDO extends DurableObject {
           if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
           return;
         }
-        if (e?.code !== "SKILL_NEEDS_ADMIN") {
+        if (e?.code !== "SKILL_NEEDS_ADMIN" && e?.code !== "APPLET_NEEDS_ADMIN") {
           console.warn(`[transcribe ${vaultName}] failed writing segments attachment for ${attachment.id}:`, errText(e));
         }
       }
@@ -6499,9 +6572,9 @@ export class VaultDO extends DurableObject {
       // Note became a skill while transcription was in flight: mark cleanly failed so the queue never loops. The
       // transcript stays on the attachment (never in the skill's body): the raw is always preserved. The provider did
       // the work, so its minutes are metered here too (once: the attachment leaves the pending queue).
-      if (e?.code === "SKILL_NEEDS_ADMIN") {
+      if (e?.code === "SKILL_NEEDS_ADMIN" || e?.code === "APPLET_NEEDS_ADMIN") {
         const { transcribe_done_at: _done, ...kept } = doneMeta;
-        await this.markSkillRefused(attachment, kept);
+        await this.markAdminBodyRefused(attachment, kept, e.code === "APPLET_NEEDS_ADMIN" ? "applet" : "skill");
         if (metered && typeof audioSeconds === "number") await this.recordTranscribeMinutes(audioSeconds / 60);
         return;
       }
@@ -6720,15 +6793,15 @@ export class VaultDO extends DurableObject {
     }
     const callerSkillAuthority: SkillAuthority = writeCtx.maySkills ? "caller-may" : "caller-may-not";
     const noteIsSkill = isSkillTags(note.tags, skillTypeNames(this.store.db));
-    if (noteIsSkill && !allowsSkillWrite(callerSkillAuthority)) {
-      return json(
-        {
-          error: "Forbidden",
-          error_type: "skill_needs_admin",
-          message: "Writing a transcript on a skill requires admin permission on this vault.",
-        },
-        403,
-      );
+    const noteIsApplet = hasAppletType(note.tags);
+    if (!allowsSkillWrite(callerSkillAuthority)) {
+      if (noteIsSkill) {
+        return json(
+          { error: "Forbidden", error_type: "skill_needs_admin", message: "Writing a transcript on a skill requires admin permission on this vault." },
+          403,
+        );
+      }
+      if (noteIsApplet) return appletWriteRefusal("update a transcript on an applet", scope.raw !== null);
     }
 
     const attachment = await this.store.getAttachment(attachmentId);
@@ -6927,7 +7000,7 @@ export class VaultDO extends DurableObject {
     // The note body changes only where transcription already writes it: the words an earlier pass put there are
     // replaced in place (`transcript_body`), or a voice-memo stub note (non-auto) gets them as the alarm would. Any
     // other note keeps its body; the transcript lives on the attachment.
-    if (!noteIsSkill) {
+    if (!noteIsSkill && !noteIsApplet) {
       // A row uploaded with diarize: false keeps a plain body, as the worker does (a box, alike).
       const displayBody = (liveMeta.transcribe_diarize === "off" ? null : formatSpeakerTurns(segments)) ?? derivedText;
       const priorView = typeof liveMeta.transcript_body === "string" && liveMeta.transcript_body.length > 0 ? liveMeta.transcript_body : null;
@@ -6938,7 +7011,7 @@ export class VaultDO extends DurableObject {
       });
       const joinedRaw = joinNoteRawTranscript(noteAtts, { id: attachment.id, text: derivedText, segmentIndex: segmentIndex(liveMeta) });
       const freshNote = await this.store.getNote(note.id);
-      if (freshNote && !isSkillTags(freshNote.tags, skillTypeNames(this.store.db))) {
+      if (freshNote && !isSkillTags(freshNote.tags, skillTypeNames(this.store.db)) && !hasAppletType(freshNote.tags)) {
         const freshMeta = (freshNote.metadata as Record<string, unknown> | undefined) ?? {};
         const isStub = freshMeta.transcribe_stub === true && liveMeta.transcribe_origin !== "auto";
         const nextContent =
@@ -6998,17 +7071,21 @@ export class VaultDO extends DurableObject {
   }
 
   /**
-   * T-641: mark a pending attachment on a skill whose uploader lacked skill standing as cleanly failed
-   * (`skill_needs_admin`) so it leaves the pending queue without infinite retries. This one status write is the
-   * server recording its own refusal, so it goes below the door; an admin's retry re-arms it with admin standing.
+   * T-641 / T-685: mark a pending attachment on a skill or applet whose uploader lacked admin standing as cleanly
+   * failed (`skill_needs_admin` / `applet_needs_admin`) so it leaves the pending queue without infinite retries. This
+   * one status write is the server recording its own refusal, so it goes below the door; an admin's retry re-arms it
+   * with admin standing.
    */
-  private async markSkillRefused(attachment: Attachment, meta: Record<string, unknown>): Promise<void> {
-    const why = "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)";
+  private async markAdminBodyRefused(attachment: Attachment, meta: Record<string, unknown>, kind: "skill" | "applet"): Promise<void> {
+    const why =
+      kind === "skill"
+        ? "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)"
+        : "this recording is on an applet; only an admin key may transcribe it (retry with an admin key)";
     const failedMeta: Record<string, unknown> = {
       ...meta,
       transcribe_status: "failed",
       transcribe_error: why,
-      transcribe_error_code: "skill_needs_admin",
+      transcribe_error_code: kind === "skill" ? "skill_needs_admin" : "applet_needs_admin",
     };
     await this.store.setAttachmentMetadata(
       attachment.id,
@@ -7047,8 +7124,8 @@ export class VaultDO extends DurableObject {
         { skillAuthority },
       );
     } catch (e: any) {
-      if (e?.code === "SKILL_NEEDS_ADMIN") {
-        await this.markSkillRefused(attachment, meta);
+      if (e?.code === "SKILL_NEEDS_ADMIN" || e?.code === "APPLET_NEEDS_ADMIN") {
+        await this.markAdminBodyRefused(attachment, meta, e.code === "APPLET_NEEDS_ADMIN" ? "applet" : "skill");
         return;
       }
       throw e;
@@ -7117,9 +7194,9 @@ export class VaultDO extends DurableObject {
       for (let attempt = 0; attempt < 2; attempt++) {
         const note = await this.store.getNote(noteId);
         if (!note) return false;
-        // T-641: transcription never writes into a skill's body (even for an admin's recording; the transcript stays
-        // on the attachment). The store write below also passes "caller-may-not" as defense-in-depth.
-        if (isSkillTags(note.tags, skillTypeNames(this.store.db))) return false;
+        // T-641 / T-685: transcription never writes into a skill's or applet's body (even for an admin's recording;
+        // the transcript stays on the attachment). The store write below also passes "caller-may-not" as defense-in-depth.
+        if (isSkillTags(note.tags, skillTypeNames(this.store.db)) || hasAppletType(note.tags)) return false;
         const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
         if (noteMeta.transcribe_stub !== true) return false; // opted out / not a stub note
         const body = transform(note.content);

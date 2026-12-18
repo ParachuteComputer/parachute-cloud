@@ -7,7 +7,7 @@
  * of each hint across doors, so a change on one side fails there until the other follows.
  */
 export const HINT_CONFLICT =
-  "re-read the note (GET) and re-apply your change against its current `updated_at`, or pass `force: true` to overwrite";
+  "re-read the note (GET) and re-apply your change against its current `updatedAt` (send it as `if_updated_at`), or pass `force: true` to overwrite";
 export const HINT_BODY_CONFLICT =
   "re-read the note's lines (GET) and retry with its current `body_rev`";
 export const HINT_TRANSITION_CONFLICT =
@@ -16,7 +16,8 @@ export const HINT_SCHEMA_VALIDATION = "fix every field listed in `violations` an
 /** On an update: the note keeps its path if none is given. */
 export const HINT_PATH_CONFLICT = "pass a different `path`, or omit it to leave the existing path unchanged";
 /** On a create (single or batch): with no path the vault assigns one. */
-export const HINT_PATH_CONFLICT_ON_CREATE = "pass a different `path`, or omit it to let the vault assign one";
+export const HINT_PATH_CONFLICT_ON_CREATE =
+  "pass a different `path`, omit it to let the vault assign one, or pass `if_exists`: ignore (keep the record), update (merge into it) or replace (overwrite it)";
 export const HINT_PRECONDITION =
   "re-read the note and pass its `updatedAt` as `if_updated_at`, or pass `force: true` to skip the check";
 export const HINT_HISTORY_OVERFLOW =

@@ -263,6 +263,98 @@ describe("Vault DO staged uploads (Claude io.modelcontextprotocol/files)", () =>
     expect(inScope.status).toBe(201);
   });
 
+  it("an applet takes an attachment only from admin; a tag-scoped key is told only that it is an app record (core #317)", async () => {
+    const v = freshVault("stgapp");
+    await createNote(v, { content: "materialize" });
+    const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
+    const writer = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
+    const applet = (await (await apiPost(v, admin, "/notes", { path: "Notes/Widget", content: "Plain", tags: ["work"] })).json()) as any;
+    expect((await SELF.fetch(`${base(v)}/api/notes/${encodeURIComponent(applet.id)}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ tags: { add: ["parachute/applet"] }, metadata: { contract: 2, slug: "widget", name: "Widget" }, force: true }),
+    })).status).toBe(200);
+    expect((await SELF.fetch(`${base(v)}/api/grants/work-key`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ grantee: "key:work-key", types: { work: ["read", "create", "update", "delete"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() }),
+    })).status).toBe(201);
+    const scoped = await mintToken({
+      vault: v,
+      scopes: `vault:${v}:write vault:${v}:read`,
+      clientId: "parachute-app-key",
+      key: { name: "work-key", kind: "agent" },
+      permissions: { app_key: "work-key", grant: "work-key" },
+    });
+    // Upload tickets minted while the record was plain, spent after it became an applet (the spend's own refusal).
+    const plainNow = (await (await apiPost(v, admin, "/notes", { path: "Notes/SoonApplet", content: "Plain", tags: ["work"] })).json()) as any;
+    const mintTicket = async (token: string) => {
+      const res = await mcpCall(v, token, "request-attachment-upload", { note: plainNow.id, filename: "late.txt", size_bytes: 3, mime_type: "text/plain" });
+      const text = await res.text();
+      const line = text.split("\n").find((l) => l.startsWith("data:"));
+      const body = JSON.parse(line ? line.slice(5) : text);
+      return new URL(JSON.parse(body.result.content[0].text).url).pathname;
+    };
+    const writerTicket = await mintTicket(writer);
+    const scopedTicket = await mintTicket(scoped);
+    expect((await SELF.fetch(`${base(v)}/api/notes/${encodeURIComponent(plainNow.id)}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ tags: { add: ["parachute/applet"] }, metadata: { contract: 2, slug: "soon", name: "Soon" }, force: true }),
+    })).status).toBe(200);
+    const spend = (path: string) =>
+      SELF.fetch(`https://vault.test${path}`, { method: "PUT", headers: { "content-type": "text/plain", "content-length": "3" }, body: new Uint8Array([1, 2, 3]) });
+
+    // What the engine's own REST attach route answers each key on an applet: Cloud's routes answer the same, but for
+    // the scoped code's case: the engine's REST mapper upper-cases it (core rest/helpers.ts conflictResponse writes a
+    // BuiltinRecordError's `code`), while its MCP, store and recipe say `builtin_class_forbidden`, which this door keeps.
+    const engine = async (token: string) => {
+      const r = await apiPost(v, token, `/notes/${applet.id}/attachments`, { path: "2026-01-01/a.txt", mimeType: "text/plain" });
+      expect(r.status).toBe(403);
+      return (await r.json()) as any;
+    };
+    const engineWriter = await engine(writer);
+    expect(engineWriter.error_type).toBe("applet_needs_admin");
+    expect(typeof engineWriter.hint).toBe("string");
+    const { docs: _scopedDocs, ...engineScopedRest } = await engine(scoped);
+    expect(String(engineScopedRest.error_type).toLowerCase()).toBe("builtin_class_forbidden");
+    const engineScoped = { ...engineScopedRest, error_type: "builtin_class_forbidden" };
+    const same = async (r: Response, want: Record<string, unknown>, label: string) => {
+      expect(r.status, label).toBe(403);
+      const b = (await r.json()) as any;
+      if (want === engineScoped) {
+        expect(typeof b.docs, label).toBe("string");
+        delete b.docs; // the docs page follows the code's case on the engine's side
+      }
+      expect(b, label).toEqual(want);
+    };
+    await same(await spend(writerTicket), engineWriter, "ticket spend, writer");
+    await same(await spend(scopedTicket), engineScoped, "ticket spend, scoped");
+
+    const file = { record: applet.id, filename: "a.txt", mime_type: "text/plain", size_bytes: 5 };
+    for (const route of ["/attachments/staged", "/attachments/preflight"]) {
+      await same(await apiPost(v, writer, route, file), engineWriter, `${route}, writer`);
+      const s = await apiPost(v, scoped, route, file);
+      expect(JSON.stringify(await s.clone().json()), route).not.toContain("applet");
+      await same(s, engineScoped, `${route}, scoped`);
+    }
+    const stream = (token: string) =>
+      SELF.fetch(`${base(v)}/api/attachments/stream`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "x-parachute-record": encodeURIComponent(applet.id),
+          "x-parachute-filename": encodeURIComponent("a.txt"),
+          "x-parachute-mime-type": "text/plain",
+          "content-length": "3",
+        },
+        body: new Uint8Array([1, 2, 3]),
+      });
+    await same(await stream(writer), engineWriter, "stream, writer");
+    await same(await stream(scoped), engineScoped, "stream, scoped");
+    expect((await apiPost(v, admin, "/attachments/staged", file)).status).toBe(201);
+  });
+
   it("refuses active content extensions/MIME and Entry-tier / quota-exceeded vaults at stage time", async () => {
     const v = freshVault("stgpol");
     const note = await createNote(v, { content: "n" });

@@ -8,7 +8,7 @@
 import { json } from "@openparachute/core/src/rest/json.js";
 import type { RetryTranscriptionOptions } from "@openparachute/core/src/rest/host.js";
 import type { Attachment, Note, Store } from "@openparachute/core/src/types.js";
-import { isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
+import { hasAppletType, isSkillTags, skillTypeNames, type SkillAuthority } from "@openparachute/core/src/skills.js";
 import type { DiarizeHint, ProviderAvailability } from "@openparachute/core/src/transcription/provider.js";
 import { isDerivedAttachment } from "@openparachute/core/src/transcription/segments.js";
 import {
@@ -268,8 +268,8 @@ async function handleRetrySpecificAttachment(
   const freshMeta = attMeta(fresh);
   if (isAttachmentInFlight(freshMeta)) return pendingRefusal(fresh.id, "Attachment is already queued or being transcribed.");
   const current = (await store.getNote(note.id)) ?? note;
-  const isSkill = isSkillTags(current.tags, skillTypeNames(store.db));
-  const plan = planRow(current, fresh, isSkill, await store.getAttachments(note.id), new Set([fresh.id]));
+  const isProtectedBody = isSkillTags(current.tags, skillTypeNames(store.db)) || hasAppletType(current.tags);
+  const plan = planRow(current, fresh, isProtectedBody, await store.getAttachments(note.id), new Set([fresh.id]));
 
   // Re-arm before queuing: on a double conflict the row is still not pending, so the caller's retry can succeed.
   if (plan.rearm) {
@@ -381,10 +381,10 @@ export async function handleRetryTranscription(
   }
 
   const current = (await store.getNote(note.id)) ?? note;
-  const isSkill = isSkillTags(current.tags, skillTypeNames(store.db));
+  const isProtectedBody = isSkillTags(current.tags, skillTypeNames(store.db)) || hasAppletType(current.tags);
   const noteAtts = await store.getAttachments(note.id);
   const batchIds = new Set(queued.map((a) => a.id));
-  const plans = queued.map((att) => ({ att, ...planRow(current, att, isSkill, noteAtts, batchIds) }));
+  const plans = queued.map((att) => ({ att, ...planRow(current, att, isProtectedBody, noteAtts, batchIds) }));
 
   const legacyParts = plans.filter((p) => p.rearm).map((p) => segmentPart(attMeta(p.att)));
   if (legacyParts.length > 0) {
