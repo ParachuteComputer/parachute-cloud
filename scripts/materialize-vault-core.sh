@@ -62,8 +62,12 @@ json_field() {
   bun -e 'const p = await Bun.file(process.argv[1]).json(); process.stdout.write(String(p[process.argv[2]] ?? ""));' "$1" "$2"
 }
 
-# The engine and the workspace root are BOTH named @openparachute/core; make sure
-# the file: dep resolves to the engine library, not the CLI program.
+# The engine and the workspace root are BOTH named @openparachute/core (and carry the same release version since
+# core #305); make sure the file: dep resolves to the engine library, not the workspace root / CLI program.
+if [ "$(cd "$PACKAGE_DIR" && pwd -P)" = "$(cd "$CORE_REPO" && pwd -P)" ]; then
+  echo "error: CORE_ENGINE_DIR points at the workspace root, not the engine package: $PACKAGE_DIR" >&2
+  exit 1
+fi
 actual_name="$(json_field "$PACKAGE_DIR/package.json" name)"
 if [ "$actual_name" != "@openparachute/core" ]; then
   echo "error: engine package name mismatch at $PACKAGE_DIR: expected @openparachute/core, got $actual_name" >&2

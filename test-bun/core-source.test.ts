@@ -13,6 +13,8 @@ const helper = resolve(root, "scripts/materialize-vault-core.sh");
 const pin = read("scripts/core-source.env");
 const coreRef = pin.match(/PARACHUTE_CORE_REF="([0-9a-f]{40})"/)?.[1];
 if (!coreRef) throw new Error("scripts/core-source.env has no valid parachute-core ref");
+const engineVersion = pin.match(/CORE_ENGINE_VERSION="([^"]+)"/)?.[1];
+if (!engineVersion) throw new Error("scripts/core-source.env has no valid CORE_ENGINE_VERSION");
 const tempDirs: string[] = [];
 
 afterAll(() => {
@@ -61,7 +63,7 @@ describe("engine pin (parachute-core)", () => {
   test("materializes and verifies the pinned engine", () => {
     const result = runHelper(pinnedCoreClone("cloud-core-ok-"));
     expect(result.exitCode, result.stderr.toString()).toBe(0);
-    expect(result.stdout.toString()).toContain(`@ ${coreRef} (engine v0.1.0`);
+    expect(result.stdout.toString()).toContain(`@ ${coreRef} (engine v${engineVersion}`);
   });
 
   test("rejects a checkout that is not the pinned commit", () => {
@@ -83,7 +85,7 @@ describe("engine pin (parachute-core)", () => {
   test("refuses an engine dir that is the workspace root (same npm name, wrong package)", () => {
     const result = runHelper(pinnedCoreClone("cloud-core-root-"), sourceFileWith({ CORE_ENGINE_DIR: "." }));
     expect(result.exitCode).not.toBe(0);
-    expect(result.stderr.toString()).toContain("engine version mismatch");
+    expect(result.stderr.toString()).toContain("points at the workspace root");
   });
 
   test("refuses an engine dir that is another package", () => {

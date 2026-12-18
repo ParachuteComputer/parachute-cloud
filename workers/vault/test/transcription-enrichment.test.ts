@@ -960,6 +960,7 @@ describe("T-701 W5 §4.3: attachment.transcribed WS event & PUT .../transcript w
       error: "this attachment is still being transcribed; write the transcript once it is done or failed",
       error_type: "transcription_pending",
       field: "attachmentId",
+      docs: expect.any(String),
     });
     release();
     await alarmDone;

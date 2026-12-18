@@ -154,7 +154,12 @@ describe("the token's stamp claims", () => {
     const reserved = await mintToken({ vault: V, scopes, vaultScope: [V], clientId: "parachute-app-key", key: { name: "nostr", kind: "app" }, permissions: { acts_for: "nostr" } });
     expect((await rest(reserved, "POST", "/api/notes", { content: "x", path: "OB/res" })).status).toBe(401);
     const g = await granted();
-    expect((await rest(g, "POST", "/api/notes", { content: "x", path: "OB/via", created_via: "operator", via: "operator" })).status).toBe(201);
+    // Core #303: unknown body keys (`created_via`, `via`) are refused 400 unknown_parameter rather than ignored;
+    // a clean write stamps the token's own `key:fernhill-portal`.
+    const spoofed = await rest(g, "POST", "/api/notes", { content: "x", path: "OB/via", created_via: "operator", via: "operator" });
+    expect(spoofed.status).toBe(400);
+    expect(((await spoofed.json()) as any).error_type).toBe("unknown_parameter");
+    expect((await rest(g, "POST", "/api/notes", { content: "x", path: "OB/via" })).status).toBe(201);
     expect((await read("OB/via")).createdVia).toBe("key:fernhill-portal");
   });
 

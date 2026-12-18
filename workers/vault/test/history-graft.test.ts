@@ -379,7 +379,7 @@ describe("operator history import (vault side)", () => {
     whole.content = (whole.content.at(-1) === "x" ? "y" : "x") + whole.content.slice(1);
     const bad = await graft(cloud, tampered);
     expect(bad.status).toBe(400);
-    expect(bad.body).toEqual({ error: "A blob does not match its hash", error_type: "blob_invalid", hash: whole.hash });
+    expect(bad.body).toEqual({ error: "A blob does not match its hash", error_type: "blob_invalid", hash: whole.hash , docs: expect.any(String) });
     expect(await snapshot(cloud)).toEqual(empty);
     // Refused whole, so not even the keep-all flag is set.
     expect(((await (await op(cloud, "/api/internal/history-import")).json()) as any).keep_all).toBe(false);
@@ -490,13 +490,13 @@ describe("operator history import (vault side)", () => {
     oversized.blobs.push({ hash: hashContent(tooBig), content: tooBig, byte_size: 2_000_001, encoding: null, delta_of: null });
     const r = await graft(cloud, oversized);
     expect(r.status, JSON.stringify(r.body).slice(0, 200)).toBe(400);
-    expect(r.body).toEqual({ error: "A blob is over the engine's 2000000-byte version limit", error_type: "blob_invalid", reason: "too_large", hash: hashContent(tooBig) });
+    expect(r.body).toEqual({ error: "A blob is over the engine's 2000000-byte version limit", error_type: "blob_invalid", reason: "too_large", hash: hashContent(tooBig) , docs: expect.any(String) });
     // A delta whose stated size is past the limit but not its content: named as a mismatch, not as too large.
     const lying = structuredClone(batch!);
     lying.blobs.push({ hash: hashContent("made-up delta target"), content: "tiny", byte_size: 3_000_000, encoding: "fossil-delta", delta_of: lying.blobs.find((b) => b.encoding === null)!.hash });
     const lie = await graft(cloud, lying);
     expect(lie.status).toBe(400);
-    expect(lie.body).toEqual({ error: "A blob does not match its hash", error_type: "blob_invalid", hash: hashContent("made-up delta target") });
+    expect(lie.body).toEqual({ error: "A blob does not match its hash", error_type: "blob_invalid", hash: hashContent("made-up delta target") , docs: expect.any(String) });
     const times: Array<[string, unknown]> = [
       ["superseded_at", "not a date"],
       ["superseded_at", "2020-01-01T00:00:00.000Z" + " ".repeat(30)],

@@ -263,6 +263,64 @@ describe("Vault DO staged uploads (Claude io.modelcontextprotocol/files)", () =>
     expect(inScope.status).toBe(201);
   });
 
+  it("an applet takes an attachment only from admin; a tag-scoped key is told only that it is an app record (core #317)", async () => {
+    const v = freshVault("stgapp");
+    await createNote(v, { content: "materialize" });
+    const admin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read` });
+    const writer = await mintToken({ vault: v, scopes: `vault:${v}:write vault:${v}:read` });
+    const applet = (await (await apiPost(v, admin, "/notes", { path: "Notes/Widget", content: "Plain", tags: ["work"] })).json()) as any;
+    expect((await SELF.fetch(`${base(v)}/api/notes/${encodeURIComponent(applet.id)}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ tags: { add: ["parachute/applet"] }, metadata: { contract: 2, slug: "widget", name: "Widget" }, force: true }),
+    })).status).toBe(200);
+    expect((await SELF.fetch(`${base(v)}/api/grants/work-key`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+      body: JSON.stringify({ grantee: "key:work-key", types: { work: ["read", "create", "update", "delete"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() }),
+    })).status).toBe(201);
+    const scoped = await mintToken({
+      vault: v,
+      scopes: `vault:${v}:write vault:${v}:read`,
+      clientId: "parachute-app-key",
+      key: { name: "work-key", kind: "agent" },
+      permissions: { app_key: "work-key", grant: "work-key" },
+    });
+    const file = { record: applet.id, filename: "a.txt", mime_type: "text/plain", size_bytes: 5 };
+    for (const route of ["/attachments/staged", "/attachments/preflight"]) {
+      const w = await apiPost(v, writer, route, file);
+      expect(w.status, route).toBe(403);
+      const wb = (await w.json()) as any;
+      expect(wb.error_type, route).toBe("applet_needs_admin");
+      expect(wb.message, route).toContain("Only an admin key can add an attachment to an applet");
+      expect(typeof wb.hint, route).toBe("string");
+      const s = await apiPost(v, scoped, route, file);
+      expect(s.status, route).toBe(403);
+      const sb = (await s.json()) as any;
+      expect(sb.error_type, route).toBe("builtin_class_forbidden");
+      expect(JSON.stringify(sb), route).not.toContain("applet");
+    }
+    const stream = (token: string) =>
+      SELF.fetch(`${base(v)}/api/attachments/stream`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "x-parachute-record": encodeURIComponent(applet.id),
+          "x-parachute-filename": encodeURIComponent("a.txt"),
+          "x-parachute-mime-type": "text/plain",
+          "content-length": "3",
+        },
+        body: new Uint8Array([1, 2, 3]),
+      });
+    const ws = await stream(writer);
+    expect(ws.status).toBe(403);
+    expect(((await ws.json()) as any).error_type).toBe("applet_needs_admin");
+    const ss = await stream(scoped);
+    expect(ss.status).toBe(403);
+    expect(((await ss.json()) as any).error_type).toBe("builtin_class_forbidden");
+    expect((await apiPost(v, admin, "/attachments/staged", file)).status).toBe(201);
+  });
+
   it("refuses active content extensions/MIME and Entry-tier / quota-exceeded vaults at stage time", async () => {
     const v = freshVault("stgpol");
     const note = await createNote(v, { content: "n" });

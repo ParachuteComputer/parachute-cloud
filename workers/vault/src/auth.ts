@@ -30,6 +30,7 @@ import type { Env } from "./env.js";
 import { APP_KEY_CLIENT_ID } from "./app-keys.js";
 import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, parsePersonClaim, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
 import { MalformedSkillsPinError, parseSkillsPin } from "@openparachute/core/src/skills-rev.js";
+import { json } from "@openparachute/core/src/rest/json.js";
 
 export const SCOPE_READ = "vault:read";
 export const SCOPE_WRITE = "vault:write";
@@ -230,6 +231,7 @@ export function verbForMethod(method: string): VaultVerb {
  *   - POST   /tags/merge          (merge-tags)
  *   - POST   /tags/:name/rename   (rename-tag)
  *   - POST   /tags/:name/migrate  (migrate-field)
+ *   - POST   /tags/:name/promote  (promote a tag to a type; the box gates it here too)
  *
  * Deliberately does NOT match POST /tags/:name/conformance (2 path segments,
  * not 1 — a read-only preview, see bun's `isReadOnlyPost`) or plain
@@ -242,7 +244,7 @@ export function isTagSchemaMutation(method: string, apiPath: string): boolean {
   const m = method.toUpperCase();
   return (
     ((m === "PUT" || m === "DELETE") && /^\/tags\/[^/]+$/.test(apiPath)) ||
-    (m === "POST" && (apiPath === "/tags/merge" || /^\/tags\/[^/]+\/(rename|migrate)$/.test(apiPath)))
+    (m === "POST" && (apiPath === "/tags/merge" || /^\/tags\/[^/]+\/(rename|migrate|promote)$/.test(apiPath)))
   );
 }
 
@@ -817,14 +819,14 @@ export async function authenticateVaultRequest(
 
   if (result.reason === "vault_scope_mismatch") {
     return {
-      error: Response.json(
+      error: json(
         {
           error: "Forbidden",
           error_type: "vault_scope_mismatch",
           message: `token's vault_scope (${result.vaultScope.join(", ")}) does not include the requested vault '${vaultName}'`,
           required_vault: vaultName,
         },
-        { status: 403 },
+        403,
       ),
     };
   }
@@ -851,18 +853,30 @@ export function vaultVerbRank(scopes: string[], vaultName: string): number {
   return -1;
 }
 
-/** Insufficient-scope 403 envelope (parachute-vault HTTP_API.md). */
-export function insufficientScope(requiredVerb: VaultVerb, vaultName: string, granted: string[]): Response {
+/** Insufficient-scope 403 envelope (parachute-vault HTTP_API.md, T-797 M6/H4). */
+export function insufficientScope(
+  requiredVerb: VaultVerb,
+  vaultName: string,
+  granted: string[],
+  { typeWriteShort = false, hint: withHint = true }: { typeWriteShort?: boolean; hint?: boolean } = {},
+): Response {
   const broad = `vault:${requiredVerb}`;
-  return Response.json(
+  const hint =
+    requiredVerb === "admin"
+      ? "this needs an admin key for this vault; ask the vault's owner for one, or for the change"
+      : typeWriteShort
+        ? "this needs a write key for this vault: it may define a type and add fields; changing an existing field's rules needs admin"
+        : `this needs a key with ${requiredVerb} on this vault; ask the vault's owner for one`;
+  return json(
     {
       error: "Forbidden",
       error_type: "insufficient_scope",
       message: `This endpoint requires the '${broad}' scope (or 'vault:${vaultName}:${requiredVerb}').`,
       required_scope: broad,
       granted_scopes: granted,
+      ...(withHint ? { hint } : {}),
     },
-    { status: 403 },
+    403,
   );
 }
 

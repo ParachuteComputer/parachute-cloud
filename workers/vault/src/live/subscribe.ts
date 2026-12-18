@@ -18,6 +18,7 @@
 import type { Store } from "@openparachute/core/src/types.js";
 import type { TagScopeCtx } from "@openparachute/core/src/rest/host.js";
 import { prepareLiveSubscription, subscriptionCapResponse, validateWsSubscribeQuery } from "@openparachute/core/src/live/index.js";
+import { json } from "@openparachute/core/src/rest/json.js";
 import { NO_PRIVATE_TAGS } from "../cloud-scope.js";
 import { sseFrame, sseLiveSink, type SubscriptionHandle, type SubscriptionManager } from "./subscriptions.js";
 
@@ -26,10 +27,6 @@ const KEEPALIVE_MS = 25_000;
 
 /** Max wall-clock a single stream stays open before a clean server close (the client re-snapshots on reconnect). */
 const MAX_STREAM_LIFETIME_MS = 15 * 60_000;
-
-function json(data: unknown, status = 200): Response {
-  return Response.json(data, { status });
-}
 
 /** The WebSocket snapshot frames as the one SSE snapshot event's data. */
 export function sseSnapshotData(frames: string[]): Record<string, unknown> {

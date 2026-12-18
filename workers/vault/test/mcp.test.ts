@@ -792,7 +792,18 @@ describe("MCP — docs for this version (T-476)", () => {
       }
     }
     const writeToken = await mintToken({ vault: v, scopes: `vault:${v}:write` });
-    const bad = await call(v, writeToken, "create-record", {
+    const adminToken = await mintToken({ vault: v, scopes: `vault:${v}:admin` });
+    // Core #317: non-admin write token cannot create an applet
+    refused(
+      await call(v, writeToken, "create-record", {
+        path: "Applets/write-refused",
+        types: ["parachute/applet"],
+        body: "export default function App() { return null; }\n",
+        fields: { contract: 2, slug: "write-refused", name: "Refused" },
+      }),
+      "applet_needs_admin",
+    );
+    const bad = await call(v, adminToken, "create-record", {
       path: "Applets/bad-access",
       types: ["parachute/applet"],
       body: "export default function App() { return null; }\n",
@@ -803,7 +814,7 @@ describe("MCP — docs for this version (T-476)", () => {
     expect(r.docs).toBe("http://127.0.0.1:9/docs/v/0.9/build/make-an-applet/#invalid_applet_access");
 
     // Extension inference (.tsx / .html) and .md rename repair
-    const inferredTsx = JSON.parse((await call(v, writeToken, "create-record", {
+    const inferredTsx = JSON.parse((await call(v, adminToken, "create-record", {
       path: "Applets/infer-tsx",
       types: ["parachute/applet"],
       body: "export default function App() { return null; }\n",
@@ -811,7 +822,7 @@ describe("MCP — docs for this version (T-476)", () => {
     })).result.content[0].text);
     expect([inferredTsx.path, inferredTsx.extension]).toEqual(["Applets/infer-tsx", "tsx"]);
 
-    const inferredHtml = JSON.parse((await call(v, writeToken, "create-record", {
+    const inferredHtml = JSON.parse((await call(v, adminToken, "create-record", {
       path: "Applets/infer-html",
       types: ["parachute/applet"],
       body: "<!DOCTYPE html><html><body>Hi</body></html>\n",
@@ -819,7 +830,7 @@ describe("MCP — docs for this version (T-476)", () => {
     })).result.content[0].text);
     expect([inferredHtml.path, inferredHtml.extension]).toEqual(["Applets/infer-html", "html"]);
 
-    const mdApplet = JSON.parse((await call(v, writeToken, "create-record", {
+    const mdApplet = JSON.parse((await call(v, adminToken, "create-record", {
       path: "Applets/repair-me",
       extension: "md",
       types: ["parachute/applet"],
@@ -827,7 +838,7 @@ describe("MCP — docs for this version (T-476)", () => {
       fields: { contract: 2, slug: "repair-me", name: "Repair Me" },
     })).result.content[0].text);
     expect(mdApplet.extension).toBe("md");
-    const repaired = JSON.parse((await call(v, writeToken, "update-record", {
+    const repaired = JSON.parse((await call(v, adminToken, "update-record", {
       id: mdApplet.id,
       if_updated_at: mdApplet.updatedAt,
       path: "Applets/repair-me.tsx",

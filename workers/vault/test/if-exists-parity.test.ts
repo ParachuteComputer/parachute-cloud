@@ -296,11 +296,12 @@ describe("B8 if_exists parity", () => {
       existed: true,
     });
   });
-  it("P17 unknown enum preserves error semantics", async () => {
+  it("P17 unknown enum is refused 400 invalid_request (core #304)", async () => {
     const f = await fixture();
     const r = await post(f.v, { path: f.path, if_exists: "bogus" });
-    expect(r.status).toBe(409);
-    expect(r.body.error_type).toBe("path_conflict");
+    expect(r.status).toBe(400);
+    expect(r.body.error_type).toBe("invalid_request");
+    expect(r.body.field).toBe("if_exists");
     expect("existed" in r.body).toBe(false);
   });
   it("P18 projected schema gating", async () => {
