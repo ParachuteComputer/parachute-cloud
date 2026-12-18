@@ -12,10 +12,11 @@
 import { json } from "@openparachute/core/src/rest/json.js";
 import { AppletWriteError, SkillWriteError } from "@openparachute/core/src/skills.js";
 
-/** `what` builds the engine's error for a check Cloud makes itself; a SkillWriteError the engine threw is answered as is. */
-export function skillWriteRefusal(what: string | SkillWriteError): Response {
+/** `what` builds the engine's error for a check Cloud makes itself; for one the engine threw (matched by its `code`), its
+ *  message and hint are kept and the error_type is always `skill_needs_admin`, as core's REST mapper writes it. */
+export function skillWriteRefusal(what: string | { message: string; hint?: string }): Response {
   const e = typeof what === "string" ? new SkillWriteError(what) : what;
-  return json({ error: "Forbidden", error_type: e.error_type, message: e.message, hint: e.hint }, 403);
+  return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, ...(e.hint ? { hint: e.hint } : {}) }, 403);
 }
 
 export function appletWriteRefusal(what: string, tagScoped: boolean): Response {

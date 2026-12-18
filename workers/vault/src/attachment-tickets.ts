@@ -308,7 +308,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       ticket.transcribe === undefined ? null : ticket.transcribe ? 1 : 0,
       ticket.attachmentId ?? null,
       ticket.grant ?? null,
-      isTagScoped(ticket.scopedTags) ? JSON.stringify(ticket.scopedTags) : null,
+      ticket.scopedTags != null ? JSON.stringify(ticket.scopedTags) : null,
       ticket.skillAuthority ?? null,
       ticket.skillsPin ?? null,
       typeof ticket.segmentIndex === "number" && Number.isInteger(ticket.segmentIndex) && ticket.segmentIndex >= 0
@@ -383,7 +383,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.filename,
         rec.transcribe === undefined ? null : rec.transcribe ? 1 : 0,
         rec.grantId,
-        isTagScoped(rec.scopedTags) ? JSON.stringify(rec.scopedTags) : null,
+        rec.scopedTags != null ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
         rec.skillsPin ?? null,
       );
@@ -401,7 +401,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.transcribe === true ? 1 : rec.transcribe === false ? 0 : 2,
         encodeDiarizeCol(rec.transcribeDiarize),
         rec.grantId,
-        isTagScoped(rec.scopedTags) ? JSON.stringify(rec.scopedTags) : null,
+        rec.scopedTags != null ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
         rec.createdAt,
         rec.stateExpiresAt,
