@@ -358,7 +358,7 @@ export async function disconnectVaultClient(
 
 /**
  * Disconnect, then tell the vaults (T-668 C-2): every Disconnect a person makes goes through here (the account API,
- * the console's button, a vault's statements list, a reconnect retiring the app's earlier connection), so each vault
+ * the console's button, a vault's statements list), so each vault
  * the ended tokens reached refuses them on its next request and ends their live streams now, instead of when the
  * revocation list or a stream's own lifetime catches up.
  */
@@ -373,8 +373,13 @@ export async function disconnectAndTell(
   const live = await presentableTokens(db, userId, clientId, now);
   const result = await disconnectVaultClient(db, userId, vault, clientId, now);
   if (!result) return null;
-  // An account-wide connection ends every token of the app; a vault's, those that reach the vault.
-  await tellVaultsTokensEnded(db, deps, userId, result.covers === "account" ? null : vault, live);
+  // An account-wide connection ends every token of the app; a vault's, those that reach the vault. Best effort: the
+  // disconnect has committed, so a failure here is logged, never answered as a failed Disconnect.
+  try {
+    await tellVaultsTokensEnded(db, deps, userId, result.covers === "account" ? null : vault, live);
+  } catch (e) {
+    console.warn(`event=connection_end_push_failed error=${e instanceof Error ? e.name : "unknown"}`);
+  }
   return result;
 }
 
@@ -537,13 +542,14 @@ export async function findSupersededConnections(
 
 /**
  * Retire superseded connections as Disconnect does: per vault through
- * {@link disconnectAndTell} (grant scopes, live tokens, codes, in one
+ * {@link disconnectVaultClient} (grant scopes, live tokens, codes, in one
  * batch each), or the whole grant + every live token + every code for an
- * account-wide one. Returns the live token rows revoked.
+ * account-wide one. Returns the live token rows revoked. The vaults aren't told (T-668 C-2): this is the same app
+ * replacing its own connection at consent, not a person cutting it off, and a push here would hold the consent
+ * redirect; the old tokens' access runs out through the revocation list.
  */
 export async function retireSupersededConnections(
   db: D1Database,
-  deps: OAuthDeps,
   userId: string,
   supersededBy: string,
   superseded: readonly SupersededConnection[],
@@ -552,16 +558,14 @@ export async function retireSupersededConnections(
   let revoked = 0;
   for (const s of superseded) {
     if (s.vaults === "all") {
-      const live = await presentableTokens(db, userId, s.clientId, now);
       const [, tokens] = await db.batch([
         db.prepare("DELETE FROM grants WHERE user_id = ? AND client_id = ?").bind(userId, s.clientId),
         prepareRevokeClientTokens(db, userId, s.clientId, now),
         db.prepare("DELETE FROM auth_codes WHERE user_id = ? AND client_id = ?").bind(userId, s.clientId),
       ]);
       revoked += tokens?.meta.changes ?? 0;
-      await tellVaultsTokensEnded(db, deps, userId, null, live);
     } else {
-      for (const v of s.vaults) revoked += (await disconnectAndTell(db, deps, userId, v, s.clientId, now))?.revokedTokens ?? 0;
+      for (const v of s.vaults) revoked += (await disconnectVaultClient(db, userId, v, s.clientId, now))?.revokedTokens ?? 0;
     }
     // Ids and a count only.
     console.log(`event=connection_superseded user=${userId} client=${s.clientId} by=${supersededBy}`);

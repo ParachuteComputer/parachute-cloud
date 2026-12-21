@@ -194,7 +194,7 @@ async function recordGrantAndRedirect(
   // one never refuses the connection just approved.
   try {
     const superseded = replaceEarlier ? await findSupersededConnections(db, userId, client, scopes) : [];
-    if (superseded.length > 0) await retireSupersededConnections(db, deps, userId, client.clientId, superseded, now);
+    if (superseded.length > 0) await retireSupersededConnections(db, userId, client.clientId, superseded, now);
   } catch (err) {
     console.error(`event=connection_supersede_failed user=${userId} client=${client.clientId} error=${err instanceof Error ? err.name : "unknown"}`);
   }
