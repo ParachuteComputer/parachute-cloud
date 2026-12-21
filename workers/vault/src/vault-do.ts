@@ -2756,7 +2756,20 @@ export class VaultDO extends DurableObject {
     for (const subject of subjects) this._subManager?.closeActor(subject, reason);
   }
 
-  /** POST /api/internal/keys/revoke {jti, expires_at} — identity's push when the owner revokes an app key (T-414). */
+  /**
+   * End the live streams opened with one token (T-668 C-2), and only those: each ready WebSocket whose token's jti it
+   * is closes 4401, and each SSE stream opened with it ends. The same shape as {@link closeAccountStreams}: no network
+   * hop (the revoke answers inside identity's push timeout), and it never builds the engine.
+   */
+  private closeTokenStreams(jti: string, reason: string): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.readAttachment(ws);
+      if (att?.state === "ready" && att.jti === jti) this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, reason);
+    }
+    this._subManager?.closeJti(jti, reason);
+  }
+
+  /** POST /api/internal/keys/revoke {jti, expires_at} — identity's push when a token ends: an app key revoked (T-414), an OAuth app disconnected (T-668 C-2). */
   private async handleKeyRevoke(request: Request): Promise<Response> {
     if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
     let body: { jti?: unknown; expires_at?: unknown };
@@ -2769,10 +2782,9 @@ export class VaultDO extends DurableObject {
       return json({ error: "Bad request", message: "send {jti, expires_at}" }, 400);
     }
     await this.appKeys.revoke(body.jti, body.expires_at);
-    // The revoked key's open live sockets close now (4401), not at the vault's next write (R3-P2-03), and its SSE
-    // streams with them.
-    await this.sweepWsSockets();
-    this._subManager?.closeJti(body.jti, "token revoked");
+    // The revoked token's open live sockets close now (4401), not at the vault's next write (R3-P2-03), and its SSE
+    // streams with them. Identity pushes here for every revoke and Disconnect (identity vault-revoke-push.ts).
+    this.closeTokenStreams(body.jti, "token revoked");
     return json({ revoked: true });
   }
 

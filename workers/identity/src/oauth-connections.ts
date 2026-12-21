@@ -42,7 +42,8 @@ import { type OAuthClient, RESERVED_CLIENT_IDS, WEB_CLIENT_ID } from "./clients.
 import { CONSOLE_CLIENT_ID } from "./drip.ts";
 import { type OAuthDeps, jsonResponse } from "./oauth-shared.ts";
 import { prepareRevokeClientTokens } from "./tokens.ts";
-import { userOwnsVault } from "./vaults.ts";
+import { listActiveVaultsForOwner, userOwnsVault } from "./vaults.ts";
+import { presentableTokens, pushTokenRevokes } from "./vault-revoke-push.ts";
 
 /** Parachute's own clients — never shown as a "connected app" (the web app's reserved client too, T-576). */
 export const FIRST_PARTY_CLIENTS: ReadonlySet<string> = new Set([CONSOLE_CLIENT_ID, APP_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, WEB_CLIENT_ID]);
@@ -355,6 +356,28 @@ export async function disconnectVaultClient(
   return { revokedTokens, covers: reach.covers };
 }
 
+/**
+ * Disconnect, then tell the vaults (T-668 C-2): every Disconnect a person makes goes through here (the account API,
+ * the console's button, a vault's statements list), so each vault the app's tokens reached refuses them on its next
+ * request and ends their live streams now, instead of when the revocation list or a stream's own lifetime catches up.
+ * An account-wide connection ends everywhere, so every vault of the account is told.
+ */
+export async function disconnectAndTell(
+  db: D1Database,
+  deps: OAuthDeps,
+  userId: string,
+  vault: string,
+  clientId: string,
+  now: Date,
+): Promise<{ revokedTokens: number; covers: ConnectionCoverage } | null> {
+  const live = await presentableTokens(db, userId, clientId, now);
+  const result = await disconnectVaultClient(db, userId, vault, clientId, now);
+  if (!result) return null;
+  const vaults = result.covers === "account" ? (await listActiveVaultsForOwner(db, userId)).map((v) => v.name) : [vault];
+  await pushTokenRevokes(db, deps, userId, vaults, live, "connection_end");
+  return result;
+}
+
 // --- a reconnect replaces the app's earlier connection (T-307) ---------------
 //
 // claude.ai registers a NEW OAuth client (DCR) on every connect and reconnect.
@@ -545,7 +568,7 @@ export async function handleVaultConnectionDelete(db: D1Database, req: Request, 
   if (!(await userOwnsVault(db, auth.accountId, parts.vault))) {
     return restError(403, "not_owner", `You do not own a vault named "${parts.vault}".`);
   }
-  const result = await disconnectVaultClient(db, auth.accountId, parts.vault, parts.clientId, deps.now?.() ?? new Date());
+  const result = await disconnectAndTell(db, deps, auth.accountId, parts.vault, parts.clientId, deps.now?.() ?? new Date());
   if (!result) return restError(404, "not_found", "That app isn't connected to this vault.");
   return jsonResponse(
     { disconnected: true, client_id: parts.clientId, covers: result.covers, revoked_tokens: result.revokedTokens },

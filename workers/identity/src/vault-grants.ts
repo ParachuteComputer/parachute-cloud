@@ -33,10 +33,8 @@
 import { requireAccount } from "./account-api.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { appKeyRow, appKeyRows, MULTI_VAULT_KEY_VAULT, revokeAppKey, typesOf, vaultAdminCredential, withAnyOrigin } from "./account-keys.ts";
-import { disconnectVaultClient, listVaultConnections } from "./oauth-connections.ts";
+import { disconnectAndTell, listVaultConnections } from "./oauth-connections.ts";
 import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
-import { ACCESS_TOKEN_TTL_SECONDS } from "./tokens.ts";
-import { callVaultApi } from "./vault-call.ts";
 import { getVault, userOwnsVault } from "./vaults.ts";
 import { endMember, membersOf } from "./vault-members.ts";
 
@@ -189,35 +187,10 @@ async function endRow(db: D1Database, deps: OAuthDeps, g: { accountId: string; o
     const conn = (await listVaultConnections(db, g.accountId, vault)).find((c) => c.client_id === clientId);
     if (!conn) return err(404, "not_found", `nothing called "${id}" reaches ${vault}`);
     if (!g.owner && conn.covers === "account") return err(403, "insufficient_scope", `"${id}" reaches every vault in the account: only the owner can end it`);
-    // Every token of this app whose access token could still be presented (minted within an access token's life; an
-    // older access token from before a refresh included), told to the vault after the disconnect, so each is refused
-    // on its next request. Older rows' access tokens have run out; the revocation list covers the refresh side.
-    const since = new Date(now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
-    const live = (
-      await db
-        .prepare("SELECT jti, expires_at FROM tokens WHERE user_id = ? AND client_id = ? AND created_at > ? AND expires_at > ?")
-        .bind(g.accountId, clientId, since, now.toISOString())
-        .all<{ jti: string; expires_at: string }>()
-    ).results ?? [];
-    const done = await disconnectVaultClient(db, g.accountId, vault, clientId, now);
+    // Every token of this app whose access token could still be presented is told to the vault after the
+    // disconnect, so each is refused on its next request and its live streams end (oauth-connections.ts disconnectAndTell).
+    const done = await disconnectAndTell(db, deps, g.accountId, vault, clientId, now);
     if (!done) return err(404, "not_found", `nothing called "${id}" reaches ${vault}`);
-    for (const t of live) {
-      try {
-        const res = await callVaultApi(db, deps, {
-          userId: g.accountId,
-          vaultName: vault,
-          method: "POST",
-          apiPath: "/api/internal/keys/revoke",
-          verb: "admin",
-          jsonBody: { jti: t.jti, expires_at: t.expires_at },
-          signal: AbortSignal.timeout(3000),
-        });
-        await res.body?.cancel().catch(() => {});
-        if (!res.ok) console.warn(`event=connection_end_push_failed vault=${vault} status=${res.status}`);
-      } catch {
-        console.warn(`event=connection_end_push_failed vault=${vault}`);
-      }
-    }
     return json(200, { id, state: "revoked", revoked_at: now.toISOString() });
   }
   const row = await appKeyRow(db, g.accountId, id);
