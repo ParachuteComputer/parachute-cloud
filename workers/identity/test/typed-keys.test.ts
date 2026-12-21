@@ -263,12 +263,27 @@ describe("typed keys at the identity worker", () => {
     expect(told).toContain(`tk-thirteen ${jti(second.access_token)}`);
     expect(told.every((t) => t.startsWith("tk-thirteen "))).toBe(true);
 
-    // An app gives a token back (RFC 7009).
+    // An app gives a token back (RFC 7009) after one refresh: both access tokens of the family may still be presented.
     const other = await mintInitialPair(clientId, id, { scope: "vault:tk-thirteen:read" });
+    const rotated = (await (await refresh(other.refresh_token)).json()) as { access_token: string; refresh_token: string };
     const before = a.calls.length;
-    const back = await worker.fetch(revokeReq({ token: other.refresh_token, client_id: clientId }), a.env as never);
+    const back = await worker.fetch(revokeReq({ token: rotated.refresh_token, client_id: clientId }), a.env as never);
     expect(back.status).toBe(200);
-    const given = a.calls.slice(before).filter((c) => c.path.endsWith("/api/internal/keys/revoke")).map((c) => JSON.parse(c.body).jti);
-    expect(given).toEqual([jti(other.access_token)]);
+    const given = a.calls.slice(before).filter((c) => c.path.endsWith("/api/internal/keys/revoke"));
+    expect(given.map((c) => JSON.parse(c.body).jti).sort()).toEqual([jti(other.access_token), jti(rotated.access_token)].sort());
+    expect(given.every((c) => c.path.split("/")[2] === "tk-thirteen")).toBe(true);
+
+    // A member's token names a vault someone else owns: that vault is told too.
+    const alice = await seedUser("typed-14@example.com");
+    await seedVault("tk-fourteen", alice.id);
+    const memberJti = `member-${crypto.randomUUID()}`;
+    const month = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    await env.DB.prepare("INSERT INTO tokens (jti, user_id, subject, client_id, scopes, expires_at, created_at, family_id) VALUES (?, ?, ?, ?, 'vault:tk-fourteen:read', ?, ?, ?)")
+      .bind(memberJti, id, id, clientId, month, new Date().toISOString(), memberJti).run();
+    const fake = `e30.${btoa(JSON.stringify({ jti: memberJti })).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_")}.x`;
+    const mark = a.calls.length;
+    expect((await worker.fetch(revokeReq({ token: fake, token_type_hint: "access_token", client_id: clientId }), a.env as never)).status).toBe(200);
+    const toShared = a.calls.slice(mark).filter((c) => c.path.endsWith("/api/internal/keys/revoke"));
+    expect(toShared.map((c) => `${c.path.split("/")[2]} ${JSON.parse(c.body).jti}`)).toEqual([`tk-fourteen ${memberJti}`]);
   });
 });

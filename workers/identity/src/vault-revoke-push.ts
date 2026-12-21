@@ -43,6 +43,8 @@ export const REVOKE_PUSH_CONCURRENCY = 6;
 export interface RevokePush {
   vault: string;
   token: EndedToken;
+  /** Whose first-party hop carries it: the vault's owner (a member's token is told to a vault someone else owns). */
+  owner?: string;
 }
 
 /**
@@ -50,10 +52,10 @@ export interface RevokePush {
  * every vault said it heard (nothing to tell counts as told). `event` names the log line of a push that failed.
  */
 export async function pushTokenRevokes(db: D1Database, deps: OAuthDeps, userId: string, pushes: readonly RevokePush[], event: string): Promise<boolean> {
-  const one = async ({ vault, token }: RevokePush): Promise<boolean> => {
+  const one = async ({ vault, token, owner }: RevokePush): Promise<boolean> => {
     try {
       const res = await callVaultApi(db, deps, {
-        userId,
+        userId: owner ?? userId,
         vaultName: vault,
         method: "POST",
         apiPath: "/api/internal/keys/revoke",
@@ -70,6 +72,23 @@ export async function pushTokenRevokes(db: D1Database, deps: OAuthDeps, userId: 
     }
   };
   return (await mapBounded(pushes, REVOKE_PUSH_CONCURRENCY, one)).every(Boolean);
+}
+
+/**
+ * The rows of a refresh family that a revoke just ended (`revoked_at` set) whose access token may still be presented
+ * (minted within an access token's life, unexpired). Read AFTER the revoke, so a rotation that committed just before
+ * it is caught, and a row minted after it (live) never is.
+ */
+export async function endedFamilyTokens(db: D1Database, familyId: string, now: Date): Promise<PresentableToken[]> {
+  const since = new Date(now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
+  return (
+    (
+      await db
+        .prepare("SELECT jti, expires_at, scopes FROM tokens WHERE family_id = ? AND revoked_at IS NOT NULL AND created_at > ? AND expires_at > ?")
+        .bind(familyId, since, now.toISOString())
+        .all<PresentableToken>()
+    ).results ?? []
+  );
 }
 
 /**

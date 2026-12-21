@@ -15,8 +15,9 @@
  */
 import { getClient, verifyClientSecret, type OAuthClient } from "./clients.ts";
 import { dropVaultScopesNoLiveTokenHolds } from "./grants.ts";
-import { ACCESS_TOKEN_TTL_SECONDS, findRefreshToken, findTokenRowByJti, type RefreshTokenRow } from "./tokens.ts";
+import { findRefreshToken, findTokenRowByJti, type RefreshTokenRow } from "./tokens.ts";
 import { tellVaultsTokensEnded } from "./oauth-connections.ts";
+import { endedFamilyTokens } from "./vault-revoke-push.ts";
 import { type OAuthDeps, jsonResponse } from "./oauth-shared.ts";
 
 function extractClientCredentials(req: Request, form: FormData): { headerClientId: string | null; clientSecret: string | null } {
@@ -103,15 +104,6 @@ export async function handleRevoke(db: D1Database, req: Request, deps: OAuthDeps
   }
   if (row && !row.revokedAt) {
     await db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ?").bind(now.toISOString(), row.jti).run();
-    // The vaults the token reached are told (T-668 C-2): its access token is refused there now, and its streams and
-    // tickets end. Only while that access token may still be presented (minted within its life). Best effort.
-    if (row.userId && row.expiresAt > now.toISOString() && Date.parse(row.createdAt) > now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000) {
-      try {
-        await tellVaultsTokensEnded(db, deps, row.userId, null, [{ jti: row.jti, expires_at: row.expiresAt, scopes: row.scopes.join(" ") }], "token_revoke");
-      } catch (e) {
-        console.warn(`event=token_revoke_push_failed error=${e instanceof Error ? e.name : "unknown"}`);
-      }
-    }
     // No first-party exemption here (unlike the Connected apps list and
     // Disconnect): this is the client giving back its own token, and the
     // Parachute app is exactly the client that asks per vault and revokes.
@@ -125,6 +117,16 @@ export async function handleRevoke(db: D1Database, req: Request, deps: OAuthDeps
       } catch (err) {
         console.error(`event=grant_narrow_on_revoke_failed client=${row.clientId} error=${err instanceof Error ? err.name : "unknown"}`);
       }
+    }
+  }
+  // The vaults the token reached are told (T-668 C-2): every ended row of its refresh family whose access token may
+  // still be presented (rotated ones too; a live tip, when an old row is given back, is not ended and isn't told), so
+  // each is refused there now and its streams and tickets end. Best effort, after the revoke has committed.
+  if (row?.userId) {
+    try {
+      await tellVaultsTokensEnded(db, deps, row.userId, null, await endedFamilyTokens(db, row.familyId, now), "token_revoke");
+    } catch (e) {
+      console.warn(`event=token_revoke_push_failed error=${e instanceof Error ? e.name : "unknown"}`);
     }
   }
   return new Response(null, { status: 200 });

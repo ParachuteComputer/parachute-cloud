@@ -42,7 +42,7 @@ import { type OAuthClient, RESERVED_CLIENT_IDS, WEB_CLIENT_ID } from "./clients.
 import { CONSOLE_CLIENT_ID } from "./drip.ts";
 import { type OAuthDeps, jsonResponse } from "./oauth-shared.ts";
 import { prepareRevokeClientTokens } from "./tokens.ts";
-import { listVaultsForOwner, userOwnsVault } from "./vaults.ts";
+import { getVault, listVaultsForOwner, namedVaultsInScopes, userOwnsVault } from "./vaults.ts";
 import { type PresentableToken, type RevokePush, presentableTokens, pushTokenRevokes } from "./vault-revoke-push.ts";
 
 /** Parachute's own clients — never shown as a "connected app" (the web app's reserved client too, T-576). */
@@ -385,8 +385,8 @@ export async function disconnectAndTell(
 
 /**
  * Tell each vault about the tokens that just ended there: every vault of the account a token's scopes reach (soft-
- * deleted ones too: an undo brings them back), plus the vault it was disconnected from (which may be someone else's,
- * for a member's own app). `disconnected` null: every token in `live` ended; else only those that reach that vault.
+ * deleted ones too: an undo brings them back), every vault it names (a member's token names a vault someone else
+ * owns), and the vault it was disconnected from; each push goes as that vault's owner. `disconnected` null: every token in `live` ended; else only those that reach that vault.
  * A token that didn't end is never told to any vault.
  */
 export async function tellVaultsTokensEnded(
@@ -399,13 +399,22 @@ export async function tellVaultsTokensEnded(
 ): Promise<void> {
   if (live.length === 0) return;
   const owned = (await listVaultsForOwner(db, userId)).map((v) => v.name);
+  const ownerOf = new Map<string, string | null>(owned.map((v) => [v, userId]));
+  const owner = async (vault: string): Promise<string | null> => {
+    if (!ownerOf.has(vault)) ownerOf.set(vault, (await getVault(db, vault))?.ownerUserId ?? null);
+    return ownerOf.get(vault)!;
+  };
   const pushes: RevokePush[] = [];
   for (const t of live) {
     const scopes = splitScopes(t.scopes);
     if (disconnected !== null && !vaultReach(scopes, disconnected, userId)) continue;
-    const vaults = new Set(owned.filter((v) => vaultReach(scopes, v, userId)));
+    // The account's vaults its scopes reach, and the vaults it names (a member's token names a vault someone else owns).
+    const vaults = new Set([...owned.filter((v) => vaultReach(scopes, v, userId)), ...namedVaultsInScopes(scopes)]);
     if (disconnected !== null) vaults.add(disconnected);
-    for (const vault of vaults) pushes.push({ vault, token: { jti: t.jti, expires_at: t.expires_at } });
+    for (const vault of vaults) {
+      const by = await owner(vault);
+      if (by) pushes.push({ vault, owner: by, token: { jti: t.jti, expires_at: t.expires_at } });
+    }
   }
   await pushTokenRevokes(db, deps, userId, pushes, event);
 }

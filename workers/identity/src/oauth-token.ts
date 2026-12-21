@@ -42,7 +42,7 @@ import {
 import { type OAuthDeps, buildServicesCatalog, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
 import { getUserById } from "./users.ts";
 import { tellVaultsTokensEnded } from "./oauth-connections.ts";
-import type { PresentableToken } from "./vault-revoke-push.ts";
+import { endedFamilyTokens } from "./vault-revoke-push.ts";
 import { namedVaultsInScopes, unreachableNamedVaults } from "./vaults.ts";
 import { APP_KEY_CLIENT_ID, APP_KEY_NAME_RE } from "./account-keys.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
@@ -518,18 +518,11 @@ async function handleTokenRefresh(
  * The push is best effort; the refusal answers whatever it says.
  */
 async function revokeFamilyOf(db: D1Database, deps: OAuthDeps, userId: string, familyId: string, now: Date): Promise<void> {
-  const since = new Date(now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
-  const live =
-    (
-      await db
-        .prepare("SELECT jti, expires_at, scopes FROM tokens WHERE family_id = ? AND created_at > ? AND expires_at > ?")
-        .bind(familyId, since, now.toISOString())
-        .all<PresentableToken>()
-    ).results ?? [];
   await db
     .prepare("UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
     .bind(now.toISOString(), familyId)
     .run();
+  const live = await endedFamilyTokens(db, familyId, now);
   try {
     await tellVaultsTokensEnded(db, deps, userId, null, live, "family_revoke");
   } catch (e) {
