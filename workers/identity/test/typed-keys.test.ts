@@ -282,8 +282,9 @@ describe("typed keys at the identity worker", () => {
     await seedVault("tk-fourteen", alice.id);
     const memberJti = `member-${crypto.randomUUID()}`;
     const month = new Date(Date.now() + 30 * 86_400_000).toISOString();
-    await env.DB.prepare("INSERT INTO tokens (jti, user_id, subject, client_id, scopes, expires_at, created_at, family_id) VALUES (?, ?, ?, ?, 'vault:tk-fourteen:read', ?, ?, ?)")
-      .bind(memberJti, id, id, clientId, month, new Date().toISOString(), memberJti).run();
+    // A row from before family ids (family_id empty): the given-back row is still told.
+    await env.DB.prepare("INSERT INTO tokens (jti, user_id, subject, client_id, scopes, expires_at, created_at) VALUES (?, ?, ?, ?, 'vault:tk-fourteen:read', ?, ?)")
+      .bind(memberJti, id, id, clientId, month, new Date().toISOString()).run();
     const fake = `e30.${btoa(JSON.stringify({ jti: memberJti })).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_")}.x`;
     const mark = a.calls.length;
     expect((await worker.fetch(revokeReq({ token: fake, token_type_hint: "access_token", client_id: clientId }), a.env as never)).status).toBe(200);

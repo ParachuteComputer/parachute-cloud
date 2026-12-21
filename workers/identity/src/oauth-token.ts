@@ -502,7 +502,7 @@ async function handleTokenRefresh(
     if (withinWindow && isImmediatePredecessor && tip) {
       return rotateAndRespond(db, client, tip, deps, now);
     }
-    await revokeFamilyOf(db, deps, row.userId, row.familyId, now);
+    await revokeFamilyOf(db, deps, row.userId, row.familyId, row.jti, now);
     return jsonResponse({ error: "invalid_grant", error_description: "refresh_token revoked" }, 400);
   }
   if (now.getTime() > new Date(row.expiresAt).getTime()) {
@@ -517,12 +517,13 @@ async function handleTokenRefresh(
  * read. Every row minted within an access token's life, rotated ones too: a stolen access token may be any of them.
  * The push is best effort; the refusal answers whatever it says.
  */
-async function revokeFamilyOf(db: D1Database, deps: OAuthDeps, userId: string, familyId: string, now: Date): Promise<void> {
+async function revokeFamilyOf(db: D1Database, deps: OAuthDeps, userId: string, familyId: string, replayedJti: string, now: Date): Promise<void> {
   await db
     .prepare("UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
     .bind(now.toISOString(), familyId)
     .run();
-  const live = await endedFamilyTokens(db, familyId, now);
+  // The replayed row too, by its jti: a row from before family ids has none, and is its own family.
+  const live = await endedFamilyTokens(db, familyId, now, replayedJti);
   try {
     await tellVaultsTokensEnded(db, deps, userId, null, live, "family_revoke");
   } catch (e) {

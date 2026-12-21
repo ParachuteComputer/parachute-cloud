@@ -121,7 +121,10 @@ export async function handleRevoke(db: D1Database, req: Request, deps: OAuthDeps
       }
     }
   }
-  // The vaults the token reached are told (T-668 C-2), only when this call ended it (a repeated revoke adds no work):
+  // The vaults the token reached are told (T-668 C-2), only when this call ended it. A revoked jti is public (the
+  // revocation list) and a lookup by jti needs no signature, so a push on every call would let anyone wake vaults in a
+  // loop. So a token given back after a rotation already ended it, a revoke racing that rotation, and a retry after a
+  // failed push tell nothing: those tokens are refused on new requests through the revocation list's minute.
   // the row itself and every ended row of its refresh family whose access token may still be presented (rotated ones
   // too), so each is refused there now and its streams and tickets end. Best effort, after the revoke has committed.
   if (endedHere && row?.userId) {
