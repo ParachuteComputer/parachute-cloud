@@ -272,6 +272,10 @@ describe("typed keys at the identity worker", () => {
     const given = a.calls.slice(before).filter((c) => c.path.endsWith("/api/internal/keys/revoke"));
     expect(given.map((c) => JSON.parse(c.body).jti).sort()).toEqual([jti(other.access_token), jti(rotated.access_token)].sort());
     expect(given.every((c) => c.path.split("/")[2] === "tk-thirteen")).toBe(true);
+    // Giving the same token back again ends nothing, and tells no vault again.
+    const again = a.calls.length;
+    expect((await worker.fetch(revokeReq({ token: rotated.refresh_token, client_id: clientId }), a.env as never)).status).toBe(200);
+    expect(a.calls.slice(again).filter((c) => c.path.endsWith("/api/internal/keys/revoke"))).toEqual([]);
 
     // A member's token names a vault someone else owns: that vault is told too.
     const alice = await seedUser("typed-14@example.com");

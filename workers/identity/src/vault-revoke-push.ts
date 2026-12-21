@@ -9,9 +9,11 @@
  *
  * Used by: revoking an app key (account-keys.ts revokeAppKey); every Disconnect of an OAuth app — the account API
  * (`DELETE /account/vaults/<v>/connections/<client>`), the console's button, a vault's statements list
- * (oauth-connections.ts disconnectAndTell); a token an app gives back (`/oauth/revoke`); and a refresh token used
- * twice, whose whole family ends (oauth-token.ts revokeFamilyOf). Each ended token is told to every vault of the
- * account its scopes reach. Not here: a reconnect retiring the same app's earlier connection
+ * (oauth-connections.ts disconnectAndTell); a token an app gives back (`/oauth/revoke`, with the ended rows of its
+ * refresh family); and a refresh token used twice, whose whole family ends (oauth-token.ts revokeFamilyOf). Each
+ * ended token is told to every vault of the account its scopes reach and every vault they name (a member's token
+ * names a vault someone else owns), each push a first-party hop minted as that vault's owner
+ * (oauth-connections.ts tellVaultsTokensEnded). Not here: a reconnect retiring the same app's earlier connection
  * (retireSupersededConnections: a replacement, and a push would hold the consent redirect), and sign-out-everywhere
  * and account delete (identity's own sign-out paths; a deleted account's vaults close). Their tokens are refused on
  * new requests through the revocation list's minute, but their open streams and attachment tickets live out their own
@@ -79,13 +81,30 @@ export async function pushTokenRevokes(db: D1Database, deps: OAuthDeps, userId: 
  * (minted within an access token's life, unexpired). Read AFTER the revoke, so a rotation that committed just before
  * it is caught, and a row minted after it (live) never is.
  */
-export async function endedFamilyTokens(db: D1Database, familyId: string, now: Date): Promise<PresentableToken[]> {
+export async function endedFamilyTokens(db: D1Database, familyId: string, now: Date, jti: string | null = null): Promise<PresentableToken[]> {
+  const since = new Date(now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
+  // `jti`: the row that was revoked, included even when its family_id column is empty (the row's own jti is its family).
+  return (
+    (
+      await db
+        .prepare("SELECT jti, expires_at, scopes FROM tokens WHERE (family_id = ? OR jti = ?) AND revoked_at IS NOT NULL AND created_at > ? AND expires_at > ?")
+        .bind(familyId, jti ?? familyId, since, now.toISOString())
+        .all<PresentableToken>()
+    ).results ?? []
+  );
+}
+
+/**
+ * The tokens of `clientId` for `userId` that a revoke stamped at exactly `now` ended (read after it), whose access token
+ * may still be presented (minted within an access token's life).
+ */
+export async function tokensEndedAt(db: D1Database, userId: string, clientId: string, now: Date): Promise<PresentableToken[]> {
   const since = new Date(now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
   return (
     (
       await db
-        .prepare("SELECT jti, expires_at, scopes FROM tokens WHERE family_id = ? AND revoked_at IS NOT NULL AND created_at > ? AND expires_at > ?")
-        .bind(familyId, since, now.toISOString())
+        .prepare("SELECT jti, expires_at, scopes FROM tokens WHERE user_id = ? AND client_id = ? AND revoked_at = ? AND created_at > ? AND expires_at > ?")
+        .bind(userId, clientId, now.toISOString(), since, now.toISOString())
         .all<PresentableToken>()
     ).results ?? []
   );

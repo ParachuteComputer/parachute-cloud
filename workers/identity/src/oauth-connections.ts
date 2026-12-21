@@ -43,7 +43,7 @@ import { CONSOLE_CLIENT_ID } from "./drip.ts";
 import { type OAuthDeps, jsonResponse } from "./oauth-shared.ts";
 import { prepareRevokeClientTokens } from "./tokens.ts";
 import { getVault, listVaultsForOwner, namedVaultsInScopes, userOwnsVault } from "./vaults.ts";
-import { type PresentableToken, type RevokePush, presentableTokens, pushTokenRevokes } from "./vault-revoke-push.ts";
+import { type PresentableToken, type RevokePush, presentableTokens, pushTokenRevokes, tokensEndedAt } from "./vault-revoke-push.ts";
 
 /** Parachute's own clients — never shown as a "connected app" (the web app's reserved client too, T-576). */
 export const FIRST_PARTY_CLIENTS: ReadonlySet<string> = new Set([CONSOLE_CLIENT_ID, APP_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, WEB_CLIENT_ID]);
@@ -370,12 +370,16 @@ export async function disconnectAndTell(
   clientId: string,
   now: Date,
 ): Promise<{ revokedTokens: number; covers: ConnectionCoverage } | null> {
-  const live = await presentableTokens(db, userId, clientId, now);
+  // Read before (rotated rows whose access may still be presented) and after (a rotation that committed between the
+  // two, which the disconnect's predicate ended too).
+  const before = await presentableTokens(db, userId, clientId, now);
   const result = await disconnectVaultClient(db, userId, vault, clientId, now);
   if (!result) return null;
   // An account-wide connection ends every token of the app; a vault's, those that reach the vault. Best effort: the
   // disconnect has committed, so a failure here is logged, never answered as a failed Disconnect.
   try {
+    const seen = new Set(before.map((t) => t.jti));
+    const live = [...before, ...(await tokensEndedAt(db, userId, clientId, now)).filter((t) => !seen.has(t.jti))];
     await tellVaultsTokensEnded(db, deps, userId, result.covers === "account" ? null : vault, live);
   } catch (e) {
     console.warn(`event=connection_end_push_failed error=${e instanceof Error ? e.name : "unknown"}`);

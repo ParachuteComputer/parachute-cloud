@@ -102,8 +102,10 @@ export async function handleRevoke(db: D1Database, req: Request, deps: OAuthDeps
     // Different client — collapse to 200 (no existence disclosure).
     return new Response(null, { status: 200 });
   }
+  let endedHere = false;
   if (row && !row.revokedAt) {
-    await db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ?").bind(now.toISOString(), row.jti).run();
+    const ended = await db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL").bind(now.toISOString(), row.jti).run();
+    endedHere = (ended.meta.changes ?? 0) > 0;
     // No first-party exemption here (unlike the Connected apps list and
     // Disconnect): this is the client giving back its own token, and the
     // Parachute app is exactly the client that asks per vault and revokes.
@@ -119,12 +121,12 @@ export async function handleRevoke(db: D1Database, req: Request, deps: OAuthDeps
       }
     }
   }
-  // The vaults the token reached are told (T-668 C-2): every ended row of its refresh family whose access token may
-  // still be presented (rotated ones too; a live tip, when an old row is given back, is not ended and isn't told), so
-  // each is refused there now and its streams and tickets end. Best effort, after the revoke has committed.
-  if (row?.userId) {
+  // The vaults the token reached are told (T-668 C-2), only when this call ended it (a repeated revoke adds no work):
+  // the row itself and every ended row of its refresh family whose access token may still be presented (rotated ones
+  // too), so each is refused there now and its streams and tickets end. Best effort, after the revoke has committed.
+  if (endedHere && row?.userId) {
     try {
-      await tellVaultsTokensEnded(db, deps, row.userId, null, await endedFamilyTokens(db, row.familyId, now), "token_revoke");
+      await tellVaultsTokensEnded(db, deps, row.userId, null, await endedFamilyTokens(db, row.familyId, now, row.jti), "token_revoke");
     } catch (e) {
       console.warn(`event=token_revoke_push_failed error=${e instanceof Error ? e.name : "unknown"}`);
     }
