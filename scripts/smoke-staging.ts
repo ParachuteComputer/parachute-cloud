@@ -628,12 +628,21 @@ async function main() {
     });
     assert(cvRes.status === 303 && (cvRes.headers.get("location") ?? "").includes(encodeURIComponent(`/vault/${newVault}`)), "console create vault → lands in Notes (303)", `status ${cvRes.status} loc ${cvRes.headers.get("location")}`);
 
-    // The console page shows the connect card with the reachable URL shape,
-    // plus the plan line (fresh signup = the no-card TRIAL, which mirrors
-    // PLUS entitlements) rendered from PLAN_SPECS.
+    // The console page shows the vault and its connect card, plus the plan line
+    // (fresh signup = the no-card TRIAL, which mirrors PLUS entitlements)
+    // rendered from PLAN_SPECS. The connect card names the one account MCP URL
+    // (#550, console.ts cardFor): `claude mcp add --transport http parachute
+    // <front door>/mcp`, not a per-vault `parachute-<vault>` server. Staging's
+    // front door is its app origin, which is the identity origin (APP_ORIGIN is
+    // self-referential there, and it sets no VAULT_PUBLIC_ORIGIN).
     const conPage = await fetch(`${IDENTITY}/console`, { headers: { cookie: `parachute_id_session=${newSession}` } });
     const conHtml = await conPage.text();
-    assert(conHtml.includes(newVault) && conHtml.includes(`parachute-${newVault}`), "console shows the vault + connect card", "");
+    const accountConnect = `claude mcp add --transport http parachute ${IDENTITY}/mcp`;
+    assert(
+      conHtml.includes(newVault) && conHtml.includes(accountConnect),
+      "console shows the vault + connect card (the account MCP URL)",
+      conHtml.includes(newVault) ? `no "${accountConnect}"` : `no "${newVault}"`,
+    );
     // Launch-flow fix 1: every vault card carries the export door.
     assert(
       conHtml.includes('action="/console/vaults/export"') && conHtml.includes("Download everything (.tar)"),

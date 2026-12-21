@@ -244,7 +244,13 @@ async function before(): Promise<void> {
     ["taste-card", { card_id: { type: "string", indexed: true } }],
     ["reaction", { player: { type: "string", indexed: true }, at: { type: "date", indexed: true }, card: { type: "reference", target_tags: ["taste-card"] } }],
   ] as const) {
-    check((await c.call("PUT", `/tags/${tag}`, { fields })).status < 300, `declared ${tag}`);
+    // A tag with fields is a type since Schema 34 (core b154175, T-700 C-2): `PUT /api/tags/:name` with `fields` is
+    // refused 422 use_types_endpoint, so declare on `PUT /api/types/:name`. An engine before Schema 34 has no
+    // /api/types route (404), and there the tag route takes the fields. `target_tags` is still read (the old name
+    // of `target_types`), so one body works on both.
+    let r = await c.call("PUT", `/types/${tag}`, { fields });
+    if (r.status === 404) r = await c.call("PUT", `/tags/${tag}`, { fields });
+    check(r.status < 300, `declared ${tag}`, `status ${r.status} ${JSON.stringify(r.body).slice(0, 160)}`);
   }
   for (let b = 0; b < 4; b++) {
     const notes = Array.from({ length: 500 }, (_, i) => {
