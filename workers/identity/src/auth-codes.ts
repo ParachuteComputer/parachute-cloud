@@ -1,9 +1,10 @@
 /**
  * Short-lived authorization codes for the `code` grant. Port of the hub's
- * `auth-codes.ts` on D1. Single-use (stamp `used_at` on redemption); PKCE S256
- * mandatory (the authorize step rejects any other method before a code exists).
+ * `auth-codes.ts` on D1. Single-use: `used_at` is stamped by the first
+ * redemption attempt, right verifier or wrong. PKCE S256 mandatory (the
+ * authorize step rejects any other method before a code exists).
  */
-import { randomBase64url, sha256Base64url, timingSafeEqualString } from "./crypto.ts";
+import { randomBase64url, sha256Base64url, sha256Hex, timingSafeEqualString } from "./crypto.ts";
 
 export const AUTH_CODE_TTL_SECONDS = 60;
 
@@ -33,7 +34,8 @@ export class AuthCodeExpiredError extends Error {
   }
 }
 export class AuthCodeUsedError extends Error {
-  constructor() {
+  /** `replayed`: the code was already spent when it came back, with the verifier that belongs to it. */
+  constructor(public readonly replayed = false) {
     super("authorization code has already been redeemed");
     this.name = "AuthCodeUsedError";
   }
@@ -200,25 +202,43 @@ export async function redeemAuthCode(db: D1Database, opts: RedeemAuthCodeOpts): 
   if (code.redirectUri !== opts.redirectUri) throw new AuthCodeRedirectMismatchError();
   const now = opts.now?.() ?? new Date();
   if (now.getTime() > new Date(code.expiresAt).getTime()) throw new AuthCodeExpiredError();
-  if (code.usedAt) throw new AuthCodeUsedError();
-  if (!(await verifyPkce(code.codeChallenge, code.codeChallengeMethod, opts.codeVerifier))) {
-    throw new AuthCodePkceMismatchError();
-  }
+  const verified = await verifyPkce(code.codeChallenge, code.codeChallengeMethod, opts.codeVerifier);
+  if (code.usedAt) throw new AuthCodeUsedError(verified);
   // Single-use: stamp used_at only if nobody has, and require that THIS call
   // was the one that did. The read above is not a lock — parallel
   // redemptions all read used_at NULL and, with an unconditional stamp, each
   // got its own token pair (T-419, audit L3-03 F3: 8 parallel → 8 × 200). D1
   // serializes the conditional UPDATE, so exactly one caller changes the row.
+  // Stamped whether or not the verifier is right: a code takes one guess, not
+  // as many as fit in its 60 seconds (or in one parallel burst).
   const stamped = await db
     .prepare("UPDATE auth_codes SET used_at = ? WHERE code = ? AND used_at IS NULL")
     .bind(now.toISOString(), opts.code)
     .run();
   if ((stamped.meta.changes ?? 0) !== 1) throw new AuthCodeUsedError();
+  if (!verified) throw new AuthCodePkceMismatchError();
   return { ...code, usedAt: now.toISOString() };
 }
 
+/**
+ * The token family an exchange of `code` starts, derived from the code (UUID-shaped, version 8), so a replay finds the
+ * tokens the code gave without a column to link them. The code is 256 random bits; its hash gives nothing away.
+ */
+export async function familyIdForCode(code: string): Promise<string> {
+  const h = await sha256Hex(`oauth-code-family:${code}`);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** An S256 `code_challenge`: a SHA-256 in base64url without padding (RFC 7636 §4.2), so always 43 characters. */
+export function isS256Challenge(challenge: string): boolean {
+  return /^[A-Za-z0-9_-]{43}$/.test(challenge);
+}
+
+/** A `code_verifier` as RFC 7636 §4.1 defines it. */
+const CODE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
+
 export async function verifyPkce(challenge: string, method: string, verifier: string): Promise<boolean> {
-  if (method === "S256") {
+  if (method === "S256" && CODE_VERIFIER_RE.test(verifier)) {
     const computed = await sha256Base64url(verifier);
     return timingSafeEqualString(computed, challenge);
   }

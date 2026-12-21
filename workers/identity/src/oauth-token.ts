@@ -20,6 +20,7 @@ import {
   AuthCodePkceMismatchError,
   AuthCodeRedirectMismatchError,
   AuthCodeUsedError,
+  familyIdForCode,
   redeemAuthCode,
 } from "./auth-codes.ts";
 import {
@@ -39,7 +40,7 @@ import {
   signAccessToken,
   signRefreshToken,
 } from "./tokens.ts";
-import { type OAuthDeps, buildServicesCatalog, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
+import { type OAuthDeps, buildServicesCatalog, jsonResponse, noStore, resolveBoundOrigins } from "./oauth-shared.ts";
 import { getUserById } from "./users.ts";
 import { tellVaultsTokensEnded } from "./oauth-connections.ts";
 import { endedFamilyTokens } from "./vault-revoke-push.ts";
@@ -351,7 +352,12 @@ function mapAuthCodeError(err: unknown): Response {
   return jsonResponse({ error: "server_error", error_description: msg }, 500);
 }
 
+/** Every answer of the token endpoint, a refusal too, is `no-store` (RFC 6749 §5.1). */
 export async function handleToken(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
+  return noStore(await tokenAnswer(db, req, deps));
+}
+
+async function tokenAnswer(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   // A malformed/non-form body must map to a 400 here, not throw into the
   // framework's bare 500 — a thrown handler skips the route-level CORS wrapper,
   // so the browser couldn't even read the error (#35).
@@ -404,6 +410,13 @@ async function handleTokenAuthorizationCode(
   try {
     redeemed = await redeemAuthCode(db, { code, clientId, redirectUri, codeVerifier, now: deps.now });
   } catch (err) {
+    // A spent code sent again with its verifier: two parties hold the whole secret, and one of them has the tokens it
+    // gave. Those are revoked (RFC 6749 §4.1.2). Without the verifier the sender only saw the code, never got a token
+    // for it, and can't use it to sign the app out. A second exchange that lands while the first is still being answered
+    // is refused too, but finds no token to revoke yet: it looks the same as one app sending its request twice.
+    if (err instanceof AuthCodeUsedError && err.replayed) {
+      await revokeFamilyOf(db, await familyIdForCode(code), deps.now?.() ?? new Date());
+    }
     return mapAuthCodeError(err);
   }
   const closedDenied = await denyClosedAccountMint(db, redeemed.userId);
@@ -429,6 +442,7 @@ async function handleTokenAuthorizationCode(
     userId: redeemed.userId,
     clientId: redeemed.clientId,
     scopes: redeemed.scopes,
+    familyId: await familyIdForCode(code),
     now: deps.now,
   });
   // Fence against Disconnect (Codex T-318, P1): a Disconnect that commits

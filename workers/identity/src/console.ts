@@ -540,8 +540,6 @@ export async function renderConsoleFor(
   const csrf = ensureCsrfToken(req);
   const vaultLimit = vaultLimitFor(user, billingModeOf(deps), doorOf(deps));
   const headers: Record<string, string> = csrfExtra(csrf.setCookie);
-  // A key is shown once: the page that holds it is never stored by a browser or a cache.
-  if (opts.mintedKey) headers["cache-control"] = "no-store";
   return htmlResponse(
     renderConsole({
       email: user.email,

@@ -17,9 +17,9 @@ pinned by the conformance corpus.
 | `GET /.well-known/oauth-protected-resource` | RFC 9728 PRM |
 | `GET /.well-known/jwks.json` | RS256 public keys (`kid = base64url(SHA-256(pubkey PEM))`) |
 | `GET /.well-known/parachute-revocation.json` | `{generated_at, jtis}`, `Cache-Control: max-age=60` |
-| `GET/POST /oauth/authorize` | PKCE-S256 auth-code flow + login/consent |
-| `POST /oauth/token` | `authorization_code` + `refresh_token` (rotation + grace + family revoke) |
-| `POST /oauth/register` | RFC 7591 DCR (`none` + `client_secret_post`). A return to a Parachute page gets no client of its own: Cloud's own `/oauth/callback` (public) is answered with the reserved `parachute-web`, the only client that skips consent (T-576); any other path on those origins, a mix, or a secret is refused; a client registered that way before is refused `invalid_client` at `/oauth/token` so the app registers again |
+| `GET/POST /oauth/authorize` | PKCE-S256 auth-code flow + login/consent. The sign-in and Allow posts are same-origin only, and Allow checks the app, `response_type` and PKCE again |
+| `POST /oauth/token` | `authorization_code` + `refresh_token` (rotation + grace + family revoke). A code takes one try: a wrong `code_verifier` spends it, and a spent code sent again with its verifier within its 60 seconds revokes the tokens it gave (a second exchange that lands while the first is still being answered is refused and revokes nothing) |
+| `POST /oauth/register` | RFC 7591 DCR (`none` + `client_secret_post`). A return to a Parachute page gets no client of its own: Cloud's own `/oauth/callback` (public) is answered with the reserved `parachute-web`, the only client that skips consent (T-576); any other path on those origins, a mix, or a secret is refused; a client registered that way before is refused `invalid_client` at `/oauth/token` so the app registers again. At most 16 KB, 20 `redirect_uris` of 2,048 characters (https; http on `localhost`, `127.0.0.1` or `[::1]` only; a reverse-domain scheme; no fragment) and a 2,048-character `scope`; an unsupported `token_endpoint_auth_method` is a 400, and `grant_types`/`response_types`, when sent, must include the code flow. 60 stored in ten minutes per sender, then 429 (also while the limiter is down; Parachute's own app isn't counted) |
 | `POST /oauth/revoke` | RFC 7009 (always 200); a live token's `vault:<name>:<verb>` scopes no other live token of that user + client holds leave the grant, so the next ask shows consent |
 
 Token response: `{access_token, token_type:"Bearer", expires_in:900,
@@ -88,7 +88,7 @@ first-run hero. Every door is session + CSRF + same-origin and calls the functio
 | `POST /console/vaults/delete` `{vault, confirm}` | opens the vault's 24-hour window (above) |
 | `POST /console/keys` `{name, vault, can: read\|write}` | a one-vault API key (`POST /account/keys`'s mint); the key is shown once, on a `no-store` page |
 | `POST /console/keys/revoke` `{name}` | ends that key (`DELETE /account/keys/<name>`); the button says End key |
-| `POST /console/sign-out-everywhere` | deletes every session of the account and revokes the token rows of Parachute's own clients (the app on the web and on a phone); account tokens have no row and run out (10 min, and a vault token minted from one 15 more: the page says "within half an hour"); connected apps, API keys and a linked Nostr key keep their own access |
+| `POST /console/sign-out-everywhere` | deletes every session of the account and revokes the token rows of Parachute's own clients (the app on the web and on a phone); account tokens have no row and run out (10 min, and a vault token minted from one 15 more: the page says "within half an hour"), except at the push routes, which refuse any token issued at or before the sign-out (`users.signed_out_at`, migration `0043`); every push device of the account is removed; connected apps, API keys and a linked Nostr key keep their own access |
 
 `PUT /account/display-name` (bearer, the person's own account token) answers any origin without credentials and has
 its own preflight, so the app can set the name from `app.parachute.computer`.
@@ -105,7 +105,7 @@ DO queues a words-free entry in its own KV inside the record's write (`workers/v
 it to this worker's `Push` entrypoint over the vault's `PUSH` service binding (`src/push-entrypoint.ts`). Push
 checks the person, their reach of the vault and their mutes at send time, then seals each push at 1,638 bytes with
 `@openparachute/push` (vendored in `packages/push`) and posts it with VAPID. Titles and bodies are never logged.
-Tables: migration `0041_push_devices.sql`.
+Tables: migration `0041_push_devices.sql`. Only Parachute's own app may call the push routes, and never with a token issued at or before the account's last sign out everywhere (`users.signed_out_at`, `0043_users_signed_out_at.sql`). Claiming an unverified account drops its push devices and mutes.
 
 | Route | What |
 |---|---|

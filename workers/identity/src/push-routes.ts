@@ -50,6 +50,7 @@ import {
   PUSH_PLATFORMS,
   registerDevice,
   setMute,
+  type CredentialGuard,
   type PushDetail,
   type PushPlatform,
 } from "./push-store.ts";
@@ -84,6 +85,8 @@ export function pushPreflight(): Response {
 export interface PushCaller {
   userId: string;
   clientId: string;
+  /** What the credential was checked against, for a write to check again (push-store.ts registerDevice). */
+  guard: CredentialGuard;
 }
 
 const scopesOf = (p: Record<string, unknown>): string[] => (typeof p.scope === "string" ? p.scope.split(" ").filter(Boolean) : []);
@@ -100,12 +103,24 @@ export async function pushCaller(db: D1Database, req: Request, deps: OAuthDeps):
   }
   const sub = typeof payload.sub === "string" ? payload.sub : "";
   const user = sub
-    ? await db.prepare("SELECT email_verified, deleted_at, suspended_at FROM users WHERE id = ?").bind(sub).first<{ email_verified: number | null; deleted_at: string | null; suspended_at: string | null }>()
+    ? await db
+        .prepare("SELECT email_verified, deleted_at, suspended_at, signed_out_at FROM users WHERE id = ?")
+        .bind(sub)
+        .first<{ email_verified: number | null; deleted_at: string | null; suspended_at: string | null; signed_out_at: number | null }>()
     : null;
   if (!user || user.deleted_at) return err(401, "invalid_token", "account not found");
   if (user.suspended_at) return err(401, "account_suspended", "this account is suspended");
   // Minted before the address was proven, and the account has since been claimed by its owner (account-api.ts).
   if (payload.email_verified === false && user.email_verified === 1) return err(401, "invalid_token", "token predates the account's address proof");
+  // Issued at or before a "Sign out everywhere" (console-portal.ts, T-668 D-2): every kind of caller, a stateless
+  // account token included. A token without an iat can't show it came after, so it is refused too. Both are whole
+  // seconds, so a token minted in the sign-out's own second is refused as well: the safe side, and a person signs
+  // back in well after it.
+  const issuedAt = typeof payload.iat === "number" ? payload.iat : 0;
+  if (user.signed_out_at != null && !(issuedAt > user.signed_out_at)) {
+    return err(401, "invalid_token", "token predates a sign-out everywhere on this account");
+  }
+  const guard: CredentialGuard = { issuedAt, emailVerified: user.email_verified ?? 0 };
   const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
   const clientId = typeof payload.client_id === "string" ? payload.client_id : "";
   const scopes = scopesOf(payload);
@@ -113,8 +128,8 @@ export async function pushCaller(db: D1Database, req: Request, deps: OAuthDeps):
   const refused = () =>
     err(403, "first_party_required", "only Parachute's own app may change where this account's notifications go, or silence them");
   if (aud.includes(ACCOUNT_TOKEN_AUDIENCE)) {
-    if (clientId === ACCOUNT_TOKEN_CLIENT_ID && scopes.includes(`account:${sub}:admin`) && perms.admin_pubkey === undefined) return { userId: sub, clientId };
-    if (clientId === APP_CLIENT_ID && scopes.includes(pushScope(sub))) return { userId: sub, clientId };
+    if (clientId === ACCOUNT_TOKEN_CLIENT_ID && scopes.includes(`account:${sub}:admin`) && perms.admin_pubkey === undefined) return { userId: sub, clientId, guard };
+    if (clientId === APP_CLIENT_ID && scopes.includes(pushScope(sub))) return { userId: sub, clientId, guard };
     return refused();
   }
   const vaultAud = aud.find((a): a is string => typeof a === "string" && a.startsWith("vault."));
@@ -128,7 +143,7 @@ export async function pushCaller(db: D1Database, req: Request, deps: OAuthDeps):
       )
       .bind(vault, sub, sub)
       .first();
-    if (reaches) return { userId: sub, clientId };
+    if (reaches) return { userId: sub, clientId, guard };
   }
   return refused();
 }
@@ -223,7 +238,7 @@ export async function routeAccountPush(db: D1Database, req: Request, deps: PushR
     const vaultId = await vaultIdFor(db, who.userId, vault);
     if (!vaultId) return err(404, "not_found", "no such vault of yours", { field: "vault" });
     if (req.method === "PUT") {
-      await setMute(db, who.userId, vaultId, source, now);
+      if (!(await setMute(db, who.userId, vaultId, source, who.guard, now))) return err(401, "invalid_token", "this sign-in ended while the mute was being set");
       return json(200, { muted: { vault, source } });
     }
     return json(200, { unmuted: await clearMute(db, who.userId, vaultId, source) });
@@ -286,9 +301,11 @@ async function register(db: D1Database, req: Request, who: PushCaller, cfg: Push
       detail: detail as PushDetail,
       client_id: who.clientId,
     },
+    who.guard,
     now,
   );
   if (!r.ok) {
+    if (r.code === "credential_ended") return err(401, "invalid_token", "this sign-in ended while the device was being registered");
     return r.code === "endpoint_in_use"
       ? err(409, "endpoint_in_use", "this endpoint is registered to another account; a device's endpoint never moves between people")
       : err(429, "push_device_limit", "an account may have 16 devices; remove one first");

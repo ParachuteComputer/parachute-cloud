@@ -434,7 +434,7 @@ export async function resolveVerifiedUser(
  * takes the account over and everything set before the proof is dropped: the
  * password, 2FA (a planted second factor would lock the owner out), every
  * session and half-finished 2FA login, every OAuth token and unredeemed
- * authorization code, and standing consent.
+ * authorization code, standing consent, and every push device and mute.
  * The vaults and their contents stay with the account.
  *
  * Conditional on `email_verified = 0` and done in one transaction, so it runs
@@ -463,6 +463,10 @@ async function claimUnverifiedAccount(db: D1Database, userId: string, now: Date)
     // An unredeemed authorization code would otherwise still trade for fresh
     // tokens after the claim (redemption checks the code, not the grant).
     db.prepare(`DELETE FROM auth_codes WHERE user_id = ? AND ${unverified}`).bind(userId, userId),
+    // T-668 D-1: a push device the old holder registered would keep getting the owner's notifications (each delivered
+    // push renews it), and a mute they set would silence the owner's vaults.
+    db.prepare(`DELETE FROM push_devices WHERE user_id = ? AND ${unverified}`).bind(userId, userId),
+    db.prepare(`DELETE FROM push_mutes WHERE user_id = ? AND ${unverified}`).bind(userId, userId),
     db
       .prepare(
         `UPDATE users SET email_verified = 1, password_hash = '',

@@ -363,7 +363,7 @@ describe("API keys from the page", () => {
 
     // the plain page lists it, active, and never shows the token again
     const { res: again, html: listed } = await consolePage(p.sessionId);
-    expect(again.headers.get("cache-control")).toBeNull();
+    expect(again.headers.get("cache-control")).toBe("no-store"); // every signed-in page is (oauth-shared.ts htmlResponse)
     expect(listed).toContain('data-testid="app-key"');
     expect(listed).toContain('<span class="keystate on">working</span>');
     expect(listed).not.toContain(token!);
