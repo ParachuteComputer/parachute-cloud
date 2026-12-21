@@ -410,8 +410,8 @@ async function handleTokenAuthorizationCode(
   } catch (err) {
     // A spent code sent again with its verifier: two parties hold the whole secret, and one of them has the tokens it
     // gave. Those are revoked (RFC 6749 §4.1.2). Without the verifier the sender only saw the code, never got a token
-    // for it, and can't use it to sign the app out. Two exchanges at the same moment are one app sending twice: the
-    // second is refused, and nothing is revoked.
+    // for it, and can't use it to sign the app out. A second exchange that lands while the first is still being answered
+    // is refused too, but finds no token to revoke yet: it looks the same as one app sending its request twice.
     if (err instanceof AuthCodeUsedError && err.replayed) {
       await revokeFamilyOf(db, await familyIdForCode(code), deps.now?.() ?? new Date());
     }

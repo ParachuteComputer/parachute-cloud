@@ -204,8 +204,9 @@ type SignerEntry = { keys: Jwk[] | null; at: number; triedAt: number };
  * Two caches of at most {@link JWKS_CACHE_MAX} signers each (the oldest goes first). `provenSigners` holds only a signer
  * whose published key has verified a statement here. Everyone else, a signer whose keys couldn't be fetched among them
  * (remembered for a minute, so one host is asked at most once a minute however often it is named), stays in
- * `unprovenSigners`: naming made-up doors needs no signature, so it can push out only other unproven ones, never the
- * keys of a door in use.
+ * `unprovenSigners`: naming a door that didn't sign pushes out only other unproven ones, never the keys of a door in
+ * use. (Someone who really runs more doors than the cache holds can still turn it over; the cost is one more fetch of a
+ * door's keys.)
  */
 const provenSigners = new Map<string, SignerEntry>();
 const unprovenSigners = new Map<string, SignerEntry>();

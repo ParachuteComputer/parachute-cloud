@@ -157,6 +157,7 @@ describe("registration", () => {
       [{ scope: "vault:read ".repeat(200) }, 400, "invalid_client_metadata"],
       [{ client_name: "" }, 400, "invalid_client_metadata"],
       [{ client_name: " \u00a0\u2800" }, 400, "invalid_client_metadata"],
+      [{ client_name: "\ufe0f\u034f" }, 400, "invalid_client_metadata"],
       [{ token_endpoint_auth_method: "client_secret_basic" }, 400, "invalid_client_metadata"],
       [{ token_endpoint_auth_method: "private_key_jwt" }, 400, "invalid_client_metadata"],
       [{ grant_types: ["client_credentials"] }, 400, "invalid_client_metadata"],
@@ -235,7 +236,7 @@ describe("registration", () => {
     expect((await from("203.0.113.8")).status).toBe(201);
   });
 
-  test("with the limiter down, no stranger's row is stored", async () => {
+  test("with the limiter down, no stranger's row is stored; Parachute's own app still gets its client", async () => {
     const down = {
       idFromName: (name: string) => ({ toString: () => name }) as unknown as DurableObjectId,
       get: () => {
@@ -244,6 +245,9 @@ describe("registration", () => {
     };
     expect((await register({}, { ...deps(), rateLimiter: down })).status).toBe(429);
     expect(await count("clients")).toBe(0);
+    const own = await register({ redirect_uris: [`${ISSUER}/oauth/callback`] }, { ...deps(), rateLimiter: down });
+    expect(own.status).toBe(201);
+    expect(((await own.json()) as { client_id: string }).client_id).toBe(WEB_CLIENT_ID);
   });
 });
 
@@ -257,7 +261,7 @@ describe("a code takes one try", () => {
     return { ...p, issue, spend };
   }
 
-  test("a wrong verifier spends the code: the right one afterwards gets nothing, nor does it in a burst", async () => {
+  test("a wrong verifier spends the code: the right one afterwards gets nothing", async () => {
     const { issue, spend, verifier } = await coded();
     for (const wrong of [(await makePkce()).verifier, "too-short", `${verifier}!`, "a".repeat(129)]) {
       const code = await issue();
@@ -267,6 +271,14 @@ describe("a code takes one try", () => {
       expect((await spend(code, verifier)).status, wrong.slice(0, 20)).toBe(400);
     }
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM tokens").first<number>("n")).toBe(0);
+  });
+
+  test("many guesses at once are one guess: one is judged, the rest find the code spent", async () => {
+    const { issue, spend } = await coded();
+    const code = await issue();
+    const guesses = await Promise.all(Array.from({ length: 8 }, async () => (await spend(code, (await makePkce()).verifier)).json() as Promise<{ error_description: string }>));
+    const said = guesses.map((g) => g.error_description).sort();
+    expect(said).toEqual([...Array<string>(7).fill("code already redeemed"), "code_verifier mismatch"]);
   });
 
   test("a short verifier is refused even when its hash matches", async () => {

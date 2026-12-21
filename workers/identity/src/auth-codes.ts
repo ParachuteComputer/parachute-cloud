@@ -34,7 +34,7 @@ export class AuthCodeExpiredError extends Error {
   }
 }
 export class AuthCodeUsedError extends Error {
-  /** `replayed`: the code came back after it was spent, with the verifier that belongs to it. */
+  /** `replayed`: the code was already spent when it came back, with the verifier that belongs to it. */
   constructor(public readonly replayed = false) {
     super("authorization code has already been redeemed");
     this.name = "AuthCodeUsedError";

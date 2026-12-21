@@ -168,9 +168,9 @@ async function registerAnswer(db: D1Database, req: Request, deps: OAuthDeps): Pr
     if (body[field] !== undefined && typeof body[field] !== "string") return invalid(`${field} must be a string`);
   }
   if ((body.scope ?? "").length > MAX_SCOPE_LENGTH) return invalid(`scope must be at most ${MAX_SCOPE_LENGTH} characters`);
-  // A name that shows nothing would leave the Allow page asking for nobody. Leaving it out is fine: the page then
+  // A name that shows nothing (spaces, or marks with no letter under them) would leave the Allow page asking for nobody. Leaving it out is fine: the page then
   // shows the client id. (U+2800 is the braille blank, a symbol that draws nothing.)
-  if (body.client_name !== undefined && !/[^\s\u2800]/u.test(body.client_name)) return invalid("client_name must not be blank");
+  if (body.client_name !== undefined && !/[\p{L}\p{N}\p{P}\p{S}]/u.test(body.client_name.replace(/\u2800/g, ""))) return invalid("client_name must not be blank");
   if (body.token_endpoint_auth_method !== undefined && !AUTH_METHODS.has(body.token_endpoint_auth_method)) {
     return invalid(`token_endpoint_auth_method must be one of: ${[...AUTH_METHODS].join(", ")}`);
   }
@@ -203,7 +203,7 @@ async function registerAnswer(db: D1Database, req: Request, deps: OAuthDeps): Pr
     if (typeof uri !== "string" || !isValidRedirectUri(uri)) {
       return jsonResponse(
         // Never stringify a non-string: `{"toString": 1}` throws (a 500).
-        { error: "invalid_redirect_uri", error_description: `invalid redirect_uri "${typeof uri === "string" ? uri : typeof uri}"` },
+        { error: "invalid_redirect_uri", error_description: `invalid redirect_uri "${typeof uri === "string" ? uri : typeof uri}": use https, http on this device (localhost, 127.0.0.1 or [::1]) or a reverse-domain scheme, with no fragment` },
         400,
       );
     }
@@ -212,14 +212,6 @@ async function registerAnswer(db: D1Database, req: Request, deps: OAuthDeps): Pr
   // A registration never claims one of Parachute's own ids (T-576, Mythos 1.1).
   if (typeof body.client_id === "string" && RESERVED_CLIENT_IDS.has(body.client_id)) {
     return invalid("client_id is reserved: a registration can't name one of Parachute's own clients");
-  }
-
-  // Counted here: past every check that costs nothing, before the database is asked anything.
-  const fence = await checkAndBumpRegister(deps.rateLimiter, doorNoticeSender(req), deps.now?.() ?? new Date());
-  if (!fence.allowed) {
-    return jsonResponse({ error: "rate_limited", error_description: "too many registrations; try again later" }, 429, {
-      "retry-after": String(fence.retryAfterSeconds),
-    });
   }
 
   const boundOrigins = resolveBoundOrigins(deps);
@@ -253,19 +245,10 @@ async function registerAnswer(db: D1Database, req: Request, deps: OAuthDeps): Pr
     );
   }
 
-  let status: ClientStatus = "pending";
-  let sameHub = false;
-  const sessionId = parseSessionCookie(req.headers.get("cookie"));
-  const session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
-  if (session && isSameOriginRequest(req, boundOrigins)) {
-    status = "approved";
-    sameHub = true;
-  }
-
   // Reserve Parachute's name (T-419, audit L3-03 F2): a stranger could register
   // "Parachute Console (official)" and the Allow screen would say so. Only
   // Parachute's own web app, answered above with its reserved client, carries
-  // it. Not the auto-approve above: its session + Origin check is a browser fence, and any
+  // it. Not the auto-approve below: its session + Origin check is a browser fence, and any
   // account holder can send that Origin header from curl. Clients registered
   // before this rule are not touched.
   const clientName = body.client_name;
@@ -283,6 +266,24 @@ async function registerAnswer(db: D1Database, req: Request, deps: OAuthDeps): Pr
     if (looksLikeParachute(clientName) && !SELF_HOSTED_PARACHUTE_NAMES.has(clientName)) {
       return invalid("client_name is reserved: an app registered here can't be named Parachute");
     }
+  }
+
+  // Counted here: a registration that will store a row, past every check of what it says. Parachute's own app was
+  // answered above and stores none, so a full bucket or a limiter outage never keeps a person's device from signing in.
+  const fence = await checkAndBumpRegister(deps.rateLimiter, doorNoticeSender(req), deps.now?.() ?? new Date());
+  if (!fence.allowed) {
+    return jsonResponse({ error: "rate_limited", error_description: "too many registrations; try again later" }, 429, {
+      "retry-after": String(fence.retryAfterSeconds),
+    });
+  }
+
+  let status: ClientStatus = "pending";
+  let sameHub = false;
+  const sessionId = parseSessionCookie(req.headers.get("cookie"));
+  const session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
+  if (session && isSameOriginRequest(req, boundOrigins)) {
+    status = "approved";
+    sameHub = true;
   }
 
   const confidential = body.token_endpoint_auth_method === "client_secret_post";
