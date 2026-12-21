@@ -84,7 +84,20 @@ export interface DeviceInput {
 
 export type RegisterResult =
   | { ok: true; created: boolean; id: string; expires_at: number }
-  | { ok: false; code: "endpoint_in_use" | "push_device_limit" };
+  | { ok: false; code: "endpoint_in_use" | "push_device_limit" | "credential_ended" };
+
+/**
+ * What the caller's credential was checked against (push-routes.ts pushCaller), checked again inside the write
+ * (T-668 D-2): its `iat`, and whether the account was verified then. A sign out everywhere or an account claim that
+ * commits between the check and the write would otherwise be followed by the old credential's device.
+ */
+export interface CredentialGuard {
+  issuedAt: number;
+  emailVerified: number;
+}
+/** SQL true while `guard`'s credential still stands; bind `guardArgs`. */
+const LIVE = "EXISTS (SELECT 1 FROM users WHERE id = ? AND COALESCE(signed_out_at, -1) < ? AND email_verified = ?)";
+const guardArgs = (userId: string, g: CredentialGuard) => [userId, g.issuedAt, g.emailVerified];
 
 /**
  * Register or renew a device, in one atomic batch. An endpoint already this person's is renewed in place (keys,
@@ -93,11 +106,17 @@ export type RegisterResult =
  * counts inside the same statement, so two registrations at once can't both pass the count. An expired row holds
  * nothing: whoever had it, the endpoint is free.
  */
-export async function registerDevice(db: D1Database, userId: string, d: DeviceInput, now = Date.now()): Promise<RegisterResult> {
+export async function registerDevice(
+  db: D1Database,
+  userId: string,
+  d: DeviceInput,
+  guard: CredentialGuard,
+  now = Date.now(),
+): Promise<RegisterResult> {
   const expires = now + PUSH_DEVICE_TTL_MS;
   const id = b64u.encode(crypto.getRandomValues(new Uint8Array(16))); // 22 characters
   const vis = d.visible_only ? 1 : 0;
-  const [, , , after] = await db.batch([
+  const [, , , after, still] = await db.batch([
     db.prepare("DELETE FROM push_devices WHERE endpoint = ? AND expires_at <= ?").bind(d.endpoint, now),
     db.prepare("DELETE FROM push_devices WHERE user_id = ? AND expires_at <= ?").bind(userId, now),
     db
@@ -105,8 +124,9 @@ export async function registerDevice(db: D1Database, userId: string, d: DeviceIn
         `INSERT INTO push_devices (id, user_id, platform, label, endpoint, p256dh, auth, key_id, visible_only, detail, client_id,
            created_at, renewed_at, expires_at)
          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-          WHERE (SELECT COUNT(*) FROM push_devices WHERE user_id = ?) < ?
-             OR EXISTS (SELECT 1 FROM push_devices WHERE endpoint = ? AND user_id = ?)
+          WHERE ((SELECT COUNT(*) FROM push_devices WHERE user_id = ?) < ?
+             OR EXISTS (SELECT 1 FROM push_devices WHERE endpoint = ? AND user_id = ?))
+            AND ${LIVE}
          ON CONFLICT(endpoint) DO UPDATE SET
            p256dh = excluded.p256dh, auth = excluded.auth, key_id = excluded.key_id, platform = excluded.platform,
            label = excluded.label, visible_only = excluded.visible_only, detail = excluded.detail,
@@ -116,10 +136,12 @@ export async function registerDevice(db: D1Database, userId: string, d: DeviceIn
       )
       .bind(
         id, userId, d.platform, d.label, d.endpoint, d.p256dh, d.auth, d.key_id, vis, d.detail, d.client_id, now, now, expires,
-        userId, MAX_PUSH_DEVICES_PER_USER, d.endpoint, userId,
+        userId, MAX_PUSH_DEVICES_PER_USER, d.endpoint, userId, ...guardArgs(userId, guard),
       ),
     db.prepare("SELECT id, user_id, expires_at FROM push_devices WHERE endpoint = ?").bind(d.endpoint),
+    db.prepare(`SELECT ${LIVE} AS ok`).bind(...guardArgs(userId, guard)),
   ]);
+  if (!(still?.results?.[0] as { ok: number } | undefined)?.ok) return { ok: false, code: "credential_ended" };
   const row = (after?.results?.[0] ?? null) as { id: string; user_id: string; expires_at: number } | null;
   if (!row) return { ok: false, code: "push_device_limit" };
   if (row.user_id !== userId) return { ok: false, code: "endpoint_in_use" };
@@ -169,11 +191,15 @@ export async function removeDevice(db: D1Database, id: string): Promise<void> {
 
 // --- mutes --------------------------------------------------------------------------------------------------------
 
-export async function setMute(db: D1Database, userId: string, vaultId: string, source: string, now = Date.now()): Promise<void> {
-  await db
-    .prepare("INSERT OR IGNORE INTO push_mutes (user_id, vault_id, source, created_at) VALUES (?, ?, ?, ?)")
-    .bind(userId, vaultId, source, now)
-    .run();
+/** Mute, unless the credential ended since it was checked (false: nothing written). */
+export async function setMute(db: D1Database, userId: string, vaultId: string, source: string, guard: CredentialGuard, now = Date.now()): Promise<boolean> {
+  const [, still] = await db.batch([
+    db
+      .prepare(`INSERT OR IGNORE INTO push_mutes (user_id, vault_id, source, created_at) SELECT ?, ?, ?, ? WHERE ${LIVE}`)
+      .bind(userId, vaultId, source, now, ...guardArgs(userId, guard)),
+    db.prepare(`SELECT ${LIVE} AS ok`).bind(...guardArgs(userId, guard)),
+  ]);
+  return Boolean((still?.results?.[0] as { ok: number } | undefined)?.ok);
 }
 
 export async function clearMute(db: D1Database, userId: string, vaultId: string, source: string): Promise<boolean> {

@@ -65,6 +65,21 @@ const accountToken = (sub: string, verb = "admin", accountId = sub) => sign(sub,
 const appPushToken = (sub: string) => sign(sub, [`account:${sub}:push`], ACCOUNT_TOKEN_AUDIENCE, APP_CLIENT_ID);
 const webVaultToken = (sub: string, vault: string, verb = "admin") => sign(sub, [`vault:${vault}:${verb}`], `vault.${vault}`, WEB_CLIENT_ID);
 
+/** The account token as minted two seconds on: after a sign-out everywhere that just ran (iat is in whole seconds). */
+const laterAccountToken = async (sub: string) =>
+  (await signAccessToken(db(), { sub, scopes: [`account:${sub}:admin`], audience: ACCOUNT_TOKEN_AUDIENCE, clientId: ACCOUNT_TOKEN_CLIENT_ID, issuer: ISSUER, vaultScope: [], ttlSeconds: 600, now: () => new Date(Date.now() + 2_000) })).token;
+async function signOutEverywhere(userId: string): Promise<Response> {
+  const sessionId = await seedSession(userId);
+  return app.fetch(
+    new Request(`${ISSUER}/console/sign-out-everywhere`, {
+      method: "POST",
+      body: new URLSearchParams({ __csrf: CSRF }),
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: ISSUER, cookie: `parachute_id_csrf=${CSRF}; parachute_id_session=${sessionId}` },
+    }),
+    env,
+  );
+}
+
 let n = 0;
 async function person(prefix = "p"): Promise<{ id: string; token: string }> {
   const { id } = await seedUser(`${prefix}-${++n}-${crypto.randomUUID().slice(0, 8)}@example.com`);
@@ -626,10 +641,79 @@ describe("deleting leaves no push row", () => {
     const after = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch);
     expect(after.results[0]).toMatchObject({ sent: 0, skipped: "no_devices" });
     expect(net.sent).toHaveLength(2);
-    // signed in again, the app registers its device as it does after any sign-in, and pushes go to it
-    const back = await register(owner.token);
+    // signed in again (a token minted after the sign-out), the app registers its device as it does after any
+    // sign-in, and pushes go to it
+    const back = await register(await laterAccountToken(owner.id));
     expect(back.res.status).toBe(201);
     expect((await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, net.fetch)).results[0]!.sent).toBe(1);
+  });
+
+  test("sign out everywhere: a credential from before it can't reach the push routes, a stateless account token included (T-668 D-2)", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    const before = { account: owner.token, app: await appPushToken(owner.id), web: await webVaultToken(owner.id, vault) };
+    for (const t of Object.values(before)) expect((await call("GET", "/account/push/key", t)).status).toBe(200);
+    expect((await signOutEverywhere(owner.id)).status).toBe(200);
+    for (const [kind, t] of Object.entries(before)) {
+      const res = await call("GET", "/account/push/key", t);
+      expect(res.status, kind).toBe(401);
+      expect(await res.json()).toMatchObject({ error: "invalid_token" });
+      expect((await register(t)).res.status, `${kind} registers a device after the sign-out`).toBe(401);
+    }
+    expect((await db().prepare("SELECT COUNT(*) AS c FROM push_devices WHERE user_id = ?").bind(owner.id).first<{ c: number }>())!.c).toBe(0);
+    // a credential minted after the sign-out works, and another person's from before is untouched
+    expect((await call("GET", "/account/push/key", await laterAccountToken(owner.id))).status).toBe(200);
+    const bystander = await person("by");
+    expect((await call("GET", "/account/push/key", bystander.token)).status).toBe(200);
+  });
+
+  test("a sign out everywhere or an account claim landing while a device registers or a mute is set: nothing is written (T-668 D-1, D-2)", async () => {
+    // The route has checked the credential; the sign-out (or the claim) commits just before its write.
+    const racing = (land: (userId: string) => Promise<unknown>, userId: string) =>
+      new Proxy(db(), {
+        get(target, prop, receiver) {
+          if (prop === "batch") return async (stmts: D1PreparedStatement[]) => (await land(userId), target.batch(stmts));
+          const v = Reflect.get(target, prop, receiver);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+    const registerRacing = async (token: string, d: D1Database) => {
+      const { keys } = await newReceiver();
+      const req = new Request(`${ISSUER}/account/push/devices`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ endpoint: `https://ntfy.example.org/up${crypto.randomUUID().replace(/-/g, "")}`, keys, key_id: "k1", platform: "android", label: "Pixel 9" }),
+      });
+      return (await routeAccountPush(d, req, { oauth: deps(), env: PENV }))!;
+    };
+    const devices = async (u: string) => (await db().prepare("SELECT COUNT(*) AS c FROM push_devices WHERE user_id = ?").bind(u).first<{ c: number }>())!.c;
+
+    const signedOut = await person();
+    const signOut = (u: string) => db().prepare("UPDATE users SET signed_out_at = ? WHERE id = ?").bind(Math.floor(Date.now() / 1000), u).run();
+    const a = await registerRacing(signedOut.token, racing(signOut, signedOut.id));
+    expect(a.status).toBe(401);
+    expect(await a.json()).toMatchObject({ error: "invalid_token" });
+    expect(await devices(signedOut.id)).toBe(0);
+
+    const planted = await person();
+    await db().prepare("UPDATE users SET email_verified = 0 WHERE id = ?").bind(planted.id).run();
+    const claim = (u: string) => db().prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(u).run();
+    const b = await registerRacing(await accountToken(planted.id), racing(claim, planted.id));
+    expect(b.status).toBe(401);
+    expect(await devices(planted.id)).toBe(0);
+
+    // a mute the old holder sets while the owner's claim lands doesn't survive it either
+    const { owner: plantedOwner, vault: plantedVault } = await vaultWithOwner();
+    await db().prepare("UPDATE users SET email_verified = 0 WHERE id = ?").bind(plantedOwner.id).run();
+    const muteReq = (token: string) =>
+      new Request(`${ISSUER}/account/push/mutes`, { method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ vault: plantedVault }) });
+    const m = (await routeAccountPush(racing(claim, plantedOwner.id), muteReq(await accountToken(plantedOwner.id)), { oauth: deps(), env: PENV }))!;
+    expect(m.status).toBe(401);
+    expect((await db().prepare("SELECT COUNT(*) AS c FROM push_mutes WHERE user_id = ?").bind(plantedOwner.id).first<{ c: number }>())!.c).toBe(0);
+
+    // nothing landing: the same requests register and mute
+    const fine = await person();
+    expect((await registerRacing(fine.token, db())).status).toBe(201);
+    expect((await routeAccountPush(db(), muteReq(await accountToken(plantedOwner.id)), { oauth: deps(), env: PENV }))!.status).toBe(200);
   });
 
   test("the hourly tick removes devices past their 60 days, and only those", async () => {
