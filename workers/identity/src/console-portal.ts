@@ -127,7 +127,8 @@ export async function handleConsoleKeyRevokePost(db: D1Database, req: Request, d
  * every token row Parachute's own clients hold (the app on the web and on a phone), so a lost phone's app stops at its
  * next refresh and its access token joins the revocation document. Every push device of the account goes too (T-668
  * S2-F2), so a lost phone stops getting notifications at once; a device signed back into registers again, as the app
- * does after any sign-in. An account token has no row: it runs out in ten
+ * does after any sign-in. The second is kept (`users.signed_out_at`, T-668 D-2): the push routes refuse any token
+ * issued at or before it, so a credential from before can't register a device again. An account token has no row: it runs out in ten
  * minutes, and a vault token it minted in fifteen more, so the page says "within half an hour". A linked Nostr key
  * mints without a session and stays until it is removed under Security; the page says so. One batch, so it
  * never half-happens. Connected apps and API keys hold their own access and are ended from their own lists; the page
@@ -140,6 +141,8 @@ export async function handleConsoleSignOutEverywherePost(db: D1Database, req: Re
   await db.batch([
     prepareDeleteSessionsForUser(db, w.user.id),
     prepareDeleteDevicesForUser(db, w.user.id),
+    // T-668 D-2: the time, so a credential without a row (the account token) can't reach the push routes either.
+    db.prepare("UPDATE users SET signed_out_at = MAX(COALESCE(signed_out_at, 0), ?) WHERE id = ?").bind(Math.floor(now.getTime() / 1000), w.user.id),
     ...[...FIRST_PARTY_CLIENTS].map((clientId) => prepareRevokeClientTokens(db, w.user.id, clientId, now)),
   ]);
   console.log(`event=signed_out_everywhere user=${w.user.id}`);

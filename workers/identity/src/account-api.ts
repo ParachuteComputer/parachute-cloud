@@ -695,17 +695,13 @@ export async function handleAccountVaultTokenMint(db: D1Database, req: Request, 
   const body = await readJsonBody(req);
   // R2-P2-13: refuse `scoped_tags` (top-level or under `permissions.scoped_tags`) openly with 400
   // instead of silently ignoring it and returning an unscoped token that can read the whole vault.
-  const hasNonEmptyScopedTags = (v: unknown): boolean => {
-    if (v === undefined || v === null) return false;
-    if (Array.isArray(v)) return v.length > 0;
-    if (typeof v === "string") return v.trim().length > 0;
-    return true;
-  };
+  // T-668 A1: any value present is refused, empty (`[]`, `""`) or malformed too, so no caller can take an empty
+  // scoped_tags for a scoped key. Omitted or null (unscoped, as everywhere else: account-mcp-http.ts) mints.
   const permsScopedTags =
     body.permissions && typeof body.permissions === "object" && !Array.isArray(body.permissions)
       ? (body.permissions as Record<string, unknown>).scoped_tags
       : undefined;
-  if (hasNonEmptyScopedTags(body.scoped_tags) || hasNonEmptyScopedTags(permsScopedTags)) {
+  if (body.scoped_tags != null || permsScopedTags != null) {
     return restError(
       400,
       "scoped_tags_unsupported",
