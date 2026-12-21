@@ -2,7 +2,10 @@
  * POST /oauth/register — RFC 7591 Dynamic Client Registration.
  *
  * `token_endpoint_auth_method: "none"` (public/PKCE) and `"client_secret_post"`
- * (confidential) are supported. New rows land `pending`; a same-origin request
+ * (confidential) are supported; another method is refused, never replaced.
+ * Anonymous, and it stores a row: so the body, the list of return addresses,
+ * each address and the scope are bounded, and registrations are counted per
+ * sender (rate-limit.ts checkAndBumpRegister). New rows land `pending`; a same-origin request
  * carrying a valid operator session auto-approves (`approved` + `same_hub`). All
  * other registrations stay `pending` and are auto-approved later by the
  * single-consent authorize flow. Response is the RFC 7591 client-information
@@ -27,7 +30,17 @@ import {
   touchesFirstPartyOrigin,
 } from "./clients.ts";
 import { findActiveSession, parseSessionCookie } from "./sessions.ts";
-import { type OAuthDeps, isSameOriginRequest, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
+import { readCapped } from "./door-statements.ts";
+import { checkAndBumpRegister, doorNoticeSender } from "./rate-limit.ts";
+import { type OAuthDeps, isSameOriginRequest, jsonResponse, noStore, resolveBoundOrigins } from "./oauth-shared.ts";
+
+/** The largest registration read, and what one may hold. Real ones are under 2 KB, with a handful of addresses. */
+export const MAX_REGISTER_BYTES = 16 * 1024;
+export const MAX_REDIRECT_URIS = 20;
+export const MAX_REDIRECT_URI_LENGTH = 2048;
+export const MAX_SCOPE_LENGTH = 2048;
+/** RFC 7591 §2's names for what this issuer does (oauth-metadata.ts advertises the same). */
+const AUTH_METHODS = new Set(["none", "client_secret_post"]);
 
 /**
  * Characters that change how a name SHOWS without being visible letters:
@@ -124,12 +137,23 @@ interface RegisterRequestBody {
   scope?: string;
   client_name?: string;
   token_endpoint_auth_method?: string;
+  grant_types?: unknown;
+  response_types?: unknown;
 }
 
+/** Every answer is `no-store`: a confidential client's carries its secret, once. */
 export async function handleRegister(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
+  return noStore(await registerAnswer(db, req, deps));
+}
+
+async function registerAnswer(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   let body: RegisterRequestBody;
+  const bytes = await readCapped(req, MAX_REGISTER_BYTES);
+  if (!bytes && req.body) {
+    return jsonResponse({ error: "invalid_client_metadata", error_description: `body must be at most ${MAX_REGISTER_BYTES} bytes` }, 413);
+  }
   try {
-    body = (await req.json()) as RegisterRequestBody;
+    body = JSON.parse(new TextDecoder().decode(bytes ?? new Uint8Array())) as RegisterRequestBody;
   } catch {
     return jsonResponse({ error: "invalid_client_metadata", error_description: "body must be JSON" }, 400);
   }
@@ -143,6 +167,22 @@ export async function handleRegister(db: D1Database, req: Request, deps: OAuthDe
   for (const field of ["scope", "client_name", "token_endpoint_auth_method"] as const) {
     if (body[field] !== undefined && typeof body[field] !== "string") return invalid(`${field} must be a string`);
   }
+  if ((body.scope ?? "").length > MAX_SCOPE_LENGTH) return invalid(`scope must be at most ${MAX_SCOPE_LENGTH} characters`);
+  // A name that shows nothing would leave the Allow page asking for nobody. Leaving it out is fine: the page then
+  // shows the client id. (U+2800 is the braille blank, a symbol that draws nothing.)
+  if (body.client_name !== undefined && !/[^\s\u2800]/u.test(body.client_name)) return invalid("client_name must not be blank");
+  if (body.token_endpoint_auth_method !== undefined && !AUTH_METHODS.has(body.token_endpoint_auth_method)) {
+    return invalid(`token_endpoint_auth_method must be one of: ${[...AUTH_METHODS].join(", ")}`);
+  }
+  // The code flow is the only one here, so an app that lists what it uses must list it. A type this issuer doesn't have
+  // beside it (some editors list the device flow for every server) is left out of the registration, and the answer says
+  // which types were registered (RFC 7591 §3.2.1).
+  for (const [field, needed] of [["grant_types", "authorization_code"], ["response_types", "code"]] as const) {
+    const listed = body[field];
+    if (listed === undefined || listed === null) continue;
+    if (!Array.isArray(listed) || !listed.every((x) => typeof x === "string")) return invalid(`${field} must be a list of strings`);
+    if (!listed.includes(needed)) return invalid(`${field} must include "${needed}"`);
+  }
   const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
   if (redirectUris.length === 0) {
     return jsonResponse(
@@ -150,7 +190,16 @@ export async function handleRegister(db: D1Database, req: Request, deps: OAuthDe
       400,
     );
   }
+  if (redirectUris.length > MAX_REDIRECT_URIS) {
+    return jsonResponse({ error: "invalid_redirect_uri", error_description: `at most ${MAX_REDIRECT_URIS} redirect_uris` }, 400);
+  }
   for (const uri of redirectUris) {
+    if (typeof uri === "string" && uri.length > MAX_REDIRECT_URI_LENGTH) {
+      return jsonResponse(
+        { error: "invalid_redirect_uri", error_description: `a redirect_uri must be at most ${MAX_REDIRECT_URI_LENGTH} characters` },
+        400,
+      );
+    }
     if (typeof uri !== "string" || !isValidRedirectUri(uri)) {
       return jsonResponse(
         // Never stringify a non-string: `{"toString": 1}` throws (a 500).
@@ -163,6 +212,14 @@ export async function handleRegister(db: D1Database, req: Request, deps: OAuthDe
   // A registration never claims one of Parachute's own ids (T-576, Mythos 1.1).
   if (typeof body.client_id === "string" && RESERVED_CLIENT_IDS.has(body.client_id)) {
     return invalid("client_id is reserved: a registration can't name one of Parachute's own clients");
+  }
+
+  // Counted here: past every check that costs nothing, before the database is asked anything.
+  const fence = await checkAndBumpRegister(deps.rateLimiter, doorNoticeSender(req), deps.now?.() ?? new Date());
+  if (!fence.allowed) {
+    return jsonResponse({ error: "rate_limited", error_description: "too many registrations; try again later" }, 429, {
+      "retry-after": String(fence.retryAfterSeconds),
+    });
   }
 
   const boundOrigins = resolveBoundOrigins(deps);

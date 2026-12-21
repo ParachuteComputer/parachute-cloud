@@ -145,21 +145,22 @@ export async function verifyClientSecret(client: OAuthClient, presented: string)
  */
 const KNOWN_NATIVE_SCHEMES = new Set(["cursor"]);
 
+/** `com.example.app`: names joined by single periods, each starting with a letter or digit (the first with a letter). */
+const REVERSE_DOMAIN_SCHEME = /^[a-z][a-z0-9+-]*(\.[a-z0-9][a-z0-9+-]*)+$/;
+
 /**
  * A native app's private-use URI scheme redirect (RFC 8252 §7.1), held to
  * what OAuth 2.1 (draft-13 §2.3.1) asks of one: a reverse-domain scheme, so
- * one containing a period, or a dotless scheme a known MCP client uses
- * ({@link KNOWN_NATIVE_SCHEMES}). Browser-internal and network schemes have no
- * period and are not known clients, so they stay refused. No fragment
- * (RFC 6749 §3.1.2) and something after the scheme. PKCE S256 is mandatory
+ * one of two or more names joined by periods (`a.` is not one), or a dotless
+ * scheme a known MCP client uses ({@link KNOWN_NATIVE_SCHEMES}). Browser-internal and network schemes have no
+ * period and are not known clients, so they stay refused. Something after the
+ * scheme. PKCE S256 is mandatory
  * at authorize, which is what keeps another app claiming the same scheme from
  * spending an intercepted code (RFC 8252 §8.1).
  */
 function isPrivateUseRedirect(u: URL): boolean {
   const scheme = u.protocol.slice(0, -1);
-  if (!/^[a-z][a-z0-9+.-]*$/.test(scheme)) return false;
-  if (!scheme.includes(".") && !KNOWN_NATIVE_SCHEMES.has(scheme)) return false;
-  if (u.hash !== "" || u.href.includes("#")) return false;
+  if (!REVERSE_DOMAIN_SCHEME.test(scheme) && !KNOWN_NATIVE_SCHEMES.has(scheme)) return false;
   return u.host !== "" || (u.pathname !== "" && u.pathname !== "/");
 }
 
@@ -297,14 +298,19 @@ export async function ensureWebClient(db: D1Database, redirectUris: readonly str
   return (await getClient(db, WEB_CLIENT_ID))!;
 }
 
+/** Where a plain-http return may go: the app's own listener on this device (RFC 8252 §7.3), never over a network. */
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 /**
  * Light validation — refuses obviously-wrong shapes (relative paths,
- * javascript:/data: URIs, embedded control chars, userinfo). http(s), or a
- * native app's private-use scheme ({@link isPrivateUseRedirect}).
+ * javascript:/data: URIs, embedded control chars, userinfo, a fragment
+ * (RFC 6749 §3.1.2)). https, http to this device only ({@link LOOPBACK_HOSTS}),
+ * or a native app's private-use scheme ({@link isPrivateUseRedirect}).
  * Registration-time hygiene; exact-match against the registered set is
  * `requireRegisteredRedirectUri`.
  */
 export function isValidRedirectUri(uri: string): boolean {
+  if (uri.includes("#")) return false;
   for (let i = 0; i < uri.length; i++) {
     const c = uri.charCodeAt(i);
     if (c <= 0x1f || c === 0x7f) return false;
@@ -313,7 +319,8 @@ export function isValidRedirectUri(uri: string): boolean {
     const u = new URL(uri);
     if (u.protocol === "javascript:" || u.protocol === "data:") return false;
     if (u.username !== "" || u.password !== "") return false;
-    if (u.protocol === "http:" || u.protocol === "https:") return true;
+    if (u.protocol === "https:") return true;
+    if (u.protocol === "http:") return LOOPBACK_HOSTS.has(u.hostname);
     return isPrivateUseRedirect(u);
   } catch {
     return false;

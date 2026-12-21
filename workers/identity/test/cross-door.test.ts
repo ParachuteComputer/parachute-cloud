@@ -831,6 +831,7 @@ describe("a door's statement", { timeout: 60_000 }, () => {
     for (const bad of [
       "http://cloud.parachute.computer", "https://cloud.parachute.computer//", "https://cloud.parachute.computer/x", "https://cloud.parachute.computer?x=1",
       "https://user:pw@cloud.parachute.computer", "https://cloud.parachute.computer:8443", "https://10.0.0.1", "https://[::1]", "https://localhost",
+      "https://metadata.google.internal", "https://metadata.goog", "https://vault.internal", "https://printer.local", "https://app.localhost", "https://nas.lan", "https://wiki.corp",
       "http://localhost:8787", "https://CLOUD.parachute.computer", "https://cloud.parachute.computer.", "https://intranet", "ftp://a.example", "", 7, null,
     ]) expect(doorOrigin(bad, prod), String(bad)).toBeNull();
     // two local doors can be walked where the door echoes its mail for a run, and only there
@@ -946,6 +947,34 @@ describe("a door's invite notice at Cloud", { timeout: 60_000 }, () => {
     w.wire.length = 0;
     for (let i = 0; i < 4; i++) expect((await send(fromGhost, "203.0.113.10")).status).toBe(502);
     expect(w.wire.filter((x) => x.url.startsWith(ghost))).toHaveLength(1);
+  });
+
+  test("a notice naming an internal host is refused with nothing fetched, and none is taken while the limiter is down", async () => {
+    const { w, notice, send } = await setup();
+    const good = await notice(w.doorDeps(), env.DB_DOOR);
+    w.wire.length = 0;
+    for (const host of ["metadata.google.internal", "vault.internal", "printer.local", "app.localhost"]) {
+      expect((await send(await notice({ ...w.doorDeps(), issuer: `https://${host}` }, env.DB_DOOR))).status, host).toBe(401);
+    }
+    w.envs[CLOUD] = { ...w.envs[CLOUD], RATE_LIMITER: { idFromName: (n: string) => n, get: () => { throw new Error("simulated DO outage"); } } };
+    expect((await send(good)).status).toBe(429);
+    expect(w.wire).toEqual([]);
+  });
+
+  test("made-up doors, however many, don't push out the keys of a door in use", async () => {
+    const { w, notice, send } = await setup();
+    const asks = () => w.wire.filter((x) => x.url === `${DOOR}/.well-known/jwks.json`).length;
+    expect((await send(await notice(w.doorDeps(), env.DB_DOOR))).status).toBe(202);
+    const asked = asks();
+    // seventy doors, more than a cache holds: some unreachable, some publishing keys that didn't sign the notice
+    for (let i = 0; i < 70; i++) {
+      const origin = `https://made-up-${i}.example`;
+      if (i % 2) w.envs[origin] = w.envs[DOOR];
+      const forged = await notice({ ...w.doorDeps(), issuer: origin }, i % 2 ? env.DB : env.DB_DOOR);
+      expect((await send(forged, `198.51.100.${i}`)).status).toBe(i % 2 ? 401 : 502);
+    }
+    expect((await send(await notice(w.doorDeps(), env.DB_DOOR))).status).toBe(202);
+    expect(asks()).toBe(asked);
   });
 });
 

@@ -25,6 +25,7 @@
 import { SignJWT, decodeProtectedHeader, importJWK, importPKCS8, jwtVerify, type JWTPayload } from "jose";
 import { randomBase64url, sha256Hex } from "./crypto.ts";
 import type { OAuthDeps } from "./oauth-shared.ts";
+import { isInternalHost } from "./safe-fetch.ts";
 import { SIGNING_ALGORITHM, getActiveSigningKey } from "./signing-keys.ts";
 
 export const STATEMENT_TYP = "door-statement+jwt";
@@ -51,7 +52,8 @@ export class DoorStatementError extends Error {
 
 /**
  * A door's address as an origin, or null when it isn't one we'd call: `https://host` with nothing else (no port,
- * path, query, fragment or sign-in), a name and not a number (no IP literal, no `localhost`). Where the door echoes
+ * path, query, fragment or sign-in), a name and not a number (no IP literal, no `localhost`), and not a name only a
+ * private network or a cloud's metadata service answers (safe-fetch.ts isInternalHost). Where the door echoes
  * its mail for a run (dev, test, staging: `exposeDevLinks`), plain `http://localhost` and `http://127.0.0.1` pass too,
  * so two local doors can be walked.
  */
@@ -70,6 +72,7 @@ export function doorOrigin(raw: unknown, deps: Pick<OAuthDeps, "exposeDevLinks">
   if (local) return deps.exposeDevLinks && (u.protocol === "http:" || u.protocol === "https:") ? u.origin : null;
   if (u.protocol !== "https:" || u.port !== "") return null;
   if (host.startsWith("[") || /^[0-9.]+$/.test(host) || !host.includes(".") || host.endsWith(".")) return null;
+  if (isInternalHost(host)) return null;
   return u.origin;
 }
 
@@ -196,20 +199,40 @@ export function signInviteNotice(db: D1Database, deps: OAuthDeps, notice: Invite
 // --- checking --------------------------------------------------------------------------------------------------------
 
 type Jwk = { kid?: unknown; kty?: unknown; n?: unknown; e?: unknown; alg?: unknown; use?: unknown };
-/** At most {@link JWKS_CACHE_MAX} signers are remembered (the oldest goes first); a signer whose keys couldn't be
- *  fetched is remembered as such for a minute, so one host is asked at most once a minute however often it is named. */
-const jwksCache = new Map<string, { keys: Jwk[] | null; at: number; triedAt: number }>();
+type SignerEntry = { keys: Jwk[] | null; at: number; triedAt: number };
+/**
+ * Two caches of at most {@link JWKS_CACHE_MAX} signers each (the oldest goes first). `provenSigners` holds only a signer
+ * whose published key has verified a statement here. Everyone else, a signer whose keys couldn't be fetched among them
+ * (remembered for a minute, so one host is asked at most once a minute however often it is named), stays in
+ * `unprovenSigners`: naming made-up doors needs no signature, so it can push out only other unproven ones, never the
+ * keys of a door in use.
+ */
+const provenSigners = new Map<string, SignerEntry>();
+const unprovenSigners = new Map<string, SignerEntry>();
 const JWKS_CACHE_MAX = 64;
 const JWKS_FAILURE_TTL_MS = 60 * 1000;
+function put(cache: Map<string, SignerEntry>, issuer: string, entry: SignerEntry): void {
+  cache.delete(issuer);
+  cache.set(issuer, entry);
+  while (cache.size > JWKS_CACHE_MAX) cache.delete(cache.keys().next().value as string);
+}
 function remember(issuer: string, keys: Jwk[] | null, at: number, triedAt = at): void {
-  jwksCache.delete(issuer);
-  jwksCache.set(issuer, { keys, at, triedAt });
-  while (jwksCache.size > JWKS_CACHE_MAX) jwksCache.delete(jwksCache.keys().next().value as string);
+  if (keys !== null && provenSigners.has(issuer)) return put(provenSigners, issuer, { keys, at, triedAt });
+  provenSigners.delete(issuer);
+  put(unprovenSigners, issuer, { keys, at, triedAt });
+}
+/** A statement verified against this signer's published key: its keys move to the proven cache. */
+function markProven(issuer: string): void {
+  const entry = unprovenSigners.get(issuer);
+  if (!entry) return;
+  unprovenSigners.delete(issuer);
+  put(provenSigners, issuer, entry);
 }
 
 /** For tests: forget every fetched key set. */
 export function clearDoorJwksCache(): void {
-  jwksCache.clear();
+  provenSigners.clear();
+  unprovenSigners.clear();
 }
 
 async function fetchJwks(deps: OAuthDeps, issuer: string): Promise<Jwk[]> {
@@ -231,7 +254,7 @@ async function fetchJwks(deps: OAuthDeps, issuer: string): Promise<Jwk[]> {
 /** The signer's published key named `kid`. Cached five minutes; an unknown kid fetches again, at most every 30 s. */
 async function signerKey(deps: OAuthDeps, issuer: string, kid: string, nowMs: number): Promise<Jwk> {
   const find = (keys: Jwk[]) => keys.find((k) => k.kid === kid && k.kty === "RSA" && typeof k.n === "string" && typeof k.e === "string");
-  const cached = jwksCache.get(issuer);
+  const cached = provenSigners.get(issuer) ?? unprovenSigners.get(issuer);
   if (cached && cached.keys === null && nowMs - cached.at < JWKS_FAILURE_TTL_MS) throw new DoorStatementError("unreachable", "the signer's keys couldn't be fetched");
   if (cached?.keys && nowMs - cached.at < JWKS_TTL_MS) {
     const hit = find(cached.keys);
@@ -308,6 +331,7 @@ export async function verifyDoorJwt(
     if (code === "ERR_JWT_CLAIM_VALIDATION_FAILED" && (e as { claim?: string }).claim === "aud") throw new DoorStatementError("wrong_audience", "the statement is for another door");
     throw new DoorStatementError("bad_signature", "the statement doesn't verify");
   }
+  markProven(issuer);
   // One audience only: a statement listing several doors is good at none.
   if (typeof payload.aud !== "string" || typeof payload.jti !== "string" || payload.jti.length < 8 || payload.jti.length > 128) {
     throw new DoorStatementError("malformed", "not a statement of this kind");

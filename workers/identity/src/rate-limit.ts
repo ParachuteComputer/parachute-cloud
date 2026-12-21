@@ -18,7 +18,9 @@
  *     strictness; they are abuse fences, not security controls.
  *   - FAIL CLOSED for the sign-in GUESS fences (password, 2FA code, sign-in
  *     code): a limiter outage must not turn into unlimited guessing, so the
- *     attempt is refused with the ordinary "too many attempts" answer.
+ *     attempt is refused with the ordinary "too many attempts" answer. Also for
+ *     the anonymous doors that cost something for every request: an app's
+ *     registration (a stored row) and another door's notice (an outbound fetch).
  *
  * An attacker rotating source IPs still walks around any IP-keyed limit. Real
  * bot fences (Turnstile, email verification) remain design §6 Phase 5
@@ -132,14 +134,38 @@ export function doorNoticeSender(req: Request): string {
   return ip === WORKER_SUBREQUEST_IP && zone ? `worker:${zone}` : `ip:${ip}`;
 }
 
-/** Reserve one invite notice for `sender` ({@link doorNoticeSender}). Fails open: the signature, the key cache and the
- *  caps still hold when the limiter is down, and an invite that couldn't be told to Cloud can't be accepted there. */
+/**
+ * Reserve one invite notice for `sender` ({@link doorNoticeSender}). FAIL CLOSED: anyone can post a notice, and one
+ * naming a new door makes this worker fetch from it, so while the limiter is down none is taken. The door that sent it
+ * reads the refusal as "not passed on"; the invite still works there by its link and code.
+ */
 export async function checkAndBumpDoorNotice(limiter: RateLimiterNamespace, sender: string, now: Date = new Date()): Promise<BumpOutcome> {
   try {
     return await stubFor(limiter, `door-notice:${sender}`).checkAndBump(DOOR_NOTICE_WINDOW_MS, DOOR_NOTICE_MAX_PER_WINDOW, now.getTime());
   } catch (err) {
     limiterDown("door_notice", err);
-    return { allowed: true, retryAfterSeconds: 0 };
+    return { allowed: false, retryAfterSeconds: LIMITER_DOWN_RETRY_SECONDS };
+  }
+}
+
+// --- app registration fence (POST /oauth/register) ----------------------------
+
+export const REGISTER_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+// Registration is anonymous and stores a row. A hosted AI app registers for all its users from a few shared addresses,
+// so this is far above what one person needs.
+export const REGISTER_MAX_PER_WINDOW = 60;
+
+/**
+ * Reserve one app registration for `sender` ({@link doorNoticeSender}: the address, or the zone of a Worker, since every
+ * Worker shares one address). FAIL CLOSED: while the limiter is down no stranger's row is stored; an app that is
+ * already registered isn't affected.
+ */
+export async function checkAndBumpRegister(limiter: RateLimiterNamespace, sender: string, now: Date = new Date()): Promise<BumpOutcome> {
+  try {
+    return await stubFor(limiter, `register:${sender}`).checkAndBump(REGISTER_WINDOW_MS, REGISTER_MAX_PER_WINDOW, now.getTime());
+  } catch (err) {
+    limiterDown("register", err);
+    return { allowed: false, retryAfterSeconds: LIMITER_DOWN_RETRY_SECONDS };
   }
 }
 

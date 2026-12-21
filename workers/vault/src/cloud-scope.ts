@@ -13,7 +13,7 @@ import {
   tagVisibleInScope,
   OUT_OF_SCOPE_QUERY_TAG,
 } from "@openparachute/core/src/rest/scope.js";
-import { NO_TAG_SCOPE, type PrivateTagsHost, type TagScopeCtx } from "@openparachute/core/src/rest/host.js";
+import { type PrivateTagsHost, type TagScopeCtx } from "@openparachute/core/src/rest/host.js";
 
 /** A Cloud vault has no `private_tags` (cloud-door-host.ts answers `none` too): what the engine's scope code is handed. */
 export const NO_PRIVATE_TAGS: PrivateTagsHost = { privateTags: () => ({ state: "none" }) };
@@ -46,7 +46,8 @@ export function tagScopeFor(store: Store, roots: string[]): TagScopeCtx {
   // A scope that names nothing sees nothing (the engine reads an empty list as "no scope", the whole vault).
   if (roots.length === 0) return { allowed: new Set(), raw: [] };
   const allowed = expandTokenTagScopeNow(store, roots, []);
-  if (!allowed) return NO_TAG_SCOPE;
+  // No expansion for named roots is never "no scope" (`NO_TAG_SCOPE`, the whole vault): it permits nothing.
+  if (!allowed) return { allowed: new Set(), raw: [...roots] };
   return { allowed, raw: [...roots] };
 }
 
