@@ -382,3 +382,28 @@ async function legacySha256Verifier(password: string): Promise<string> {
     btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   return `pbkdf2$sha256$100000$${b64u(salt)}$${b64u(new Uint8Array(bits))}`;
 }
+
+// T-668 D-1: a push device the planter registered would keep the owner's notifications going to the planter's phone
+// after the claim (a delivered push renews it 60 days), and a planted mute would silence the owner's vault.
+test("the claim drops the planter's push devices and mutes; a verified account's stay", async () => {
+  const email = "claim-push@example.com";
+  const userId = await plantAccount(email);
+  const bystander = (await createUser(env.DB, "claim-push-bystander@example.com", "", new Date(), { emailVerified: true, billingMode: billingModeOf(depsForEnv(env)) })).id;
+  const device = (id: string, user: string) =>
+    env.DB.prepare(
+      "INSERT INTO push_devices (id, user_id, platform, label, endpoint, p256dh, auth, key_id, client_id, created_at, renewed_at, expires_at) VALUES (?, ?, 'android', 'x', ?, ?, ?, 'k1', 'parachute-web', 1, 1, ?)",
+    )
+      .bind(id, user, `https://push.example.org/${id}`, "A".repeat(87), "A".repeat(22), Date.now() + 60 * 86_400_000)
+      .run();
+  await device("planterDeviceAAAAAAAAA", userId);
+  await device("bystanderDeviceAAAAAAA", bystander);
+  for (const u of [userId, bystander]) await env.DB.prepare("INSERT INTO push_mutes (user_id, vault_id, source, created_at) VALUES (?, 'v-claim-push', '', 1)").bind(u).run();
+  const count = async (t: string, u: string) => (await env.DB.prepare(`SELECT COUNT(*) AS c FROM ${t} WHERE user_id = ?`).bind(u).first<{ c: number }>())!.c;
+
+  const verify = await app.fetch(new Request(await ownerLink(email, "10.93.0.1")), env);
+  expect(verify.status).toBe(302);
+  await expectClaimed(userId);
+
+  expect([await count("push_devices", userId), await count("push_mutes", userId)], "planter's push rows after the claim").toEqual([0, 0]);
+  expect([await count("push_devices", bystander), await count("push_mutes", bystander)]).toEqual([1, 1]);
+}, 30_000);

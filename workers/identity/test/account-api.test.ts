@@ -1055,7 +1055,7 @@ describe("C3 — POST /account/vaults/<name>/token", () => {
     expect(body.vault_token).toBeUndefined();
   });
 
-  test("R2-P2-13: 400 scoped_tags_unsupported — refuses permissions.scoped_tags and allows empty/absent scoped_tags", async () => {
+  test("R2-P2-13: 400 scoped_tags_unsupported — refuses permissions.scoped_tags, and any scoped_tags present (empty, malformed); only an absent or null one mints", async () => {
     const { userId, token } = await seedOwnerWithPlan("scoped-perm@example.com");
     await seedVault("scoped2", userId);
 
@@ -1072,17 +1072,34 @@ describe("C3 — POST /account/vaults/<name>/token", () => {
     expect(refusedBody.error).toBe("scoped_tags_unsupported");
     expect(refusedBody.message).toContain("Tag-scoped vault keys are not yet supported on Cloud");
 
-    // Empty array / null / omitted scoped_tags continues to mint normally.
-    const allowedEmpty = await handleAccountVaultTokenMint(
+    // T-668 A1: any scoped_tags present is refused, empty or malformed too: an empty one would otherwise mint an
+    // unscoped token a caller could take for a scoped one. Only an omitted or null scoped_tags (unscoped, as on the
+    // account door) mints.
+    for (const body of [
+      { scoped_tags: [] },
+      { permissions: { scoped_tags: [] } },
+      { scoped_tags: "" },
+      { scoped_tags: {} },
+      { scoped_tags: 5 },
+      { permissions: { scoped_tags: [""] } },
+    ]) {
+      const res = await handleAccountVaultTokenMint(
+        db(),
+        accountReq("POST", "/account/vaults/scoped2/token", { token, body }),
+        accountDeps(),
+      );
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      const b = (await res.json()) as { error: string; vault_token?: string };
+      expect(b.error).toBe("scoped_tags_unsupported");
+      expect(b.vault_token).toBeUndefined();
+    }
+    const allowedAbsent = await handleAccountVaultTokenMint(
       db(),
-      accountReq("POST", "/account/vaults/scoped2/token", {
-        token,
-        body: { scoped_tags: [], permissions: { scoped_tags: [] } },
-      }),
+      accountReq("POST", "/account/vaults/scoped2/token", { token, body: { scoped_tags: null, permissions: { scoped_tags: null } } }),
       accountDeps(),
     );
-    expect(allowedEmpty.status).toBe(200);
-    const okBody = (await allowedEmpty.json()) as { vault_token: string };
+    expect(allowedAbsent.status).toBe(200);
+    const okBody = (await allowedAbsent.json()) as { vault_token: string };
     expect(typeof okBody.vault_token).toBe("string");
   });
 });
