@@ -221,6 +221,7 @@ import { capEmbedText, embedSplitting, planEmbedBatches } from "./embedding/batc
 import {
   DoAttachmentTicketProvider,
   ticketMinter,
+  type TicketMinter,
   StreamEmptyError,
   StreamTooLargeError,
   handleTicketSpend,
@@ -1525,7 +1526,7 @@ export class VaultDO extends DurableObject {
         // The grant id is the key's own name (identity files it so): in force for that key, here, now.
         grantInForce: (grant) => grantInForce(this.store, grant, grant) !== null,
         // T-668 C-1: a ticket is spent only while the credential that minted it would still be let in.
-        minterRefused: (m) => this.appKeys.refuses(m),
+        minterRefused: (m) => this.ticketMinterRefused(m),
         markStagedUploaded: (id, uploaded) => this.attachmentTickets.markStagedUploaded(id, uploaded),
       });
     }
@@ -2767,6 +2768,21 @@ export class VaultDO extends DurableObject {
       if (att?.state === "ready" && att.jti === jti) this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, reason);
     }
     this._subManager?.closeJti(jti, reason);
+  }
+
+  /**
+   * Whether a ticket's minting credential would be refused now (T-668 C-1): this vault's own refusals (a key revoked
+   * here, a cut or barred account, an erase), then the issuer's revocation list through the same 60 s cache the socket
+   * sweep reads (an unreadable list refuses nothing, as for an open socket: the vault's own ledger, which identity
+   * pushes every revoke and Disconnect to, is the first check). The list is skipped under the vitest pool
+   * (ENVIRONMENT=test), as the socket sweep skips it. The minter's own expiry is not checked: a ticket lives its own
+   * ≤30 minutes, so a large upload minted near the end of a 15-minute token still lands.
+   */
+  private async ticketMinterRefused(m: TicketMinter): Promise<boolean> {
+    if (await this.appKeys.refuses(m)) return true;
+    const issuer = (this.env.ISSUER_ORIGIN ?? "").replace(/\/$/, "");
+    if (!m.jti || !issuer || this.env.ENVIRONMENT === "test") return false;
+    return revocationTracker.isRevoked(issuer, m.jti).catch(() => false);
   }
 
   /** POST /api/internal/keys/revoke {jti, expires_at} — identity's push when a token ends: an app key revoked (T-414), an OAuth app disconnected (T-668 C-2). */

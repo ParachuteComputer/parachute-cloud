@@ -51,7 +51,7 @@ import { signAccessToken, validateAccessToken } from "./tokens.ts";
 import { getUserById } from "./users.ts";
 import { callVaultApi } from "./vault-call.ts";
 import { pushTokenRevokes } from "./vault-revoke-push.ts";
-import { getVault, userOwnsVault } from "./vaults.ts";
+import { getVault, listVaultsForOwner, userOwnsVault } from "./vaults.ts";
 
 export const APP_KEY_CLIENT_ID = "parachute-app-key";
 export const APP_KEY_MAX_TTL_SECONDS = 365 * 24 * 60 * 60;
@@ -539,12 +539,14 @@ export async function revokeAppKey(db: D1Database, deps: OAuthDeps, userId: stri
   const stamp = (deps.now?.() ?? new Date()).toISOString();
   // Push to the vault only while the key is unexpired and the vault is still this account's: a first-party call must
   // never wake a destroyed vault or reach a vault name another account has since taken (that vault never knew the
-  // key; the revocation list covers the rest).
+  // key; the revocation list covers the rest). A key over several vaults is told to each of the account's vaults.
   // The push is idempotent, so a retried revoke (whose first push failed) pushes again.
-  const unexpired = row.expires_at > stamp && row.vault_name !== MULTI_VAULT_KEY_VAULT;
+  const unexpired = row.expires_at > stamp;
+  const multi = row.vault_name === MULTI_VAULT_KEY_VAULT;
   // A soft-deleted vault (T-700 F3) is still the owner's and may come back on undo: it must hear the revoke too.
-  const keyVault = unexpired ? await getVault(db, row.vault_name) : null;
+  const keyVault = unexpired && !multi ? await getVault(db, row.vault_name) : null;
   const stillOwned = keyVault !== null && keyVault.ownerUserId === userId;
+  const tellVaults = stillOwned ? [row.vault_name] : unexpired && multi ? (await listVaultsForOwner(db, userId)).map((v) => v.name) : [];
   await db.batch([
     db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL").bind(stamp, row.jti),
     db.prepare("UPDATE app_keys SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL").bind(stamp, row.jti),
@@ -552,9 +554,8 @@ export async function revokeAppKey(db: D1Database, deps: OAuthDeps, userId: stri
   const after = await appKeyRow(db, userId, name);
   // Tell the vault now, so the next request is refused rather than the one after its revocation cache refreshes.
   // Nothing to tell when it expired or its vault is gone; otherwise refused_now is what the vault said.
-  const refusedNow = stillOwned
-    ? await pushTokenRevokes(db, deps, userId, [row.vault_name], [{ jti: row.jti, expires_at: row.expires_at }], "app_key_revoke")
-    : true;
+  const token = { jti: row.jti, expires_at: row.expires_at };
+  const refusedNow = await pushTokenRevokes(db, deps, userId, tellVaults.map((vault) => ({ vault, token })), "app_key_revoke");
   // A typed key's grant ends at the vault too: the token is already refused, and now the rules are gone.
   if (stillOwned && typesOf(row)) {
     const ended = await callGrant(db, deps, userId, row.vault_name, "DELETE", name);

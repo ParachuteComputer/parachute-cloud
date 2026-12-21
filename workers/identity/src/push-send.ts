@@ -16,8 +16,9 @@
  *      visible-only device; seals it to exactly 1,638 bytes; signs it with VAPID; checks the endpoint again; POSTs it,
  *      never following a redirect;
  *   4. records the answer: 2xx keeps the device 60 more days, 404/410 deletes it, 429 makes it quiet until the
- *      Retry-After (15 minutes without one, at least a minute, a day at most), anything else counts a failure, and
- *      each failure in a row passes the device over twice as long (30 s, 1 min, 2 min … 6 hours; push-store.ts).
+ *      Retry-After (15 minutes without a readable one, at least a minute, a day at most), anything else counts a
+ *      failure, and each failure in a row that may pass (a 5xx, no answer) passes the device over twice as long
+ *      (30 s, 1 min, 2 min … 6 hours; push-store.ts).
  *
  * Bounds (T-668 D-3): each push service gets {@link PUSH_TIMEOUT_MS} to answer, a person's devices are sent to
  * {@link PUSH_SEND_CONCURRENCY} at a time, and a batch's events go one after another, in the order the vault's
@@ -40,10 +41,12 @@ import {
   type VapidKeys,
 } from "@openparachute/push";
 import type { Env } from "./env.ts";
+import { mapBounded } from "./map-bounded.ts";
 import { validateSafeDownloadUrl } from "./safe-fetch.ts";
 import {
   isMuted,
   listDevices,
+  backOffDevice,
   markDeviceFailed,
   markDeviceOk,
   quietDevice,
@@ -317,8 +320,9 @@ export interface SendDeps {
 function retryAfterMs(h: string | null, now: number): number {
   if (!h) return DEFAULT_QUIET_MS;
   const secs = Number(h);
-  let ms = /^\d+$/.test(h.trim()) && Number.isFinite(secs) ? secs * 1000 : Date.parse(h) - now;
-  if (!Number.isFinite(ms) || ms <= 0) ms = DEFAULT_QUIET_MS;
+  const ms = /^\d+$/.test(h.trim()) && Number.isFinite(secs) ? secs * 1000 : Date.parse(h) - now;
+  // Unreadable: the default. "0" or a time already past asks for now, which the floor holds to a minute.
+  if (!Number.isFinite(ms)) return DEFAULT_QUIET_MS;
   return Math.min(Math.max(ms, MIN_QUIET_MS), MAX_QUIET_MS);
 }
 
@@ -329,7 +333,7 @@ export async function sendToDevice(deps: SendDeps, device: PushDevice, env: Enve
   const checked = checkEndpoint(device.endpoint, device.platform, deps.cfg);
   if (!key || !checked.ok || !keysOk({ p256dh: device.p256dh, auth: device.auth })) {
     // A key since retired, or an endpoint the rules no longer allow: the device must register again.
-    await markDeviceFailed(deps.db, device.id, now);
+    await markDeviceFailed(deps.db, device.id);
     return "refused";
   }
   const detail = device.detail;
@@ -377,8 +381,13 @@ export async function sendToDevice(deps: SendDeps, device: PushDevice, env: Enve
     await book(quietDevice(deps.db, device.id, now + retryAfterMs(retryAfter, now), now));
     return "unreachable";
   }
-  await book(markDeviceFailed(deps.db, device.id, now));
-  return r.outcome === "retryable" ? "unreachable" : "refused";
+  // Only a failure that may pass makes the device wait (backoff on failures in a row); a refusal just counts.
+  if (r.outcome === "retryable") {
+    await book(backOffDevice(deps.db, device.id, now));
+    return "unreachable";
+  }
+  await book(markDeviceFailed(deps.db, device.id));
+  return "refused";
 }
 
 export interface EventSummary {
@@ -413,20 +422,6 @@ export async function reachesVault(db: D1Database, userId: string, vaultName: st
     .bind(row.vault_id, userId)
     .first();
   return member ? { ok: true, vault } : { ok: false, why: "not_member" };
-}
-
-/** `fn` over `items` with at most `limit` running at once; answers in the items' order. */
-export async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await fn(items[i]!);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
-  return out;
 }
 
 /** Deliver one vault event to every device of the person it is for. */

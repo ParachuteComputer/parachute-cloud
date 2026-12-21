@@ -620,7 +620,7 @@ describe("the sender's limits (T-668 D-3)", () => {
   test("Retry-After is held between a floor and a cap", async () => {
     const p = await person();
     const now = Date.now();
-    for (const [header, want] of [["1", MIN_QUIET_MS], ["0", DEFAULT_QUIET_MS], [String(7 * 86400), MAX_QUIET_MS], ["120", 120_000]] as const) {
+    for (const [header, want] of [["1", MIN_QUIET_MS], ["0", MIN_QUIET_MS], [new Date(now - 60_000).toUTCString(), MIN_QUIET_MS], ["soon", DEFAULT_QUIET_MS], [String(7 * 86400), MAX_QUIET_MS], ["120", 120_000]] as const) {
       const d = await register(p.token);
       await call("POST", `/account/push/devices/${d.id}/test`, p.token, undefined, { fetch: pushService(() => new Response(null, { status: 429, headers: { "retry-after": header } })).fetch, now: () => now });
       expect((await row(d.id))!.quiet_until, `Retry-After: ${header}`).toBe(now + want);
@@ -653,6 +653,14 @@ describe("the sender's limits (T-668 D-3)", () => {
     const ok = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, pushService().fetch, () => now);
     expect(ok.results[0]).toMatchObject({ sent: 1 });
     expect(await row(d.id)).toMatchObject({ fail_count: 0, quiet_until: null });
+  });
+
+  test("a refusal waiting won't fix counts, but doesn't make the device wait or the vault retry", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    const d = await register(owner.token);
+    const out = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, pushService(() => new Response(null, { status: 400 })).fetch);
+    expect(out.results[0]).toMatchObject({ sent: 0, refused: 1, retry: false });
+    expect(await row(d.id)).toMatchObject({ fail_count: 1, quiet_until: null });
   });
 
   test("events go out in the order the vault handed them over", async () => {

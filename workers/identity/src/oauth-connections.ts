@@ -42,8 +42,8 @@ import { type OAuthClient, RESERVED_CLIENT_IDS, WEB_CLIENT_ID } from "./clients.
 import { CONSOLE_CLIENT_ID } from "./drip.ts";
 import { type OAuthDeps, jsonResponse } from "./oauth-shared.ts";
 import { prepareRevokeClientTokens } from "./tokens.ts";
-import { listActiveVaultsForOwner, userOwnsVault } from "./vaults.ts";
-import { presentableTokens, pushTokenRevokes } from "./vault-revoke-push.ts";
+import { listVaultsForOwner, userOwnsVault } from "./vaults.ts";
+import { type PresentableToken, type RevokePush, presentableTokens, pushTokenRevokes } from "./vault-revoke-push.ts";
 
 /** Parachute's own clients — never shown as a "connected app" (the web app's reserved client too, T-576). */
 export const FIRST_PARTY_CLIENTS: ReadonlySet<string> = new Set([CONSOLE_CLIENT_ID, APP_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, WEB_CLIENT_ID]);
@@ -358,9 +358,9 @@ export async function disconnectVaultClient(
 
 /**
  * Disconnect, then tell the vaults (T-668 C-2): every Disconnect a person makes goes through here (the account API,
- * the console's button, a vault's statements list), so each vault the app's tokens reached refuses them on its next
- * request and ends their live streams now, instead of when the revocation list or a stream's own lifetime catches up.
- * An account-wide connection ends everywhere, so every vault of the account is told.
+ * the console's button, a vault's statements list, a reconnect retiring the app's earlier connection), so each vault
+ * the ended tokens reached refuses them on its next request and ends their live streams now, instead of when the
+ * revocation list or a stream's own lifetime catches up.
  */
 export async function disconnectAndTell(
   db: D1Database,
@@ -373,9 +373,29 @@ export async function disconnectAndTell(
   const live = await presentableTokens(db, userId, clientId, now);
   const result = await disconnectVaultClient(db, userId, vault, clientId, now);
   if (!result) return null;
-  const vaults = result.covers === "account" ? (await listActiveVaultsForOwner(db, userId)).map((v) => v.name) : [vault];
-  await pushTokenRevokes(db, deps, userId, vaults, live, "connection_end");
+  // An account-wide connection ends every token of the app; a vault's, those that reach the vault.
+  await tellVaultsTokensEnded(db, deps, userId, result.covers === "account" ? null : vault, live);
   return result;
+}
+
+/**
+ * Tell each vault about the tokens that just ended there: every vault of the account a token's scopes reach (soft-
+ * deleted ones too: an undo brings them back), plus the vault it was disconnected from (which may be someone else's,
+ * for a member's own app). `disconnected` null: every token in `live` ended; else only those that reach that vault.
+ * A token that didn't end is never told to any vault.
+ */
+async function tellVaultsTokensEnded(db: D1Database, deps: OAuthDeps, userId: string, disconnected: string | null, live: readonly PresentableToken[]): Promise<void> {
+  if (live.length === 0) return;
+  const owned = (await listVaultsForOwner(db, userId)).map((v) => v.name);
+  const pushes: RevokePush[] = [];
+  for (const t of live) {
+    const scopes = splitScopes(t.scopes);
+    if (disconnected !== null && !vaultReach(scopes, disconnected, userId)) continue;
+    const vaults = new Set(owned.filter((v) => vaultReach(scopes, v, userId)));
+    if (disconnected !== null) vaults.add(disconnected);
+    for (const vault of vaults) pushes.push({ vault, token: { jti: t.jti, expires_at: t.expires_at } });
+  }
+  await pushTokenRevokes(db, deps, userId, pushes, "connection_end");
 }
 
 // --- a reconnect replaces the app's earlier connection (T-307) ---------------
@@ -517,12 +537,13 @@ export async function findSupersededConnections(
 
 /**
  * Retire superseded connections as Disconnect does: per vault through
- * {@link disconnectVaultClient} (grant scopes, live tokens, codes, in one
+ * {@link disconnectAndTell} (grant scopes, live tokens, codes, in one
  * batch each), or the whole grant + every live token + every code for an
  * account-wide one. Returns the live token rows revoked.
  */
 export async function retireSupersededConnections(
   db: D1Database,
+  deps: OAuthDeps,
   userId: string,
   supersededBy: string,
   superseded: readonly SupersededConnection[],
@@ -531,14 +552,16 @@ export async function retireSupersededConnections(
   let revoked = 0;
   for (const s of superseded) {
     if (s.vaults === "all") {
+      const live = await presentableTokens(db, userId, s.clientId, now);
       const [, tokens] = await db.batch([
         db.prepare("DELETE FROM grants WHERE user_id = ? AND client_id = ?").bind(userId, s.clientId),
         prepareRevokeClientTokens(db, userId, s.clientId, now),
         db.prepare("DELETE FROM auth_codes WHERE user_id = ? AND client_id = ?").bind(userId, s.clientId),
       ]);
       revoked += tokens?.meta.changes ?? 0;
+      await tellVaultsTokensEnded(db, deps, userId, null, live);
     } else {
-      for (const v of s.vaults) revoked += (await disconnectVaultClient(db, userId, v, s.clientId, now))?.revokedTokens ?? 0;
+      for (const v of s.vaults) revoked += (await disconnectAndTell(db, deps, userId, v, s.clientId, now))?.revokedTokens ?? 0;
     }
     // Ids and a count only.
     console.log(`event=connection_superseded user=${userId} client=${s.clientId} by=${supersededBy}`);

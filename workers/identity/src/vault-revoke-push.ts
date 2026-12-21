@@ -7,13 +7,19 @@
  * vault it could reach (`POST /api/internal/keys/revoke`, first-party only): that vault refuses it on its very next
  * request and closes the live sockets and streams opened with it at once (vault-do.ts handleKeyRevoke).
  *
- * Used by: revoking an app key (account-keys.ts revokeAppKey), and every Disconnect of an OAuth app — the account API
- * (`DELETE /account/vaults/<v>/connections/<client>`), the console's button, a vault's statements list
- * (oauth-connections.ts disconnectAndTell). A failed push only delays the refusal to the revocation list's minute;
- * it never fails the revoke itself. Ids and status codes only are logged.
+ * Used by: revoking an app key (account-keys.ts revokeAppKey; a multi-vault key tells each of the owner's vaults),
+ * and every Disconnect of an OAuth app — the account API (`DELETE /account/vaults/<v>/connections/<client>`), the
+ * console's button, a vault's statements list, and a reconnect retiring the app's earlier connection
+ * (oauth-connections.ts disconnectAndTell, retireSupersededConnections). Each ended token is told to every vault of
+ * the account its scopes reach. Not yet here: `/oauth/revoke` and a refresh-reuse family revoke (one token at a time,
+ * the revocation list's minute), sign-out-everywhere and account delete (identity's own sign-out paths).
+ *
+ * A failed push only delays the refusal to the revocation list's minute; it never fails the revoke itself. Ids and
+ * status codes only are logged.
  */
 import type { OAuthDeps } from "./oauth-shared.ts";
 import { ACCESS_TOKEN_TTL_SECONDS } from "./tokens.ts";
+import { mapBounded } from "./map-bounded.ts";
 import { callVaultApi } from "./vault-call.ts";
 
 export interface EndedToken {
@@ -22,21 +28,26 @@ export interface EndedToken {
   expires_at: string;
 }
 
+/** An OAuth token row about to end, with the scopes that say which vaults it reaches. */
+export interface PresentableToken extends EndedToken {
+  scopes: string;
+}
+
 export const REVOKE_PUSH_TIMEOUT_MS = 3000;
+/** Pushes in flight at once: an account-wide Disconnect can name many vaults × tokens. */
+export const REVOKE_PUSH_CONCURRENCY = 6;
+
+export interface RevokePush {
+  vault: string;
+  token: EndedToken;
+}
 
 /**
- * Push each ended token to each vault, all at once, each with its own timeout. True when every vault said it heard
- * (nothing to tell counts as told). `event` names the log line of a push that failed.
+ * Push each ended token to its vault, a few at a time, each with its own timeout (started when it is sent). True when
+ * every vault said it heard (nothing to tell counts as told). `event` names the log line of a push that failed.
  */
-export async function pushTokenRevokes(
-  db: D1Database,
-  deps: OAuthDeps,
-  userId: string,
-  vaults: readonly string[],
-  tokens: readonly EndedToken[],
-  event: string,
-): Promise<boolean> {
-  const one = async (vault: string, t: EndedToken): Promise<boolean> => {
+export async function pushTokenRevokes(db: D1Database, deps: OAuthDeps, userId: string, pushes: readonly RevokePush[], event: string): Promise<boolean> {
+  const one = async ({ vault, token }: RevokePush): Promise<boolean> => {
     try {
       const res = await callVaultApi(db, deps, {
         userId,
@@ -44,7 +55,7 @@ export async function pushTokenRevokes(
         method: "POST",
         apiPath: "/api/internal/keys/revoke",
         verb: "admin",
-        jsonBody: { jti: t.jti, expires_at: t.expires_at },
+        jsonBody: { jti: token.jti, expires_at: token.expires_at },
         signal: AbortSignal.timeout(REVOKE_PUSH_TIMEOUT_MS),
       });
       await res.body?.cancel().catch(() => {});
@@ -55,8 +66,7 @@ export async function pushTokenRevokes(
       return false;
     }
   };
-  const answers = await Promise.all(vaults.flatMap((v) => tokens.map((t) => one(v, t))));
-  return answers.every(Boolean);
+  return (await mapBounded(pushes, REVOKE_PUSH_CONCURRENCY, one)).every(Boolean);
 }
 
 /**
@@ -64,14 +74,14 @@ export async function pushTokenRevokes(
  * life (an older access token from before a refresh included) and not yet expired. Older rows' access tokens have run
  * out; the revocation list covers their refresh side. Read BEFORE the disconnect revokes the rows.
  */
-export async function presentableTokens(db: D1Database, userId: string, clientId: string, now: Date): Promise<EndedToken[]> {
+export async function presentableTokens(db: D1Database, userId: string, clientId: string, now: Date): Promise<PresentableToken[]> {
   const since = new Date(now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
   return (
     (
       await db
-        .prepare("SELECT jti, expires_at FROM tokens WHERE user_id = ? AND client_id = ? AND created_at > ? AND expires_at > ?")
+        .prepare("SELECT jti, expires_at, scopes FROM tokens WHERE user_id = ? AND client_id = ? AND created_at > ? AND expires_at > ?")
         .bind(userId, clientId, since, now.toISOString())
-        .all<EndedToken>()
+        .all<PresentableToken>()
     ).results ?? []
   );
 }

@@ -229,5 +229,18 @@ describe("typed keys at the identity worker", () => {
     expect(all.status, JSON.stringify(all.json)).toBe(200);
     expect(all.json.covers).toBe("account");
     expect(pushes(c)).toEqual(["tk-eleven now-all", "tk-eleven-b now-all"]);
+
+    // A token that reached two vaults, disconnected from one: it ended, so both vaults hear it. A token of the same
+    // app that reached only the other vault didn't end, and no vault hears it.
+    const d = app();
+    const r2 = await owner("typed-12@example.com", "tk-twelve");
+    await seedVault("tk-twelve-b", r2.id);
+    const client4 = "6b1c0e8e-0000-4000-8000-000000000012";
+    await connect(r2, client4, "vault:tk-twelve:read vault:tk-twelve-b:read", "both");
+    await env.DB.prepare("INSERT INTO tokens (jti, user_id, subject, client_id, scopes, expires_at, created_at) VALUES ('now-b-only', ?, ?, ?, 'vault:tk-twelve-b:read', ?, ?)")
+      .bind(r2.id, r2.id, client4, new Date(Date.now() + 86_400_000).toISOString(), new Date(Date.now() - 60_000).toISOString()).run();
+    const one = await d.call(`/account/vaults/tk-twelve/connections/${client4}`, { method: "DELETE", bearer: r2.account });
+    expect(one.status, JSON.stringify(one.json)).toBe(200);
+    expect(pushes(d)).toEqual(["tk-twelve now-both", "tk-twelve-b now-both"]);
   });
 });
