@@ -23,7 +23,8 @@ import { WEB_CLIENT_ID } from "../src/clients.ts";
 import type { Env } from "../src/env.ts";
 import { deliverBatch } from "../src/push-entrypoint.ts";
 import { PUSH_TEST_MAX_PER_HOUR, routeAccountPush } from "../src/push-routes.ts";
-import { MAX_PUSH_DEVICES_PER_USER } from "../src/push-store.ts";
+import { FAIL_BACKOFF_BASE_MS, FAIL_BACKOFF_MAX_MS, MAX_PUSH_DEVICES_PER_USER } from "../src/push-store.ts";
+import { DEFAULT_QUIET_MS, MAX_QUIET_MS, MIN_QUIET_MS, PUSH_SEND_CONCURRENCY, PUSH_TIMEOUT_MS } from "../src/push-send.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { deleteVaultD1Rows } from "../src/vaults.ts";
 import { DRIP_CRON, handleScheduled } from "../src/ops.ts";
@@ -559,7 +560,8 @@ describe("delivery", () => {
     const d = await register(owner.token);
     const down = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, pushService(() => new Response(null, { status: 502 })).fetch);
     expect(down.results[0]).toMatchObject({ unreachable: 1, retry: true });
-    const gone = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, pushService(() => new Response(null, { status: 404 })).fetch);
+    // The failure makes the device wait (T-668 D-3); the next try comes after that wait.
+    const gone = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, pushService(() => new Response(null, { status: 404 })).fetch, () => Date.now() + 60 * 60_000);
     expect(gone.results[0]).toMatchObject({ refused: 1, retry: false });
     expect(await row(d.id)).toBeNull();
   });
@@ -587,6 +589,109 @@ describe("delivery", () => {
     const out = await deliverBatch(PENV, { vault, events: [{ kind: "signal", id: "x", for: owner.id, ts: 1 }, { kind: "notice", id: "", for: owner.id, ts: 1 }, null] } as never, net.fetch);
     expect(out.results).toEqual([]);
     expect(net.sent).toHaveLength(0);
+  });
+});
+
+describe("the sender's limits (T-668 D-3)", () => {
+  test(`at most ${PUSH_SEND_CONCURRENCY} devices are sent to at once; every device still gets it`, async () => {
+    const { owner, vault } = await vaultWithOwner();
+    for (let i = 0; i < 9; i++) await register(owner.token);
+    let inFlight = 0;
+    let most = 0;
+    const net = pushService();
+    const slow = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      inFlight++;
+      most = Math.max(most, inFlight);
+      await new Promise((r) => setTimeout(r, 20));
+      inFlight--;
+      return net.fetch(input, init);
+    }) as typeof fetch;
+    const out = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, slow);
+    expect(out.results[0]).toMatchObject({ sent: 9, retry: false });
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(PUSH_SEND_CONCURRENCY);
+  });
+
+  test(`a push service that never answers is given up on after ${PUSH_TIMEOUT_MS / 1000} s: unreachable, and the vault retries`, async () => {
+    const { owner, vault } = await vaultWithOwner();
+    await register(owner.token);
+    let waited = 0;
+    const hang = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const start = Date.now();
+      return new Promise<Response>((_, reject) =>
+        init?.signal?.addEventListener("abort", () => {
+          waited = Date.now() - start;
+          reject(new DOMException("timed out", "TimeoutError"));
+        }),
+      );
+    }) as typeof fetch;
+    const out = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, hang);
+    expect(out.results[0]).toMatchObject({ sent: 0, unreachable: 1, retry: true });
+    expect(waited).toBeGreaterThan(0);
+    expect(waited).toBeLessThanOrEqual(PUSH_TIMEOUT_MS + 1000);
+    expect(PUSH_TIMEOUT_MS).toBeLessThan(10_000);
+  }, 20_000);
+
+  test("Retry-After is held between a floor and a cap", async () => {
+    const p = await person();
+    const now = Date.now();
+    for (const [header, want] of [["1", MIN_QUIET_MS], ["0", MIN_QUIET_MS], [new Date(now - 60_000).toUTCString(), MIN_QUIET_MS], ["soon", DEFAULT_QUIET_MS], [String(7 * 86400), MAX_QUIET_MS], ["120", 120_000]] as const) {
+      const d = await register(p.token);
+      await call("POST", `/account/push/devices/${d.id}/test`, p.token, undefined, { fetch: pushService(() => new Response(null, { status: 429, headers: { "retry-after": header } })).fetch, now: () => now });
+      expect((await row(d.id))!.quiet_until, `Retry-After: ${header}`).toBe(now + want);
+    }
+    expect(MIN_QUIET_MS).toBeGreaterThanOrEqual(30_000);
+  });
+
+  test("each failure in a row passes the device over for twice as long, up to a cap; a success clears it", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    const d = await register(owner.token);
+    const now = Date.now();
+    const down = pushService(() => new Response(null, { status: 503 }));
+    for (let i = 0; i < 3; i++) {
+      await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, down.fetch, () => now + i * 10 * 60_000);
+      const r = (await row(d.id))!;
+      expect(r.fail_count).toBe(i + 1);
+      expect(r.quiet_until).toBe(now + i * 10 * 60_000 + FAIL_BACKOFF_BASE_MS * 2 ** i);
+    }
+    // While it waits, nothing is sent to it, and the vault keeps the event for later.
+    const sentBefore = down.sent.length;
+    const waiting = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, down.fetch, () => now + 20 * 60_000 + 1);
+    expect(waiting.results[0]).toMatchObject({ sent: 0, passed: 1, retry: true });
+    expect(down.sent.length).toBe(sentBefore);
+    // Many failures: the wait stops growing at the cap.
+    await db().prepare("UPDATE push_devices SET fail_count = 40, quiet_until = NULL WHERE id = ?").bind(d.id).run();
+    await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, down.fetch, () => now);
+    expect((await row(d.id))!.quiet_until).toBe(now + FAIL_BACKOFF_MAX_MS);
+    // A success clears the count and the wait.
+    await db().prepare("UPDATE push_devices SET quiet_until = NULL WHERE id = ?").bind(d.id).run();
+    const ok = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, pushService().fetch, () => now);
+    expect(ok.results[0]).toMatchObject({ sent: 1 });
+    expect(await row(d.id)).toMatchObject({ fail_count: 0, quiet_until: null });
+  });
+
+  test("a refusal waiting won't fix counts, but doesn't make the device wait or the vault retry", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    const d = await register(owner.token);
+    const out = await deliverBatch(PENV, { vault, events: [notice(owner.id)] } as never, pushService(() => new Response(null, { status: 400 })).fetch);
+    expect(out.results[0]).toMatchObject({ sent: 0, refused: 1, retry: false });
+    expect(await row(d.id)).toMatchObject({ fail_count: 1, quiet_until: null });
+  });
+
+  test("events go out in the order the vault handed them over", async () => {
+    const { owner, vault } = await vaultWithOwner();
+    const d = await register(owner.token);
+    const net = pushService();
+    const slowFirst = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const n = net.sent.length;
+      if (n === 0) await new Promise((r) => setTimeout(r, 30));
+      return net.fetch(input, init);
+    }) as typeof fetch;
+    const a = notice(owner.id);
+    const b = { kind: "read", id: a.id, for: owner.id, ts: Date.now(), source: null, group: "g1" };
+    const out = await deliverBatch(PENV, { vault, events: [a, b] } as never, slowFirst);
+    expect(out.results.map((r) => r.kind)).toEqual(["notice", "read"]);
+    expect(await Promise.all(net.sent.map(async (s) => (await opened(s, d.receiver)).kind))).toEqual(["notice", "read"]);
   });
 });
 

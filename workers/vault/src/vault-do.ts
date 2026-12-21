@@ -220,6 +220,7 @@ import { embeddingsExplicitlyDisabled } from "./embedding/select.js";
 import { capEmbedText, embedSplitting, planEmbedBatches } from "./embedding/batches.js";
 import {
   DoAttachmentTicketProvider,
+  ticketMinter,
   StreamEmptyError,
   StreamTooLargeError,
   handleTicketSpend,
@@ -1523,6 +1524,12 @@ export class VaultDO extends DurableObject {
         markWritten: () => this.markWritten(),
         // The grant id is the key's own name (identity files it so): in force for that key, here, now.
         grantInForce: (grant) => grantInForce(this.store, grant, grant) !== null,
+        // T-668 C-1: a ticket is spent only while the credential that minted it would still be let in.
+        // Only the vault's own refusals (app-keys.ts `refuses`: a key revoked here, a cut or barred account, an erase),
+        // which identity pushes a key revoke, a Disconnect, a given-back token and a stolen refresh family to (identity
+        // vault-revoke-push.ts names the paths that don't push); never the issuer's revocation list, which also carries
+        // every token a refresh rotated away (a ticket must outlive its minter's refresh).
+        minterRefused: (m) => this.appKeys.refuses(m),
         markStagedUploaded: (id, uploaded) => this.attachmentTickets.markStagedUploaded(id, uploaded),
       });
     }
@@ -2753,7 +2760,20 @@ export class VaultDO extends DurableObject {
     for (const subject of subjects) this._subManager?.closeActor(subject, reason);
   }
 
-  /** POST /api/internal/keys/revoke {jti, expires_at} — identity's push when the owner revokes an app key (T-414). */
+  /**
+   * End the live streams opened with one token (T-668 C-2), and only those: each ready WebSocket whose token's jti it
+   * is closes 4401, and each SSE stream opened with it ends. The same shape as {@link closeAccountStreams}: no network
+   * hop (the revoke answers inside identity's push timeout), and it never builds the engine.
+   */
+  private closeTokenStreams(jti: string, reason: string): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.readAttachment(ws);
+      if (att?.state === "ready" && att.jti === jti) this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, reason);
+    }
+    this._subManager?.closeJti(jti, reason);
+  }
+
+  /** POST /api/internal/keys/revoke {jti, expires_at} — identity's push when a token ends: an app key revoked (T-414), an OAuth app disconnected (T-668 C-2). */
   private async handleKeyRevoke(request: Request): Promise<Response> {
     if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
     let body: { jti?: unknown; expires_at?: unknown };
@@ -2766,10 +2786,9 @@ export class VaultDO extends DurableObject {
       return json({ error: "Bad request", message: "send {jti, expires_at}" }, 400);
     }
     await this.appKeys.revoke(body.jti, body.expires_at);
-    // The revoked key's open live sockets close now (4401), not at the vault's next write (R3-P2-03), and its SSE
-    // streams with them.
-    await this.sweepWsSockets();
-    this._subManager?.closeJti(body.jti, "token revoked");
+    // The revoked token's open live sockets close now (4401), not at the vault's next write (R3-P2-03), and its SSE
+    // streams with them. Identity pushes here for every revoke and Disconnect (identity vault-revoke-push.ts).
+    this.closeTokenStreams(body.jti, "token revoked");
     return json({ revoked: true });
   }
 
@@ -4306,6 +4325,7 @@ export class VaultDO extends DurableObject {
         scopedTags: auth.scoped_tags ? [...auth.scoped_tags] : null,
         skillAuthority: callerSkillAuthority,
         skillsPin: auth.skills_pin ?? null,
+        mintedBy: ticketMinter(auth),
         createdAt: now,
         uploadExpiresAt,
         stateExpiresAt,

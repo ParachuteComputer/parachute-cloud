@@ -42,7 +42,8 @@ import { type OAuthClient, RESERVED_CLIENT_IDS, WEB_CLIENT_ID } from "./clients.
 import { CONSOLE_CLIENT_ID } from "./drip.ts";
 import { type OAuthDeps, jsonResponse } from "./oauth-shared.ts";
 import { prepareRevokeClientTokens } from "./tokens.ts";
-import { userOwnsVault } from "./vaults.ts";
+import { getVault, listVaultsForOwner, namedVaultsInScopes, userOwnsVault } from "./vaults.ts";
+import { type PresentableToken, type RevokePush, presentableTokens, pushTokenRevokes, tokensEndedAt } from "./vault-revoke-push.ts";
 
 /** Parachute's own clients — never shown as a "connected app" (the web app's reserved client too, T-576). */
 export const FIRST_PARTY_CLIENTS: ReadonlySet<string> = new Set([CONSOLE_CLIENT_ID, APP_CLIENT_ID, ACCOUNT_TOKEN_CLIENT_ID, WEB_CLIENT_ID]);
@@ -355,6 +356,73 @@ export async function disconnectVaultClient(
   return { revokedTokens, covers: reach.covers };
 }
 
+/**
+ * Disconnect, then tell the vaults (T-668 C-2): every Disconnect a person makes goes through here (the account API,
+ * the console's button, a vault's statements list), so each vault
+ * the ended tokens reached refuses them on its next request and ends their live streams now, instead of when the
+ * revocation list or a stream's own lifetime catches up.
+ */
+export async function disconnectAndTell(
+  db: D1Database,
+  deps: OAuthDeps,
+  userId: string,
+  vault: string,
+  clientId: string,
+  now: Date,
+): Promise<{ revokedTokens: number; covers: ConnectionCoverage } | null> {
+  // Read before (rotated rows whose access may still be presented) and after (a rotation that committed between the
+  // two, which the disconnect's predicate ended too).
+  const before = await presentableTokens(db, userId, clientId, now);
+  const result = await disconnectVaultClient(db, userId, vault, clientId, now);
+  if (!result) return null;
+  // An account-wide connection ends every token of the app; a vault's, those that reach the vault. Best effort: the
+  // disconnect has committed, so a failure here is logged, never answered as a failed Disconnect.
+  try {
+    const seen = new Set(before.map((t) => t.jti));
+    const live = [...before, ...(await tokensEndedAt(db, userId, clientId, now)).filter((t) => !seen.has(t.jti))];
+    await tellVaultsTokensEnded(db, deps, userId, result.covers === "account" ? null : vault, live);
+  } catch (e) {
+    console.warn(`event=connection_end_push_failed error=${e instanceof Error ? e.name : "unknown"}`);
+  }
+  return result;
+}
+
+/**
+ * Tell each vault about the tokens that just ended there: every vault of the account a token's scopes reach (soft-
+ * deleted ones too: an undo brings them back), every vault it names (a member's token names a vault someone else
+ * owns), and the vault it was disconnected from; each push goes as that vault's owner. `disconnected` null: every token in `live` ended; else only those that reach that vault.
+ * A token that didn't end is never told to any vault.
+ */
+export async function tellVaultsTokensEnded(
+  db: D1Database,
+  deps: OAuthDeps,
+  userId: string,
+  disconnected: string | null,
+  live: readonly PresentableToken[],
+  event = "connection_end",
+): Promise<void> {
+  if (live.length === 0) return;
+  const owned = (await listVaultsForOwner(db, userId)).map((v) => v.name);
+  const ownerOf = new Map<string, string | null>(owned.map((v) => [v, userId]));
+  const owner = async (vault: string): Promise<string | null> => {
+    if (!ownerOf.has(vault)) ownerOf.set(vault, (await getVault(db, vault))?.ownerUserId ?? null);
+    return ownerOf.get(vault)!;
+  };
+  const pushes: RevokePush[] = [];
+  for (const t of live) {
+    const scopes = splitScopes(t.scopes);
+    if (disconnected !== null && !vaultReach(scopes, disconnected, userId)) continue;
+    // The account's vaults its scopes reach, and the vaults it names (a member's token names a vault someone else owns).
+    const vaults = new Set([...owned.filter((v) => vaultReach(scopes, v, userId)), ...namedVaultsInScopes(scopes)]);
+    if (disconnected !== null) vaults.add(disconnected);
+    for (const vault of vaults) {
+      const by = await owner(vault);
+      if (by) pushes.push({ vault, owner: by, token: { jti: t.jti, expires_at: t.expires_at } });
+    }
+  }
+  await pushTokenRevokes(db, deps, userId, pushes, event);
+}
+
 // --- a reconnect replaces the app's earlier connection (T-307) ---------------
 //
 // claude.ai registers a NEW OAuth client (DCR) on every connect and reconnect.
@@ -496,7 +564,9 @@ export async function findSupersededConnections(
  * Retire superseded connections as Disconnect does: per vault through
  * {@link disconnectVaultClient} (grant scopes, live tokens, codes, in one
  * batch each), or the whole grant + every live token + every code for an
- * account-wide one. Returns the live token rows revoked.
+ * account-wide one. Returns the live token rows revoked. The vaults aren't told (T-668 C-2): this is the same app
+ * replacing its own connection at consent, not a person cutting it off, and a push here would hold the consent
+ * redirect; the old tokens' access runs out through the revocation list.
  */
 export async function retireSupersededConnections(
   db: D1Database,
@@ -545,7 +615,7 @@ export async function handleVaultConnectionDelete(db: D1Database, req: Request, 
   if (!(await userOwnsVault(db, auth.accountId, parts.vault))) {
     return restError(403, "not_owner", `You do not own a vault named "${parts.vault}".`);
   }
-  const result = await disconnectVaultClient(db, auth.accountId, parts.vault, parts.clientId, deps.now?.() ?? new Date());
+  const result = await disconnectAndTell(db, deps, auth.accountId, parts.vault, parts.clientId, deps.now?.() ?? new Date());
   if (!result) return restError(404, "not_found", "That app isn't connected to this vault.");
   return jsonResponse(
     { disconnected: true, client_id: parts.clientId, covers: result.covers, revoked_tokens: result.revokedTokens },

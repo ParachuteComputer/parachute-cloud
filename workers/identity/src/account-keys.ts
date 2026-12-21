@@ -50,6 +50,7 @@ import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
 import { signAccessToken, validateAccessToken } from "./tokens.ts";
 import { getUserById } from "./users.ts";
 import { callVaultApi } from "./vault-call.ts";
+import { pushTokenRevokes } from "./vault-revoke-push.ts";
 import { getVault, userOwnsVault } from "./vaults.ts";
 
 export const APP_KEY_CLIENT_ID = "parachute-app-key";
@@ -538,7 +539,8 @@ export async function revokeAppKey(db: D1Database, deps: OAuthDeps, userId: stri
   const stamp = (deps.now?.() ?? new Date()).toISOString();
   // Push to the vault only while the key is unexpired and the vault is still this account's: a first-party call must
   // never wake a destroyed vault or reach a vault name another account has since taken (that vault never knew the
-  // key; the revocation list covers the rest).
+  // key; the revocation list covers the rest). A key over several vaults is the account door's: its hops to a vault
+  // carry their own jti, never the key's, so no vault has the key's to refuse.
   // The push is idempotent, so a retried revoke (whose first push failed) pushes again.
   const unexpired = row.expires_at > stamp && row.vault_name !== MULTI_VAULT_KEY_VAULT;
   // A soft-deleted vault (T-700 F3) is still the owner's and may come back on undo: it must hear the revoke too.
@@ -551,23 +553,8 @@ export async function revokeAppKey(db: D1Database, deps: OAuthDeps, userId: stri
   const after = await appKeyRow(db, userId, name);
   // Tell the vault now, so the next request is refused rather than the one after its revocation cache refreshes.
   // Nothing to tell when it expired or its vault is gone; otherwise refused_now is what the vault said.
-  let refusedNow = !stillOwned;
-  if (stillOwned) try {
-    const res = await callVaultApi(db, deps, {
-      userId,
-      vaultName: row.vault_name,
-      method: "POST",
-      apiPath: "/api/internal/keys/revoke",
-      verb: "admin",
-      jsonBody: { jti: row.jti, expires_at: row.expires_at },
-      signal: AbortSignal.timeout(LAST_USED_TIMEOUT_MS),
-    });
-    refusedNow = res.ok;
-    await res.body?.cancel().catch(() => {});
-  } catch {
-    refusedNow = false;
-  }
-  if (stillOwned && !refusedNow) console.warn(`event=app_key_revoke_push_failed vault=${row.vault_name}`);
+  const token = { jti: row.jti, expires_at: row.expires_at };
+  const refusedNow = stillOwned ? await pushTokenRevokes(db, deps, userId, [{ vault: row.vault_name, token }], "app_key_revoke") : true;
   // A typed key's grant ends at the vault too: the token is already refused, and now the rules are gone.
   if (stillOwned && typesOf(row)) {
     const ended = await callGrant(db, deps, userId, row.vault_name, "DELETE", name);

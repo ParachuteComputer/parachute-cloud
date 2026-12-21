@@ -4,7 +4,7 @@
  * deleting an account needed an account token a person can't get. Both were already built behind the /account API;
  * these are the console's doors to the same functions, so they do exactly what the API does.
  *
- *   POST /console/vaults/disconnect  {vault, client_id}  → disconnectVaultClient (oauth-connections.ts), then
+ *   POST /console/vaults/disconnect  {vault, client_id}  → disconnectAndTell (oauth-connections.ts), then
  *                                    302 /console?disconnected=<vault>[&everywhere=1]
  *   POST /console/delete             {confirm: <the account email>} → requestAccountDeletion (account-delete.ts),
  *                                    then a page saying what was done and how to undo it, the session cookie cleared
@@ -28,7 +28,7 @@ import { renderConsoleFor } from "./console.ts";
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import type { EmailSender } from "./email.ts";
 import type { Env } from "./env.ts";
-import { FIRST_PARTY_CLIENTS, disconnectVaultClient, listConnectionsForVaults } from "./oauth-connections.ts";
+import { FIRST_PARTY_CLIENTS, disconnectAndTell, listConnectionsForVaults } from "./oauth-connections.ts";
 import {
   type OAuthDeps,
   frontDoorOrigin,
@@ -61,7 +61,7 @@ export async function handleConsoleDisconnectPost(db: D1Database, req: Request, 
   const clientId = String(form.get("client_id") ?? "");
   const notConnected = () => renderConsoleFor(db, req, deps, user, { error: "That app isn't connected to this vault." });
   if (!vault || !clientId || !(await userOwnsVault(db, user.id, vault))) return notConnected();
-  const result = await disconnectVaultClient(db, user.id, vault, clientId, deps.now?.() ?? new Date());
+  const result = await disconnectAndTell(db, deps, user.id, vault, clientId, deps.now?.() ?? new Date());
   if (!result) return notConnected();
   return redirectResponse(
     `/console?disconnected=${encodeURIComponent(vault)}${result.covers === "account" ? "&everywhere=1" : ""}`,

@@ -8,7 +8,7 @@
  *   - Bare: POST /api/internal/bare as a vault's first request leaves it with no notes and no tags; on a vault that
  *     already materialized it is refused (409) and changes nothing; a vault created without it is seeded.
  */
-import { SELF } from "cloudflare:test";
+import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { base, createNote, freshVault, mintToken, op } from "./helpers.ts";
 import { AppKeyLedger } from "../src/app-keys.ts";
@@ -143,5 +143,61 @@ describe("the last-use map", () => {
     expect(Object.keys(await ledger.lastUsed()).sort()).toEqual(["long", "short"]);
     await ledger.noteUse("long", sec + 86400, new Date(t0.getTime() + 120_000)); // "short" has expired by now
     expect(Object.keys(await ledger.lastUsed())).toEqual(["long"]);
+  });
+});
+
+describe("attachment tickets follow their minting key (T-668 C-1)", () => {
+  const mintUpload = async (vault: string, token: string, noteId: string): Promise<string> => {
+    const res = await call(vault, "/mcp", token, {
+      method: "POST",
+      headers: { accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "request-attachment-upload", arguments: { note: noteId, filename: "a.bin", size_bytes: 4 } } }),
+    });
+    const msg = (await res.json()) as any;
+    return new URL(JSON.parse(msg.result.content[0].text).url).pathname;
+  };
+  const spend = (path: string) =>
+    SELF.fetch(`https://vault.test${path}`, { method: "PUT", headers: { "content-length": "4" }, body: new Uint8Array([1, 2, 3, 4]) });
+
+  it("a ticket minted by a key revoked since is refused at spend; another key's ticket still spends", async () => {
+    const v = freshVault("akt");
+    const note = await createNote(v, { content: "carries a file" });
+    const key = await appKey(v);
+    const other = await appKey(v);
+    const revokedTicket = await mintUpload(v, key, note.id);
+    const keptTicket = await mintUpload(v, other, note.id);
+    const revoke = await call(v, "/api/internal/keys/revoke", await internal(v), {
+      method: "POST",
+      body: JSON.stringify({ jti: claims(key).jti, expires_at: new Date(Date.now() + 86400_000).toISOString() }),
+    });
+    expect(revoke.status).toBe(200);
+    const refused = await spend(revokedTicket);
+    expect(refused.status).toBe(404);
+    expect(((await refused.json()) as any).error_type).toBe("not_found");
+    expect((await spend(keptTicket)).status).toBe(201);
+  });
+
+  it("a ticket minted by a member is refused once their membership is cut", async () => {
+    const v = freshVault("akt");
+    const note = await createNote(v, { content: "shared" });
+    const member = await mintToken({ vault: v, scopes: `vault:${v}:read vault:${v}:write`, vaultScope: [v], clientId: "parachute-web", sub: "member-m" });
+    const ticket = await mintUpload(v, member, note.id);
+    const cut = await call(v, "/api/internal/member-cut", await internal(v), {
+      method: "POST",
+      body: JSON.stringify({ subject: "member-m", barred: true, at: new Date().toISOString() }),
+    });
+    expect(cut.status).toBe(200);
+    expect((await spend(ticket)).status).toBe(404);
+  });
+
+  it("rollout: a ticket stored without who minted it (minted before this deploy) is refused, like an unknown one", async () => {
+    const v = freshVault("akt");
+    const note = await createNote(v, { content: "n" });
+    const ticket = await mintUpload(v, await appKey(v), note.id);
+    const id = ticket.split("/").pop()!;
+    await runInDurableObject<DurableObject, void>(env.VAULT.get(env.VAULT.idFromName(v)) as never, async (inst: any) => {
+      inst.ctx.storage.sql.exec("UPDATE attachment_tickets SET minted_by = NULL WHERE id = ?", id);
+    });
+    expect((await spend(ticket)).status).toBe(404);
   });
 });
