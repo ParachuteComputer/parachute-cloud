@@ -220,6 +220,7 @@ import { embeddingsExplicitlyDisabled } from "./embedding/select.js";
 import { capEmbedText, embedSplitting, planEmbedBatches } from "./embedding/batches.js";
 import {
   DoAttachmentTicketProvider,
+  ticketMinter,
   StreamEmptyError,
   StreamTooLargeError,
   handleTicketSpend,
@@ -1523,6 +1524,8 @@ export class VaultDO extends DurableObject {
         markWritten: () => this.markWritten(),
         // The grant id is the key's own name (identity files it so): in force for that key, here, now.
         grantInForce: (grant) => grantInForce(this.store, grant, grant) !== null,
+        // T-668 C-1: a ticket is spent only while the credential that minted it would still be let in.
+        minterRefused: (m) => this.appKeys.refuses(m),
         markStagedUploaded: (id, uploaded) => this.attachmentTickets.markStagedUploaded(id, uploaded),
       });
     }
@@ -4306,6 +4309,7 @@ export class VaultDO extends DurableObject {
         scopedTags: auth.scoped_tags ? [...auth.scoped_tags] : null,
         skillAuthority: callerSkillAuthority,
         skillsPin: auth.skills_pin ?? null,
+        mintedBy: ticketMinter(auth),
         createdAt: now,
         uploadExpiresAt,
         stateExpiresAt,

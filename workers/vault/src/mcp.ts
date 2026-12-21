@@ -50,7 +50,7 @@ import { appCoordinates, appOrigin, type AppAddress } from "@openparachute/core/
 import type { AttachmentTicket, AttachmentTicketProvider } from "@openparachute/core/src/attachment/tickets.js";
 import { declaresFilesExtension, MAX_INLINE_ATTACHMENT_BYTES, schemaForClient } from "@openparachute/core/src/attachment/inline.js";
 import type { Attachment } from "@openparachute/core/src/types.js";
-import { UploadRefused, type CloudAttachmentTicket } from "./attachment-tickets.js";
+import { UploadRefused, ticketMinter, type CloudAttachmentTicket } from "./attachment-tickets.js";
 import { parseTranscriptionHint, type DiarizeHint } from "./transcription/pipeline.js";
 import type { AttachmentBytesProvider } from "@openparachute/core/src/attachment/bytes-provider.js";
 import { hasScopeForVault, refineMcpVia, type AuthResult, type VaultVerb } from "./auth.js";
@@ -638,7 +638,11 @@ function visibleTools(
     return out;
   };
   const wrappedTicketProvider: AttachmentTicketProvider = {
-    put: (ticket) => attachmentTickets.provider.put(withTriState(ticket)),
+    // T-668 C-1: the ticket keeps who minted it, so its spend is refused once that credential is.
+    put: (ticket) => {
+      const minted: CloudAttachmentTicket = { ...withTriState(ticket), mintedBy: ticketMinter(auth) };
+      return attachmentTickets.provider.put(minted);
+    },
     take: (id) => attachmentTickets.provider.take(id),
   };
   const wrappedStoreUpload = attachmentTickets.storeUpload

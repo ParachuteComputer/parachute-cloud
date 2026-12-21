@@ -51,8 +51,35 @@ import {
 } from "./transcription/pipeline.js";
 import { decideCloudTranscription } from "./cloud-door-host.js";
 
-/** Cloud extension of core's `AttachmentTicket` carrying the optional per-upload diarize hint (T-701 §4.1). */
-export type CloudAttachmentTicket = AttachmentTicket & { transcribeDiarize?: DiarizeHint };
+/**
+ * Who minted a ticket (T-668 C-1): the fields of the minting credential the vault's refusals read (app-keys.ts
+ * `AppKeyLedger.refuses`: a revoked key, a cut or barred account, an erase). The spend checks them again, so a ticket
+ * minted before a revoke, a member's cut or a handover is refused like the credential that minted it.
+ */
+export interface TicketMinter {
+  jti: string | null;
+  iat: number | null;
+  actor: string | null;
+  via: string | null;
+}
+
+export function ticketMinter(auth: { jti: string | null; iat?: number | null; actor: string | null; via: string | null }): TicketMinter {
+  return { jti: auth.jti, iat: auth.iat ?? null, actor: auth.actor, via: auth.via };
+}
+
+function decodeMinter(v: string | null | undefined): TicketMinter | undefined {
+  if (!v) return undefined;
+  try {
+    const o = JSON.parse(v) as Record<string, unknown>;
+    const strOrNull = (x: unknown) => (typeof x === "string" ? x : null);
+    return { jti: strOrNull(o.jti), iat: typeof o.iat === "number" ? o.iat : null, actor: strOrNull(o.actor), via: strOrNull(o.via) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Cloud extension of core's `AttachmentTicket` carrying the optional per-upload diarize hint (T-701 §4.1) and who minted it. */
+export type CloudAttachmentTicket = AttachmentTicket & { transcribeDiarize?: DiarizeHint; mintedBy?: TicketMinter };
 
 function encodeDiarizeCol(v: DiarizeHint | undefined): string | null {
   if (v === true) return "true";
@@ -99,6 +126,8 @@ interface TicketRow extends Record<string, SqlStorageValue> {
   segment_index: number | null;
   /** T-701 W5 (§4.1): optional per-upload diarize hint ("true" | "false" | "auto"), null when omitted. */
   transcribe_diarize: string | null;
+  /** T-668 C-1: the minting credential as JSON ({@link TicketMinter}); null on a row minted before it was kept. */
+  minted_by: string | null;
 }
 
 /** How long past expiry a staged row stays while a finalize holds it (pruneExpiredStagedRows). */
@@ -183,6 +212,7 @@ function rowToTicket(r: TicketRow): CloudAttachmentTicket {
       ? r.skill_authority
       : undefined;
   const transcribeDiarize = decodeDiarizeCol(r.transcribe_diarize);
+  const mintedBy = decodeMinter(r.minted_by);
   return {
     id: r.id,
     kind: r.kind as AttachmentTicket["kind"],
@@ -201,6 +231,7 @@ function rowToTicket(r: TicketRow): CloudAttachmentTicket {
     ...(r.skills_pin ? { skillsPin: r.skills_pin } : {}),
     ...(typeof r.segment_index === "number" ? { segmentIndex: r.segment_index } : {}),
     ...(transcribeDiarize !== undefined ? { transcribeDiarize } : {}),
+    ...(mintedBy ? { mintedBy } : {}),
   };
 }
 
@@ -247,6 +278,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     // own `(part N)` slot and the note's raw_transcript joins every part instead of keeping only the last.
     if (!cols.has("segment_index")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN segment_index INTEGER");
     if (!cols.has("transcribe_diarize")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN transcribe_diarize TEXT");
+    // T-668 C-1: who minted the ticket, so its spend is refused once that credential is (a revoked key, a cut member).
+    if (!cols.has("minted_by")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN minted_by TEXT");
     this.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS staged_uploads (
         ticket_id TEXT PRIMARY KEY,
@@ -294,8 +327,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     this.storage.sql.exec(`DELETE FROM attachment_tickets WHERE expires_at < ?`, Date.now());
     this.storage.sql.exec(
       `INSERT INTO attachment_tickets
-         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin, segment_index, transcribe_diarize)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin, segment_index, transcribe_diarize, minted_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ticket.id,
       ticket.kind,
       ticket.vaultName,
@@ -315,6 +348,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         ? ticket.segmentIndex
         : null,
       encodeDiarizeCol(ticket.transcribeDiarize),
+      ticket.mintedBy ? JSON.stringify(ticket.mintedBy) : null,
     );
   }
 
@@ -359,6 +393,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     scopedTags: string[] | null;
     skillAuthority: SkillAuthority;
     skillsPin?: string | null;
+    mintedBy: TicketMinter;
     createdAt: number;
     uploadExpiresAt: number;
     stateExpiresAt: number;
@@ -371,8 +406,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       orphanKeys.push(...this.pruneExpiredStagedRows(now));
       this.storage.sql.exec(
         `INSERT INTO attachment_tickets
-           (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin)
-         VALUES (?, 'staged_upload', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+           (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin, minted_by)
+         VALUES (?, 'staged_upload', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
         rec.ticketId,
         rec.vaultName,
         rec.createdAt,
@@ -386,6 +421,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.scopedTags != null ? JSON.stringify(rec.scopedTags) : null,
         rec.skillAuthority,
         rec.skillsPin ?? null,
+        JSON.stringify(rec.mintedBy),
       );
       this.storage.sql.exec(
         `INSERT INTO staged_uploads
@@ -545,15 +581,19 @@ async function takeValidTicket(
   id: string,
   vaultName: string,
   kind: AttachmentTicket["kind"],
-  deps?: Pick<TicketSpendDeps, "grantInForce" | "store">,
+  deps?: Pick<TicketSpendDeps, "grantInForce" | "store" | "minterRefused">,
 ): Promise<AttachmentTicket | null> {
-  const ticket = await provider.take(id);
+  const ticket: CloudAttachmentTicket | null = await provider.take(id);
   if (!ticket) return null;
   const kindMatches =
     ticket.kind === kind || (kind === "upload" && (ticket.kind as StoredTicketKind) === "staged_upload");
   if (!kindMatches || ticket.vaultName !== vaultName || ticket.expiresAt < Date.now()) {
     return null;
   }
+  // T-668 C-1: spent only while the credential that minted it would still be let in (not revoked here, its account not
+  // cut or barred, not from before an erase). A ticket that doesn't say who minted it (one minted before this was
+  // kept, ≤30 min old at the deploy) is refused: the client mints a new one.
+  if (deps?.minterRefused && (!ticket.mintedBy || (await deps.minterRefused(ticket.mintedBy)))) return null;
   // A typed key's ticket (T-476) or skills_pin ticket (T-641 C3): spent only while its grant is in force, and only
   // for a record still visible under both its types and the live skills_pin.
   if (ticket.grant !== undefined && !(deps?.grantInForce?.(ticket.grant) ?? false)) return null;
@@ -615,6 +655,8 @@ export interface TicketSpendDeps {
   markWritten: () => Promise<void>;
   /** Is a typed key's grant still in force (T-476)? A ticket minted under one is spent only while it is. */
   grantInForce?: (grant: string) => boolean;
+  /** T-668 C-1: whether the vault now refuses the credential that minted the ticket (app-keys.ts `refuses`). */
+  minterRefused?: (minter: TicketMinter) => Promise<boolean>;
   /** Record that a staged out-of-band upload landed in R2 (`io.modelcontextprotocol/files`). */
   markStagedUploaded?: (ticketId: string, uploaded: { actualSize: number; r2Key: string; relativePath: string }) => boolean;
 }
