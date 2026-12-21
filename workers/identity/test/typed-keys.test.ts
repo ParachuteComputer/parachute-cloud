@@ -14,7 +14,8 @@ import { composedWildcardVaultsScope } from "@openparachute/door-contract";
 import { describe, expect, test } from "vitest";
 import worker from "../src/index.ts";
 import { signAccessToken } from "../src/tokens.ts";
-import { CSRF, ISSUER, decodeJwtPayload, mintInitialPair, revokeReq, seedApprovedClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
+import { CSRF, ISSUER, REDIRECT_URI, decodeJwtPayload, makePkce, mintInitialPair, revokeReq, seedApprovedClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
+import { issueAuthCode } from "../src/auth-codes.ts";
 
 type Call = { method: string; path: string; body: string };
 
@@ -290,5 +291,21 @@ describe("typed keys at the identity worker", () => {
     expect((await worker.fetch(revokeReq({ token: fake, token_type_hint: "access_token", client_id: clientId }), a.env as never)).status).toBe(200);
     const toShared = a.calls.slice(mark).filter((c) => c.path.endsWith("/api/internal/keys/revoke"));
     expect(toShared.map((c) => `${c.path.split("/")[2]} ${JSON.parse(c.body).jti}`)).toEqual([`tk-fourteen ${memberJti}`]);
+  });
+
+  test("a spent code sent again with its verifier ends the tokens it gave, and their vaults are told (T-668 C-2)", async () => {
+    const a = app();
+    const { id } = await seedUser("typed-15@example.com");
+    await seedVault("tk-fifteen", id);
+    const { clientId } = await seedApprovedClient();
+    const { verifier, challenge } = await makePkce();
+    const code = await issueAuthCode(env.DB, { clientId, userId: id, redirectUri: REDIRECT_URI, scopes: ["vault:tk-fifteen:read"], codeChallenge: challenge, codeChallengeMethod: "S256" });
+    const exchange = () => worker.fetch(tokenReq({ grant_type: "authorization_code", code: code.code, client_id: clientId, redirect_uri: REDIRECT_URI, code_verifier: verifier }), a.env as never);
+    const first = await exchange();
+    expect(first.status).toBe(200);
+    const pair = (await first.json()) as { access_token: string };
+    expect((await exchange()).status).toBe(400);
+    const pushed = a.calls.filter((c) => c.path.endsWith("/api/internal/keys/revoke")).map((c) => `${c.path.split("/")[2]} ${JSON.parse(c.body).jti}`);
+    expect(pushed).toEqual([`tk-fifteen ${(decodeJwtPayload(pair.access_token) as { jti: string }).jti}`]);
   });
 });

@@ -415,7 +415,7 @@ async function handleTokenAuthorizationCode(
     // for it, and can't use it to sign the app out. A second exchange that lands while the first is still being answered
     // is refused too, but finds no token to revoke yet: it looks the same as one app sending its request twice.
     if (err instanceof AuthCodeUsedError && err.replayed) {
-      await revokeFamilyOf(db, await familyIdForCode(code), deps.now?.() ?? new Date());
+      await revokeFamilyOf(db, deps, null, await familyIdForCode(code), null, deps.now?.() ?? new Date());
     }
     return mapAuthCodeError(err);
   }
@@ -526,20 +526,25 @@ async function handleTokenRefresh(
 }
 
 /**
- * A replayed refresh token (theft): the whole family ends, and each vault its live access tokens reached is told
- * (T-668 C-2), so it refuses them now and ends their streams and tickets, rather than at the revocation list's next
- * read. Every row minted within an access token's life, rotated ones too: a stolen access token may be any of them.
- * The push is best effort; the refusal answers whatever it says.
+ * A replayed refresh token or a spent code sent again with its verifier (theft): the whole family ends, and each vault
+ * its live access tokens reached is told (T-668 C-2), so it refuses them now and ends their streams and tickets, rather
+ * than at the revocation list's next read. Every row minted within an access token's life, rotated ones too: a stolen
+ * access token may be any of them. `userId` null: read from the family's own rows (a code's family). The push is best
+ * effort; the refusal answers whatever it says.
  */
-async function revokeFamilyOf(db: D1Database, deps: OAuthDeps, userId: string, familyId: string, replayedJti: string, now: Date): Promise<void> {
+async function revokeFamilyOf(db: D1Database, deps: OAuthDeps, userId: string | null, familyId: string, replayedJti: string | null, now: Date): Promise<void> {
   await db
     .prepare("UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
     .bind(now.toISOString(), familyId)
     .run();
-  // The replayed row too, by its jti: a row from before family ids has none, and is its own family.
-  const live = await endedFamilyTokens(db, familyId, now, replayedJti);
   try {
-    await tellVaultsTokensEnded(db, deps, userId, null, live, "family_revoke");
+    // The replayed row too, by its jti: a row from before family ids has none, and is its own family.
+    const live = await endedFamilyTokens(db, familyId, now, replayedJti);
+    const who =
+      userId ??
+      (await db.prepare("SELECT user_id FROM tokens WHERE family_id = ? AND user_id IS NOT NULL LIMIT 1").bind(familyId).first<{ user_id: string }>())?.user_id ??
+      null;
+    if (who) await tellVaultsTokensEnded(db, deps, who, null, live, "family_revoke");
   } catch (e) {
     console.warn(`event=family_revoke_push_failed error=${e instanceof Error ? e.name : "unknown"}`);
   }
