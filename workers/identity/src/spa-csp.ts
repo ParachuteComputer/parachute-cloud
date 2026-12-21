@@ -153,7 +153,9 @@ export async function spaCspForHtml(html: string): Promise<string> {
  * carry `'unsafe-inline'`: the hash lock above can't hold for that app. What
  * stands in its place is the frame (nothing a vault holds is ever drawn in the
  * page itself) and `frame-src about:`, which keeps a frame from being sent to
- * any address. No service worker, no manifest, no blob frames.
+ * any address. No blob frames. Its service worker (`/sw.js`, App 0.9.1) and
+ * `manifest.webmanifest` are same-origin Static Assets: the worker is allowed by
+ * `script-src 'self'` (no `worker-src`), the manifest by `default-src 'self'`.
  *
  * Its build writes the policy it needs into `dist/hosted.json` (`csp`). Cloud
  * keeps its own copy here, the one a reviewer read, and the build refuses the

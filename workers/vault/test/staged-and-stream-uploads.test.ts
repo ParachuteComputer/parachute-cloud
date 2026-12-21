@@ -305,9 +305,8 @@ describe("Vault DO staged uploads (Claude io.modelcontextprotocol/files)", () =>
     const spend = (path: string) =>
       SELF.fetch(`https://vault.test${path}`, { method: "PUT", headers: { "content-type": "text/plain", "content-length": "3" }, body: new Uint8Array([1, 2, 3]) });
 
-    // What the engine's own REST attach route answers each key on an applet: Cloud's routes answer the same, but for
-    // the scoped code's case: the engine's REST mapper upper-cases it (core rest/helpers.ts conflictResponse writes a
-    // BuiltinRecordError's `code`), while its MCP, store and recipe say `builtin_class_forbidden`, which this door keeps.
+    // What the engine's own REST attach route answers each key on an applet: Cloud's routes answer the same, the scoped
+    // code in lower case (`builtin_class_forbidden`, core #324 in v0.9.1, as its MCP, store and recipe say).
     const engine = async (token: string) => {
       const r = await apiPost(v, token, `/notes/${applet.id}/attachments`, { path: "2026-01-01/a.txt", mimeType: "text/plain" });
       expect(r.status).toBe(403);
@@ -316,17 +315,12 @@ describe("Vault DO staged uploads (Claude io.modelcontextprotocol/files)", () =>
     const engineWriter = await engine(writer);
     expect(engineWriter.error_type).toBe("applet_needs_admin");
     expect(typeof engineWriter.hint).toBe("string");
-    const { docs: _scopedDocs, ...engineScopedRest } = await engine(scoped);
-    expect(String(engineScopedRest.error_type).toLowerCase()).toBe("builtin_class_forbidden");
-    const engineScoped = { ...engineScopedRest, error_type: "builtin_class_forbidden" };
+    const engineScoped = await engine(scoped);
+    expect(engineScoped.error_type).toBe("builtin_class_forbidden");
+    expect(typeof engineScoped.docs).toBe("string");
     const same = async (r: Response, want: Record<string, unknown>, label: string) => {
       expect(r.status, label).toBe(403);
-      const b = (await r.json()) as any;
-      if (want === engineScoped) {
-        expect(typeof b.docs, label).toBe("string");
-        delete b.docs; // the docs page follows the code's case on the engine's side
-      }
-      expect(b, label).toEqual(want);
+      expect(await r.json(), label).toEqual(want);
     };
     await same(await spend(writerTicket), engineWriter, "ticket spend, writer");
     await same(await spend(scopedTicket), engineScoped, "ticket spend, scoped");

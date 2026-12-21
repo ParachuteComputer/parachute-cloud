@@ -5,9 +5,9 @@
  * - An applet write by a tag-scoped key gets the generic `builtin_class_forbidden`, so the refusal never names the
  *   record's type; any other key gets `applet_needs_admin` with the engine's message and hint (core skills.ts AppletWriteError).
  *
- * The scoped `error_type` is lower case, as core's MCP, its store test and its applet recipe say. Core's REST mapper
- * (rest/helpers.ts conflictResponse) writes a BuiltinRecordError's upper-case `code` there instead; that is core's to
- * fix, and test/staged-and-stream-uploads.test.ts compares the rest of this answer with the engine's route.
+ * The scoped `error_type` is lower case, as core's REST mapper (rest/helpers.ts conflictResponse, since core #324 in
+ * v0.9.1), its MCP, its store test and its applet recipe say; test/staged-and-stream-uploads.test.ts compares this
+ * answer with the engine's route.
  */
 import { json } from "@openparachute/core/src/rest/json.js";
 import { AppletWriteError, SkillWriteError } from "@openparachute/core/src/skills.js";
