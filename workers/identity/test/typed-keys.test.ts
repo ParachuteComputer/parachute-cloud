@@ -14,7 +14,7 @@ import { composedWildcardVaultsScope } from "@openparachute/door-contract";
 import { describe, expect, test } from "vitest";
 import worker from "../src/index.ts";
 import { signAccessToken } from "../src/tokens.ts";
-import { CSRF, ISSUER, decodeJwtPayload, seedSession, seedUser, seedVault } from "./helpers.ts";
+import { CSRF, ISSUER, decodeJwtPayload, mintInitialPair, revokeReq, seedApprovedClient, seedSession, seedUser, seedVault, tokenReq } from "./helpers.ts";
 
 type Call = { method: string; path: string; body: string };
 
@@ -242,5 +242,33 @@ describe("typed keys at the identity worker", () => {
     const one = await d.call(`/account/vaults/tk-twelve/connections/${client4}`, { method: "DELETE", bearer: r2.account });
     expect(one.status, JSON.stringify(one.json)).toBe(200);
     expect(pushes(d)).toEqual(["tk-twelve now-both", "tk-twelve-b now-both"]);
+  });
+
+  test("a refresh token used twice (theft) and a token an app gives back are told to the vaults they reached (T-668 C-2)", async () => {
+    const a = app();
+    const { id } = await seedUser("typed-13@example.com");
+    const { clientId } = await seedApprovedClient();
+    const pushes = () => a.calls.filter((c) => c.path.endsWith("/api/internal/keys/revoke")).map((c) => `${c.path.split("/")[2]} ${JSON.parse(c.body).jti}`).sort();
+    const jti = (t: string) => (decodeJwtPayload(t) as { jti: string }).jti;
+    const refresh = async (token: string) => worker.fetch(tokenReq({ grant_type: "refresh_token", refresh_token: token, client_id: clientId }), a.env as never);
+
+    // A family: minted, rotated, then the old refresh token replayed twice (the second is past the one-step grace).
+    const first = await mintInitialPair(clientId, id, { scope: "vault:tk-thirteen:read" });
+    const second = (await (await refresh(first.refresh_token)).json()) as { access_token: string };
+    expect((await refresh(first.refresh_token)).status).toBe(200); // the grace: a retried refresh, rotated again
+    const theft = await refresh(first.refresh_token);
+    expect(theft.status).toBe(400);
+    const told = pushes();
+    expect(told).toContain(`tk-thirteen ${jti(first.access_token)}`);
+    expect(told).toContain(`tk-thirteen ${jti(second.access_token)}`);
+    expect(told.every((t) => t.startsWith("tk-thirteen "))).toBe(true);
+
+    // An app gives a token back (RFC 7009).
+    const other = await mintInitialPair(clientId, id, { scope: "vault:tk-thirteen:read" });
+    const before = a.calls.length;
+    const back = await worker.fetch(revokeReq({ token: other.refresh_token, client_id: clientId }), a.env as never);
+    expect(back.status).toBe(200);
+    const given = a.calls.slice(before).filter((c) => c.path.endsWith("/api/internal/keys/revoke")).map((c) => JSON.parse(c.body).jti);
+    expect(given).toEqual([jti(other.access_token)]);
   });
 });

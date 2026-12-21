@@ -41,6 +41,8 @@ import {
 } from "./tokens.ts";
 import { type OAuthDeps, buildServicesCatalog, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
 import { getUserById } from "./users.ts";
+import { tellVaultsTokensEnded } from "./oauth-connections.ts";
+import type { PresentableToken } from "./vault-revoke-push.ts";
 import { namedVaultsInScopes, unreachableNamedVaults } from "./vaults.ts";
 import { APP_KEY_CLIENT_ID, APP_KEY_NAME_RE } from "./account-keys.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
@@ -500,7 +502,7 @@ async function handleTokenRefresh(
     if (withinWindow && isImmediatePredecessor && tip) {
       return rotateAndRespond(db, client, tip, deps, now);
     }
-    await revokeFamilyOf(db, row.familyId, now);
+    await revokeFamilyOf(db, deps, row.userId, row.familyId, now);
     return jsonResponse({ error: "invalid_grant", error_description: "refresh_token revoked" }, 400);
   }
   if (now.getTime() > new Date(row.expiresAt).getTime()) {
@@ -509,11 +511,30 @@ async function handleTokenRefresh(
   return rotateAndRespond(db, client, row, deps, now);
 }
 
-async function revokeFamilyOf(db: D1Database, familyId: string, now: Date): Promise<void> {
+/**
+ * A replayed refresh token (theft): the whole family ends, and each vault its live access tokens reached is told
+ * (T-668 C-2), so it refuses them now and ends their streams and tickets, rather than at the revocation list's next
+ * read. Every row minted within an access token's life, rotated ones too: a stolen access token may be any of them.
+ * The push is best effort; the refusal answers whatever it says.
+ */
+async function revokeFamilyOf(db: D1Database, deps: OAuthDeps, userId: string, familyId: string, now: Date): Promise<void> {
+  const since = new Date(now.getTime() - ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString();
+  const live =
+    (
+      await db
+        .prepare("SELECT jti, expires_at, scopes FROM tokens WHERE family_id = ? AND created_at > ? AND expires_at > ?")
+        .bind(familyId, since, now.toISOString())
+        .all<PresentableToken>()
+    ).results ?? [];
   await db
     .prepare("UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
     .bind(now.toISOString(), familyId)
     .run();
+  try {
+    await tellVaultsTokensEnded(db, deps, userId, null, live, "family_revoke");
+  } catch (e) {
+    console.warn(`event=family_revoke_push_failed error=${e instanceof Error ? e.name : "unknown"}`);
+  }
 }
 
 /**

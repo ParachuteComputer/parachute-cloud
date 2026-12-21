@@ -7,12 +7,15 @@
  * vault it could reach (`POST /api/internal/keys/revoke`, first-party only): that vault refuses it on its very next
  * request and closes the live sockets and streams opened with it at once (vault-do.ts handleKeyRevoke).
  *
- * Used by: revoking an app key (account-keys.ts revokeAppKey), and every Disconnect of an OAuth app — the account API
+ * Used by: revoking an app key (account-keys.ts revokeAppKey); every Disconnect of an OAuth app — the account API
  * (`DELETE /account/vaults/<v>/connections/<client>`), the console's button, a vault's statements list
- * (oauth-connections.ts disconnectAndTell). Each ended token is told to every vault of the account its scopes reach.
- * Not here, so they wait for the revocation list's minute: a reconnect retiring the same app's earlier connection
- * (retireSupersededConnections: a push would hold the consent redirect), `/oauth/revoke` and a refresh-reuse family
- * revoke, sign-out-everywhere and account delete.
+ * (oauth-connections.ts disconnectAndTell); a token an app gives back (`/oauth/revoke`); and a refresh token used
+ * twice, whose whole family ends (oauth-token.ts revokeFamilyOf). Each ended token is told to every vault of the
+ * account its scopes reach. Not here: a reconnect retiring the same app's earlier connection
+ * (retireSupersededConnections: a replacement, and a push would hold the consent redirect), and sign-out-everywhere
+ * and account delete (identity's own sign-out paths; a deleted account's vaults close). Their tokens are refused on
+ * new requests through the revocation list's minute, but their open streams and attachment tickets live out their own
+ * time (≤15 min, ≤30 min).
  *
  * A failed push only delays the refusal to the revocation list's minute; it never fails the revoke itself. Ids and
  * status codes only are logged.

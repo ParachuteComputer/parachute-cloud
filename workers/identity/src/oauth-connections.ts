@@ -389,7 +389,14 @@ export async function disconnectAndTell(
  * for a member's own app). `disconnected` null: every token in `live` ended; else only those that reach that vault.
  * A token that didn't end is never told to any vault.
  */
-async function tellVaultsTokensEnded(db: D1Database, deps: OAuthDeps, userId: string, disconnected: string | null, live: readonly PresentableToken[]): Promise<void> {
+export async function tellVaultsTokensEnded(
+  db: D1Database,
+  deps: OAuthDeps,
+  userId: string,
+  disconnected: string | null,
+  live: readonly PresentableToken[],
+  event = "connection_end",
+): Promise<void> {
   if (live.length === 0) return;
   const owned = (await listVaultsForOwner(db, userId)).map((v) => v.name);
   const pushes: RevokePush[] = [];
@@ -400,7 +407,7 @@ async function tellVaultsTokensEnded(db: D1Database, deps: OAuthDeps, userId: st
     if (disconnected !== null) vaults.add(disconnected);
     for (const vault of vaults) pushes.push({ vault, token: { jti: t.jti, expires_at: t.expires_at } });
   }
-  await pushTokenRevokes(db, deps, userId, pushes, "connection_end");
+  await pushTokenRevokes(db, deps, userId, pushes, event);
 }
 
 // --- a reconnect replaces the app's earlier connection (T-307) ---------------

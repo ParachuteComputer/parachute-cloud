@@ -1526,7 +1526,8 @@ export class VaultDO extends DurableObject {
         grantInForce: (grant) => grantInForce(this.store, grant, grant) !== null,
         // T-668 C-1: a ticket is spent only while the credential that minted it would still be let in.
         // Only the vault's own refusals (app-keys.ts `refuses`: a key revoked here, a cut or barred account, an erase),
-        // which identity pushes every revoke and Disconnect to; never the issuer's revocation list, which also carries
+        // which identity pushes a key revoke, a Disconnect, a given-back token and a stolen refresh family to (identity
+        // vault-revoke-push.ts names the paths that don't push); never the issuer's revocation list, which also carries
         // every token a refresh rotated away (a ticket must outlive its minter's refresh).
         minterRefused: (m) => this.appKeys.refuses(m),
         markStagedUploaded: (id, uploaded) => this.attachmentTickets.markStagedUploaded(id, uploaded),
