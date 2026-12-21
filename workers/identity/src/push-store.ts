@@ -153,13 +153,25 @@ export async function markDeviceOk(db: D1Database, id: string, now = Date.now())
     .run();
 }
 
-export async function markDeviceFailed(db: D1Database, id: string): Promise<void> {
-  await db.prepare("UPDATE push_devices SET fail_count = fail_count + 1 WHERE id = ?").bind(id).run();
+/**
+ * Backoff on failures in a row (T-668 D-3): after its Nth failure in a row a device is passed over for
+ * `FAIL_BACKOFF_BASE_MS × 2^(N-1)`, at most {@link FAIL_BACKOFF_MAX_MS}, so a push service that keeps failing isn't
+ * hit on every event (a 2xx clears it, markDeviceOk). An event it misses meanwhile goes back to the vault's outbox
+ * (`retry`) when no other device took it.
+ */
+export const FAIL_BACKOFF_BASE_MS = 30_000;
+export const FAIL_BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
+/** The backoff from the count BEFORE this failure (SQLite reads the old row in SET); the shift is held at 2^20. */
+const BACKOFF_SQL = `MIN(${FAIL_BACKOFF_MAX_MS}, ${FAIL_BACKOFF_BASE_MS} * (1 << MIN(fail_count, 20)))`;
+
+/** After a failure: one more in a row, and the device waits its backoff. */
+export async function markDeviceFailed(db: D1Database, id: string, now = Date.now()): Promise<void> {
+  await db.prepare(`UPDATE push_devices SET quiet_until = ? + ${BACKOFF_SQL}, fail_count = fail_count + 1 WHERE id = ?`).bind(now, id).run();
 }
 
-/** After a 429: skip the device until then. */
-export async function quietDevice(db: D1Database, id: string, until: number): Promise<void> {
-  await db.prepare("UPDATE push_devices SET quiet_until = ?, fail_count = fail_count + 1 WHERE id = ?").bind(until, id).run();
+/** After a 429: skip the device until then, or for its backoff if that is longer. */
+export async function quietDevice(db: D1Database, id: string, until: number, now = Date.now()): Promise<void> {
+  await db.prepare(`UPDATE push_devices SET quiet_until = MAX(?, ? + ${BACKOFF_SQL}), fail_count = fail_count + 1 WHERE id = ?`).bind(until, now, id).run();
 }
 
 /** After a 404 or 410: the push service forgot it, so do we. */

@@ -61,6 +61,7 @@ export async function deliverBatch(env: Env, req: PushDeliverRequest, net?: type
   const events = Array.isArray(req?.events) ? req.events.slice(0, MAX_EVENTS_PER_CALL) : [];
   if (!vault) return { pushing: true, results: [] };
   const results: EventSummary[] = [];
+  // One after another, in the order handed over (the outbox's due order): a `read` must not overtake its notice.
   for (const raw of events) {
     const ev = readEvent(raw);
     if (!ev) continue;

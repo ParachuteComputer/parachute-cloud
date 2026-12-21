@@ -16,7 +16,12 @@
  *      visible-only device; seals it to exactly 1,638 bytes; signs it with VAPID; checks the endpoint again; POSTs it,
  *      never following a redirect;
  *   4. records the answer: 2xx keeps the device 60 more days, 404/410 deletes it, 429 makes it quiet until the
- *      Retry-After (15 minutes without one, a day at most), anything else counts a failure.
+ *      Retry-After (15 minutes without one, at least a minute, a day at most), anything else counts a failure, and
+ *      each failure in a row passes the device over twice as long (30 s, 1 min, 2 min … 6 hours; push-store.ts).
+ *
+ * Bounds (T-668 D-3): each push service gets {@link PUSH_TIMEOUT_MS} to answer, a person's devices are sent to
+ * {@link PUSH_SEND_CONCURRENCY} at a time, and a batch's events go one after another, in the order the vault's
+ * outbox handed them over (its due order), so a `read` never overtakes the notice it clears.
  *
  * Nothing here logs a notification's words, an endpoint or a key: only counts and outcome names.
  */
@@ -47,9 +52,17 @@ import {
   type PushPlatform,
 } from "./push-store.ts";
 
-/** A 429 without a usable Retry-After quiets the device this long; a Retry-After is honoured up to a day. */
+/**
+ * A 429 without a usable Retry-After quiets the device this long; a Retry-After is honoured between a minute (a
+ * service asking for a second back would otherwise be hit again on the next event) and a day.
+ */
 export const DEFAULT_QUIET_MS = 15 * 60 * 1000;
+export const MIN_QUIET_MS = 60 * 1000;
 export const MAX_QUIET_MS = 24 * 60 * 60 * 1000;
+/** How long one push service gets to answer (T-668 D-3): a hung one holds up the vault's alarm, not just itself. */
+export const PUSH_TIMEOUT_MS = 5_000;
+/** How many of one person's devices are sent to at once (T-668 D-3). Events themselves go one after another, in order. */
+export const PUSH_SEND_CONCURRENCY = 4;
 /** The push services browsers subscribe with (a `web` device's endpoint must be on one of them). */
 export const BROWSER_PUSH_HOSTS: readonly (string | RegExp)[] = [
   "fcm.googleapis.com",
@@ -306,7 +319,7 @@ function retryAfterMs(h: string | null, now: number): number {
   const secs = Number(h);
   let ms = /^\d+$/.test(h.trim()) && Number.isFinite(secs) ? secs * 1000 : Date.parse(h) - now;
   if (!Number.isFinite(ms) || ms <= 0) ms = DEFAULT_QUIET_MS;
-  return Math.min(ms, MAX_QUIET_MS);
+  return Math.min(Math.max(ms, MIN_QUIET_MS), MAX_QUIET_MS);
 }
 
 /** Seal and send one envelope to one device, and record what its push service said. */
@@ -316,7 +329,7 @@ export async function sendToDevice(deps: SendDeps, device: PushDevice, env: Enve
   const checked = checkEndpoint(device.endpoint, device.platform, deps.cfg);
   if (!key || !checked.ok || !keysOk({ p256dh: device.p256dh, auth: device.auth })) {
     // A key since retired, or an endpoint the rules no longer allow: the device must register again.
-    await markDeviceFailed(deps.db, device.id);
+    await markDeviceFailed(deps.db, device.id, now);
     return "refused";
   }
   const detail = device.detail;
@@ -342,6 +355,7 @@ export async function sendToDevice(deps: SendDeps, device: PushDevice, env: Enve
     urgency: opts.urgency,
     topic: env.thread.length <= 32 ? env.thread : env.thread.slice(0, 32),
     vapid: auth.header,
+    timeoutMs: PUSH_TIMEOUT_MS,
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       const res = await net(input, init);
       retryAfter = res.headers.get("retry-after");
@@ -360,10 +374,10 @@ export async function sendToDevice(deps: SendDeps, device: PushDevice, env: Enve
     return "refused";
   }
   if (r.status === 429) {
-    await book(quietDevice(deps.db, device.id, now + retryAfterMs(retryAfter, now)));
+    await book(quietDevice(deps.db, device.id, now + retryAfterMs(retryAfter, now), now));
     return "unreachable";
   }
-  await book(markDeviceFailed(deps.db, device.id));
+  await book(markDeviceFailed(deps.db, device.id, now));
   return r.outcome === "retryable" ? "unreachable" : "refused";
 }
 
@@ -401,6 +415,20 @@ export async function reachesVault(db: D1Database, userId: string, vaultName: st
   return member ? { ok: true, vault } : { ok: false, why: "not_member" };
 }
 
+/** `fn` over `items` with at most `limit` running at once; answers in the items' order. */
+export async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return out;
+}
+
 /** Deliver one vault event to every device of the person it is for. */
 export async function deliverVaultEvent(deps: SendDeps, vaultName: string, ev: VaultPushEvent): Promise<EventSummary> {
   const out: EventSummary = { id: ev.id, kind: ev.kind, sent: 0, refused: 0, unreachable: 0, passed: 0, retry: false };
@@ -421,10 +449,10 @@ export async function deliverVaultEvent(deps: SendDeps, vaultName: string, ev: V
   out.passed = devices.length - due.length;
   const urgency = ev.kind === "read" ? "normal" : ev.priority === "high" ? "high" : "normal";
   const ttl = ev.kind === "read" ? 3600 : 86400;
-  // All at once, and one device's fault never fails the rest: a failed hand-over makes the vault try again, which
-  // would repeat the push on every device that got it.
+  // A few at a time (PUSH_SEND_CONCURRENCY), and one device's fault never fails the rest: a failed hand-over makes the
+  // vault try again, which would repeat the push on every device that got it.
   const send = (d: PushDevice) => sendToDevice(deps, d, env, { label, vault: reach.vault.name }, { urgency, ttl }).catch((): DeviceOutcome => "unreachable");
-  for (const r of await Promise.all(due.map(send))) {
+  for (const r of await mapBounded(due, PUSH_SEND_CONCURRENCY, send)) {
     if (r === "sent") out.sent++;
     else if (r === "refused") out.refused++;
     else if (r === "unreachable") out.unreachable++;
