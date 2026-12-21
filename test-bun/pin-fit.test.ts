@@ -82,7 +82,10 @@ function appMissesAppletAdmin(app: Tree): string[] {
   const gaps: string[] = [];
   if (!/"applet_needs_admin"/.test(app.read("src/vault/appletAdmin.ts") ?? "")) gaps.push("src/vault/appletAdmin.ts doesn't recognise applet_needs_admin");
   const mine = app.read("src/shell/makeMine.ts") ?? "";
-  if (!/isAppletNeedsAdmin\(/.test(mine) || !/adminClientFor\(/.test(mine)) gaps.push("src/shell/makeMine.ts never asks for the vault's admin when an applet write is refused");
+  for (const flow of ["src/shell/makeMine.ts", "src/applet/addToHome.ts"]) {
+    const code = app.read(flow) ?? "";
+    if (!/isAppletNeedsAdmin\(/.test(code) || !/adminClientFor\(/.test(code)) gaps.push(`${flow} never asks for the vault's admin when an applet write is refused`);
+  }
   if (!/:admin`/.test(app.read("src/vault/oauth.ts") ?? "")) gaps.push("src/vault/oauth.ts has no vault:<v>:admin scope to ask for");
   return gaps;
 }
@@ -122,7 +125,14 @@ async function hostGaps(app: Tree): Promise<string[]> {
     if (runsWorkerFirst(path)) gaps.push(`hosted.json route ${route} is kept by the identity worker (run_worker_first), not the app`);
   }
   // Files the app needs at fixed root addresses (sw.js, manifest.webmanifest, icons/…) must be served as files.
-  for (const file of app.list("public")) {
+  const files = app.list("public");
+  for (const need of ["public/sw.js", "public/manifest.webmanifest"]) if (!files.includes(need)) gaps.push(`${need} is gone (the check below would be vacuous)`);
+  // Its service worker may keep only the app's own page (never a page this worker renders) and must leave the
+  // worker's sign-in and account routes to the network.
+  const sw = app.read("public/sw.js") ?? "";
+  if (!/if \(!html\.includes\(SHELL_MARKER\)\) return;/.test(sw)) gaps.push("sw.js would keep a page that isn't the app's own");
+  for (const route of ['"/oauth/"', '"/account/"', '"/login"', '"/console/"', '"/.well-known/"']) if (!sw.includes(route)) gaps.push(`sw.js no longer leaves ${route} alone`);
+  for (const file of files) {
     const path = `/${file.slice("public/".length)}`;
     if (runsWorkerFirst(path)) gaps.push(`${path} (the app's public/) is kept by the identity worker, not served`);
   }
