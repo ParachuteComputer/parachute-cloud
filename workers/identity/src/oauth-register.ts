@@ -36,6 +36,9 @@ import { type OAuthDeps, isSameOriginRequest, jsonResponse, noStore, resolveBoun
 
 /** The largest registration read, and what one may hold. Real ones are under 2 KB, with a handful of addresses. */
 export const MAX_REGISTER_BYTES = 16 * 1024;
+/** How far a body over that is still read before it is refused: answered half-sent, local workerd restarts the worker and
+ *  the next request gets a 503. Past this it is dropped unread. */
+const REGISTER_READ_BYTES = 256 * 1024;
 export const MAX_REDIRECT_URIS = 20;
 export const MAX_REDIRECT_URI_LENGTH = 2048;
 export const MAX_SCOPE_LENGTH = 2048;
@@ -148,8 +151,8 @@ export async function handleRegister(db: D1Database, req: Request, deps: OAuthDe
 
 async function registerAnswer(db: D1Database, req: Request, deps: OAuthDeps): Promise<Response> {
   let body: RegisterRequestBody;
-  const bytes = await readCapped(req, MAX_REGISTER_BYTES);
-  if (!bytes && req.body) {
+  const bytes = await readCapped(req, REGISTER_READ_BYTES);
+  if (bytes ? bytes.byteLength > MAX_REGISTER_BYTES : req.body) {
     return jsonResponse({ error: "invalid_client_metadata", error_description: `body must be at most ${MAX_REGISTER_BYTES} bytes` }, 413);
   }
   try {

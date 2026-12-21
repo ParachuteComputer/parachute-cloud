@@ -174,7 +174,7 @@ describe("registration", () => {
     expect(await count("clients")).toBe(0);
   });
 
-  test("a body with no declared length is still cut off at the cap", async () => {
+  test("a body with no declared length is still cut off, not read to its end", async () => {
     let sent = 0;
     const body = new ReadableStream<Uint8Array>({
       pull(c) {
@@ -185,7 +185,7 @@ describe("registration", () => {
     });
     const res = await handleRegister(db(), new Request(`${ISSUER}/oauth/register`, { method: "POST", body, headers: { "content-type": "application/json" } }), deps());
     expect(res.status).toBe(413);
-    expect(sent).toBeLessThan(64 * 1024);
+    expect(sent).toBeLessThan(512 * 1024);
   });
 
   test("return addresses: https anywhere, http only on this device, no fragment, no half-made scheme", async () => {
