@@ -14,7 +14,7 @@ import {
   composedWildcardVaultsScope,
   parseAccountVaultsScope,
 } from "@openparachute/door-contract";
-import { issueGrantedAuthCode } from "./auth-codes.ts";
+import { isS256Challenge, issueGrantedAuthCode } from "./auth-codes.ts";
 import {
   narrowResourceVaultScopes,
   narrowVaultScopes,
@@ -48,6 +48,7 @@ import { attemptLogin, clearLoginFailures, clientIp, loginKey } from "./rate-lim
 import { ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import { type AuthorizeParams, type ReplacesNote, type SharedOnConsent, describeScopes, isVaultAdminScope, renderConsent, renderError, renderLogin, renderRedirectBridge } from "./ui.ts";
 import {
+  NO_STORE_HEADERS,
   type OAuthDeps,
   consentIssuedByHost,
   frontDoorOrigin,
@@ -408,7 +409,7 @@ async function issueAuthCodeRedirect(
   // posting it to that hub (an authorization-server mix-up; T-476 Fable review: with the account page skipped for
   // Parachute's own web app, a stranger's hub could otherwise relay a sign-in here and take the code with no tap).
   u.searchParams.set("iss", deps.issuer);
-  return tagOauthRedirect(redirectResponse(u.toString()), null);
+  return tagOauthRedirect(redirectResponse(u.toString(), NO_STORE_HEADERS), null);
 }
 
 /**
@@ -423,6 +424,26 @@ export function documentNavigation(req: Request): "document" | "other" | "none" 
   if (mode === null && dest === null) return "none";
   return mode === "navigate" && dest === "document" ? "document" : "other";
 }
+
+/**
+ * What no code is ever issued for: a response type other than `code`, or PKCE that isn't S256 with a well-formed
+ * challenge. Asked when the page is drawn and again when it is answered, because the answer is a form anyone signed in
+ * can write themselves. The caller has already matched `redirectUri` to the client.
+ */
+function refuseUnsupportedRequest(params: AuthorizeParams): Response | null {
+  if (params.responseType !== "code") {
+    return oauthErrorRedirect(params.redirectUri, "unsupported_response_type", "only response_type=code is supported", params.state);
+  }
+  if (params.codeChallengeMethod !== "S256") {
+    return oauthErrorRedirect(params.redirectUri, "invalid_request", "PKCE S256 is required", params.state);
+  }
+  if (!isS256Challenge(params.codeChallenge)) {
+    return oauthErrorRedirect(params.redirectUri, "invalid_request", "code_challenge must be a base64url SHA-256 (43 characters)", params.state);
+  }
+  return null;
+}
+
+const appPaused = () => htmlError("Unavailable", "This app is paused. Try again later.", 503);
 
 /**
  * The shared authorize core. `params` is mutated in place by resource-narrowing
@@ -461,12 +482,8 @@ async function authorizeCore(
   } catch {
     return htmlError("Redirect mismatch", "The redirect_uri does not match any URI registered for this app.", 400);
   }
-  if (params.responseType !== "code") {
-    return oauthErrorRedirect(params.redirectUri, "unsupported_response_type", "only response_type=code is supported", params.state);
-  }
-  if (params.codeChallengeMethod !== "S256") {
-    return oauthErrorRedirect(params.redirectUri, "invalid_request", "PKCE S256 is required", params.state);
-  }
+  const unsupported = refuseUnsupportedRequest(params);
+  if (unsupported) return unsupported;
 
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
   let session = sessionId ? await findActiveSession(db, sessionId, deps.now?.() ?? new Date()) : null;
@@ -476,7 +493,7 @@ async function authorizeCore(
   // Pending client: single-consent — a session auto-approves it, else login.
   if (client.status !== "approved") {
     // One of Parachute's own clients is never approved by a sign-in: an operator who set it pending stopped it (T-576).
-    if (RESERVED_CLIENT_IDS.has(client.clientId)) return htmlError("Unavailable", "This app is paused. Try again later.", 503);
+    if (RESERVED_CLIENT_IDS.has(client.clientId)) return appPaused();
     if (!session) return renderLoginPage(req, params, undefined, client.clientName);
     await approveClient(db, client.clientId);
   }
@@ -799,7 +816,6 @@ async function bridgeIfCrossOrigin(res: Response, issuer: string, db: D1Database
   const bridged = htmlResponse(
     renderRedirectBridge(target.toString(), { clientName: client?.clientName ?? undefined, outcome }),
     200,
-    { "cache-control": "no-store" }, // the page carries a one-time code — defense-in-depth
   );
   for (const cookie of getSetCookies(res.headers)) bridged.headers.append("set-cookie", cookie);
   return bridged;
@@ -821,6 +837,9 @@ async function handleLoginSubmit(db: D1Database, req: Request, form: FormData, d
   const params = paramsFromForm(form);
   if ("error" in params) return htmlError("Invalid authorization request", params.error, 400);
   if (!verifyCsrfToken(req, form)) return htmlError("Invalid request", "CSRF token mismatch.", 403);
+  if (!isSameOriginRequest(req, resolveBoundOrigins(deps))) {
+    return htmlError("Invalid request", "Cross-origin sign-in rejected.", 403);
+  }
   const email = String(form.get("email") ?? "");
   const password = String(form.get("password") ?? "");
   const now = deps.now?.() ?? new Date();
@@ -942,6 +961,11 @@ async function handleConsentSubmit(db: D1Database, req: Request, form: FormData,
   if (String(form.get("decision") ?? "") !== "approve") {
     return oauthErrorRedirect(params.redirectUri, "access_denied", "user denied the request", params.state);
   }
+  // Nothing below is written for an app that is paused or a request no code is issued for. The page approves a new app
+  // before it is drawn, so one that isn't approved here was stopped since (or never had its page opened).
+  if (client.status !== "approved") return appPaused();
+  const unsupported = refuseUnsupportedRequest(params);
+  if (unsupported) return unsupported;
   // The Allow page's replace box (ui.ts replacesBox): ticked by default; absent or unticked replaces nothing.
   const replaceEarlier = form.get("replace_earlier") !== null;
 

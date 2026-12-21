@@ -38,6 +38,16 @@ const BLOCKED_EXACT_HOSTS = new Set([
   "instance-data",
 ]);
 
+/**
+ * True when a hostname names something internal: a loopback or cloud-metadata name, or a suffix only a private network
+ * resolves (`.internal`, `.local`, `.localhost`, …). Trailing dots don't hide one. Names only: IP literals are checked by
+ * the callers. Shared with the cross-door calls (door-statements.ts doorOrigin).
+ */
+export function isInternalHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return BLOCKED_EXACT_HOSTS.has(host) || BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s));
+}
+
 export class SafeDownloadError extends Error {
   constructor(
     public readonly errorType: string,
@@ -199,7 +209,7 @@ export function validateSafeDownloadUrl(rawUrl: string): URL {
     throw new SafeDownloadError("invalid_download_url", "The file download URL host is invalid.");
   }
 
-  if (BLOCKED_EXACT_HOSTS.has(host) || BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s))) {
+  if (isInternalHost(host)) {
     throw new SafeDownloadError("invalid_download_url", "Download URL points to a disallowed internal host.");
   }
 

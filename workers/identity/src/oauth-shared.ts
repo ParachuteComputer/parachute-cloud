@@ -66,7 +66,7 @@ export interface OAuthDeps {
   /**
    * The RateLimiterDO namespace (#30) — signup/login/magic abuse fences.
    * REQUIRED (not optional) so a missed wiring is a type error, never a
-   * silently-disabled fence; runtime DO failures fail OPEN in rate-limit.ts.
+   * silently-disabled fence; what a runtime DO failure means is per fence (rate-limit.ts).
    */
   rateLimiter: RateLimiterNamespace;
   /**
@@ -528,6 +528,18 @@ export function oauthPreflight(req: Request): Response {
   });
 }
 
+/**
+ * For an answer that carries a credential or a signed-in person's page: no cache keeps it (RFC 6749 §5.1, which names
+ * both headers).
+ */
+export const NO_STORE_HEADERS = { "cache-control": "no-store", pragma: "no-cache" } as const;
+
+/** `res`, marked {@link NO_STORE_HEADERS}. */
+export function noStore(res: Response): Response {
+  for (const [name, value] of Object.entries(NO_STORE_HEADERS)) res.headers.set(name, value);
+  return res;
+}
+
 export function jsonResponse(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -623,7 +635,8 @@ export function contentSecurityPolicy(nonce: string, opts: CspOptions = {}): str
  * the `<script nonce="…">` in the body are the SAME value by construction (one
  * generation, substituted in both), so they can never drift. Pages with no
  * inline script simply have no marker to substitute — they still carry the
- * header (an unreferenced nonce is harmless).
+ * header (an unreferenced nonce is harmless). Never stored by a cache unless the
+ * caller says otherwise: these pages carry a CSRF token, an address, vault names.
  */
 export function htmlResponse(body: string, status = 200, extra: Record<string, string> = {}): Response {
   const nonce = randomBase64url(16);
@@ -633,6 +646,7 @@ export function htmlResponse(body: string, status = 200, extra: Record<string, s
     headers: {
       "content-type": "text/html; charset=utf-8",
       "content-security-policy": contentSecurityPolicy(nonce),
+      ...NO_STORE_HEADERS,
       ...extra,
     },
   });
