@@ -2,8 +2,10 @@
 # The personal door's identity worker (door/0.9, T-430). Single owner: OWNER_PUBKEY (+ ADMIN_PUBKEYS) sign in with
 # NIP-98, the owner starts on OWNER_PLAN. Sign-up is closed by the door's gate (workers/identity door-gate.ts): with an
 # owner key, no sign-in link or code is minted and no account is made but the owner's and an invited guest's. ENVIRONMENT = "production": no dev headers, no __test routes, no mock billing.
-# Billing off: no Stripe secrets or prices. One cron (04:00 UTC): the nightly snapshots into R2, then
-# the erasing of vaults deleted more than 24 hours ago (T-700 F3).
+# Billing off (BILLING_MODE = "off"): no Stripe secrets or prices, no Cloud open-beta banner or money copy.
+# Two crons (UTC): hourly at :15 for maintenance sweeps (account/vault delete purges, stale auth-artifact and expired
+# push-device retention purges; ops.ts skips Cloud's onboarding drip and billing sweep on a personal door), and 04:00
+# for the nightly snapshots into R2 followed by the deleted-vault purge pass (T-700 F3).
 name = "@PREFIX@-identity"
 main = "src/index.ts"
 compatibility_date = "2025-07-01"
@@ -22,7 +24,7 @@ enabled = true
 head_sampling_rate = 1
 
 [triggers]
-crons = ["0 4 * * *"]
+crons = ["15 * * * *", "0 4 * * *"]
 
 [[d1_databases]]
 binding = "DB"
@@ -56,7 +58,7 @@ VAULT_ORIGIN = "@VAULT_ORIGIN@"
 VAULT_PUBLIC_ORIGIN = "@PUBLIC_ORIGIN@"
 @BOUND_ORIGINS@
 ENVIRONMENT = "production"
-BILLING_MODE = "open_beta"
+BILLING_MODE = "off"
 OWNER_PUBKEY = "@OWNER_PUBKEY@"
 ADMIN_PUBKEYS = "@ADMIN_PUBKEYS@"
 OWNER_PLAN = "@OWNER_PLAN@"

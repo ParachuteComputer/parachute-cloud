@@ -39,13 +39,15 @@ const OWNER = "a".repeat(64);
 const ADMIN = "b".repeat(64);
 const D1 = "00000000-0000-0000-0000-000000000000";
 
-function render(extra: string): { code: number; err: string; identity?: Rendered; vault?: Rendered } {
+function render(extra: string, base?: string): { code: number; err: string; out: string; outDir?: string; identity?: Rendered; vault?: Rendered } {
   const profile = join(dir, `p-${Math.random().toString(36).slice(2)}.env`);
-  writeFileSync(profile, `PREFIX=aaron-parachute\nOWNER_PUBKEY=${OWNER}\nADMIN_PUBKEYS=${ADMIN}\nOWNER_PLAN=power\n${extra}\n`);
-  const r = Bun.spawnSync(["bash", join(ROOT, "deploy/personal/render.sh"), profile, D1, "unforced"], { stderr: "pipe", stdout: "pipe" });
-  if (r.exitCode !== 0) return { code: r.exitCode ?? -1, err: r.stderr.toString() };
-  const read = (w: string) => Bun.TOML.parse(readFileSync(join(ROOT, `workers/${w}/wrangler.personal.gen.toml`), "utf8")) as Rendered;
-  return { code: 0, err: "", identity: read("identity"), vault: read("vault") };
+  const outDir = join(dir, `out-${Math.random().toString(36).slice(2)}`);
+  const body = base ?? `PREFIX=aaron-parachute\nOWNER_PUBKEY=${OWNER}\nADMIN_PUBKEYS=${ADMIN}\nOWNER_PLAN=power\n`;
+  writeFileSync(profile, `${body}${extra}\n`);
+  const r = Bun.spawnSync(["bash", join(ROOT, "deploy/personal/render.sh"), "--out-dir", outDir, profile, D1, "unforced"], { stderr: "pipe", stdout: "pipe" });
+  if (r.exitCode !== 0) return { code: r.exitCode ?? -1, err: r.stderr.toString(), out: r.stdout.toString() };
+  const read = (w: string) => Bun.TOML.parse(readFileSync(join(outDir, `workers/${w}/wrangler.personal.gen.toml`), "utf8")) as Rendered;
+  return { code: 0, err: "", out: r.stdout.toString(), outDir, identity: read("identity"), vault: read("vault") };
 }
 
 const ISSUER = "https://aaron-parachute-identity.unforced.workers.dev";
@@ -78,6 +80,17 @@ describe("personal door with a public name", () => {
     expect(r.vault!.vars.ALLOWED_ISSUERS).toBeUndefined();
     expect(r.identity!.workers_dev).toBe(true);
     expect(r.vault!.workers_dev).toBe(true);
+  });
+
+  it("turns billing off, sends nobody to Cloud's front door, and runs the hourly upkeep beside the nightly snapshots (T-1137)", () => {
+    const v = r.identity!.vars;
+    expect(v.BILLING_MODE).toBe("off");
+    // CONSOLE_REDIRECT_HOST would bounce /console on the public name to another host; no app is served from assets.
+    expect("CONSOLE_REDIRECT_HOST" in v).toBe(false);
+    expect("CROSS_DOOR" in v).toBe(false);
+    expect((r.identity as unknown as { assets?: unknown }).assets).toBeUndefined();
+    // workers/identity/src/ops.ts DRIP_CRON (the hourly upkeep; drip and billing sweep skip a personal door) and SNAPSHOT_CRON
+    expect((r.identity as unknown as { triggers: { crons: string[] } }).triggers.crons).toEqual(["15 * * * *", "0 4 * * *"]);
   });
 });
 
@@ -187,5 +200,100 @@ describe("let people sign in with Parachute Cloud (TRUSTED_ISSUERS, T-476)", () 
     for (const bad of ["http://cloud.parachute.computer", "https://cloud.parachute.computer/x", "cloud.parachute.computer", "https://10.0.0.1:8443", 'https://a.example"\\nOWNER_PUBKEY = "x']) {
       expect(render(`TRUSTED_ISSUERS='${bad}'`).code, bad).not.toBe(0);
     }
+  });
+});
+
+describe("WS-2 hardening for render.sh", () => {
+  it("renders cleanly when ADMIN_PUBKEYS is omitted", () => {
+    const r = render("", `PREFIX=aaron-parachute\nOWNER_PUBKEY=${OWNER}\nOWNER_PLAN=power\n`);
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(r.identity!.vars.ADMIN_PUBKEYS).toBe("");
+  });
+
+  it("handles quoted comma+space ADMIN_PUBKEYS and refuses unquoted whitespace clearly (not exit 127)", () => {
+    const ok = render(`ADMIN_PUBKEYS="${ADMIN}, ${OWNER}"`, `PREFIX=aaron-parachute\nOWNER_PUBKEY=${OWNER}\nOWNER_PLAN=power\n`);
+    expect(ok.code, ok.err).toBe(0);
+    expect(ok.identity!.vars.ADMIN_PUBKEYS).toBe(`${ADMIN}, ${OWNER}`);
+
+    const bad = render(`ADMIN_PUBKEYS=${ADMIN}, ${OWNER}`, `PREFIX=aaron-parachute\nOWNER_PUBKEY=${OWNER}\nOWNER_PLAN=power\n`);
+    expect(bad.code).toBe(2);
+    expect(bad.err).toContain("refused");
+    expect(bad.err).toContain("ADMIN_PUBKEYS");
+    expect(bad.err).toContain("unquoted whitespace");
+
+    const badTrusted = render(`TRUSTED_ISSUERS=https://cloud.parachute.computer, https://other.example`);
+    expect(badTrusted.code).toBe(2);
+    expect(badTrusted.err).toContain("refused");
+    expect(badTrusted.err).toContain("TRUSTED_ISSUERS");
+    expect(badTrusted.err).toContain("unquoted whitespace");
+  });
+
+  it("normalizes uppercase PUBLIC_DOMAIN to lowercase and rejects reserved domains even in uppercase", () => {
+    const r = render("PUBLIC_DOMAIN=PARACHUTE.UNFORCED.DEV");
+    expect(r.code, r.err).toBe(0);
+    expect(r.identity!.routes).toEqual([{ pattern: "parachute.unforced.dev", custom_domain: true }]);
+    expect(r.identity!.vars.BOUND_ORIGINS).toBe("https://parachute.unforced.dev");
+    expect(r.identity!.vars.VAULT_PUBLIC_ORIGIN).toBe("https://parachute.unforced.dev");
+
+    const reserved = render("PUBLIC_DOMAIN=ME.PARACHUTE.COMPUTER");
+    expect(reserved.code).toBe(2);
+    expect(reserved.err).toContain("refused");
+  });
+
+  it("gives clear errors for invalid PUBLIC_DOMAIN schemes, paths, ports, and characters", () => {
+    const scheme = render("PUBLIC_DOMAIN=https://parachute.unforced.dev");
+    expect(scheme.code).toBe(2);
+    expect(scheme.err).toContain("scheme");
+
+    const path = render("PUBLIC_DOMAIN=parachute.unforced.dev/mcp");
+    expect(path.code).toBe(2);
+    expect(path.err).toContain("path");
+
+    const port = render("PUBLIC_DOMAIN=parachute.unforced.dev:8443");
+    expect(port.code).toBe(2);
+    expect(port.err).toContain("port");
+
+    const chars = render("PUBLIC_DOMAIN=bad_host.example.com");
+    expect(chars.code).toBe(2);
+    expect(chars.err).toContain("plain host name");
+  });
+
+  it("gives a clear length error when PREFIX is outside 4-42 characters", () => {
+    const short = render("", `PREFIX=abc\nOWNER_PUBKEY=${OWNER}\nOWNER_PLAN=power\n`);
+    expect(short.code).toBe(2);
+    expect(short.err).toContain("4-42");
+
+    const long = render("", `PREFIX=${"a".repeat(43)}\nOWNER_PUBKEY=${OWNER}\nOWNER_PLAN=power\n`);
+    expect(long.code).toBe(2);
+    expect(long.err).toContain("4-42");
+
+    const badFmt = render("", `PREFIX=-bad-\nOWNER_PUBKEY=${OWNER}\nOWNER_PLAN=power\n`);
+    expect(badFmt.code).toBe(2);
+    expect(badFmt.err).toContain("4-42");
+  });
+
+  it("rejects self-origin, vault origin, and PUBLIC_DOMAIN in TRUSTED_ISSUERS", () => {
+    const selfId = render(`TRUSTED_ISSUERS=${ISSUER}`);
+    expect(selfId.code).toBe(2);
+    expect(selfId.err).toContain("own origin");
+
+    const selfVault = render(`TRUSTED_ISSUERS=${VAULT_ORIGIN}`);
+    expect(selfVault.code).toBe(2);
+    expect(selfVault.err).toContain("own vault origin");
+
+    const selfPd = render("PUBLIC_DOMAIN=PARACHUTE.UNFORCED.DEV\nTRUSTED_ISSUERS=https://parachute.unforced.dev");
+    expect(selfPd.code).toBe(2);
+    expect(selfPd.err).toContain("PUBLIC_DOMAIN");
+  });
+
+  it("renders into --out-dir without touching the repo tree", () => {
+    const r = render("PUBLIC_DOMAIN=parachute.unforced.dev");
+    expect(r.code, r.err).toBe(0);
+    expect(r.outDir).toBeTruthy();
+    const outIdentity = readFileSync(join(r.outDir!, "workers/identity/wrangler.personal.gen.toml"), "utf8");
+    const outVault = readFileSync(join(r.outDir!, "workers/vault/wrangler.personal.gen.toml"), "utf8");
+    expect(outIdentity).toContain("parachute.unforced.dev");
+    expect(outVault).toContain("aaron-parachute-vault");
   });
 });

@@ -9,7 +9,7 @@ pilot (`arcade-parachute-*`, T-335).
   say). An admin may sign in first: it makes the owner's account, linked to the owner's key, never its own. An admin
   can't add or remove the account's sign-in keys (so it can't keep itself on) and can't delete the account. Everything
   else is the admin's to do, as the owner's: make, restore and **delete vaults**, mint and revoke app keys, claim the
-  handle. List only a key you'd trust with that; a deleted vault can be undone for 24 hours, and the nightly run
+  handle. List only a key you'd trust with that; a deleted vault can be undone for 24 hours, and the hourly run
   after that erases it with its restore points. **Revoking an admin**: remove it from the
   list and deploy again; it can't sign in from then on, and its last 10-minute account token runs out. App keys it
   made stay until revoked by name (`DELETE /account/keys/<name>`; name them for the admin, e.g. `uni-*`). The owner
@@ -41,7 +41,7 @@ ACCOUNT_ID=<32 hex>          # the Cloudflare account; the deploy refuses to run
 PREFIX=aaron-parachute       # workers <PREFIX>-vault and <PREFIX>-identity, D1 <PREFIX>-identity, R2 <PREFIX>-vault
 WORKERS_SUBDOMAIN=           # <sub>.workers.dev; blank: asked of the account during the deploy (needs an API token)
 OWNER_PUBKEY=npub1...        # or 64 hex; "rehearsal": a made-up key made by the deploy (staging only)
-ADMIN_PUBKEYS=npub1...       # comma- or space-separated; "rehearsal" as above
+ADMIN_PUBKEYS=npub1...       # comma- or space-separated (quote if it has spaces, e.g. "npub1..., npub1..."); "rehearsal" as above
 OWNER_PLAN=power             # entry | standard | plus | power
 # VOICE=off                  # off (default, Free plan) | http | workers-ai (Workers Paid plan)
 # TRANSCRIPTION_URL=https://whisper.example.com   (required when VOICE=http; a base URL, as on a box: a trailing /v1 is dropped and /v1/audio/transcriptions added; no query)
@@ -62,6 +62,7 @@ your subdomain). From a clean checkout of `door/0.9`:
 bun install                                                    # "Failed to install 2 packages" is expected: deploy.sh fetches them
 mkdir -p <profile dir>/private && bun deploy/personal/nip98.ts keygen <profile dir>/private/owner.key   # a key if you have none: prints OWNER_PUBKEY
 bunx wrangler login                                            # or export CLOUDFLARE_API_TOKEN=… (below)
+bash deploy/personal/deploy.sh <profile.env> --dry-run          # validate, render to temp dir, print plan (no network)
 bash deploy/personal/deploy.sh <profile.env> <evidence dir>    # about a minute; prints both addresses
 bun deploy/personal/smoke.ts <evidence>/deployed.env <private dir> <evidence>/SUMMARY.txt   # optional, keyless
 ```
@@ -261,8 +262,7 @@ Parachute Cloud's side of this is on in production and on staging (`CROSS_DOOR =
 - **Mail.** An invite is passed on by you or reaches a Parachute Cloud account; this door mails nobody.
 - **The app's link for a published record** needs an app build that reads this door's `published_view`; an older
   app says "This Parachute doesn't show published records to others yet". The page itself works.
-- The refusal at the vault limit still says to write to Parachute's mail address: on your own door, use
-  `vault-limit.sh`.
+- **Raising the vault limit from a page.** Use `vault-limit.sh`.
 
 ## Restore (one line)
 

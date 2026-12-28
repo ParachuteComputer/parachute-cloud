@@ -13,7 +13,8 @@
 #     PRIVATE_DIR/pre-upgrade-exports/<UTC time>/<name>.tar and refuses if any export fails;
 #   - an export in format 1 (`export_format_version` in its .parachute/vault.yaml, absent = 1) means the deployed
 #     worker predates door/0.9's format 2 exports (C-1, 5a69034): format 1 writes a list inside a list as comma-joined
-#     text, so restoring from it can lose data. Refused unless ALLOW_FORMAT_1_EXPORT=1 (--allow-format-1-export);
+#     text, so restoring from it can lose data. Formats >= 2 are accepted (current door/0.9 exports are format 4).
+#     Refused unless ALLOW_FORMAT_1_EXPORT=1 (--allow-format-1-export);
 #   - a deployed schema NEWER than this checkout's: refused (it would put an older vault worker over migrated vaults).
 # Exit 0 go on, 2 refused (nothing deployed). Nothing secret printed: tokens live in a temp dir, removed on exit.
 set -uo pipefail
@@ -66,7 +67,7 @@ for n in $NAMES; do
   vault_curl "$n" || refuse "couldn't get a token for vault $n"
   code="$(curl -s -m 20 -o "$T/info.json" -w '%{http_code}' -K "$T/vault.curl" "$V/vault/$n/api/vault")"
   [ "$code" = 200 ] || refuse "reading vault $n answered ${code:-nothing}"
-  s="$(json 'import json,sys; v=json.load(open(sys.argv[1])).get("schema_version"); print(v if isinstance(v, int) else 0)' "$T/info.json")" \
+  s="$(json 'import json,sys; v=json.load(open(sys.argv[1])).get("schema_version"); print(v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0)' "$T/info.json")" \
     || refuse "vault $n's answer is not JSON"
   if [ -z "$LOW" ] || [ "$s" -lt "$LOW" ]; then LOW="$s"; fi
 done
@@ -89,17 +90,22 @@ for n in $NAMES; do
   code="$(curl -s -m 900 -o "$OUT/$n.tar" -w '%{http_code}' -K "$T/vault.curl" "$V/vault/$n/api/export")"
   [ "$code" = 200 ] || refuse "exporting vault $n answered ${code:-nothing}: not upgrading (exports so far in $OUT)"
   # The format the tar says it is, as the engine reads it: export_format_version in .parachute/vault.yaml, absent = 1.
+  # Formats >= 2 are accepted for compatibility with older door/0.9 workers; current door/0.9 exports are format 4.
   fmt="$(python3 -I -c 'import re,sys,tarfile
 with tarfile.open(sys.argv[1]) as t:
     m=[x for x in t.getmembers() if x.name.removeprefix("./")==".parachute/vault.yaml"]
-    if not m: sys.exit(1)
+    if not m or not m[-1].isfile(): sys.exit(1)
     text=t.extractfile(m[-1]).read().decode()
 f=re.search(r"^export_format_version:\s*(\d+)\s*$", text, re.M)
 print(f.group(1) if f else 1)' "$OUT/$n.tar" 2>/dev/null)" || refuse "vault $n's export is not a Parachute export (no .parachute/vault.yaml): not upgrading (kept at $OUT/$n.tar)"
-  say "exported $n ($(wc -c < "$OUT/$n.tar" | tr -d ' ') bytes, format $fmt)"
+  if [ "$fmt" -ge 4 ]; then
+    say "exported $n ($(wc -c < "$OUT/$n.tar" | tr -d ' ') bytes, format $fmt (current))"
+  else
+    say "exported $n ($(wc -c < "$OUT/$n.tar" | tr -d ' ') bytes, format $fmt)"
+  fi
   [ "$fmt" -ge 2 ] || OLDFMT="$OLDFMT $n"
 done
 if [ -n "$OLDFMT" ] && [ "${ALLOW_FORMAT_1_EXPORT:-0}" != 1 ]; then
-  refuse "the deployed worker predates format 2 exports (door/0.9 C-1, 5a69034): the export of${OLDFMT} is format 1, which writes a list inside a list as comma-joined text, so a restore from it can lose data. Deploy door/0.9 at 5a69034 first (same schema, nothing one-way), then this upgrade; or run with --allow-format-1-export to take these format 1 exports as the backup (kept in $OUT)"
+  refuse "the deployed worker predates format 2 exports (door/0.9 C-1, 5a69034; current door/0.9 exports are format 4, formats >= 2 are accepted): the export of${OLDFMT} is format 1, which writes a list inside a list as comma-joined text, so a restore from it can lose data. Deploy door/0.9 at 5a69034 first (same schema, nothing one-way), then this upgrade; or run with --allow-format-1-export to take these format 1 exports as the backup (kept in $OUT)"
 fi
 say "every vault exported to $OUT${OLDFMT:+ (format 1, allowed:$OLDFMT)}; going on with the one-way upgrade to schema $TARGET"

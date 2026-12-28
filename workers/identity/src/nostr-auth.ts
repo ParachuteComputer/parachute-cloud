@@ -220,9 +220,9 @@ export async function findPubkeyUser(db: D1Database, pubkey: string): Promise<Us
 /**
  * The account `pubkey` signs in as. A linked key resolves to its account. An unlinked key is refused — except the
  * single-owner bootstrap: when the deploy names `ownerPubkey` (env OWNER_PUBKEY), this IS that key, and the
- * instance has no accounts at all, the owner's key-only account is created (no password, no mail; the address is
+ * instance has no accounts but guests', the owner's key-only account is created (no password, no mail; the address is
  * a placeholder on the reserved `.invalid` domain, which never routes) and the key linked, in one batch whose
- * guard re-checks "no accounts" so two racing first sign-ins make one owner.
+ * guard re-checks that so two racing first sign-ins make one owner.
  */
 export async function resolvePubkeyAccount(
   db: D1Database,
@@ -231,7 +231,7 @@ export async function resolvePubkeyAccount(
 ): Promise<User> {
   // An admin key (env ADMIN_PUBKEYS, single-owner deploys only) signs in as the owner's account while it is listed.
   // It is read from the config at every sign-in and never stored as a link, so dropping it from ADMIN_PUBKEYS is
-  // the whole revocation: the owner's own key and account are untouched. On an empty instance an admin's first
+  // the whole revocation: the owner's own key and account are untouched. With no owner's account yet (or none any more) an admin's first
   // sign-in makes the owner's account exactly as the owner's own first sign-in would: linked to OWNER_PUBKEY, never
   // to the admin key, so the account is the owner's from its first moment.
   if (opts.ownerPubkey && opts.adminPubkeys?.includes(pubkey) && pubkey !== opts.ownerPubkey) {
@@ -245,10 +245,14 @@ export async function resolvePubkeyAccount(
   return bootstrapOwner(db, pubkey, opts.now, opts.ownerPlan);
 }
 
-/** The single-owner bootstrap: on an instance with no accounts, the key-only owner's account, `pubkey` linked. */
+/** The accounts that aren't guests (door-guests.ts marks each one it makes): a door whose owner deleted their account
+ *  may still have its guests, and they must not keep the owner out (T-1137). */
+export const NOT_GUESTS = "FROM users u WHERE NOT EXISTS (SELECT 1 FROM door_guests g WHERE g.user_id = u.id)";
+
+/** The single-owner bootstrap: on an instance with no accounts but guests', the key-only owner's account, `pubkey` linked. */
 async function bootstrapOwner(db: D1Database, pubkey: string, nowOpt?: Date, plan?: PaidPlanId): Promise<User> {
   const opts = { now: nowOpt };
-  const anyUser = await db.prepare("SELECT 1 AS x FROM users LIMIT 1").first<number>("x");
+  const anyUser = await db.prepare(`SELECT 1 AS x ${NOT_GUESTS} LIMIT 1`).first<number>("x");
   if (anyUser !== null) {
     throw new NostrAuthError("unknown_pubkey", "Nostr pubkey is not linked to an account (link it from your account)");
   }
@@ -262,11 +266,11 @@ async function bootstrapOwner(db: D1Database, pubkey: string, nowOpt?: Date, pla
     if (winner) return winner;
     throw new NostrAuthError("unknown_pubkey", "Nostr pubkey is not linked to an account");
   }
-  // Link only if this is still the one account (a racing bootstrap made its own user first: undo ours).
+  // Link only if this is still the one account that isn't a guest's (a racing bootstrap made its own user first: undo ours).
   const linkedNow = await db
     .prepare(
       `INSERT INTO user_pubkeys (pubkey, user_id, label, created_at)
-       SELECT ?, ?, 'owner', ? WHERE (SELECT COUNT(*) FROM users) = 1`,
+       SELECT ?, ?, 'owner', ? WHERE (SELECT COUNT(*) ${NOT_GUESTS}) = 1`,
     )
     .bind(pubkey, user.id, now.toISOString())
     .run();

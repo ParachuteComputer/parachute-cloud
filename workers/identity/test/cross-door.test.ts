@@ -20,6 +20,7 @@ import worker from "../src/index.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "../src/account-token.ts";
 import { clearDoorJwksCache, inviteEmailHash, signInviteNotice, signSignInStatement } from "../src/door-statements.ts";
 import { depsForEnv } from "../src/oauth-shared.ts";
+import { DRIP_CRON, handleScheduled } from "../src/ops.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { ISSUER, decodeJwtPayload, seedSession, seedUser, seedVault } from "./helpers.ts";
 
@@ -103,6 +104,7 @@ function world(opts: { trust?: boolean; crossDoor?: boolean } = {}) {
           return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "text", text: JSON.stringify([{ id: "r1", body: "Episode 4 notes (made up)" }]) }] } });
         }
         if (new URL(req.url).pathname.endsWith("/mcp")) return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: { content: [{ type: "text", text: JSON.stringify({ id: "r1" }) }] } });
+        if (new URL(req.url).pathname.endsWith("/api/internal/destroy")) return Response.json({ destroyed: true, r2_objects_deleted: 0 });
         return Response.json({ ok: true });
       },
     },
@@ -653,6 +655,42 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
     const again = (await env.DB_DOOR.prepare("SELECT user_id AS id FROM door_guests").first<string>("id"))!;
     expect(again).not.toBe(guest);
     expect((await w.door(`/account/vaults/${ada.v}/people`, { auth: ada.auth })).json.people).toHaveLength(1);
+  });
+
+  test("an owner who deleted their account comes back with their key, though a guest is still there; the guest stays a guest", async () => {
+    // Deleting the account and coming back worked on a door with no guest; with one, the owner's key was refused for good.
+    for (const back of ["owner", "admin"] as const) {
+      const w = world();
+      const ada = await doorWithVault(w);
+      await share(w, ada, await cloudPerson("bo"));
+      const guest = (await env.DB_DOOR.prepare("SELECT user_id AS id FROM door_guests").first<string>("id"))!;
+      const gone = await w.door("/account/delete", { method: "DELETE", auth: ada.auth, body: { confirm: `${w.owner.pubkey}@nostr.invalid` } });
+      expect(gone.status, gone.text).toBe(200);
+      const quiet = { kind: "devlog", sendMagicLink: async () => ({ ok: true }), sendOps: async () => ({ ok: true }), sendDrip: async () => ({ ok: true }) } as never;
+      await handleScheduled(DRIP_CRON, w.envs[DOOR], quiet, { now: () => new Date(Date.now() + 25 * 3_600_000) });
+      expect((await env.DB_DOOR.prepare("SELECT id FROM users").all<{ id: string }>()).results).toEqual([{ id: guest }]);
+
+      const auth = await w.ownerAuth(back === "owner" ? w.owner : w.admin); // asserts 200
+      const list = await w.door("/account/vaults", { auth });
+      expect(list.status, back).toBe(200);
+      expect(list.json.vaults).toEqual([]);
+      // a fresh account, linked to the owner's key whoever came back first, on the owner's plan
+      const linked = await env.DB_DOOR.prepare("SELECT u.id, u.plan FROM user_pubkeys p JOIN users u ON u.id = p.user_id WHERE p.pubkey = ?").bind(w.owner.pubkey).first<{ id: string; plan: string }>();
+      expect(linked?.plan).toBe("power");
+      expect(linked?.id).not.toBe(guest);
+      // OWNER_PUBKEY changed before the new key is linked: they are still the owner (so they can link it), though the
+      // guest's account is older than theirs now
+      const setting = w.envs[DOOR].OWNER_PUBKEY;
+      w.envs[DOOR].OWNER_PUBKEY = nostrKey().pubkey;
+      expect((await w.door("/account/vaults", { auth })).status, back).toBe(200);
+      w.envs[DOOR].OWNER_PUBKEY = setting;
+      // nobody else gets in on the owner's absence or return
+      const stranger = await w.door("/account/token", { method: "POST", auth: await nip98(nostrKey(), `${DOOR}/account/token`, "POST") });
+      expect(stranger.status).toBe(401);
+      const s = await signAccessToken(env.DB_DOOR, { sub: guest, scopes: [`account:${guest}:admin`], audience: "account", clientId: ACCOUNT_TOKEN_CLIENT_ID, issuer: DOOR, vaultScope: [], ttlSeconds: 600, emailVerified: true });
+      expect((await w.door("/account/vaults", { auth: `Bearer ${s.token}` })).json.error).toBe("guest_account");
+      await env.DB_DOOR.batch(["users", "user_pubkeys", "door_guests", "door_identities"].map((t) => env.DB_DOOR.prepare(`DELETE FROM ${t}`)));
+    }
   });
 
   test("a malformed path is a 404 or 400, never a 500", async () => {

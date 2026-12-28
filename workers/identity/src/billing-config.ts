@@ -21,7 +21,7 @@
  */
 import type { Env } from "./env.ts";
 import { isDevExposureEnv } from "./env-gates.ts";
-import { type BillingMode, OPEN_BETA_LONG, type PaidTier } from "./plans.ts";
+import { BILLING_OFF_MESSAGE, type BillingMode, OPEN_BETA_LONG, type PaidTier } from "./plans.ts";
 
 export type { BillingMode } from "./plans.ts";
 
@@ -47,10 +47,11 @@ export interface BillingConfig {
 
 /**
  * THE MONEY SWITCH (T-318, Aaron 10-29: "Parachute open beta"). The ONE reader
- * of `BILLING_MODE`. Only the literal "paid" (trimmed, case-insensitive) turns
- * billing on; unset, empty, or anything else is "open_beta" — the safe
+ * of `BILLING_MODE`. "paid" turns billing on; "off" keeps billing dormant
+ * without Parachute Cloud's open-beta banner or money copy (self-hosted
+ * personal doors); unset, empty, or anything else is "open_beta" — the safe
  * direction, because a typo must never start charging people or freezing
- * vaults. In open_beta:
+ * vaults. In open_beta and off:
  *   - new sign-ups get no trial clock (users.ts createUser);
  *   - the expired floor is unreachable: entitlements never carry `frozen`
  *     (plans.ts livePlan) and the hourly sweep lands due rows on the beta plan
@@ -61,17 +62,22 @@ export interface BillingConfig {
  *     probe so the webhook keeps reconciling any existing subscription).
  */
 export function billingMode(env: { BILLING_MODE?: string }): BillingMode {
-  return env.BILLING_MODE?.trim().toLowerCase() === "paid" ? "paid" : "open_beta";
+  const raw = env.BILLING_MODE?.trim().toLowerCase();
+  if (raw === "paid") return "paid";
+  if (raw === "off") return "off";
+  return "open_beta";
 }
 
-/** The clean refusal every billing door answers while the open beta is on. 409
- *  (the request is fine; the product state says no), with the long money story
- *  as the human message. */
-export function billingPausedResponse(): Response {
-  return new Response(JSON.stringify({ error: "billing_paused", message: OPEN_BETA_LONG }), {
-    status: 409,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
-  });
+/** The clean refusal every billing door answers while billing is paused or off.
+ *  409 (the request is fine; the product state says no), with the mode's message. */
+export function billingPausedResponse(mode: BillingMode = "open_beta"): Response {
+  return new Response(
+    JSON.stringify({ error: "billing_paused", message: mode === "off" ? BILLING_OFF_MESSAGE : OPEN_BETA_LONG }),
+    {
+      status: 409,
+      headers: { "content-type": "application/json", "cache-control": "no-store" },
+    },
+  );
 }
 
 /** Trim-to-undefined: an empty [vars] value means "not set". */

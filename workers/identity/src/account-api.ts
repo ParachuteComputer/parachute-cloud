@@ -353,7 +353,7 @@ export async function handleAccountSummary(db: D1Database, req: Request, deps: O
     trial_days_left?: number;
   } = {
     tier: live,
-    label: mode === "open_beta" ? planLabel(live, mode) : live === "trial" ? "Free trial" : PLAN_SPECS[live].label,
+    label: mode === "open_beta" || mode === "off" ? planLabel(live, mode) : live === "trial" ? "Free trial" : PLAN_SPECS[live].label,
     // The one number the create gates compare against (plans.ts vaultLimitFor): the operator's limit when set (T-505),
     // else the effective tier's count, never below the beta's ceiling in open beta (T-629).
     vault_limit: vaultLimitFor(user, mode, doorOf(deps)),
@@ -406,9 +406,10 @@ export async function handleAccountSummary(db: D1Database, req: Request, deps: O
       // depsForEnv folds the mode into billingConfigured, and the mock is off
       // outside paid mode; the explicit `mode` check is the belt.
       billing_enabled: mode === "paid" && (deps.billingConfigured === true || deps.mockBillingEnabled === true),
-      // The money switch itself — "open_beta" | "paid". The app renders the
+      // The money switch itself — "open_beta" | "off" | "paid". The app renders the
       // open-beta story (no plan grid, no Upgrade, no countdown) when this is
-      // "open_beta"; `money_story` is the one sentence to show.
+      // "open_beta"; `money_story` is the one sentence to show. Personal doors
+      // emit "off" with no Cloud money_story.
       billing_mode: mode,
       ...(mode === "open_beta" ? { money_story: OPEN_BETA_LONG } : {}),
       // Whether this account has a Stripe customer to MANAGE — lets the app

@@ -101,6 +101,7 @@ import {
   redirectResponse,
   resolveBoundOrigins,
   billingModeOf,
+  doorOf,
 } from "./oauth-shared.ts";
 
 function csrfExtra(setCookie?: string): Record<string, string> {
@@ -599,7 +600,9 @@ function codeError(
  */
 function magicLinkDead(req: Request, deps: OAuthDeps): Response {
   const reqOrigin = new URL(req.url).origin;
-  if (reqOrigin !== deps.issuer && resolveBoundOrigins(deps).includes(reqOrigin)) {
+  // The app's own page for a dead link, on hosted Cloud's app origins. A personal door serves no app there (no
+  // assets), so its PUBLIC_DOMAIN gets the error page below like its issuer does (T-1137).
+  if (reqOrigin !== deps.issuer && doorOf(deps) === "cloud" && resolveBoundOrigins(deps).includes(reqOrigin)) {
     return redirectResponse(`${reqOrigin}/welcome?link=expired`);
   }
   return htmlResponse(

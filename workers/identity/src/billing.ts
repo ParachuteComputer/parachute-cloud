@@ -351,7 +351,7 @@ export async function handleCheckoutPost(
 ): Promise<Response> {
   // Open beta: Stripe stays dormant even with the keys present — no new
   // subscription can start. Before the config gate, so a probe sees it.
-  if (billingModeOf(deps) !== "paid") return billingPausedResponse();
+  if (billingModeOf(deps) !== "paid") return billingPausedResponse(billingModeOf(deps));
   const config = billingConfig(env);
   if (!config) return billingNotConfiguredResponse();
 
@@ -500,7 +500,7 @@ export async function handlePortalPost(
   // (so they can see or cancel what they pay); everyone else has nothing to
   // manage.
   if (billingModeOf(deps) !== "paid" && !isExistingSubscriber(user.plan, user.stripeSubscriptionId)) {
-    return billingPausedResponse();
+    return billingPausedResponse(billingModeOf(deps));
   }
   const form = await req.formData();
   if (!verifyCsrfToken(req, form) || !isSameOriginRequest(req, resolveBoundOrigins(deps))) {
@@ -556,7 +556,7 @@ export async function handleAccountBillingPortalPost(
   if (!auth.ok) return auth.response;
   // Open beta: existing paying subscribers only (see handlePortalPost).
   if (billingModeOf(deps) !== "paid" && !isExistingSubscriber(auth.user.plan, auth.user.stripeSubscriptionId)) {
-    return billingPausedResponse();
+    return billingPausedResponse(billingModeOf(deps));
   }
 
   const config = billingConfig(env);
@@ -621,7 +621,7 @@ export async function handleAccountBillingCheckoutPost(
   const auth = await requireAccount(env.DB, req, deps, "admin");
   if (!auth.ok) return auth.response;
   // Open beta: no new subscriptions (auth-first, this surface's convention).
-  if (billingModeOf(deps) !== "paid") return billingPausedResponse();
+  if (billingModeOf(deps) !== "paid") return billingPausedResponse(billingModeOf(deps));
 
   const body = await readJsonBody(req);
   const rawTier = typeof body.tier === "string" ? body.tier : "";

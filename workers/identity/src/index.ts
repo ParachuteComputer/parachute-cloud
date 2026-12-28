@@ -249,7 +249,10 @@ app.get("/.well-known/parachute-account", (c) => accountDescriptor(depsFor(c.env
 // The account-MCP resource's RFC 9728 PRM (Wave A PR3) — the discovery carrier
 // for the `account:vaults` connection scope. Sits under the `/.well-known`
 // ceremony prefix, so it is already run-worker-first (no manifest change).
-app.get("/.well-known/oauth-protected-resource/account/mcp", (c) => accountMcpProtectedResource(depsFor(c.env)));
+// On a personal door (`OWNER_PUBKEY` set), passes `c.req.raw` so `/account/mcp`
+// matches `/mcp` origin validation (account-mcp-http.ts resourceOrigin); hosted
+// Cloud keeps `/account/mcp` pinned to frontDoorOrigin.
+app.get("/.well-known/oauth-protected-resource/account/mcp", (c) => accountMcpProtectedResource(depsFor(c.env), "/account/mcp", c.req.raw));
 // The root `/mcp` is the account door too (T-573, as a box's hub has it): its document names `<origin>/mcp`, the origin
 // asked on when it is this worker's own (issuer or bound), else the front door (account-mcp-http.ts resourceOrigin).
 app.get("/.well-known/oauth-protected-resource/mcp", (c) => accountMcpProtectedResource(depsFor(c.env), "/mcp", c.req.raw));

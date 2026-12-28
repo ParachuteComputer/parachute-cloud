@@ -26,14 +26,16 @@ const D1 = "00000000-0000-0000-0000-000000000000";
 function render(extra: string): { code: number; err: string; out: string; raw?: string; vault?: RenderedVault } {
   const profile = join(dir, `p-${Math.random().toString(36).slice(2)}.env`);
   writeFileSync(profile, `PREFIX=aaron-parachute\nOWNER_PUBKEY=${OWNER}\nADMIN_PUBKEYS=${ADMIN}\nOWNER_PLAN=power\n${extra}\n`);
-  const r = Bun.spawnSync(["bash", join(ROOT, "deploy/personal/render.sh"), profile, D1, "unforced"], {
+  // Into a scratch folder, never the checkout: a rendered profile there makes the personal door contracts refuse it.
+  const outDir = join(dir, `out-${Math.random().toString(36).slice(2)}`);
+  const r = Bun.spawnSync(["bash", join(ROOT, "deploy/personal/render.sh"), "--out-dir", outDir, profile, D1, "unforced"], {
     stderr: "pipe",
     stdout: "pipe",
   });
   const err = r.stderr.toString();
   const out = r.stdout.toString();
   if (r.exitCode !== 0) return { code: r.exitCode ?? -1, err, out };
-  const raw = readFileSync(join(ROOT, "workers/vault/wrangler.personal.gen.toml"), "utf8");
+  const raw = readFileSync(join(outDir, "workers/vault/wrangler.personal.gen.toml"), "utf8");
   const vault = Bun.TOML.parse(raw) as RenderedVault;
   return { code: 0, err, out, raw, vault };
 }
