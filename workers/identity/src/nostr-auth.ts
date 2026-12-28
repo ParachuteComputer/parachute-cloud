@@ -247,7 +247,7 @@ export async function resolvePubkeyAccount(
 
 /** The accounts that aren't guests (door-guests.ts marks each one it makes): a door whose owner deleted their account
  *  may still have its guests, and they must not keep the owner out (T-1137). */
-const NOT_GUESTS = "FROM users u WHERE NOT EXISTS (SELECT 1 FROM door_guests g WHERE g.user_id = u.id)";
+export const NOT_GUESTS = "FROM users u WHERE NOT EXISTS (SELECT 1 FROM door_guests g WHERE g.user_id = u.id)";
 
 /** The single-owner bootstrap: on an instance with no accounts but guests', the key-only owner's account, `pubkey` linked. */
 async function bootstrapOwner(db: D1Database, pubkey: string, nowOpt?: Date, plan?: PaidPlanId): Promise<User> {

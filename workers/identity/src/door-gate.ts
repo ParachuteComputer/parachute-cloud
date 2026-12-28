@@ -13,13 +13,13 @@
  *
  * Parachute Cloud sets no owner key: nothing here applies there.
  */
-import { findPubkeyUser, placeholderAddress } from "./nostr-auth.ts";
+import { NOT_GUESTS, findPubkeyUser, placeholderAddress } from "./nostr-auth.ts";
 import type { OAuthDeps } from "./oauth-shared.ts";
 
 /**
  * Whether `user` is this single-owner door's owner: the key-only account OWNER_PUBKEY's first sign-in made (known by
  * the address it was given, which no other account can hold), or the account OWNER_PUBKEY is linked to now; and,
- * only while OWNER_PUBKEY names no account at all, the door's first account (the owner after an OWNER_PUBKEY change).
+ * only while OWNER_PUBKEY names no account at all, the door's first account that isn't a guest's (the owner after an OWNER_PUBKEY change).
  * Never an account marked as a guest. False on a door with no owner key.
  */
 export async function isDoorOwner(db: D1Database, deps: Pick<OAuthDeps, "ownerPubkey">, user: { id: string; email: string }): Promise<boolean> {
@@ -30,12 +30,12 @@ export async function isDoorOwner(db: D1Database, deps: Pick<OAuthDeps, "ownerPu
   const linked = await findPubkeyUser(db, deps.ownerPubkey);
   if (linked) return linked.id === user.id;
   // OWNER_PUBKEY names nobody here: no account holds its address and it is linked to none. That is the owner whose
-  // setting was changed before the new key was linked. They are still the door's first account (the bootstrap makes
+  // setting was changed before the new key was linked. They are still the door's first account that isn't a guest's (the bootstrap makes
   // it when only guests' accounts exist, nostr-auth.ts), signing in with the key that is linked, and they keep the account door
   // so they can link the new one. Once OWNER_PUBKEY is linked to an account, only that account is the owner: this
   // rule is off, and an old key that should no longer sign in is unlinked there (DELETE /account/pubkeys/<key>).
   if (await db.prepare("SELECT 1 AS x FROM users WHERE email = ?").bind(placeholderAddress(deps.ownerPubkey)).first<number>("x")) return false;
-  const first = await db.prepare("SELECT id FROM users ORDER BY created_at, rowid LIMIT 1").first<string>("id");
+  const first = await db.prepare(`SELECT u.id ${NOT_GUESTS} ORDER BY u.created_at, u.rowid LIMIT 1`).first<string>("id");
   return first === user.id;
 }
 

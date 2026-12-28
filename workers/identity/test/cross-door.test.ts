@@ -678,6 +678,12 @@ describe("a vault on a personal door, shared with a Parachute Cloud account", { 
       const linked = await env.DB_DOOR.prepare("SELECT u.id, u.plan FROM user_pubkeys p JOIN users u ON u.id = p.user_id WHERE p.pubkey = ?").bind(w.owner.pubkey).first<{ id: string; plan: string }>();
       expect(linked?.plan).toBe("power");
       expect(linked?.id).not.toBe(guest);
+      // OWNER_PUBKEY changed before the new key is linked: they are still the owner (so they can link it), though the
+      // guest's account is older than theirs now
+      const setting = w.envs[DOOR].OWNER_PUBKEY;
+      w.envs[DOOR].OWNER_PUBKEY = nostrKey().pubkey;
+      expect((await w.door("/account/vaults", { auth })).status, back).toBe(200);
+      w.envs[DOOR].OWNER_PUBKEY = setting;
       // nobody else gets in on the owner's absence or return
       const stranger = await w.door("/account/token", { method: "POST", auth: await nip98(nostrKey(), `${DOOR}/account/token`, "POST") });
       expect(stranger.status).toBe(401);

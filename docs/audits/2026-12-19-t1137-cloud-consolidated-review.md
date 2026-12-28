@@ -45,7 +45,7 @@
 
 | # | Where | What was wrong | Fix | Test |
 |---|---|---|---|---|
-| 16 | `nostr-auth.ts` `bootstrapOwner` | An owner who deleted their account on a door that still has guests could never sign in again: the bootstrap wanted no accounts at all. The hourly purge this branch turns on is what makes that reachable. | Both guards count only accounts that aren't guests'. The guests stay, and stay guests. | `cross-door.test.ts` "an owner who deleted their account comes back with their key" (red with either guard put back) |
+| 16 | `nostr-auth.ts` `bootstrapOwner` | An owner who deleted their account on a door that still has guests could never sign in again: the bootstrap wanted no accounts at all. The hourly purge this branch turns on is what makes that reachable. | Both guards count only accounts that aren't guests', and so does the "first account" rule in `door-gate.ts` `isDoorOwner` (a guest can now be older than the owner). The guests stay, and stay guests. | `cross-door.test.ts` "an owner who deleted their account comes back with their key" (red with either guard, or the first-account rule, put back) |
 | 17 | `deploy/personal/deploy.sh` | A real deploy checked most profile values only after it had made the bucket and the database. | A trial render first, with the dry run's code. | `personal-schema-guard.test.ts` "refuses a bad profile before it calls the door or Cloudflare" |
 | 18 | `personal-split-origin.test.ts` | Nothing held the claim that the hourly tick finishes account and vault deletes on a personal door. | A test at 23 and 25 hours for each. | red when either sweep skips a personal door |
 | 19 | `deploy/personal/README.md` | Two lines described the old behaviour (the vault-limit words, the nightly erase). | Corrected. | — |
