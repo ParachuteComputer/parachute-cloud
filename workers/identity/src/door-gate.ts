@@ -31,7 +31,7 @@ export async function isDoorOwner(db: D1Database, deps: Pick<OAuthDeps, "ownerPu
   if (linked) return linked.id === user.id;
   // OWNER_PUBKEY names nobody here: no account holds its address and it is linked to none. That is the owner whose
   // setting was changed before the new key was linked. They are still the door's first account (the bootstrap makes
-  // it on an empty instance, nostr-auth.ts), signing in with the key that is linked, and they keep the account door
+  // it when only guests' accounts exist, nostr-auth.ts), signing in with the key that is linked, and they keep the account door
   // so they can link the new one. Once OWNER_PUBKEY is linked to an account, only that account is the owner: this
   // rule is off, and an old key that should no longer sign in is unlinked there (DELETE /account/pubkeys/<key>).
   if (await db.prepare("SELECT 1 AS x FROM users WHERE email = ?").bind(placeholderAddress(deps.ownerPubkey)).first<number>("x")) return false;

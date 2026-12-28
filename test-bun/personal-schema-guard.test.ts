@@ -542,6 +542,44 @@ describe("WS-2 hardening: deploy.sh --dry-run and diagnostics (zero node_modules
     expect(readFileSync(modeFile, "utf8").trim()).toBe("600");
   });
 
+  it("refuses a bad profile before it calls the door or Cloudflare, so no bucket or database is left behind", () => {
+    const sb = makeSandbox("ws2-bad-profile");
+    const calls = join(sb.root, "calls.log");
+    writeFileSync(join(sb.bin, "bun"), `#!/usr/bin/env bash\n[ "\${1:-}" = install ] && exit 0\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
+    for (const f of ["curl", "real-bunx"]) writeFileSync(join(sb.bin, f), `#!/usr/bin/env bash\necho "${f} $*" >> ${JSON.stringify(calls)}\nexit 1\n`);
+    for (const f of ["bun", "curl", "real-bunx"]) chmodSync(join(sb.bin, f), 0o755);
+    const good = { PREFIX: "bad-profile-door", WORKERS_SUBDOMAIN: "sub", OWNER_PUBKEY: OWNER };
+    const run = (over: Record<string, string>) => {
+      rmSync(calls, { force: true });
+      const profile = join(sb.prof, "p.env");
+      writeFileSync(profile, Object.entries({ ACCOUNT_ID: ACCT, ...good, ...over }).map(([k, v]) => `${k}=${v}\n`).join(""));
+      const r = Bun.spawnSync(["bash", join(sb.cloud, "deploy/personal/deploy.sh"), profile, join(sb.root, "ev")], {
+        env: { HOME: sb.home, PATH: `${sb.bin}:/usr/local/bin:/usr/bin:/bin`, REAL_BUNX: join(sb.bin, "real-bunx"), WR_TRIES: "1", WR_RETRY_S: "0", TMPDIR: sb.root, ...GIT_ENV },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      return { code: r.exitCode, err: r.stderr.toString(), calls: existsSync(calls) ? readFileSync(calls, "utf8") : "" };
+    };
+    for (const [over, says] of [
+      [{ PREFIX: "parachute-x" }, "could name a Parachute Cloud"],
+      [{ PUBLIC_DOMAIN: "https://x.example.dev" }, "without a scheme"],
+      [{ OWNER_PUBKEY: "nothex" }, "OWNER_PUBKEY is not"],
+      [{ OWNER_PLAN: "gold" }, "OWNER_PLAN"],
+      [{ VOICE: "loud" }, "VOICE must be"],
+      [{ TRUSTED_ISSUERS: "http://cloud.example" }, "TRUSTED_ISSUERS"],
+      [{ TRUSTED_ISSUERS: "https://bad-profile-door-identity.sub.workers.dev" }, "this door's own origin"],
+      [{ WORKERS_SUBDOMAIN: "Bad_Sub" }, "bad workers.dev subdomain"],
+    ] as const) {
+      const r = run(over as Record<string, string>);
+      expect(r.err).toContain(says);
+      expect(r.code, r.err).toBe(2);
+      expect(r.calls).toBe("");
+    }
+    // the same profile without the mistake does go on to call out (so the empty list above means something)
+    expect(run({}).calls).not.toBe("");
+    expect(existsSync(join(sb.cloud, "workers/identity/wrangler.personal.gen.toml"))).toBe(false);
+  });
+
   it("surfaces stderr tail when wr deploy fails without matching ERROR/✘", () => {
     const sb = makeSandbox("ws2-wr-err");
     writeFileSync(join(sb.bin, "bun"), `#!/usr/bin/env bash\n[ "\${1:-}" = install ] && exit 0\nexec ${JSON.stringify(process.execPath)} "$@"\n`);

@@ -41,6 +41,18 @@
 | 14 | `deploy/personal/vault.toml.tmpl` | Still `BILLING_MODE = "open_beta"` beside the identity's `off` (the vault acts only on `paid`, so a leftover). | `"off"`. | — |
 | 15 | `deploy.sh --dry-run` | Printed the schema of whatever commit the sibling core checkout was on. | Says "unknown" unless that checkout is at the pin. | — |
 
+**Third round** (a fresh Claude review of PR #560 at `f9f15e3d`, 12-27: ship, with these):
+
+| # | Where | What was wrong | Fix | Test |
+|---|---|---|---|---|
+| 16 | `nostr-auth.ts` `bootstrapOwner` | An owner who deleted their account on a door that still has guests could never sign in again: the bootstrap wanted no accounts at all. The hourly purge this branch turns on is what makes that reachable. | Both guards count only accounts that aren't guests'. The guests stay, and stay guests. | `cross-door.test.ts` "an owner who deleted their account comes back with their key" (red with either guard put back) |
+| 17 | `deploy/personal/deploy.sh` | A real deploy checked most profile values only after it had made the bucket and the database. | A trial render first, with the dry run's code. | `personal-schema-guard.test.ts` "refuses a bad profile before it calls the door or Cloudflare" |
+| 18 | `personal-split-origin.test.ts` | Nothing held the claim that the hourly tick finishes account and vault deletes on a personal door. | A test at 23 and 25 hours for each. | red when either sweep skips a personal door |
+| 19 | `deploy/personal/README.md` | Two lines described the old behaviour (the vault-limit words, the nightly erase). | Corrected. | — |
+
+The public name works for browsers, AIs and signed requests. It doesn't yet work for adding the door in the Parachute app:
+0.9.1 refuses a door whose `issuer` isn't the address typed, so there the issuer's address is the one to give.
+
 **Mutation proof.** Each fix was reverted once and the suite run (`vitest run test/personal-split-origin.test.ts
 test/bound-origins.test.ts`): session-link origin (2 red), dead-link gate (1), `bound_origins` gate (1), `signup_path`
 (1), billing fold (1), bound path check (1), absolute-`next` refusal (1). The `load_profile` check was reverted the same

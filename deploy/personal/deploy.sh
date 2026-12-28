@@ -6,7 +6,8 @@
 #   --dry-run: validate prerequisites, render configs into a temp dir, check bash syntax and TOML, print the planned
 #     actions (including the PUBLIC_DOMAIN DNS warning), and exit 0 without calling wrangler or the network.
 #   1 refusals: the job's account is the profile's, never a Parachute account; the engine pin is 0.9; clean checkout
-#   2 the workers.dev subdomain (asked of the account unless the profile names it); then schema-guard.sh: an upgrade
+#   2 the workers.dev subdomain (asked of the account unless the profile names it); a trial render, which refuses a bad
+#     profile value before anything is made; then schema-guard.sh: an upgrade
 #     that moves the vaults' schema forward is one way, so it needs --confirm-schema-upgrade and exports every vault
 #     into PRIVATE/pre-upgrade-exports/ first; a pre-format-2 export also needs --allow-format-1-export (schema-guard.sh)
 #   3 R2 bucket <PREFIX>-vault (attachments and the nightly snapshots), created if missing
@@ -81,6 +82,9 @@ RENDER_PROFILE="$(umask 077; mktemp)"
 DRY_OUT=""
 TMP_ERR=""
 trap 'rm -f "$RENDER_PROFILE" ${TMP_ERR:+"$TMP_ERR"}; [ -z "$DRY_OUT" ] || rm -rf "$DRY_OUT"' EXIT
+# render.sh holds every check on the profile's values: rendering into a temp dir, before there is a database, is the check.
+D1_PLACEHOLDER="00000000-0000-0000-0000-000000000000"
+render_to_temp() { DRY_OUT="$(umask 077; mktemp -d)" && bash "$HERE/render.sh" --out-dir "$DRY_OUT" "$RENDER_PROFILE" "$D1_PLACEHOLDER" "$1"; }
 
 if [ "$DRY_RUN" = 1 ]; then
   DIRTY_NOTE=""
@@ -99,9 +103,7 @@ if [ "$DRY_RUN" = 1 ]; then
   for shf in "$HERE"/*.sh; do
     bash -n "$shf" || fail "bash -n failed for $shf"
   done
-  DRY_OUT="$(umask 077; mktemp -d)"
-  D1_PLACEHOLDER="00000000-0000-0000-0000-000000000000"
-  bash "$HERE/render.sh" --out-dir "$DRY_OUT" "$RENDER_PROFILE" "$D1_PLACEHOLDER" "$SUB" || fail "render"
+  render_to_temp "$SUB" || fail "render"
   bun -e '
     import { readFileSync } from "node:fs";
     for (const p of process.argv.slice(1)) Bun.TOML.parse(readFileSync(p, "utf8"));
@@ -180,6 +182,8 @@ if [ -z "$SUB" ]; then
   SUB="$(printf '%s' "$sub_json" | bun -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).result?.subdomain??"")}catch{}})')"
 fi
 [ -n "$SUB" ] || fail "the account has no workers.dev subdomain (or it couldn't be read); set WORKERS_SUBDOMAIN"
+# A bad value stops here, before anything is made at Cloudflare (the subdomain is needed: TRUSTED_ISSUERS can't name this door).
+render_to_temp "$SUB" >/dev/null || exit 2
 step "account ok; workers.dev subdomain $SUB; core $CORE_VERSION; cloud $CLOUD_SHORT"
 
 # The vault schema this engine runs, and what the deployed vault worker runs: a one-way upgrade needs a yes and an

@@ -84,7 +84,7 @@ export function accountAdminScope(ownerId: string): string {
  * owner proves possession of a linked Nostr key and gets the same account token the session path mints, with no
  * cookie and no password. One npub can own every hub this way (box, cloud, your own Cloudflare), each hub its own
  * issuer. `nostr-auth.ts` does the checks (signature, kind, ±60 s, u, method, payload, single-use id) and the
- * account lookup (a linked key, or the single-owner OWNER_PUBKEY bootstrap on an empty instance).
+ * account lookup (a linked key, or the single-owner OWNER_PUBKEY bootstrap when no account but guests' exists).
  *
  * No CSRF or Origin gate: an Authorization header is not ambient, so no cross-site page can make a browser send
  * one. The same account chokepoints as the session path: a suspended or deleted account is refused.

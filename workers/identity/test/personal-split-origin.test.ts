@@ -373,4 +373,51 @@ describe("billing is off on a personal door, and hosted Cloud keeps its own", ()
     expect(logs.some((l) => l.startsWith("event=push_device_purge "))).toBe(true);
     expect(logs.filter((l) => /_failed /.test(l))).toEqual([]);
   });
+
+  test("the hourly tick finishes a deleted vault and a deleted account after 24 hours, and touches nothing before", async () => {
+    const key = nostrKey();
+    const destroyed: string[] = [];
+    const e = personalEnv(key.pubkey);
+    (e as unknown as Record<string, unknown>).VAULT_SERVICE = {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(new Request(input, init).url);
+        const m = /^\/vault\/([^/]+)\/api\/internal\/destroy$/.exec(pathname);
+        if (!m) return Response.json({ ok: true });
+        destroyed.push(m[1]!);
+        return Response.json({ destroyed: true, r2_objects_deleted: 0 });
+      },
+    };
+    const sender = { kind: "devlog", sendMagicLink: async () => ({ ok: true }), sendOps: async () => ({ ok: true }), sendDrip: async () => ({ ok: true }) } as unknown as EmailSender;
+    const tick = (at: number) => handleScheduled(DRIP_CRON, e, sender, { now: () => new Date(at) });
+    const HOUR = 3_600_000;
+    const vaults = async () => (await env.DB.prepare("SELECT name FROM vaults ORDER BY name").all<{ name: string }>()).results.map((r) => r.name);
+    const { token, id } = await signIn(e, key, ID);
+    const auth = `Bearer ${token}`;
+    await seedVault("tick-gone", id);
+    await seedVault("tick-kept", id);
+
+    // one vault
+    const start = Date.now();
+    const del = await call(e, `${ID}/account/vaults/tick-gone`, { method: "DELETE", auth, body: { confirm: "tick-gone" } });
+    expect(del.status, del.text).toBe(202);
+    await tick(start + 23 * HOUR);
+    expect(destroyed).toEqual([]);
+    expect(await vaults()).toEqual(["tick-gone", "tick-kept"]);
+    await tick(start + 25 * HOUR);
+    expect(destroyed).toEqual(["tick-gone"]);
+    expect(await vaults()).toEqual(["tick-kept"]);
+
+    // the whole account, with the vault that is left
+    const gone = await call(e, `${ID}/account/delete`, { method: "DELETE", auth, body: { confirm: `${key.pubkey}@nostr.invalid` } });
+    expect(gone.status, gone.text).toBe(200);
+    const closed = Date.now();
+    await tick(closed + 23 * HOUR);
+    expect(destroyed).toEqual(["tick-gone"]);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first<number>("n")).toBe(1);
+    await tick(closed + 25 * HOUR);
+    expect(destroyed).toEqual(["tick-gone", "tick-kept"]);
+    expect(await vaults()).toEqual([]);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first<number>("n")).toBe(0);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM user_pubkeys").first<number>("n")).toBe(0);
+  });
 });
