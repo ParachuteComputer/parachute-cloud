@@ -46,8 +46,30 @@ describe("parseBoundOrigins — the union (ISSUER always in, extras added)", () 
     expect(parseBoundOrigins(ISSUER, `  ${APP}/  `)).toEqual([ISSUER, APP]);
   });
 
-  test("drops any path/query, keeping the bare origin (what the gate compares)", () => {
-    expect(parseBoundOrigins(ISSUER, `${APP}/account/token?x=1`)).toEqual([ISSUER, APP]);
+  test("an entry that is not an origin is skipped, never coerced to one (T-1137)", () => {
+    for (const bad of [
+      `${APP}/account/token?x=1`,
+      `${APP}/path`,
+      `${APP}?x=1`,
+      `${APP}#frag`,
+      "https://evil@good.example",
+      "https://user:pw@good.example",
+      "http://good.example",
+      "ftp://good.example",
+      "javascript:alert(1)",
+      "null",
+    ]) {
+      expect(parseBoundOrigins(ISSUER, `${bad}, ${MY}`), bad).toEqual([ISSUER, MY]);
+    }
+  });
+
+  test("case and the default port canonicalize; plain http only for a loopback dev host", () => {
+    expect(parseBoundOrigins(ISSUER, "HTTPS://My.Parachute.Computer:443")).toEqual([ISSUER, MY]);
+    expect(parseBoundOrigins(ISSUER, "http://localhost:8787, http://127.0.0.1:8787")).toEqual([
+      ISSUER,
+      "http://localhost:8787",
+      "http://127.0.0.1:8787",
+    ]);
   });
 
   test("ISSUER stays present and is deduped even if the var repeats it", () => {

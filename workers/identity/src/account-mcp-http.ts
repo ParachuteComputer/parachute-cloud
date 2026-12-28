@@ -55,7 +55,7 @@ import {
   AccountToolError,
   buildAccountConnectionGrant,
 } from "./account-mcp.ts";
-import { type OAuthDeps, frontDoorOrigin, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
+import { type OAuthDeps, doorOf, frontDoorOrigin, jsonResponse, resolveBoundOrigins } from "./oauth-shared.ts";
 import { type User, getUserById } from "./users.ts";
 import { getClient } from "./clients.ts";
 import type { Env } from "./env.ts";
@@ -172,16 +172,17 @@ function jsonRpcHttpError(status: number, code: number, message: string): Respon
 export type AccountMcpPath = "/mcp" | "/account/mcp";
 
 /**
- * The origin this door names as its resource. `/account/mcp` always names the FRONT DOOR origin (`my.` in prod, the
- * self-referential origin in staging), NOT `deps.issuer` (which stays `cloud.` through Phase 4). The root `/mcp`
- * names the origin it was asked on when that is one of this worker's own serving origins (the issuer or a bound
- * origin), as the vault worker's root document did (discovery.ts, origin-derived): RFC 9728 §3.3 has a client check
- * that the document's `resource` is the URL it connected to, and a single-owner door answers at both its workers.dev
- * name and its public name. Any other host falls back to the front door. The authorization SERVER is the issuer.
+ * The origin this door names as its resource. The root `/mcp` — and `/account/mcp` on a single-owner personal door
+ * (`OWNER_PUBKEY` set, `doorOf(deps) === "personal"`) — names the origin it was asked on when that is one of this
+ * worker's own serving origins (the front door, issuer, or a bound origin), as the vault worker's root document did
+ * (discovery.ts, origin-derived): RFC 9728 §3.3 has a client check that the document's `resource` is the URL it
+ * connected to, and a single-owner door answers at both its workers.dev name and its public name. Any other host
+ * falls back to the front door. Hosted Cloud keeps `/account/mcp` on the front door origin (`my.` in prod,
+ * `frontDoorOrigin` in tests) for backward compatibility. The authorization SERVER is always the issuer.
  */
 function resourceOrigin(deps: OAuthDeps, path: AccountMcpPath, req?: Request): string {
   const front = frontDoorOrigin(deps);
-  if (path !== "/mcp" || !req) return front;
+  if ((path !== "/mcp" && doorOf(deps) !== "personal") || !req) return front;
   const asked = new URL(req.url).origin;
   return asked === front || resolveBoundOrigins(deps).includes(asked) ? asked : front;
 }

@@ -253,7 +253,7 @@ export function renderAdminGrowth(props: GrowthProps): string {
        }</p>
      </div>
 
-     ${billingMode === "open_beta" ? openBetaMoneyCard(trials) : trialPipelineCard(trials)}
+     ${billingMode === "open_beta" ? openBetaMoneyCard(trials) : billingMode === "paid" ? trialPipelineCard(trials) : ""}
 
      <div class="card">
        <h2>Campaign &mdash; promo redemptions</h2>

@@ -49,9 +49,16 @@
 export type PlanId = "entry" | "standard" | "plus" | "power" | "trial" | "expired";
 
 /**
- * THE MONEY SWITCH's two states (billing-config.ts `billingMode` is the one
+ * THE MONEY SWITCH's three states (billing-config.ts `billingMode` is the one
  * reader of BILLING_MODE). Lives here, not there, so this module stays pure and
  * import-cycle-free for ui.ts.
+ *
+ *   - "open_beta" — Parachute Cloud's default (T-318): billing dormant, no
+ *     expired/frozen floor, Cloud open-beta copy shown.
+ *   - "off" — self-hosted personal doors: billing dormant, no expired/frozen
+ *     floor, no Cloud open-beta banner or money copy, and the plan's own vault
+ *     count is kept (never lifted to Cloud's beta ceiling).
+ *   - "paid" — billing active.
  *
  * OPEN BETA AND THE PLAN IDS (T-318): the open beta deliberately REUSES the
  * `trial` id — a clockless trial (pending_plan + plan_downgrade_at NULL) with
@@ -64,7 +71,7 @@ export type PlanId = "entry" | "standard" | "plus" | "power" | "trial" | "expire
  * open beta {@link livePlan} reads them as `trial`, so the freeze is
  * unreachable whether or not the data was lifted.
  */
-export type BillingMode = "open_beta" | "paid";
+export type BillingMode = "open_beta" | "paid" | "off";
 
 /** The money story, short form (Aaron 10-29; the T-318 shared contract). */
 export const OPEN_BETA_SHORT = "Free during the open beta.";
@@ -73,22 +80,26 @@ export const OPEN_BETA_LONG =
   "Parachute is in open beta, and it's free for now. Before any paid plan, we'll tell you well ahead, and everyone already here gets notice and a fair path.";
 /** The plan label a beta account shows wherever a plan name appears. */
 export const OPEN_BETA_LABEL = "Open beta";
+/** The refusal/feedback copy when billing is turned off on a personal door (`BILLING_MODE = "off"`). */
+export const BILLING_OFF_MESSAGE = "Billing is turned off on this Parachute.";
 
 /**
  * The plan whose spec a user LIVES on right now, given the money switch. In
- * open beta the expired floor does not exist: an `expired` row (frozen before
- * the switch, or not yet lifted) reads as `trial` — beta limits, writes on.
- * In paid mode this is the identity. Every vault-count / restore / retention /
- * entitlement read goes through this (directly or via entitlementPlanFor).
+ * open beta (and when billing is off on a personal door) the expired floor
+ * does not exist: an `expired` row (frozen before the switch, or not yet
+ * lifted) reads as `trial` — beta limits, writes on. In paid mode this is the
+ * identity. Every vault-count / restore / retention / entitlement read goes
+ * through this (directly or via entitlementPlanFor).
  */
 export function livePlan(plan: PlanId, mode: BillingMode): PlanId {
-  return mode === "open_beta" && plan === "expired" ? "trial" : plan;
+  return mode !== "paid" && plan === "expired" ? "trial" : plan;
 }
 
 /** The human plan name for a stored plan under the money switch. */
 export function planLabel(plan: PlanId, mode: BillingMode): string {
   const live = livePlan(plan, mode);
   if (mode === "open_beta" && live === "trial") return OPEN_BETA_LABEL;
+  if (mode === "off" && live === "trial") return "Personal";
   return PLAN_SPECS[live].label;
 }
 
@@ -452,8 +463,8 @@ export interface VaultEntitlement {
  */
 export function entitlementPlanFor(plan: PlanId, pendingPlan: PlanId | null, mode: BillingMode): PlanId {
   const live = livePlan(plan, mode);
-  if (mode === "open_beta") {
-    // Open beta: everyone on the beta gets the beta (trial = Plus-level)
+  if (mode !== "paid") {
+    // Open beta / billing off: everyone on a trial row gets the trial (Plus-level)
     // limits — an Entry/Standard pick made during the old trial must not leave
     // someone notes-only with no picker to change it. The one exception keeps
     // a person from shrinking: whoever was trying Power keeps Power.
@@ -483,7 +494,7 @@ export function openBetaLandingPending(plan: PlanId, pendingPlan: PlanId | null)
  * Power trialist) keeps Power's ten, matching the caps their vaults get.
  */
 export function vaultLimitPlan(plan: PlanId, pendingPlan: PlanId | null, mode: BillingMode): PlanId {
-  return mode === "open_beta" ? entitlementPlanFor(plan, pendingPlan, mode) : livePlan(plan, mode);
+  return mode !== "paid" ? entitlementPlanFor(plan, pendingPlan, mode) : livePlan(plan, mode);
 }
 
 /** What {@link vaultLimitFor} reads off an account (a `User` fits). */
@@ -516,7 +527,7 @@ export function vaultLimitFor(user: VaultLimitHolder, mode: BillingMode, door: D
   const planCount = PLAN_SPECS[vaultLimitPlan(user.plan, user.pendingPlan, mode)].vault_count;
   // T-629: while Cloud's beta pauses plan changes (billing-config.ts), a plan bought before it (Entry 1, Standard 3)
   // can't be upgraded, so it never holds anyone below the beta's own ceiling. Power keeps its ten. A personal door runs
-  // with BILLING_MODE open_beta only to turn billing off; its OWNER_PLAN is the owner's own choice of count, kept.
+  // with billing "off" (oauth-shared.ts billingModeOf); its OWNER_PLAN is the owner's own choice of count, kept.
   return mode === "open_beta" && door === "cloud" ? Math.max(planCount, OPEN_BETA_VAULT_COUNT) : planCount;
 }
 
@@ -613,7 +624,11 @@ export function planLine(plan: PlanId, mode: BillingMode, vaultLimit: number | n
   // account; the words said "across your vaults" until T-476 and were wrong.
   const attach = spec.attachment_bytes > 0 ? ` + ${formatPlanBytes(spec.attachment_bytes)} attachments per vault` : " per vault (notes only)";
   const body = `${vaults}, ${formatPlanBytes(spec.notes_bytes)} notes${attach}`;
-  if (plan === "trial") return mode === "open_beta" ? `${OPEN_BETA_LABEL} — ${body}. ${OPEN_BETA_SHORT}` : `Free trial — ${body}`;
+  if (plan === "trial") {
+    if (mode === "open_beta") return `${OPEN_BETA_LABEL} — ${body}. ${OPEN_BETA_SHORT}`;
+    if (mode === "off") return `Personal — ${body}`;
+    return `Free trial — ${body}`;
+  }
   return `${spec.label} plan — ${body}`;
 }
 
@@ -701,6 +716,8 @@ export function restoreAtCapMessage(
 ): string {
   const holder = { plan, pendingPlan, vaultLimitOverride };
   const limit = vaultLimitFor(holder, mode, door);
+  // Billing off (a personal door): the same words as Cloud's, without anybody to write to (T-1137).
+  if (mode === "off") return `Restoring creates a new vault, and ${offLimitHolder(holder, mode)} is at its ${limit}-vault limit. Free up a slot first.`;
   if (activeVaultLimitOverride(holder, mode) !== null) {
     return `Restoring creates a new vault, and your account is at its ${limit}-vault limit. Free up a slot first, or write hello@parachute.computer.`;
   }
@@ -710,6 +727,12 @@ export function restoreAtCapMessage(
     return `Restoring creates a new vault, and your account is at its ${spec.vault_count}-vault limit for the open beta. Free up a slot first, or write hello@parachute.computer.`;
   }
   return `Restoring creates a new vault, and your ${spec.label} plan is at its ${spec.vault_count}-vault limit. Free up a slot first, or write hello@parachute.computer.`;
+}
+
+/** Whose limit it is, with billing off: the plan's when the owner lives on a paid tier, else the account's. */
+function offLimitHolder(holder: { plan: PlanId; pendingPlan: PlanId | null; vaultLimitOverride: number | null }, mode: BillingMode): string {
+  const live = livePlan(holder.plan, mode);
+  return activeVaultLimitOverride(holder, mode) === null && isPaidTier(live) ? `your ${PLAN_SPECS[live].label} plan` : "your account";
 }
 
 /**
@@ -726,6 +749,11 @@ export function vaultCapMessage(
 ): string {
   const holder = { plan, pendingPlan, vaultLimitOverride };
   const limit = vaultLimitFor(holder, mode, door);
+  // Billing off (a personal door): the same words as Cloud's, without anybody to write to (T-1137).
+  if (mode === "off") {
+    const whose = offLimitHolder(holder, mode);
+    return `Y${whose.slice(1)} includes ${limit} vault${limit === 1 ? "" : "s"} — that's the current ceiling.`;
+  }
   if (activeVaultLimitOverride(holder, mode) !== null) {
     // The operator set this account's limit (T-505): it is the account's, not the plan's.
     return `Your account includes ${limit} vault${limit === 1 ? "" : "s"} — that's the current ceiling. Need more? Write hello@parachute.computer.`;

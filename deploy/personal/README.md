@@ -41,7 +41,7 @@ ACCOUNT_ID=<32 hex>          # the Cloudflare account; the deploy refuses to run
 PREFIX=aaron-parachute       # workers <PREFIX>-vault and <PREFIX>-identity, D1 <PREFIX>-identity, R2 <PREFIX>-vault
 WORKERS_SUBDOMAIN=           # <sub>.workers.dev; blank: asked of the account during the deploy (needs an API token)
 OWNER_PUBKEY=npub1...        # or 64 hex; "rehearsal": a made-up key made by the deploy (staging only)
-ADMIN_PUBKEYS=npub1...       # comma- or space-separated; "rehearsal" as above
+ADMIN_PUBKEYS=npub1...       # comma- or space-separated (quote if it has spaces, e.g. "npub1..., npub1..."); "rehearsal" as above
 OWNER_PLAN=power             # entry | standard | plus | power
 # VOICE=off                  # off (default, Free plan) | http | workers-ai (Workers Paid plan)
 # TRANSCRIPTION_URL=https://whisper.example.com   (required when VOICE=http; a base URL, as on a box: a trailing /v1 is dropped and /v1/audio/transcriptions added; no query)
@@ -62,6 +62,7 @@ your subdomain). From a clean checkout of `door/0.9`:
 bun install                                                    # "Failed to install 2 packages" is expected: deploy.sh fetches them
 mkdir -p <profile dir>/private && bun deploy/personal/nip98.ts keygen <profile dir>/private/owner.key   # a key if you have none: prints OWNER_PUBKEY
 bunx wrangler login                                            # or export CLOUDFLARE_API_TOKEN=… (below)
+bash deploy/personal/deploy.sh <profile.env> --dry-run          # validate, render to temp dir, print plan (no network)
 bash deploy/personal/deploy.sh <profile.env> <evidence dir>    # about a minute; prints both addresses
 bun deploy/personal/smoke.ts <evidence>/deployed.env <private dir> <evidence>/SUMMARY.txt   # optional, keyless
 ```

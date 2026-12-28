@@ -411,7 +411,7 @@ export async function handleSubscriptionDeleted(
   const subscription = event.data.object as Stripe.Subscription;
   const user = await getUserByStripeSubscriptionId(db, subscription.id);
   if (!user) return { ok: true, userId: null, action: "subscription_deleted_unknown_user" };
-  if (billingModeOf(deps) === "open_beta") return landSubscriberOnOpenBeta(db, deps, user);
+  if (billingModeOf(deps) !== "paid") return landSubscriberOnOpenBeta(db, deps, user);
   if (user.plan === "expired" && !user.pendingPlan) {
     return { ok: true, userId: user.id, action: "subscription_deleted_idempotent" };
   }
@@ -541,7 +541,7 @@ export async function handleSubscriptionUpdated(
   // (landSubscriberOnOpenBeta). Any update for it is a late or retried
   // delivery from before the cancel (Stripe doesn't order events) and must not
   // put the paid plan back (Codex P2).
-  if (billingModeOf(deps) === "open_beta" && !isPaidTier(user.plan)) {
+  if (billingModeOf(deps) !== "paid" && !isPaidTier(user.plan)) {
     return { ok: true, userId: user.id, action: "subscription_updated_after_beta_landing" };
   }
 
@@ -669,7 +669,7 @@ export async function runBillingSweep(db: D1Database, deps: OAuthDeps, now: Date
       // …and a Power subscriber whose cancel was scheduled before the beta
       // (paid mode's period-end + grace) keeps Power the same way.
       const keepPending: PlanId | null =
-        mode === "open_beta" && plan === "trial" ? openBetaLandingPending(coercePlanId(row.plan), pending) : null;
+        mode !== "paid" && plan === "trial" ? openBetaLandingPending(coercePlanId(row.plan), pending) : null;
       // RACE GUARD (cloud#84 review): the SELECT→write window can overlap a
       // `checkout.session.completed` that converted this user — the webhook's
       // CAS flips the plan to the bought tier AND clears the pending pair

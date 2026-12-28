@@ -20,14 +20,13 @@
  *     tick checks the 5xx rate of the 10 minutes just closed.
  *   - Mondays 14:00 UTC (DIGEST_CRON): a counts-only digest from D1 — users,
  *     vaults, magic links sent/failed over 7 days. No PII, ever: counts only.
- *   - hourly at :15 (DRIP_CRON): the onboarding email drip — routed here,
- *     implemented in drip.ts (eligibility windows, idempotence ledger,
- *     per-run cap, unsubscribe) — plus the billing sweep (Wave 4d,
- *     billing-lifecycle.ts): apply due pending plan downgrades — plus the
- *     account-delete convergence sweep (cloud#226 A-4, account-delete.ts):
- *     for accounts past their 24-hour undo window, tear down billing, destroy
- *     every owned vault, and purge the account rows. Three jobs, one tick,
- *     three independent try blocks — they must not share a failure.
+ *   - hourly at :15 (DRIP_CRON): on hosted Cloud, the onboarding email drip
+ *     (drip.ts) and the billing sweep (billing-lifecycle.ts); skipped on a
+ *     single-owner personal door (`OWNER_PUBKEY` set). On both doors, the
+ *     account-delete convergence sweep (account-delete.ts), the vault-delete
+ *     purge (vault-delete.ts), the auth-artifact retention purge
+ *     (magic-links.ts), and expired push-device cleanup (push-store.ts), each
+ *     in its own independent try block — they must not share a failure.
  *   - daily 03:30 UTC (USAGE_CRON): the per-vault storage-usage rollup plus
  *     plan-entitlement reconciler — routed here, implemented in usage.ts
  *     (one internal-config GET and one D1 `vault_usage` row per vault per UTC
@@ -54,7 +53,7 @@ import { purgeStaleAuthArtifacts } from "./magic-links.ts";
 import { runBillingSweep } from "./billing-lifecycle.ts";
 import { type CanaryConfig, canaryConfig, runCanaryCheck } from "./ops-canary.ts";
 import { runDrip } from "./drip.ts";
-import { depsForEnv } from "./oauth-shared.ts";
+import { depsForEnv, parseOwnerPubkey } from "./oauth-shared.ts";
 import { runSnapshotSweep } from "./snapshots.ts";
 import { runUsageRollup } from "./usage.ts";
 
@@ -115,21 +114,31 @@ export async function handleScheduled(cron: string, env: Env, sender: EmailSende
     // account is ever purged — the second of which silently breaks a promise
     // made in writing to a user ("permanently deleted after 24 hours").
     // Nothing downstream depends on the drip having run.
-    try {
-      await runDrip(env, sender, deps);
-    } catch (err) {
-      console.error(`event=drip_failed error=${err instanceof Error ? err.message : String(err)}`);
+    const personal = parseOwnerPubkey(env.OWNER_PUBKEY) !== null;
+    if (personal) {
+      console.log("event=drip_skipped reason=personal_door");
+    } else {
+      try {
+        await runDrip(env, sender, deps);
+      } catch (err) {
+        console.error(`event=drip_failed error=${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     // The billing sweep rides the same hourly tick (no new cron pattern):
     // apply due pending downgrades (billing-lifecycle.ts — pending_plan +
     // plan_downgrade_at, stamped by customer.subscription.deleted). Guarded
-    // so a sweep failure never masks that the drip already ran.
-    try {
-      const sweepDeps = depsForEnv(env);
-      if (deps.now) sweepDeps.now = deps.now;
-      await runBillingSweep(env.DB, sweepDeps, deps.now?.() ?? new Date());
-    } catch (err) {
-      console.error(`event=billing_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
+    // so a sweep failure never masks that the drip already ran. Skipped on a
+    // single-owner personal door where billing is off.
+    if (personal) {
+      console.log("event=billing_sweep_skipped reason=personal_door");
+    } else {
+      try {
+        const sweepDeps = depsForEnv(env);
+        if (deps.now) sweepDeps.now = deps.now;
+        await runBillingSweep(env.DB, sweepDeps, deps.now?.() ?? new Date());
+      } catch (err) {
+        console.error(`event=billing_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     // The account-delete convergence sweep (cloud#226 A-4, account-delete.ts)
     // rides the same hourly tick — the undo window is 24 hours, so hourly
@@ -208,9 +217,8 @@ export async function handleScheduled(cron: string, env: Env, sender: EmailSende
       snapshotError = err;
       console.error(`event=snapshot_sweep_failed error=${err instanceof Error ? err.message : String(err)}`);
     }
-    // The vault-delete purge again, nightly (T-700 F3): a personal door's only cron is this one, so without it a
-    // deleted vault there would never be erased. On Cloud the hourly tick has usually done it already, so this
-    // pass finds only rows it deferred and tries them once more (one more attempt each). After the snapshots, which skip deleted vaults.
+    // The vault-delete purge again, nightly (T-700 F3): runs alongside the hourly maintenance tick on both Cloud and
+    // personal doors, so any row deferred earlier gets one more attempt after the snapshots (which skip deleted vaults).
     try {
       const purgeDeps = depsForEnv(env);
       if (deps.now) purgeDeps.now = deps.now;

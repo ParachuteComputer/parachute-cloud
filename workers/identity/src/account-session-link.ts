@@ -39,8 +39,9 @@
  * year-long app keys), so a session adds no reach; and the owner already holds a token tool. A NIP-98 header here is
  * a 401 (no bearer).
  *
- * The link is built on ISSUER and `next` is checked against ISSUER's origin. The personal door sets
- * APP_ORIGIN = ISSUER, so `/oauth/authorize` is served right there; a door with a separate app origin would need
+ * The link opens on ISSUER, or on the door's public name when it was asked for there (T-1137); an absolute `next` is
+ * checked against ISSUER's origin. The personal door sets APP_ORIGIN = ISSUER, so `/oauth/authorize` is served right
+ * there; a door with a separate app origin would need
  * the one-pass redirect (oauth-authorize.ts) to find this session, which it can't (cookies are host-only).
  *
  * What a session born from the link can do: everything any session can (it is the same `sessions` row the verify
@@ -56,7 +57,7 @@ import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { safeNext } from "./auth-handlers.ts";
 import { createSessionLink } from "./magic-links.ts";
 import { findPubkeyUser, placeholderAddress } from "./nostr-auth.ts";
-import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
+import { jsonResponse, type OAuthDeps, resolveBoundOrigins } from "./oauth-shared.ts";
 import { checkAndBumpSessionLink } from "./rate-limit.ts";
 
 const err = (status: number, error: string, message: string, headers: Record<string, string> = {}) =>
@@ -165,6 +166,16 @@ export async function handleAccountSessionLink(db: D1Database, req: Request, dep
   if (safeNext(next, deps) !== next) {
     return err(400, "invalid_next", "next must be a path on this door (or a URL on its origin)");
   }
+  // The link opens on the origin the owner asked on when that is one of this door's own names (T-1137): a door with a
+  // PUBLIC_DOMAIN answers at its workers.dev issuer and at that name, and the app checks that the link is on the door
+  // it was given. The session cookie is host-only, so the whole browser hop stays on that origin: `next` must then
+  // be a path (an absolute URL names the issuer, where the cookie would not be). From req.url, never a header.
+  const issuerOrigin = new URL(deps.issuer).origin;
+  const asked = new URL(req.url).origin;
+  const linkOrigin = asked !== issuerOrigin && resolveBoundOrigins(deps).includes(asked) ? asked : issuerOrigin;
+  if (linkOrigin !== issuerOrigin && !next.startsWith("/")) {
+    return err(400, "invalid_next", `next must be a path on this door when the link opens on ${linkOrigin}`);
+  }
 
   const now = deps.now?.() ?? new Date();
   const fence = await checkAndBumpSessionLink(deps.rateLimiter, auth.accountId, now);
@@ -180,7 +191,7 @@ export async function handleAccountSessionLink(db: D1Database, req: Request, dep
   const { rawToken, expiresAt } = await createSessionLink(db, auth.user, next, now, audit);
   console.log(`event=session_link_minted user=${auth.accountId} next=${label} expires_at=${expiresAt}`);
 
-  // The issuer's own origin: on a single-owner door ISSUER == APP_ORIGIN, and `/oauth/authorize` is served there.
-  const url = `${deps.issuer.replace(/\/$/, "")}/auth/verify?token=${encodeURIComponent(rawToken)}`;
+  // On a single-owner door ISSUER == APP_ORIGIN, and `/oauth/authorize` is served on the issuer and on every bound name.
+  const url = `${linkOrigin}/auth/verify?token=${encodeURIComponent(rawToken)}`;
   return jsonResponse({ url, expires_at: expiresAt, next }, 200, { "cache-control": "no-store" });
 }

@@ -1125,13 +1125,17 @@ export function renderSignup(opts: {
 }): string {
   const { csrfToken, error, email, showPassword } = opts;
   const pricing =
-    opts.billingMode === "paid" ? `From $1/mo · ${TRIAL_LENGTH_COPY} free · no card to start` : OPEN_BETA_SHORT;
+    opts.billingMode === "paid"
+      ? `From $1/mo · ${TRIAL_LENGTH_COPY} free · no card to start`
+      : opts.billingMode === "off"
+        ? ""
+        : OPEN_BETA_SHORT;
   return page(
     "Create your account — Parachute",
     `<h1>Create your account</h1>
      <div class="lead" data-testid="signup-context">
        <p style="margin:.2rem 0 .5rem">A private vault your AI can read and write — your notes, and everything you want it to remember, in one place you own.</p>
-       <p class="pricepill" data-testid="signup-pricing">${esc(pricing)}</p>
+       ${pricing ? `<p class="pricepill" data-testid="signup-pricing">${esc(pricing)}</p>` : ""}
      </div>
      <div class="card">
        ${magicForm(csrfToken, email, "Email me a sign-in link", showPassword ? undefined : error)}
@@ -1630,8 +1634,10 @@ export interface ConsoleProps {
    * The money switch (billing-config.ts). Unset = open_beta. In open beta the
    * plan line reads the beta, the plan cards / tier picker / promo box are
    * replaced by the one money story, and no trial clock or Upgrade renders.
+   * In "off" (a personal door: oauth-shared.ts billingModeOf folds its open
+   * beta to "off"), billing stays hidden and Cloud's open-beta story is not shown.
    * console.ts also passes `plan` through livePlan, so `expired` never reaches
-   * this view in open beta.
+   * this view in open beta or off mode.
    */
   billingMode?: BillingMode;
   /**
@@ -2477,8 +2483,10 @@ export function renderConsole(props: ConsoleProps): string {
     trial,
     subscriberPortal,
   } = props;
-  const mode: BillingMode = props.billingMode === "paid" ? "paid" : "open_beta";
+  // console.ts passes billingModeOf(deps), which already folds a personal door's open beta to "off".
+  const mode: BillingMode = props.billingMode ?? "open_beta";
   const openBeta = mode === "open_beta";
+  const billingOff = mode === "off";
   // Plan display. The across-vaults usage total (latest rollup rows) rides the
   // plan line. The plan-line TEXT depends on state: a trial user gets the
   // "you're trying <Tier> — N days left" banner (trial.tierLabel from
@@ -2496,7 +2504,7 @@ export function renderConsole(props: ConsoleProps): string {
       ? ` <span data-testid="usage-total">&middot; Using ${esc(formatUsageBytes(totalUsedBytes))}</span>`
       : "";
   const manageBillingHtml =
-    isPaidTier(plan) && hasBillingAccount && (openBeta ? subscriberPortal === true : billingConfigured)
+    isPaidTier(plan) && hasBillingAccount && (openBeta ? subscriberPortal === true : !billingOff && billingConfigured)
       ? ` <form class="inline" method="post" action="/billing/portal" data-testid="manage-billing">
            <input type="hidden" name="__csrf" value="${esc(csrfToken)}">
            <span style="opacity:.75">&middot;</span> <button class="linkbtn" type="submit">Manage billing</button>
@@ -2514,7 +2522,7 @@ export function renderConsole(props: ConsoleProps): string {
   // cards) when trialing, else the plan's spec line.
   const limitHolder = { plan, pendingPlan: props.pendingPlan ?? null, vaultLimitOverride: props.vaultLimitOverride ?? null };
   const planLead =
-    !openBeta && plan === "trial" && trial
+    !openBeta && !billingOff && plan === "trial" && trial
       ? `<span data-testid="trial-banner">${esc(trialBannerLine(trial.tierLabel, trial.isDefault, trial.daysLeft))}</span> <a href="#plans" data-testid="change-plan">Change plan</a>`
       : // the account's own limit (the create gates' number), so a pre-beta Entry plan reads the beta's 5, not 1 (T-629)
         esc(planLine(plan, mode, vaultLimitFor(limitHolder, mode, props.door), liftedByBeta(limitHolder, mode, props.door)));
@@ -2527,7 +2535,7 @@ export function renderConsole(props: ConsoleProps): string {
        <h2 style="margin:0 0 .4rem;font-size:var(--fs-body)">Plan</h2>
        <p class="muted" data-testid="open-beta-story" style="margin:0">${esc(OPEN_BETA_LONG)}</p>
      </section>`
-    : canCheckout === true
+    : !billingOff && canCheckout === true
       ? renderPlanCards({
           csrfToken,
           plan,
@@ -2541,7 +2549,7 @@ export function renderConsole(props: ConsoleProps): string {
   // A quiet disclosure under the plan line: present for launch codes, invisible
   // noise otherwise. Inline styles undo the details/input defaults.
   const promoHtml =
-    canCheckout && !openBeta
+    canCheckout && !openBeta && !billingOff
       ? `<details data-testid="promo-code" style="margin:-.9rem 0 1.2rem;border-top:0;padding-top:0;font-size:var(--fs-small)">
        <summary class="muted" style="font-weight:500">Have a code?</summary>
        <form method="post" action="/console/promo" style="display:flex;gap:.5rem;align-items:center;margin-top:.45rem;max-width:22rem">

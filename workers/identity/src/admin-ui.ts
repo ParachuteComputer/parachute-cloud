@@ -11,7 +11,6 @@ import { esc, page } from "./ui.ts";
 import { CHECKLIST_ITEMS } from "./checklist.ts";
 import {
   type BillingMode,
-  OPEN_BETA_LABEL,
   PLAN_SPECS,
   type PlanId,
   coercePlanId,
@@ -66,12 +65,13 @@ export function adminHeader(title: string, active: "overview" | "growth" | "user
 /**
  * The plan name an operator reads, under the money switch. Same as
  * {@link planLabel} (a stored `trial` reads "Open beta" in open beta, paid
- * tiers keep their names), except that an `expired` row in open beta also says
- * what is stored: it LIVES as the beta, but the lift has not reached it yet,
+ * tiers keep their names), except that an `expired` row in any mode but paid
+ * also says what is stored: it LIVES as the beta (or "Personal" with billing
+ * off), but the lift has not reached it yet,
  * and the operator should be able to see that.
  */
 export function adminPlanLabel(plan: PlanId, mode: BillingMode): string {
-  if (mode === "open_beta" && plan === "expired") return `${OPEN_BETA_LABEL} (stored as expired)`;
+  if (mode !== "paid" && plan === "expired") return `${planLabel(plan, mode)} (stored as expired)`;
   return planLabel(plan, mode);
 }
 

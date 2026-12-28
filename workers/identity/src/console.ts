@@ -105,6 +105,7 @@ import {
   restoreAtCapMessage,
   trialTierChosenMessage,
   vaultCapMessage,
+  BILLING_OFF_MESSAGE,
   OPEN_BETA_LONG,
   isExistingSubscriber,
 } from "./plans.ts";
@@ -737,10 +738,11 @@ export async function handleConsoleGet(db: D1Database, req: Request, deps: OAuth
           : params.get("checkout_canceled")
             ? "Checkout canceled — nothing changed."
             : undefined;
-  const error =
+  const rawError =
     BILLING_ERRORS[params.get("billing_err") ?? ""] ??
     PROMO_ERRORS[params.get("promo_err") ?? ""] ??
     PLAN_ERRORS[params.get("plan_err") ?? ""];
+  const error = rawError === OPEN_BETA_LONG && billingModeOf(deps) === "off" ? BILLING_OFF_MESSAGE : rawError;
   return renderConsoleFor(db, req, deps, user, { notice, error });
 }
 

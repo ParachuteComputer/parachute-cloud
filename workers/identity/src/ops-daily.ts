@@ -54,7 +54,7 @@
  *
  * NO PERSONAL DATA: counts only — no email, no vault name, no IP.
  */
-import { type BillingMode, billingMode } from "./billing-config.ts";
+import type { BillingMode } from "./billing-config.ts";
 import type { EmailSender } from "./email.ts";
 import type { Env } from "./env.ts";
 import { type NotifyResult, notifyOperators, raiseOpsAlert } from "./ops-alerts.ts";
@@ -62,7 +62,7 @@ import { loadHealthData, pruneHealthCounters } from "./health-counters.ts";
 import { buildHealthReport, type HealthReport } from "./health-report.ts";
 import { pruneOpsCounters, sumOpsCounter } from "./ops-counters.ts";
 import { sha256Hex, timingSafeEqualString } from "./crypto.ts";
-import { billingModeOf, type OAuthDeps } from "./oauth-shared.ts";
+import { billingModeOf, depsForEnv, type OAuthDeps } from "./oauth-shared.ts";
 import { countStaleSnapshots, runSnapshotSweep, type SnapshotSweepSummary, staleSnapshotVaults } from "./snapshots.ts";
 
 /** 24 h / 10 min — the health runs a full day should contain. */
@@ -274,7 +274,7 @@ export async function runDailyLine(
   const now = opts.now ?? new Date();
   const day = opts.day ?? previousUtcDay(now);
   const environment = env.ENVIRONMENT ?? "unknown";
-  const stats = await collectDailyStats(env.DB, day, environment, { now, billingMode: billingMode(env) });
+  const stats = await collectDailyStats(env.DB, day, environment, { now, billingMode: billingModeOf(depsForEnv(env)) });
   // The health report (T-411) for the same day. Its own failure domain: a
   // broken report leaves the rest of the line intact (and says so).
   let health: HealthReport | null = null;

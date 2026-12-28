@@ -9,7 +9,15 @@
  * `/account/setup`, hub#748) in a follow-up.
  */
 import type { AccountCapabilities, AccountPlanSummary, ParachuteAccountDescriptor } from "@openparachute/door-contract";
-import { type OAuthDeps, billingModeOf, frontDoorOrigin, jsonResponse, vaultAdvertisedUrl } from "./oauth-shared.ts";
+import {
+  type OAuthDeps,
+  billingModeOf,
+  doorOf,
+  frontDoorOrigin,
+  jsonResponse,
+  resolveBoundOrigins,
+  vaultAdvertisedUrl,
+} from "./oauth-shared.ts";
 import {
   type BillingMode,
   OPEN_BETA_LONG,
@@ -113,9 +121,54 @@ export interface CloudAccountCapabilities extends AccountCapabilities {
   published_view: boolean;
 }
 
+/**
+ * Normalize a candidate bound origin to its exact serialized `https:` origin
+ * (no trailing slash, no userinfo, no path/query/hash). Returns `null` for
+ * blank, malformed, non-HTTPS, opaque (`"null"`), or userinfo-bearing values.
+ */
+function normalizeHttpsOrigin(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || parsed.origin === "null") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The exact serialized `https:` origins bound to this issuer, deduped with the
+ * issuer first — a personal door's own names (its workers.dev issuer and its
+ * PUBLIC_DOMAIN), so an app that was given either can tell they are one door.
+ * Omitted (`undefined`) when no valid additional bound origin exists beyond
+ * `deps.issuer`, and always on hosted Parachute Cloud, whose descriptor stays
+ * byte for byte what it was (T-1137).
+ */
+function advertisedBoundOrigins(deps: OAuthDeps): string[] | undefined {
+  if (doorOf(deps) !== "personal") return undefined;
+  const issuerOrigin = normalizeHttpsOrigin(deps.issuer);
+  const origins = new Set<string>();
+  if (issuerOrigin) origins.add(issuerOrigin);
+  let hasExtra = false;
+  for (const raw of resolveBoundOrigins(deps)) {
+    const origin = normalizeHttpsOrigin(raw);
+    if (!origin) continue;
+    origins.add(origin);
+    if (origin !== issuerOrigin) hasExtra = true;
+  }
+  return hasExtra ? [...origins] : undefined;
+}
+
+/** The contract's descriptor, plus `bound_origins` until `@openparachute/door-contract` types it. */
+type AccountDescriptorBody = ParachuteAccountDescriptor & { bound_origins?: string[] } & CloudMoneyFields;
+
 export function accountDescriptor(deps: OAuthDeps): Response {
   const iss = deps.issuer;
   const mode = billingModeOf(deps);
+  const boundOrigins = advertisedBoundOrigins(deps);
   const capabilities: CloudAccountCapabilities = {
     vault_create: true,
     vault_rename: false,
@@ -124,15 +177,25 @@ export function accountDescriptor(deps: OAuthDeps): Response {
     connections: true,
     published_view: true,
   };
-  const body: ParachuteAccountDescriptor & CloudMoneyFields = {
+  const body: AccountDescriptorBody = {
     issuer: iss,
+    // "cloud" on a personal door too (T-1137). Released apps (0.9.1) take any other word for a box: every device then
+    // registers under one name, so signing in on a second signs out the first, and New vault refuses and Sharing
+    // calls tools only a box has. It becomes "personal" when the apps in use know that word and door-contract types it.
     door: "cloud",
+    ...(boundOrigins ? { bound_origins: boundOrigins } : {}),
     account_endpoint: `${iss}/account`,
     // `/login` is the ceremony page that carries magic-link + password + `next`
     // support; the app never hops there for magic_link (it posts /auth/magic
     // in-app), but the field must be honest for any client that does.
+    // On personal doors (`OWNER_PUBKEY` set), `door-gate.ts` / `auth-handlers.ts`
+    // refuse magic links for both owners and guests (owners use NIP-98; guests
+    // use a trusted door's sign-in statement or NIP-98). Keep `auth` unchanged
+    // here until `@openparachute/door-contract` defines personal-door `auth.methods`.
     auth: { methods: ["magic_link"], signin_path: "/login" },
-    signup_path: "/signup",
+    // Absent = no self-serve sign-up (door-contract): a personal door's gate makes no account but its owner's and
+    // an invited guest's (door-gate.ts).
+    ...(doorOf(deps) === "personal" ? {} : { signup_path: "/signup" }),
     // `app_client_id` is deliberately NOT advertised here (hub-parity P3,
     // Q-approved C4-C5 §7.6): the hosted flow never OAuths its home door. The
     // APP_CLIENT_ID constant stays exported below — the C5 seeded client and

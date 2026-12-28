@@ -146,9 +146,15 @@ export function doorOf(deps: { ownerPubkey?: string }): "cloud" | "personal" {
   return deps.ownerPubkey ? "personal" : "cloud";
 }
 
-/** The deps' money switch — unset is open_beta, like BILLING_MODE itself. */
-export function billingModeOf(deps: { billingMode?: BillingMode }): BillingMode {
-  return deps.billingMode === "paid" ? "paid" : "open_beta";
+/**
+ * The deps' money switch. "paid" is "paid" on either door. Anything
+ * else is "off" on a personal door and "open_beta" on Parachute Cloud (T-1137): a single-owner door never runs Cloud's
+ * open beta (configs rendered before "off" existed said "open_beta" only to keep billing dormant), and Cloud has no
+ * "off" (it would drop T-629's beta ceiling and hide subscribers' Manage billing), so there it reads as the beta.
+ */
+export function billingModeOf(deps: { billingMode?: BillingMode; ownerPubkey?: string }): BillingMode {
+  if (deps.billingMode === "paid") return "paid";
+  return doorOf(deps) === "personal" ? "off" : "open_beta";
 }
 
 /**
@@ -232,8 +238,9 @@ export function resolveAppOrigin(env: Env): string {
  * member; `raw` (the comma-separated `BOUND_ORIGINS` env var) contributes any
  * additional origins. Each `raw` entry is trimmed, has trailing slashes dropped,
  * and is canonicalized to a bare origin via `URL(...).origin` (so it matches what
- * `isSameOriginRequest` compares the request's Origin against); blank and
- * unparseable entries are skipped rather than poisoning the set, and a repeat of
+ * `isSameOriginRequest` compares the request's Origin against); blank,
+ * unparseable and not-an-origin entries (non-https, userinfo, a path, query or
+ * fragment; T-1137) are skipped rather than poisoning the set, and a repeat of
  * `issuer` is deduped. UNSET/empty `raw` ⇒ returns exactly `[issuer]` — the
  * pre-P0.5 behavior, byte-for-byte. Widening this set never weakens the CSRF
  * check (a separate conjunct at every gate) — it only adds origins that a POST's
@@ -245,7 +252,13 @@ export function parseBoundOrigins(issuer: string, raw: string | undefined): read
     const trimmed = part.trim().replace(/\/+$/, "");
     if (!trimmed) continue;
     try {
-      origins.add(new URL(trimmed).origin);
+      const parsed = new URL(trimmed);
+      // An entry must BE an origin (T-1137): https (plain http only for a loopback dev host), no userinfo, no path,
+      // query or fragment. Anything else is skipped like a malformed entry, never coerced to its origin.
+      const loopback = parsed.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+      if (parsed.protocol !== "https:" && !loopback) continue;
+      if (parsed.username || parsed.password || parsed.pathname !== "/" || trimmed.includes("?") || trimmed.includes("#")) continue;
+      origins.add(parsed.origin);
     } catch {
       // A malformed entry is ignored — never poison the whole accept-set.
     }
@@ -262,6 +275,9 @@ export function parseBoundOrigins(issuer: string, raw: string | undefined): read
  */
 export function depsForEnv(env: Env): OAuthDeps {
   const issuer = env.ISSUER.replace(/\/$/, "");
+  const ownerPubkey = parseOwnerPubkey(env.OWNER_PUBKEY);
+  // Folded for a personal door the same way every reader folds it (billingModeOf).
+  const effectiveBillingMode = billingModeOf({ billingMode: billingMode(env), ...(ownerPubkey ? { ownerPubkey } : {}) });
   return {
     issuer,
     vaultBaseDomain: env.VAULT_BASE_DOMAIN,
@@ -282,24 +298,24 @@ export function depsForEnv(env: Env): OAuthDeps {
     boundOrigins: () => parseBoundOrigins(issuer, env.BOUND_ORIGINS),
     exposeDevLinks: isDevExposureEnv(env.ENVIRONMENT),
     rateLimiter: env.RATE_LIMITER,
-    billingMode: billingMode(env),
+    billingMode: effectiveBillingMode,
     // Open beta keeps Stripe dormant even with the keys present: the console +
     // /account/summary read this, so "configured" means "configured AND on".
     // (The webhook reads billingConfig directly — it keeps reconciling.)
-    billingConfigured: billingMode(env) === "paid" && billingConfig(env) !== null,
+    billingConfigured: effectiveBillingMode === "paid" && billingConfig(env) !== null,
     mockBillingEnabled: mockBillingEnabled(env),
     // Service binding when bound (staging — workers.dev origins aren't valid
     // subrequest targets); else the handlers fall back to global fetch.
     ...(env.VAULT_SERVICE ? { vaultFetch: env.VAULT_SERVICE.fetch.bind(env.VAULT_SERVICE) } : {}),
     // Only over the binding: a plain fetch to the public origin would go out through the zone, not to the vault worker.
     ...(env.VAULT_SERVICE && env.VAULT_PUBLIC_ORIGIN ? { vaultHopOrigin: env.VAULT_PUBLIC_ORIGIN } : {}),
-    ...(parseOwnerPubkey(env.OWNER_PUBKEY) ? { ownerPubkey: parseOwnerPubkey(env.OWNER_PUBKEY)! } : {}),
-    ...(parseOwnerPubkey(env.OWNER_PUBKEY) && parseAdminPubkeys(env.ADMIN_PUBKEYS).length ? { adminPubkeys: parseAdminPubkeys(env.ADMIN_PUBKEYS) } : {}),
-    ...(parseOwnerPubkey(env.OWNER_PUBKEY) && PAID_PLAN_IDS.includes(env.OWNER_PLAN ?? "") ? { ownerPlan: env.OWNER_PLAN as PaidPlanId } : {}),
-    ...(parseOwnerPubkey(env.OWNER_PUBKEY) && parseTrustedIssuers(env.TRUSTED_ISSUERS, isDevExposureEnv(env.ENVIRONMENT), issuer).length
+    ...(ownerPubkey ? { ownerPubkey } : {}),
+    ...(ownerPubkey && parseAdminPubkeys(env.ADMIN_PUBKEYS).length ? { adminPubkeys: parseAdminPubkeys(env.ADMIN_PUBKEYS) } : {}),
+    ...(ownerPubkey && PAID_PLAN_IDS.includes(env.OWNER_PLAN ?? "") ? { ownerPlan: env.OWNER_PLAN as PaidPlanId } : {}),
+    ...(ownerPubkey && parseTrustedIssuers(env.TRUSTED_ISSUERS, isDevExposureEnv(env.ENVIRONMENT), issuer).length
       ? { trustedIssuers: parseTrustedIssuers(env.TRUSTED_ISSUERS, isDevExposureEnv(env.ENVIRONMENT), issuer) }
       : {}),
-    ...(!parseOwnerPubkey(env.OWNER_PUBKEY) && env.CROSS_DOOR === "on" ? { crossDoor: true } : {}),
+    ...(!ownerPubkey && env.CROSS_DOOR === "on" ? { crossDoor: true } : {}),
     docs: accountDocs(env),
     // Double-gated like TEST_JWKS: only the test environment takes the seam, whatever is bound.
     ...(env.DOOR_FETCH && env.ENVIRONMENT === "test" ? { doorFetch: env.DOOR_FETCH.fetch.bind(env.DOOR_FETCH) } : {}),
