@@ -377,7 +377,12 @@ describe("REST enforcement for paths: [\"food/\"]", () => {
     // Search, query, list, brief, landing, vault-info, types, and writers never leak outside records or counts.
     expect(await listIds(`/notes?search=${HIDDEN}`)).toEqual([]);
     expect(await listIds("/notes?path_prefix=other/")).toEqual([]);
-    expect(await listIds(`/notes?ids=${w.hidden.map(([, id]) => id).join(",")}`)).toEqual([]);
+    for (const [label, id] of w.hidden) {
+      expect((await rest(w.v, k, `/notes?id=${id}`)).status, `query ?id= ${label}`).toBe(404);
+    }
+    expect((await rest(w.v, k, `/notes?id=${w.inside}`)).status).toBe(200);
+    // `?ids=` is not a REST filter param; ignored, it still returns only the visible in-folder records.
+    expect(await listIds(`/notes?ids=${w.hidden.map(([, id]) => id).join(",")}`)).toEqual([...w.visibleIds, placedBody.id].sort());
     expect(await listIds("/notes?search=soup")).toEqual([w.inside]);
 
     const expectedCount = w.visibleIds.length + 1; // + placed note
@@ -397,7 +402,7 @@ describe("REST enforcement for paths: [\"food/\"]", () => {
     expect(typesBody.find((t) => t.name === "recipe")?.count).toBe(expectedCount);
     expect(JSON.stringify(typesBody)).not.toContain("journal");
 
-    const brief: any = await (await rest(w.v, k, "")).json();
+    const brief: any = await (await rest(w.v, k, "?format=json")).json();
     expect(brief.auth.scoped_paths).toEqual(["food/"]);
     expect(brief.auth.reach).toContain("food/");
 
