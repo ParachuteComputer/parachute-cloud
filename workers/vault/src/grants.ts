@@ -97,6 +97,8 @@ export function grantInForce(store: Store, id: string, keyName: string | null | 
   // The grant is this key's (identity names it after the key and signs the key's name into the token): one filed for
   // another key under this id never opens to it.
   if (!g || grantState(g) !== "in_force" || g.grantee !== `key:${keyName ?? ""}`) return null;
+  // Fail closed if a stored grant carries folder paths this door does not enforce yet.
+  if (grantReach(g).paths !== null) return null;
   return g;
 }
 
@@ -114,8 +116,6 @@ export function narrowToGrant(auth: AuthResult, store: Store, vaultName: string)
   const g = grantInForce(store, auth.grant, auth.keyName);
   if (!g) return { error: grantEnded() };
   const reach = grantReach(g);
-  // Fail closed if a stored grant ever carries folder paths this door does not enforce yet.
-  if (reach.paths !== null) return { error: grantEnded() };
   const levels = reach.write ? ["read", "write"] : ["read"];
   const scopes = auth.scopes.filter((s) => levels.some((l) => s === `vault:${vaultName}:${l}`));
   return { ...auth, scopes, permission: reach.write && auth.permission === "full" ? "full" : "read", scoped_tags: reach.types };

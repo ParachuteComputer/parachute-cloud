@@ -10,7 +10,7 @@ This note covers moving `parachute-cloud` `door/0.9` from `parachute-core` `505c
 - `deploy/personal/deploy.sh` (`schema-guard.sh`) will see target schema `35` on an already-upgraded door, so no `--confirm-schema-upgrade` prompt or forced pre-upgrade export is expected.
 - Two additive, unnumbered SQLite changes exist in core:
   - `types.max_versions INTEGER` (`ensureTypeHistoryCap` in `packages/vault/core/src/schema.ts`), checked by `unnumberedStepsDone`. It runs once on first open after upgrade. **Not one-way**: `505ce9f3` ignores the column (`loadSchemaConfig` selects only `name, fields, parents, origin`). Rolling back leaves vaults openable, and per-type history caps stop being enforced until going forward again.
-  - `grants.paths TEXT` (`ensureGrantsTable` in `packages/vault/core/src/grants.ts`), added lazily when the `grants` table is created or written. **Not one-way for Cloud** because `workers/vault/src/grants.ts` refuses to file `paths` (`400`) and fails closed (`grantEnded`) if any stored grant row has `paths !== null`. If a grant row ever held `paths`, rolling back to `505ce9f3` would ignore that column and widen the grant.
+  - `grants.paths TEXT` (`ensureGrantsTable` in `packages/vault/core/src/grants.ts`), added lazily when the `grants` table is created or written. **Not one-way for Cloud** because `workers/vault/src/grants.ts` refuses to file `paths` (`400`) and `grantInForce` fails closed (`null`) if any stored grant row has `paths !== null` (covering REST, MCP, live subscriptions, attachment tickets, and staged uploads). If a grant row ever held `paths`, rolling back to `505ce9f3` would ignore that column and widen the grant.
 
 ## New env or config
 
@@ -52,7 +52,7 @@ This note covers moving `parachute-cloud` `door/0.9` from `parachute-core` `505c
 - `workers/vault/src/cloud-scope.ts`: pass `null` as the new required `scoped_paths` 3rd argument to `expandTokenTagScopeNow`.
 - `workers/vault/src/live/subscribe.ts` and `workers/vault/src/vault-do.ts`: pass `scopedPaths: null` to `prepareLiveSubscription`.
 - `workers/vault/src/mcp.ts`: pass `scopedPaths: null` to `applyTagScopeWrappers`.
-- `workers/vault/src/grants.ts` and `workers/vault/test/typed-keys.test.ts`: refuse `paths` in `PUT /api/grants/:id` (`400`) and fail closed (`grantEnded`) in `narrowToGrant` if a stored grant has `paths !== null`, with a regression test covering both.
+- `workers/vault/src/grants.ts` and `workers/vault/test/typed-keys.test.ts`: refuse `paths` in `PUT /api/grants/:id` (`400`) and fail closed in `grantInForce` if a stored grant has `paths !== null` (so REST, MCP, live subscriptions, attachment tickets, and staged uploads all fail closed), with regression tests covering REST, live WebSocket, and upload/download tickets.
 - `workers/vault/test/mcp-skills.test.ts`: drop removed `markTypes` import/call (built-in `parachute/skill` already lives in `types` from schema 34) and add `theme-and-looks.md` and `change-your-frame.md` to the expected `pages-and-applets` resource list.
 - `workers/vault/test/engine-upgrade.test.ts`: assert the additive `types.max_versions INTEGER` column on `types` and compare the rest of the DDL byte-for-byte against `ROLLBACK_ENGINE_DDL` (`0b4905b9`).
 - `package.json`: bump `0.0.8-rc.321` -> `0.0.8-rc.322`.

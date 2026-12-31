@@ -851,6 +851,11 @@ describe("the engine's applet_manifest warning (core #180) and a typed key", () 
 });
 
 describe("folder-scoped grants (paths) fail closed until Cloud supports them", () => {
+  const setGrantPaths = (v: string, id: string, paths: string[]) =>
+    runInDurableObject<DurableObject, void>(env.VAULT.get(env.VAULT.idFromName(v)), (inst: any) => {
+      inst.ctx.storage.sql.exec("UPDATE grants SET paths = ? WHERE id = ?", JSON.stringify(paths), id);
+    });
+
   it("refuses PUT /api/grants with paths and rejects any stored grant row carrying paths", async () => {
     const { v, r1 } = await world("tkpaths");
     const put = await op(v, "/api/grants/folder-key", {
@@ -862,15 +867,69 @@ describe("folder-scoped grants (paths) fail closed until Cloud supports them", (
     expect(((await put.json()) as any).error).toBe("invalid_statement");
     expect((await op(v, "/api/grants/folder-key")).status).toBe(404);
 
-    // If a grant row with paths already exists in storage, narrowToGrant refuses tokens under it instead of widening them.
+    // If a grant row with paths already exists in storage, grantInForce refuses tokens under it instead of widening them.
     await fileGrant(v, "stored-paths", { recipe: ALL });
-    await runInDurableObject<DurableObject, void>(env.VAULT.get(env.VAULT.idFromName(v)), (inst: any) => {
-      inst.ctx.storage.sql.exec("UPDATE grants SET paths = ? WHERE id = ?", JSON.stringify(["food/"]), "stored-paths");
-    });
+    await setGrantPaths(v, "stored-paths", ["food/"]);
     const k = await typedKey(v, "stored-paths");
     const res = await rest(v, k, `/notes/${r1}`);
     expect(res.status, await res.clone().text()).toBe(401);
     expect(((await res.json()) as any).error).toBe("grant_ended");
+  });
+
+  it("closes live subscriptions and refuses outstanding attachment tickets once a stored grant gains paths", async () => {
+    const { v, r1 } = await world("tkpathslive");
+    await fileGrant(v, "live-paths", { recipe: ALL });
+    const k = await typedKey(v, "live-paths");
+
+    // Mint an upload ticket and open a live WebSocket before the grant gains paths.
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    const upMint = await tool(v, k, "request-attachment-upload", { note: r1, filename: "soup.png", mime_type: "image/png", size_bytes: bytes.length });
+    expect(upMint.ok, upMint.text).toBe(true);
+    const upPath = new URL(upMint.out.url).pathname;
+
+    // Also upload one file first so we can mint an outstanding download ticket while the grant is still clean.
+    const okUpMint = await tool(v, k, "request-attachment-upload", { note: r1, filename: "kept.png", mime_type: "image/png", size_bytes: bytes.length });
+    expect(okUpMint.ok, okUpMint.text).toBe(true);
+    const okUp = await SELF.fetch(`https://vault.test${new URL(okUpMint.out.url).pathname}`, {
+      method: "PUT",
+      headers: { "content-type": "image/png", "content-length": String(bytes.length) },
+      body: bytes,
+    });
+    expect(okUp.status).toBe(201);
+    const attachmentId = ((await okUp.json()) as any).id ?? ((await (await op(v, `/api/notes/${r1}?include_attachments=true`)).json()) as any).attachments?.[0]?.id;
+    const downMint = await tool(v, k, "request-attachment-download", { attachment_id: attachmentId });
+    expect(downMint.ok, downMint.text).toBe(true);
+    const downPath = new URL(downMint.out.url).pathname;
+
+    const wsRes = await SELF.fetch(`${base(v)}/api/subscribe`, { headers: { Upgrade: "websocket" } });
+    const ws = wsRes.webSocket!;
+    ws.accept();
+    const frames: any[] = [];
+    let closeCode: number | null = null;
+    ws.addEventListener("message", (e: any) => frames.push(JSON.parse(e.data)));
+    ws.addEventListener("close", (e: any) => { closeCode = e.code; });
+    ws.send(JSON.stringify({ type: "auth", token: k }));
+    for (let i = 0; i < 100 && !frames.some((f) => f.type === "snapshot" && f.done); i++) await new Promise((r) => setTimeout(r, 50));
+    expect(frames.some((f) => f.type === "snapshot" && f.done)).toBe(true);
+
+    // Mutate the stored grant directly to add folder paths.
+    await setGrantPaths(v, "live-paths", ["food/"]);
+
+    // A matching recipe outside food/ must close the live socket and never be delivered.
+    await createNote(v, { path: "other/secret-soup", content: "outside permitted folder", tags: ["recipe"] });
+    for (let i = 0; i < 100 && closeCode === null; i++) await new Promise((r) => setTimeout(r, 50));
+    expect(closeCode).toBe(4401);
+    expect(JSON.stringify(frames)).not.toContain("outside permitted folder");
+
+    // Both outstanding attachment tickets must fail closed instead of spending.
+    const upSpend = await SELF.fetch(`https://vault.test${upPath}`, {
+      method: "PUT",
+      headers: { "content-type": "image/png", "content-length": String(bytes.length) },
+      body: bytes,
+    });
+    expect(upSpend.status).toBe(404);
+    const downSpend = await SELF.fetch(`https://vault.test${downPath}`);
+    expect(downSpend.status).toBe(404);
   });
 });
 
