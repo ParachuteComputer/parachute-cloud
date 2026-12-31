@@ -32,7 +32,7 @@
  */
 import { requireAccount } from "./account-api.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
-import { appKeyRow, appKeyRows, MULTI_VAULT_KEY_VAULT, revokeAppKey, typesOf, vaultAdminCredential, withAnyOrigin } from "./account-keys.ts";
+import { appKeyRow, appKeyRows, MULTI_VAULT_KEY_VAULT, pathsOf, revokeAppKey, typesOf, vaultAdminCredential, withAnyOrigin } from "./account-keys.ts";
 import { disconnectVaultClient, listVaultConnections } from "./oauth-connections.ts";
 import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
 import { ACCESS_TOKEN_TTL_SECONDS } from "./tokens.ts";
@@ -89,6 +89,7 @@ export async function vaultGrantRows(db: D1Database, userId: string, vault: stri
     .map(({ r, level }) => {
       const verbs = level === "write" ? VERBS_WRITE : VERBS_READ;
       const types = typesOf(r) ?? ["*"];
+      const paths = pathsOf(r);
       return {
         id: r.name,
         origin: "door" as const,
@@ -97,6 +98,7 @@ export async function vaultGrantRows(db: D1Database, userId: string, vault: stri
         grantee: null,
         by: "signer" as const,
         types: Object.fromEntries(types.map((t) => [t, verbs])),
+        ...(paths?.length ? { paths } : {}),
         deny: [] as string[],
         expires_at: r.expires_at,
         event: null,

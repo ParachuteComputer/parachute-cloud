@@ -70,10 +70,11 @@ export interface WsAttachment {
   actor: string | null;
   via: string | null;
   clientId: string | null;
-  /** A typed key's grant id and key name (T-476), and the types it is held to: a rehydrated socket keeps its scope. */
+  /** A typed key's grant id and key name (T-476), and the types and folders it is held to: a rehydrated socket keeps its scope. */
   grant?: string | null;
   keyName?: string | null;
   scoped?: string[] | null;
+  scopedPaths?: string[] | null;
   /** T-641 C3: `permissions.skills_pin` frozen for this socket across hibernation & re-auth. */
   skillsPin?: string | null;
   /** epoch ms the socket was accepted (the pending-auth deadline base). */
@@ -123,6 +124,14 @@ export function parseAttachment(raw: unknown): WsAttachment | null {
   if (a.state !== "pending" && a.state !== "ready") return null;
   if (typeof a.q !== "string") return null;
   if (typeof a.connectedAt !== "number") return null;
+  if (
+    "scopedPaths" in a &&
+    a.scopedPaths !== undefined &&
+    a.scopedPaths !== null &&
+    (!Array.isArray(a.scopedPaths) || a.scopedPaths.some((p) => typeof p !== "string"))
+  ) {
+    return null;
+  }
   return a as unknown as WsAttachment;
 }
 

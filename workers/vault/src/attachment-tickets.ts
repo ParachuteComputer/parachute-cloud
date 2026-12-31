@@ -22,7 +22,10 @@
  * placement exactly: the ticket IS the credential, and a bearer-less
  * `curl` must be able to spend it.
  */
+import { getGrant, grantState } from "@openparachute/core/src/grants.js";
+import { getNote } from "@openparachute/core/src/notes.js";
 import { noteVisibleWithSkillsPin } from "@openparachute/core/src/rest/scope.js";
+import { transaction } from "@openparachute/core/src/txn.js";
 import { isTagScoped, tagScopeFor } from "./cloud-scope.js";
 import { noteIdHiddenBySkillsPin } from "@openparachute/core/src/skills-rev.js";
 import type {
@@ -51,8 +54,8 @@ import {
 } from "./transcription/pipeline.js";
 import { decideCloudTranscription } from "./cloud-door-host.js";
 
-/** Cloud extension of core's `AttachmentTicket` carrying the optional per-upload diarize hint (T-701 §4.1). */
-export type CloudAttachmentTicket = AttachmentTicket & { transcribeDiarize?: DiarizeHint };
+/** Cloud extension of core's `AttachmentTicket` carrying the optional per-upload diarize hint (T-701 §4.1) and grant folders. */
+export type CloudAttachmentTicket = AttachmentTicket & { transcribeDiarize?: DiarizeHint; scopedPaths?: string[] };
 
 function encodeDiarizeCol(v: DiarizeHint | undefined): string | null {
   if (v === true) return "true";
@@ -88,9 +91,10 @@ interface TicketRow extends Record<string, SqlStorageValue> {
   filename: string | null;
   transcribe: number | null;
   attachment_id: string | null;
-  /** A typed key's ticket (T-476): its grant id, and its types as JSON. Absent on a table made before them. */
+  /** A typed key's ticket (T-476): its grant id, its types, and its folders as JSON. Absent on a table made before them. */
   grant_id: string | null;
   scoped_tags: string | null;
+  scoped_paths: string | null;
   /** Upload only (T-641 K0): caller's skill-write standing at mint time; absent fails closed as `"caller-may-not"`. */
   skill_authority: string | null;
   /** T-641 C3: minting session's `permissions.skills_pin`, re-checked at spend time. */
@@ -121,7 +125,9 @@ export interface StagedUploadRow extends Record<string, SqlStorageValue> {
   transcribe_diarize: string | null;
   grant_id: string | null;
   scoped_tags: string | null;
+  scoped_paths: string | null;
   skill_authority: string;
+  skills_pin: string | null;
   state: string;
   attachment_json: string | null;
   created_at: number;
@@ -143,7 +149,9 @@ export interface StagedUploadRecord {
   transcribeDiarize: DiarizeHint | undefined;
   grantId: string | null;
   scopedTags: string[] | null;
+  scopedPaths: string[] | null;
   skillAuthority: SkillAuthority;
+  skillsPin: string | null;
   /** `finalizing`: one Call 2 holds it (claimStagedForFinalize), so a concurrent retry can't store it twice. */
   state: "pending" | "uploaded" | "finalizing" | "finalized";
   attachmentJson: string | null;
@@ -169,7 +177,9 @@ function rowToStaged(r: StagedUploadRow): StagedUploadRecord {
     transcribeDiarize: decodeDiarizeCol(r.transcribe_diarize),
     grantId: r.grant_id,
     scopedTags: r.scoped_tags !== null ? (JSON.parse(r.scoped_tags) as string[]) : null,
+    scopedPaths: r.scoped_paths !== null ? (JSON.parse(r.scoped_paths) as string[]) : null,
     skillAuthority: r.skill_authority === "caller-may" ? "caller-may" : "caller-may-not",
+    skillsPin: r.skills_pin ?? null,
     state: r.state === "uploaded" || r.state === "finalizing" || r.state === "finalized" ? r.state : "pending",
     attachmentJson: r.attachment_json,
     createdAt: r.created_at,
@@ -197,6 +207,7 @@ function rowToTicket(r: TicketRow): CloudAttachmentTicket {
     ...(r.attachment_id !== null ? { attachmentId: r.attachment_id } : {}),
     ...(r.grant_id ? { grant: r.grant_id } : {}),
     ...(r.scoped_tags !== null ? { scopedTags: JSON.parse(r.scoped_tags) as string[] } : {}),
+    ...(r.scoped_paths !== null ? { scopedPaths: JSON.parse(r.scoped_paths) as string[] } : {}),
     ...(skillAuthority ? { skillAuthority } : {}),
     ...(r.skills_pin ? { skillsPin: r.skills_pin } : {}),
     ...(typeof r.segment_index === "number" ? { segmentIndex: r.segment_index } : {}),
@@ -241,6 +252,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     const cols = new Set(this.storage.sql.exec<{ name: string }>("PRAGMA table_info(attachment_tickets)").toArray().map((c) => c.name));
     if (!cols.has("grant_id")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN grant_id TEXT");
     if (!cols.has("scoped_tags")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN scoped_tags TEXT");
+    if (!cols.has("scoped_paths")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN scoped_paths TEXT");
     if (!cols.has("skill_authority")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN skill_authority TEXT");
     if (!cols.has("skills_pin")) this.storage.sql.exec("ALTER TABLE attachment_tickets ADD COLUMN skills_pin TEXT");
     // T-701 W2 (K7): a minted ticket keeps its part number, so a multi-part recording uploaded by ticket lands in its
@@ -271,6 +283,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     `);
     const stagedCols = new Set(this.storage.sql.exec<{ name: string }>("PRAGMA table_info(staged_uploads)").toArray().map((c) => c.name));
     if (!stagedCols.has("transcribe_diarize")) this.storage.sql.exec("ALTER TABLE staged_uploads ADD COLUMN transcribe_diarize TEXT");
+    if (!stagedCols.has("scoped_paths")) this.storage.sql.exec("ALTER TABLE staged_uploads ADD COLUMN scoped_paths TEXT");
+    if (!stagedCols.has("skills_pin")) this.storage.sql.exec("ALTER TABLE staged_uploads ADD COLUMN skills_pin TEXT");
     this.ready = true;
   }
 
@@ -294,8 +308,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     this.storage.sql.exec(`DELETE FROM attachment_tickets WHERE expires_at < ?`, Date.now());
     this.storage.sql.exec(
       `INSERT INTO attachment_tickets
-         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin, segment_index, transcribe_diarize)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, scoped_paths, skill_authority, skills_pin, segment_index, transcribe_diarize)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ticket.id,
       ticket.kind,
       ticket.vaultName,
@@ -309,6 +323,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       ticket.attachmentId ?? null,
       ticket.grant ?? null,
       ticket.scopedTags != null ? JSON.stringify(ticket.scopedTags) : null,
+      ticket.scopedPaths != null ? JSON.stringify(ticket.scopedPaths) : null,
       ticket.skillAuthority ?? null,
       ticket.skillsPin ?? null,
       typeof ticket.segmentIndex === "number" && Number.isInteger(ticket.segmentIndex) && ticket.segmentIndex >= 0
@@ -357,6 +372,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     transcribeDiarize?: DiarizeHint;
     grantId: string | null;
     scopedTags: string[] | null;
+    scopedPaths?: string[] | null;
     skillAuthority: SkillAuthority;
     skillsPin?: string | null;
     createdAt: number;
@@ -371,8 +387,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       orphanKeys.push(...this.pruneExpiredStagedRows(now));
       this.storage.sql.exec(
         `INSERT INTO attachment_tickets
-           (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, skill_authority, skills_pin)
-         VALUES (?, 'staged_upload', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+           (id, kind, vault_name, created_at, expires_at, mime_type, size_bytes, note_id, filename, transcribe, attachment_id, grant_id, scoped_tags, scoped_paths, skill_authority, skills_pin)
+         VALUES (?, 'staged_upload', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
         rec.ticketId,
         rec.vaultName,
         rec.createdAt,
@@ -384,13 +400,14 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.transcribe === undefined ? null : rec.transcribe ? 1 : 0,
         rec.grantId,
         rec.scopedTags != null ? JSON.stringify(rec.scopedTags) : null,
+        rec.scopedPaths != null ? JSON.stringify(rec.scopedPaths) : null,
         rec.skillAuthority,
         rec.skillsPin ?? null,
       );
       this.storage.sql.exec(
         `INSERT INTO staged_uploads
-           (ticket_id, vault_name, note_id, filename, mime_type, expected_size, actual_size, expected_digest, r2_key, relative_path, transcribe, transcribe_diarize, grant_id, scoped_tags, skill_authority, state, attachment_json, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+           (ticket_id, vault_name, note_id, filename, mime_type, expected_size, actual_size, expected_digest, r2_key, relative_path, transcribe, transcribe_diarize, grant_id, scoped_tags, scoped_paths, skill_authority, skills_pin, state, attachment_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
         rec.ticketId,
         rec.vaultName,
         rec.noteId,
@@ -402,7 +419,9 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         encodeDiarizeCol(rec.transcribeDiarize),
         rec.grantId,
         rec.scopedTags != null ? JSON.stringify(rec.scopedTags) : null,
+        rec.scopedPaths != null ? JSON.stringify(rec.scopedPaths) : null,
         rec.skillAuthority,
+        rec.skillsPin ?? null,
         rec.createdAt,
         rec.stateExpiresAt,
       );
@@ -540,6 +559,63 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
  * expired, unknown, wrong-vault, and wrong-kind all collapse to the same
  * `null`.
  */
+/**
+ * Raised inside `registerUpload` when the grant or record scope stopped allowing the attachment before commit
+ * (for example, the note moved out of the granted folder or the grant changed while the upload body streamed).
+ */
+export class UploadScopeDeniedError extends Error {
+  readonly code = "UPLOAD_SCOPE_DENIED" as const;
+  readonly error_type = "not_found" as const;
+  constructor(noteId: string) {
+    super(`Note not found: "${noteId}"`);
+    this.name = "UploadScopeDeniedError";
+  }
+}
+
+/** Validate a ticket's grant and folder restriction against the live grant row, failing closed on any drift. */
+function resolveAllowedTicketFolders(
+  ticket: CloudAttachmentTicket,
+  deps: Pick<TicketSpendDeps, "grantInForce" | "store"> | undefined,
+): { ok: true; folders: string[] | null } | { ok: false } {
+  let folders: string[] | null = ticket.scopedPaths ?? null;
+  if (ticket.grant !== undefined) {
+    if (!(deps?.grantInForce?.(ticket.grant) ?? false)) return { ok: false };
+    if (!deps?.store) return { ok: false };
+    let liveGrant: ReturnType<typeof getGrant> = null;
+    try {
+      liveGrant = getGrant(deps.store.db as never, ticket.grant);
+    } catch {
+      return { ok: false };
+    }
+    if (!liveGrant || grantState(liveGrant) !== "in_force") return { ok: false };
+    folders = liveGrant.paths;
+    if (JSON.stringify(ticket.scopedPaths ?? null) !== JSON.stringify(folders ?? null)) return { ok: false };
+    if (folders !== null && !isTagScoped(ticket.scopedTags)) return { ok: false };
+  }
+  return { ok: true, folders };
+}
+
+/**
+ * Re-check the ticket's live grant, folder/tag scope, and `skills_pin` (plus any caller-side check) synchronously
+ * immediately before `addAttachment` inserts the row, inside the same transaction.
+ */
+function assertUploadScopeInTxn(ticket: CloudAttachmentTicket, deps: UploadStoreDeps): void {
+  const noteId = ticket.noteId!;
+  const resolved = resolveAllowedTicketFolders(ticket, deps);
+  if (!resolved.ok) throw new UploadScopeDeniedError(noteId);
+  const { folders } = resolved;
+  if (ticket.scopedTags !== undefined || ticket.skillsPin !== undefined || folders !== null) {
+    if (folders !== null && !isTagScoped(ticket.scopedTags)) throw new UploadScopeDeniedError(noteId);
+    const note = getNote(deps.store.db as never, noteId);
+    if (!note) throw new UploadScopeDeniedError(noteId);
+    const allowed = isTagScoped(ticket.scopedTags) ? tagScopeFor(deps.store, ticket.scopedTags, folders).allowed : null;
+    if (!noteVisibleWithSkillsPin(deps.store.db as never, note, allowed, ticket.scopedTags ?? null, ticket.skillsPin ?? null)) {
+      throw new UploadScopeDeniedError(noteId);
+    }
+  }
+  deps.beforeCommit?.();
+}
+
 async function takeValidTicket(
   provider: AttachmentTicketProvider,
   id: string,
@@ -554,15 +630,18 @@ async function takeValidTicket(
   if (!kindMatches || ticket.vaultName !== vaultName || ticket.expiresAt < Date.now()) {
     return null;
   }
-  // A typed key's ticket (T-476) or skills_pin ticket (T-641 C3): spent only while its grant is in force, and only
-  // for a record still visible under both its types and the live skills_pin.
-  if (ticket.grant !== undefined && !(deps?.grantInForce?.(ticket.grant) ?? false)) return null;
-  if (ticket.scopedTags !== undefined || ticket.skillsPin !== undefined) {
+  // A typed key's ticket (T-476) or skills_pin ticket (T-641 C3): spent only while its grant is in force with the
+  // same folders it was minted under, and only for a record still visible under its types, folders, and live skills_pin.
+  const resolved = resolveAllowedTicketFolders(ticket as CloudAttachmentTicket, deps);
+  if (!resolved.ok) return null;
+  const { folders } = resolved;
+  if (ticket.scopedTags !== undefined || ticket.skillsPin !== undefined || folders !== null) {
     // The record the ticket is for: an upload names it; a download names only the file, so find its record through it.
     const noteId = ticket.noteId ?? (ticket.attachmentId && deps?.store ? (await deps.store.getAttachment(ticket.attachmentId))?.noteId : undefined);
     const note = noteId && deps?.store ? await deps.store.getNote(noteId) : null;
     if (!note || !deps?.store) return null;
-    const allowed = isTagScoped(ticket.scopedTags) ? tagScopeFor(deps.store, ticket.scopedTags).allowed : null;
+    if (folders !== null && !isTagScoped(ticket.scopedTags)) return null;
+    const allowed = isTagScoped(ticket.scopedTags) ? tagScopeFor(deps.store, ticket.scopedTags, folders).allowed : null;
     if (!noteVisibleWithSkillsPin(deps.store.db as never, note, allowed, ticket.scopedTags ?? null, ticket.skillsPin ?? null)) return null;
   }
   return ticket;
@@ -747,6 +826,7 @@ async function handleUploadSpend(req: Request, ticketId: string, deps: TicketSpe
   try {
     attachment = await registerUpload(ticket, relativePath, contentLength, key, deps);
   } catch (e: any) {
+    if (e instanceof UploadScopeDeniedError) return ticketNotFound();
     if (e && e.code === "SKILL_NEEDS_ADMIN") return skillWriteRefusal(e);
     if (e && e.code === "APPLET_NEEDS_ADMIN") return appletWriteRefusal("add an attachment to an applet", isTagScoped(ticket.scopedTags));
     throw e;
@@ -755,7 +835,13 @@ async function handleUploadSpend(req: Request, ticketId: string, deps: TicketSpe
 }
 
 /** What storing an upload's bytes needs from the DO: the spend's deps without the ticket store. */
-export type UploadStoreDeps = Omit<TicketSpendDeps, "provider" | "markWritten">;
+export type UploadStoreDeps = Omit<TicketSpendDeps, "provider" | "markWritten"> & {
+  /**
+   * Optional synchronous check run inside the same transaction as `addAttachment` (e.g. staged finalize
+   * re-checking the finalizing caller's own live grant and record visibility when distinct from the ticket).
+   */
+  beforeCommit?: () => void;
+};
 
 /**
  * After the bytes are in R2 and the late-write check passed: register the attachment row (enforcing K0
@@ -815,10 +901,18 @@ export async function registerUpload(ticket: CloudAttachmentTicket, relativePath
   }
 
   // Ticket mint + register in one shot (vs REST's two-step upload-then-
-  // attach) — the spend response is the attachment row itself.
+  // attach) — the spend response is the attachment row itself. Revalidate the
+  // live grant, folder/tag scope, and skills_pin synchronously in the same
+  // transaction as addAttachment so a move or grant mutation during streaming,
+  // digest verification, or transcription availability checks cannot commit.
   let attachment: Attachment;
   try {
-    attachment = await deps.store.addAttachment(noteId, relativePath, ticket.mimeType!, attMeta, { skillAuthority });
+    let pending!: Promise<Attachment>;
+    transaction(deps.store.db as never, () => {
+      assertUploadScopeInTxn(ticket, deps);
+      pending = deps.store.addAttachment(noteId, relativePath, ticket.mimeType!, attMeta, { skillAuthority });
+    });
+    attachment = await pending;
   } catch (err) {
     try { await deps.attachments.delete(key); } catch {}
     throw err;

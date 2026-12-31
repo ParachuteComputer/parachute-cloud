@@ -19,6 +19,7 @@ import type { Store } from "@openparachute/core/src/types.js";
 import type { TagScopeCtx } from "@openparachute/core/src/rest/host.js";
 import { prepareLiveSubscription, subscriptionCapResponse, validateWsSubscribeQuery } from "@openparachute/core/src/live/index.js";
 import { json } from "@openparachute/core/src/rest/json.js";
+import { scopeFolders } from "@openparachute/core/src/rest/scope.js";
 import { NO_PRIVATE_TAGS } from "../cloud-scope.js";
 import { sseFrame, sseLiveSink, type SubscriptionHandle, type SubscriptionManager } from "./subscriptions.js";
 
@@ -71,7 +72,7 @@ export async function handleSubscribe(
       includeContent: validated.includeContent,
       snapshotNone: validated.snapshotNone,
       tagScopeRaw: tagScope.raw,
-      scopedPaths: null,
+      scopedPaths: scopeFolders(tagScope.allowed),
       skillsPin: tagScope.skillsPin ?? null,
       privateTags: NO_PRIVATE_TAGS,
     });

@@ -10,6 +10,7 @@ import {
   buildNoteVisibility,
   expandTokenTagScopeNow,
   noteVisibleWithSkillsPin,
+  TagScopeSet,
   tagVisibleInScope,
   OUT_OF_SCOPE_QUERY_TAG,
 } from "@openparachute/core/src/rest/scope.js";
@@ -27,7 +28,8 @@ export function scopeVisibility(db: Store["db"], scope: TagScopeCtx): NoteVisibl
 export function idVisibility(db: Store["db"], scope: TagScopeCtx): ((noteId: string) => boolean) | undefined {
   if (scope.raw === null && !scope.skillsPin) return undefined;
   return (noteId: string) =>
-    noteVisibleWithSkillsPin(db as never, { tags: getNoteTags(db as never, noteId) } as Note, scope.allowed, scope.raw, scope.skillsPin);
+    // Pass `id` so `noteVisibleWithSkillsPin` can resolve `path` when folder-scoped.
+    noteVisibleWithSkillsPin(db as never, { id: noteId, tags: getNoteTags(db as never, noteId) } as Note, scope.allowed, scope.raw, scope.skillsPin);
 }
 
 /**
@@ -39,16 +41,28 @@ export function isTagScoped(scopedTags: readonly string[] | null | undefined): s
 }
 
 /**
- * The scope for a typed key's `roots`, read from the vault's tag hierarchy now: the engine's expansion (each root,
- * its subtypes, the legacy aliases). A Cloud vault has no `private_tags`, so none are carved out.
+ * The scope for a typed key's `roots` and optional folder `paths`, read from the vault's tag hierarchy now: the
+ * engine's expansion (each root, its subtypes, the legacy aliases, and its folders). A Cloud vault has no
+ * `private_tags`, so none are carved out.
  */
-export function tagScopeFor(store: Store, roots: string[]): TagScopeCtx {
+export function tagScopeFor(store: Store, roots: string[], paths: readonly string[] | null = null): TagScopeCtx {
   // A scope that names nothing sees nothing (the engine reads an empty list as "no scope", the whole vault).
-  if (roots.length === 0) return { allowed: new Set(), raw: [] };
-  // Cloud grants do not carry folder paths yet (PUT /api/grants refuses `paths`).
-  const allowed = expandTokenTagScopeNow(store, roots, null, []);
-  // No expansion for named roots is never "no scope" (`NO_TAG_SCOPE`, the whole vault): it is those names and no more.
-  if (!allowed) return { allowed: new Set(), raw: [...roots] };
+  if (roots.length === 0) {
+    if (!paths) return { allowed: new Set(), raw: [] };
+    const denied = new TagScopeSet();
+    denied.paths = [...paths];
+    denied.denyAll = true;
+    return { allowed: denied, raw: [] };
+  }
+  const allowed = expandTokenTagScopeNow(store, roots, paths, []);
+  // No expansion for named roots is never "no scope" (`NO_TAG_SCOPE`, the whole vault): it is those names and no more,
+  // still narrowed to `paths` when the grant has folders.
+  if (!allowed) {
+    if (!paths) return { allowed: new Set(), raw: [...roots] };
+    const fallback = new TagScopeSet();
+    fallback.paths = [...paths];
+    return { allowed: fallback, raw: [...roots] };
+  }
   return { allowed, raw: [...roots] };
 }
 

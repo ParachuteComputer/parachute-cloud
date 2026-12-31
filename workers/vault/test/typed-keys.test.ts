@@ -850,33 +850,44 @@ describe("the engine's applet_manifest warning (core #180) and a typed key", () 
   });
 });
 
-describe("folder-scoped grants (paths) fail closed until Cloud supports them", () => {
+describe("folder-scoped grants (paths) enforce folders and require permissions.needs", () => {
   const setGrantPaths = (v: string, id: string, paths: string[]) =>
     runInDurableObject<DurableObject, void>(env.VAULT.get(env.VAULT.idFromName(v)), (inst: any) => {
       inst.ctx.storage.sql.exec("UPDATE grants SET paths = ? WHERE id = ?", JSON.stringify(paths), id);
     });
 
-  it("refuses PUT /api/grants with paths and rejects any stored grant row carrying paths", async () => {
+  const folderTypedKey = (v: string, name: string, write = true, grant: string = name) =>
+    mintToken({
+      vault: v,
+      scopes: write ? `vault:${v}:read vault:${v}:write` : `vault:${v}:read`,
+      clientId: "parachute-app-key",
+      key: { name, kind: "agent" },
+      permissions: { app_key: name, grant, needs: ["paths"] },
+    });
+
+  it("accepts PUT /api/grants with paths and refuses tokens missing permissions.needs", async () => {
     const { v, r1 } = await world("tkpaths");
     const put = await op(v, "/api/grants/folder-key", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ grantee: "key:folder-key", types: { recipe: ALL }, paths: ["food/"], expires_at: new Date(Date.now() + 86_400_000).toISOString() }),
     });
-    expect(put.status, await put.clone().text()).toBe(400);
-    expect(((await put.json()) as any).error).toBe("invalid_statement");
-    expect((await op(v, "/api/grants/folder-key")).status).toBe(404);
+    expect(put.status, await put.clone().text()).toBe(201);
+    expect(((await put.json()) as any).paths).toEqual(["food/"]);
+    expect((((await (await op(v, "/api/grants/folder-key")).json()) as any).paths)).toEqual(["food/"]);
 
-    // If a grant row with paths already exists in storage, grantInForce refuses tokens under it instead of widening them.
-    await fileGrant(v, "stored-paths", { recipe: ALL });
-    await setGrantPaths(v, "stored-paths", ["food/"]);
-    const k = await typedKey(v, "stored-paths");
-    const res = await rest(v, k, `/notes/${r1}`);
+    // Token carrying needs: ["paths"] can read the recipe under food/.
+    const withNeeds = await folderTypedKey(v, "folder-key");
+    expect((await rest(v, withNeeds, `/notes/${r1}`)).status).toBe(200);
+
+    // Token lacking permissions.needs is refused 401 grant_needs_mismatch even when the grant carries paths.
+    const withoutNeeds = await typedKey(v, "folder-key");
+    const res = await rest(v, withoutNeeds, `/notes/${r1}`);
     expect(res.status, await res.clone().text()).toBe(401);
-    expect(((await res.json()) as any).error).toBe("grant_ended");
+    expect(((await res.json()) as any).error).toBe("grant_needs_mismatch");
   });
 
-  it("closes live subscriptions and refuses outstanding attachment tickets once a stored grant gains paths", async () => {
+  it("narrows live subscriptions and refuses outstanding tickets when a stored grant gains paths", async () => {
     const { v, r1 } = await world("tkpathslive");
     await fileGrant(v, "live-paths", { recipe: ALL });
     const k = await typedKey(v, "live-paths");
@@ -905,9 +916,7 @@ describe("folder-scoped grants (paths) fail closed until Cloud supports them", (
     const ws = wsRes.webSocket!;
     ws.accept();
     const frames: any[] = [];
-    let closeCode: number | null = null;
     ws.addEventListener("message", (e: any) => frames.push(JSON.parse(e.data)));
-    ws.addEventListener("close", (e: any) => { closeCode = e.code; });
     ws.send(JSON.stringify({ type: "auth", token: k }));
     for (let i = 0; i < 100 && !frames.some((f) => f.type === "snapshot" && f.done); i++) await new Promise((r) => setTimeout(r, 50));
     expect(frames.some((f) => f.type === "snapshot" && f.done)).toBe(true);
@@ -915,13 +924,14 @@ describe("folder-scoped grants (paths) fail closed until Cloud supports them", (
     // Mutate the stored grant directly to add folder paths.
     await setGrantPaths(v, "live-paths", ["food/"]);
 
-    // A matching recipe outside food/ must close the live socket and never be delivered.
+    // Live fan-out re-reads the grant's folders on every event: outside food/ is never delivered, inside food/ is.
     await createNote(v, { path: "other/secret-soup", content: "outside permitted folder", tags: ["recipe"] });
-    for (let i = 0; i < 100 && closeCode === null; i++) await new Promise((r) => setTimeout(r, 50));
-    expect(closeCode).toBe(4401);
+    const inFood = await createNote(v, { path: "food/allowed-soup", content: "inside permitted folder", tags: ["recipe"] });
+    for (let i = 0; i < 100 && !frames.some((f) => f.type === "upsert" && f.note?.id === inFood.id); i++) await new Promise((r) => setTimeout(r, 50));
+    expect(frames.some((f) => f.type === "upsert" && f.note?.id === inFood.id)).toBe(true);
     expect(JSON.stringify(frames)).not.toContain("outside permitted folder");
 
-    // Both outstanding attachment tickets must fail closed instead of spending.
+    // Both outstanding tickets (minted before the grant gained paths) fail closed instead of spending.
     const upSpend = await SELF.fetch(`https://vault.test${upPath}`, {
       method: "PUT",
       headers: { "content-type": "image/png", "content-length": String(bytes.length) },
@@ -930,6 +940,7 @@ describe("folder-scoped grants (paths) fail closed until Cloud supports them", (
     expect(upSpend.status).toBe(404);
     const downSpend = await SELF.fetch(`https://vault.test${downPath}`);
     expect(downSpend.status).toBe(404);
+    ws.close();
   });
 });
 

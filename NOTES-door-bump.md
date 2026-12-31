@@ -10,14 +10,14 @@ This note covers moving `parachute-cloud` `door/0.9` from `parachute-core` `505c
 - `deploy/personal/deploy.sh` (`schema-guard.sh`) will see target schema `35` on an already-upgraded door, so no `--confirm-schema-upgrade` prompt or forced pre-upgrade export is expected.
 - Two additive, unnumbered SQLite changes exist in core:
   - `types.max_versions INTEGER` (`ensureTypeHistoryCap` in `packages/vault/core/src/schema.ts`), checked by `unnumberedStepsDone`. It runs once on first open after upgrade. **Not one-way**: `505ce9f3` ignores the column (`loadSchemaConfig` selects only `name, fields, parents, origin`). Rolling back leaves vaults openable, and per-type history caps stop being enforced until going forward again.
-  - `grants.paths TEXT` (`ensureGrantsTable` in `packages/vault/core/src/grants.ts`), added lazily when the `grants` table is created or written. **Not one-way for Cloud** because `workers/vault/src/grants.ts` refuses to file `paths` (`400`) and `grantInForce` fails closed (`null`) if any stored grant row has `paths !== null` (covering REST, MCP, live subscriptions, attachment tickets, and staged uploads). If a grant row ever held `paths`, rolling back to `505ce9f3` would ignore that column and widen the grant.
+  - `grants.paths TEXT` (`ensureGrantsTable` in `packages/vault/core/src/grants.ts`), added lazily when the `grants` table is created or written. **One-way once a grant row carries `paths`**: Cloud now enforces `grants.paths` and `permissions.needs: ["paths"]` (`NOTES-folder-grants.md`). Rolling back to `505ce9f3` would ignore `grants.paths` on rows already stored (though `505ce9f3` still rejects tokens carrying `permissions.needs` with `401`).
 
 ## New env or config
 
 - No new env vars, profile fields, wrangler bindings, or secrets for `deploy/personal/`. `packages/vault/core/src/` adds no new `process.env` reads.
 - New optional per-type vault config: `max_versions` (integer `1` to `10000`, or `null`; admin only; not allowed on `_default` or built-in types). Set via `PUT /api/types/:name` or MCP `manage-types`.
 - New optional `PUT /api/types/:name` query parameters: `if_exists=error` (`409 type_exists`) and `if_field_exists=error` (`409 field_exists`).
-- Folder-scoped grant wire fields (`grants.paths`, token `permissions.needs`) exist in core, but are **not enabled on Cloud**: `PUT /api/grants/:id` returns `400`, and `workers/vault/src/auth.ts` already rejects unknown `permissions` keys (including `needs`) with `401`.
+- Folder-scoped grant wire fields (`grants.paths`, token `permissions.needs`) are enabled on `workers/vault/` on `uni/door-folder-grants` (see `NOTES-folder-grants.md`). `workers/identity/` is not updated yet, so app-key minting through identity does not send `paths` or sign `permissions.needs` yet.
 - Box/CLI-only settings (`PORT`, `PARACHUTE_HUB_PORT`, `server.port`, `EMBEDDING_API_URL` state reporting, `ASSETS_DIR`) do not apply to a Cloud personal door.
 
 ## Beyond the 12-30 upgrade (schema 35)
@@ -40,7 +40,7 @@ This note covers moving `parachute-cloud` `door/0.9` from `parachute-core` `505c
 
 - **#362 hub parts** (`DELETE /account/vaults/<v>/membership`, invite roles) live in `packages/hub/`, not `packages/vault/core/`. Cloud's `workers/identity/` is unchanged.
 - **#363** (restore hints) and **#364–#367** (daemon/CLI port resolution, `status`, `restart` `/health` check, CLI symlinked `TMPDIR` tests) live in `packages/cli/`, `packages/hub/`, and `packages/vault/src/`, outside `packages/vault/core/`.
-- **Folder-scoped grants (#356):** not wired in `workers/identity/` or `workers/vault/`; `workers/vault/src/grants.ts` refuses `paths` and fails closed on stored `paths`.
+- **Folder-scoped grants (#356):** enforced in `workers/vault/` on `uni/door-folder-grants` (see `NOTES-folder-grants.md`), but not yet wired in `workers/identity/` (`POST /account/keys` does not pass `paths` or sign `permissions.needs`).
 - **DO embedding drain:** `workers/vault/src/vault-do.ts` still calls `chunkNoteContent` (not `chunkNoteForEmbedding`) and does not yet call `dropHiddenTypeVectors` during sweeps (so records of types hidden before upgrade keep old vectors until re-wired).
 - **Brief/vault-info hooks:** Cloud does not yet pass `brief: true` to `buildVaultProjection` (to omit hidden types from the connect-time brief) or `grantId` to `handleVault` (for `grant` on `GET /api/vault`).
 - **`POST /api/vault/tidy`:** box SQLite-file-only route; not implemented for DO SQLite.
@@ -59,6 +59,6 @@ This note covers moving `parachute-cloud` `door/0.9` from `parachute-core` `505c
 
 ## Follow-ups to note
 
-- Full folder-scoped grant support (`paths` + `permissions.needs`) needs coordinated changes in `workers/identity/` and `workers/vault/`.
+- `workers/identity/` support for folder-scoped grants (`paths` + `permissions.needs`) is a separate follow-up; `workers/vault/` enforcement lives on `uni/door-folder-grants` (`NOTES-folder-grants.md`).
 - `workers/vault/src/vault-do.ts` can adopt `chunkNoteForEmbedding`, `dropHiddenTypeVectors`, `buildVaultProjection({ brief: true })`, and `handleVault({ grantId })` separately.
 - `test/door-parity` (`scripts/door-parity.sh`) was not run in this sandbox (needs nftables / user namespace sandbox); run it in CI or on a host that supports it before deploying.
