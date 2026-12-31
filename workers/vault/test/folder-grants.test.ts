@@ -20,6 +20,7 @@ import type { DurableObject } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { base, createNote, freshVault, mintToken, op } from "./helpers.ts";
 import { WS_ATTACHMENT_VERSION, parseAttachment } from "../src/live/ws-subscribe.ts";
+import { DoAttachmentTicketProvider } from "../src/attachment-tickets.ts";
 
 const BOTH_ACCEPT = "application/json, text/event-stream";
 const ALL = ["read", "create", "update", "delete"];
@@ -1048,5 +1049,302 @@ describe("attachment tickets, streamed upload, transcript write-back, and staged
       const rowRevoke = await runInDurableObject<DurableObject, unknown>(doStub(w.v), async (inst: any) => inst.attachmentTickets.getStaged(tRevoke));
       expect(rowRevoke).toBeNull();
     }
+  });
+
+  it("rebuilds the finalizing caller's scope inside beforeCommit when a subtype leaves the hierarchy during digest verification", async () => {
+    const sha256Hex = async (bytes: Uint8Array) => {
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+    };
+    const interceptNextGet = (v: string, mutate: (inst: any) => Promise<void> | void) =>
+      runInDurableObject<DurableObject, void>(doStub(v), (inst: any) => {
+        const origEnv = inst.env;
+        const origBucket = origEnv.ATTACHMENTS;
+        let fired = false;
+        const wrappedBucket = new Proxy(origBucket, {
+          get(target, prop, receiver) {
+            if (prop === "get") {
+              return async (key: string) => {
+                if (!fired) {
+                  fired = true;
+                  inst.env = origEnv;
+                  await mutate(inst);
+                }
+                return target.get(key);
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        inst.env = { ...origEnv, ATTACHMENTS: wrappedBucket };
+      });
+    const restoreEnv = (v: string) =>
+      runInDurableObject<DurableObject, void>(doStub(v), (inst: any) => {
+        if (inst.env.ATTACHMENTS !== env.ATTACHMENTS) {
+          inst.env = { ...inst.env, ATTACHMENTS: env.ATTACHMENTS };
+        }
+      });
+
+    const w = await world("fgn1hier");
+    expect(
+      (await op(w.v, "/api/types/soup", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ parent_names: ["recipe"] }),
+      })).status,
+    ).toBe(200);
+    const bisque = await createNote(w.v, { path: "food/bisque", content: "soup subtype note", tags: ["soup"] });
+    const chowder = await createNote(w.v, { path: "food/chowder", content: "baseline subtype note", tags: ["soup"] });
+    expect((await fileGrant(w.v, "fg-n1", { recipe: ALL }, ["food/"])).status).toBe(201);
+    const k = await folderKey(w.v, "fg-n1");
+    const admin = await mintToken({ vault: w.v, scopes: `vault:${w.v}:admin vault:${w.v}:write vault:${w.v}:read`, sub: "owner-1" });
+
+    const bytes = new Uint8Array(64).fill(0x33);
+    const digest = await sha256Hex(bytes);
+    const stageAsAdmin = async (record: string, filename: string) => {
+      const create = await rest(w.v, admin, "/attachments/staged", {
+        method: "POST",
+        body: JSON.stringify({
+          record,
+          size_bytes: bytes.length,
+          mime_type: "application/octet-stream",
+          filename,
+          digest: { algorithm: "sha-256", value: digest },
+        }),
+      });
+      expect(create.status, await create.clone().text()).toBe(201);
+      const { ticket_id, upload_path } = (await create.json()) as any;
+      const put = await SELF.fetch(`https://vault.test${upload_path}`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream", "content-length": String(bytes.length) },
+        body: bytes,
+      });
+      expect(put.status).toBe(200);
+      return ticket_id as string;
+    };
+
+    // Baseline: while soup is still a subtype of recipe, fg-n1 can finalize an upload staged by admin.
+    const tOk = await stageAsAdmin(chowder.id, "baseline.bin");
+    expect((await rest(w.v, k, `/attachments/staged/${tOk}/finalize`, { method: "POST" })).status).toBe(200);
+    const meterAfterOk = await runInDurableObject<DurableObject, number>(doStub(w.v), async (inst: any) => inst.r2Bytes as number);
+    expect(meterAfterOk).toBe(bytes.length);
+
+    // Race: admin staged on food/bisque (soup); while digest verification reads R2, soup moves under journal.
+    const tRace = await stageAsAdmin(bisque.id, "hier-race.bin");
+    await interceptNextGet(w.v, async (inst) => {
+      await inst.store.upsertTagRecord("soup", { parent_names: ["journal"] });
+    });
+    try {
+      const res = await rest(w.v, k, `/attachments/staged/${tRace}/finalize`, { method: "POST" });
+      expect(res.status).toBe(404);
+    } finally {
+      await restoreEnv(w.v);
+    }
+
+    const bisqueAtts = await op(w.v, `/api/notes/${bisque.id}/attachments`);
+    expect(bisqueAtts.status).toBe(200);
+    expect(await bisqueAtts.json()).toEqual([]);
+    const listed = await env.ATTACHMENTS.list({ prefix: `vault-${w.v}/attachments/` });
+    expect(listed.objects).toHaveLength(1);
+    const meterAfterRace = await runInDurableObject<DurableObject, number>(doStub(w.v), async (inst: any) => inst.r2Bytes as number);
+    expect(meterAfterRace).toBe(bytes.length);
+    const rowRace = await runInDurableObject<DurableObject, unknown>(doStub(w.v), async (inst: any) => inst.attachmentTickets.getStaged(tRace));
+    expect(rowRace).toBeNull();
+  });
+
+  it("persists the minting skillsPin on staged_uploads (including additive migration) and enforces it on finalize by an unpinned caller", async () => {
+    const sha256Hex = async (bytes: Uint8Array) => {
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+    };
+    const interceptNextGet = (v: string, mutate: (inst: any) => Promise<void> | void) =>
+      runInDurableObject<DurableObject, void>(doStub(v), (inst: any) => {
+        const origEnv = inst.env;
+        const origBucket = origEnv.ATTACHMENTS;
+        let fired = false;
+        const wrappedBucket = new Proxy(origBucket, {
+          get(target, prop, receiver) {
+            if (prop === "get") {
+              return async (key: string) => {
+                if (!fired) {
+                  fired = true;
+                  inst.env = origEnv;
+                  await mutate(inst);
+                }
+                return target.get(key);
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        inst.env = { ...origEnv, ATTACHMENTS: wrappedBucket };
+      });
+    const restoreEnv = (v: string) =>
+      runInDurableObject<DurableObject, void>(doStub(v), (inst: any) => {
+        if (inst.env.ATTACHMENTS !== env.ATTACHMENTS) {
+          inst.env = { ...inst.env, ATTACHMENTS: env.ATTACHMENTS };
+        }
+      });
+
+    // Additive migration: an existing staged_uploads table without skills_pin upgrades cleanly.
+    const vMig = freshVault("fgn2mig");
+    await runInDurableObject<DurableObject, void>(doStub(vMig), (inst: any) => {
+      const sql = inst.ctx.storage.sql;
+      sql.exec(`
+        CREATE TABLE staged_uploads (
+          ticket_id TEXT PRIMARY KEY,
+          vault_name TEXT NOT NULL,
+          note_id TEXT NOT NULL,
+          filename TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          expected_size INTEGER NOT NULL,
+          actual_size INTEGER,
+          expected_digest TEXT,
+          r2_key TEXT,
+          relative_path TEXT,
+          transcribe INTEGER NOT NULL DEFAULT 0,
+          transcribe_diarize TEXT,
+          grant_id TEXT,
+          scoped_tags TEXT,
+          scoped_paths TEXT,
+          skill_authority TEXT NOT NULL,
+          state TEXT NOT NULL,
+          attachment_json TEXT,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
+      const now = Date.now();
+      sql.exec(
+        `INSERT INTO staged_uploads
+           (ticket_id, vault_name, note_id, filename, mime_type, expected_size, actual_size, expected_digest, r2_key, relative_path, transcribe, transcribe_diarize, grant_id, scoped_tags, scoped_paths, skill_authority, state, attachment_json, created_at, expires_at)
+         VALUES ('legacy-1', ?, 'n-1', 'old.bin', 'application/octet-stream', 4, NULL, NULL, NULL, NULL, 2, NULL, NULL, NULL, NULL, 'caller-may-not', 'pending', NULL, ?, ?)`,
+        vMig,
+        now,
+        now + 60_000,
+      );
+      const provider = new DoAttachmentTicketProvider(inst.ctx.storage);
+      expect(provider.getStaged("legacy-1")?.skillsPin).toBeNull();
+      provider.putStaged({
+        ticketId: "new-1",
+        vaultName: vMig,
+        noteId: "n-1",
+        filename: "new.bin",
+        mimeType: "application/octet-stream",
+        expectedSize: 4,
+        expectedDigest: null,
+        grantId: null,
+        scopedTags: null,
+        scopedPaths: null,
+        skillAuthority: "caller-may",
+        skillsPin: "none",
+        createdAt: now,
+        uploadExpiresAt: now + 60_000,
+        stateExpiresAt: now + 120_000,
+      });
+      expect(provider.getStaged("new-1")?.skillsPin).toBe("none");
+    });
+
+    const v = freshVault("fgn2pin");
+    const unpinnedAdmin = await mintToken({ vault: v, scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read`, sub: "owner-1" });
+    const pinnedAdmin = (pin: string) =>
+      mintToken({
+        vault: v,
+        scopes: `vault:${v}:admin vault:${v}:write vault:${v}:read`,
+        sub: "admin-pinned",
+        permissions: { skills_pin: pin },
+      });
+
+    const skillRes = await rest(v, unpinnedAdmin, "/notes", {
+      method: "POST",
+      body: JSON.stringify({ path: "Skills/Rules", content: "v1 rules", tags: ["parachute/skill"], metadata: { description: "rules" } }),
+    });
+    expect(skillRes.status, await skillRes.clone().text()).toBe(201);
+    const skill = (await skillRes.json()) as any;
+    const rev1 = skill.skills_rev_after as string;
+    expect(rev1).toMatch(/^[0-9a-f]{64}$/);
+
+    const bytes = new Uint8Array(48).fill(0x77);
+    const digest = await sha256Hex(bytes);
+    const stageWithPin = async (pin: string, filename: string) => {
+      const tok = await pinnedAdmin(pin);
+      const create = await rest(v, tok, "/attachments/staged", {
+        method: "POST",
+        body: JSON.stringify({
+          record: skill.id,
+          size_bytes: bytes.length,
+          mime_type: "application/octet-stream",
+          filename,
+          digest: { algorithm: "sha-256", value: digest },
+        }),
+      });
+      expect(create.status, await create.clone().text()).toBe(201);
+      const { ticket_id, upload_path } = (await create.json()) as any;
+      const storedPin = await runInDurableObject<DurableObject, string | null>(
+        doStub(v),
+        async (inst: any) => inst.attachmentTickets.getStaged(ticket_id)?.skillsPin ?? null,
+      );
+      expect(storedPin).toBe(pin);
+      const put = await SELF.fetch(`https://vault.test${upload_path}`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream", "content-length": String(bytes.length) },
+        body: bytes,
+      });
+      expect(put.status).toBe(200);
+      return ticket_id as string;
+    };
+
+    // 1. Rev changes after byte upload and before finalize: unpinned admin cannot finalize.
+    const tBeforeFin = await stageWithPin(rev1, "before-fin.bin");
+    const edit1 = await rest(v, unpinnedAdmin, `/notes/${encodeURIComponent(skill.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content: "v2 rules", force: true }),
+    });
+    expect(edit1.status).toBe(200);
+    const rev2 = ((await edit1.json()) as any).skills_rev_after as string;
+    expect(rev2).not.toBe(rev1);
+
+    expect((await rest(v, unpinnedAdmin, `/attachments/staged/${tBeforeFin}/finalize`, { method: "POST" })).status).toBe(404);
+    expect(await (await op(v, `/api/notes/${skill.id}/attachments`)).json()).toEqual([]);
+    expect((await env.ATTACHMENTS.list({ prefix: `vault-${v}/attachments/` })).objects).toEqual([]);
+    expect(await runInDurableObject<DurableObject, number>(doStub(v), async (inst: any) => inst.r2Bytes as number)).toBe(0);
+    expect(await runInDurableObject<DurableObject, unknown>(doStub(v), async (inst: any) => inst.attachmentTickets.getStaged(tBeforeFin))).toBeNull();
+
+    // 2. Rev changes during async digest verification (after entry check passed): commit check rejects with 404.
+    const tDuringVerify = await stageWithPin(rev2, "during-verify.bin");
+    await interceptNextGet(v, async (inst) => {
+      await inst.store.updateNote(skill.id, { content: "v3 rules", force: true, skillAuthority: "owner-below-door" });
+    });
+    try {
+      expect((await rest(v, unpinnedAdmin, `/attachments/staged/${tDuringVerify}/finalize`, { method: "POST" })).status).toBe(404);
+    } finally {
+      await restoreEnv(v);
+    }
+    expect(await (await op(v, `/api/notes/${skill.id}/attachments`)).json()).toEqual([]);
+    expect((await env.ATTACHMENTS.list({ prefix: `vault-${v}/attachments/` })).objects).toEqual([]);
+    expect(await runInDurableObject<DurableObject, number>(doStub(v), async (inst: any) => inst.r2Bytes as number)).toBe(0);
+    expect(await runInDurableObject<DurableObject, unknown>(doStub(v), async (inst: any) => inst.attachmentTickets.getStaged(tDuringVerify))).toBeNull();
+
+    // 3. Matching pin finalizes cleanly; retrying finalize after rev changes returns 404 without deleting the finalized row or attachment.
+    const rev3 = ((await (await rest(v, unpinnedAdmin, "/skills")).json()) as any).rev as string;
+    expect(rev3).not.toBe(rev2);
+    const tOk = await stageWithPin(rev3, "ok.bin");
+    expect((await rest(v, unpinnedAdmin, `/attachments/staged/${tOk}/finalize`, { method: "POST" })).status).toBe(200);
+    expect((await (await op(v, `/api/notes/${skill.id}/attachments`)).json()) as any[]).toHaveLength(1);
+
+    const edit3 = await rest(v, unpinnedAdmin, `/notes/${encodeURIComponent(skill.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content: "v4 rules", force: true }),
+    });
+    expect(edit3.status).toBe(200);
+    expect((await rest(v, unpinnedAdmin, `/attachments/staged/${tOk}/finalize`, { method: "POST" })).status).toBe(404);
+    expect((await (await op(v, `/api/notes/${skill.id}/attachments`)).json()) as any[]).toHaveLength(1);
+    const stillFinalized = await runInDurableObject<DurableObject, { state: string } | null>(
+      doStub(v),
+      async (inst: any) => inst.attachmentTickets.getStaged(tOk),
+    );
+    expect(stillFinalized?.state).toBe("finalized");
   });
 });

@@ -127,6 +127,7 @@ export interface StagedUploadRow extends Record<string, SqlStorageValue> {
   scoped_tags: string | null;
   scoped_paths: string | null;
   skill_authority: string;
+  skills_pin: string | null;
   state: string;
   attachment_json: string | null;
   created_at: number;
@@ -150,6 +151,7 @@ export interface StagedUploadRecord {
   scopedTags: string[] | null;
   scopedPaths: string[] | null;
   skillAuthority: SkillAuthority;
+  skillsPin: string | null;
   /** `finalizing`: one Call 2 holds it (claimStagedForFinalize), so a concurrent retry can't store it twice. */
   state: "pending" | "uploaded" | "finalizing" | "finalized";
   attachmentJson: string | null;
@@ -177,6 +179,7 @@ function rowToStaged(r: StagedUploadRow): StagedUploadRecord {
     scopedTags: r.scoped_tags !== null ? (JSON.parse(r.scoped_tags) as string[]) : null,
     scopedPaths: r.scoped_paths !== null ? (JSON.parse(r.scoped_paths) as string[]) : null,
     skillAuthority: r.skill_authority === "caller-may" ? "caller-may" : "caller-may-not",
+    skillsPin: r.skills_pin ?? null,
     state: r.state === "uploaded" || r.state === "finalizing" || r.state === "finalized" ? r.state : "pending",
     attachmentJson: r.attachment_json,
     createdAt: r.created_at,
@@ -281,6 +284,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
     const stagedCols = new Set(this.storage.sql.exec<{ name: string }>("PRAGMA table_info(staged_uploads)").toArray().map((c) => c.name));
     if (!stagedCols.has("transcribe_diarize")) this.storage.sql.exec("ALTER TABLE staged_uploads ADD COLUMN transcribe_diarize TEXT");
     if (!stagedCols.has("scoped_paths")) this.storage.sql.exec("ALTER TABLE staged_uploads ADD COLUMN scoped_paths TEXT");
+    if (!stagedCols.has("skills_pin")) this.storage.sql.exec("ALTER TABLE staged_uploads ADD COLUMN skills_pin TEXT");
     this.ready = true;
   }
 
@@ -402,8 +406,8 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
       );
       this.storage.sql.exec(
         `INSERT INTO staged_uploads
-           (ticket_id, vault_name, note_id, filename, mime_type, expected_size, actual_size, expected_digest, r2_key, relative_path, transcribe, transcribe_diarize, grant_id, scoped_tags, scoped_paths, skill_authority, state, attachment_json, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+           (ticket_id, vault_name, note_id, filename, mime_type, expected_size, actual_size, expected_digest, r2_key, relative_path, transcribe, transcribe_diarize, grant_id, scoped_tags, scoped_paths, skill_authority, skills_pin, state, attachment_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
         rec.ticketId,
         rec.vaultName,
         rec.noteId,
@@ -417,6 +421,7 @@ export class DoAttachmentTicketProvider implements AttachmentTicketProvider {
         rec.scopedTags != null ? JSON.stringify(rec.scopedTags) : null,
         rec.scopedPaths != null ? JSON.stringify(rec.scopedPaths) : null,
         rec.skillAuthority,
+        rec.skillsPin ?? null,
         rec.createdAt,
         rec.stateExpiresAt,
       );

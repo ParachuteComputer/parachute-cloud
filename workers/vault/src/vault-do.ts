@@ -4381,9 +4381,9 @@ export class VaultDO extends DurableObject {
       if (!noteVisibleWithSkillsPin(this.store.db as never, note, scope.allowed, scope.raw, scope.skillsPin)) {
         return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
       }
-      if (staged.scopedTags !== null) {
-        const ticketScope = tagScopeFor(this.store, staged.scopedTags, stagedFolders);
-        if (!noteWithinTagScope(note, ticketScope.allowed, staged.scopedTags)) {
+      if (staged.scopedTags !== null || staged.skillsPin !== null) {
+        const ticketScope = staged.scopedTags !== null ? tagScopeFor(this.store, staged.scopedTags, stagedFolders) : null;
+        if (!noteVisibleWithSkillsPin(this.store.db as never, note, ticketScope ? ticketScope.allowed : null, staged.scopedTags, staged.skillsPin)) {
           return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
         }
       }
@@ -4479,6 +4479,7 @@ export class VaultDO extends DurableObject {
         ...(staged.scopedTags ? { scopedTags: staged.scopedTags } : {}),
         ...(staged.scopedPaths ? { scopedPaths: staged.scopedPaths } : {}),
         ...(staged.grantId ? { grant: staged.grantId } : {}),
+        ...(staged.skillsPin ? { skillsPin: staged.skillsPin } : {}),
         skillAuthority: effectiveSkillAuthority,
       };
       const answer = (a: Attachment) => ({
@@ -4497,9 +4498,10 @@ export class VaultDO extends DurableObject {
                 throw new UploadScopeDeniedError(staged.noteId);
               }
             }
-            if (scope.raw !== null || scope.skillsPin) {
+            const liveScope = this.scopeOf(auth);
+            if (liveScope.raw !== null || liveScope.skillsPin) {
               const liveNote = getNote(this.store.db as never, staged.noteId);
-              if (!liveNote || !noteVisibleWithSkillsPin(this.store.db as never, liveNote, scope.allowed, scope.raw, scope.skillsPin)) {
+              if (!liveNote || !noteVisibleWithSkillsPin(this.store.db as never, liveNote, liveScope.allowed, liveScope.raw, liveScope.skillsPin)) {
                 throw new UploadScopeDeniedError(staged.noteId);
               }
             }
