@@ -11,6 +11,7 @@
  */
 import { env } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
+import { checkDoorGrant, grantNeeds } from "@openparachute/core/src/grants.js";
 import worker from "../src/index.ts";
 import { signAccessToken } from "../src/tokens.ts";
 import { ISSUER, decodeJwtPayload, seedUser, seedVault } from "./helpers.ts";
@@ -176,5 +177,121 @@ describe("typed keys at the identity worker", () => {
     expect(ended.status).toBe(200);
     const pushed = a.calls.filter((c) => c.path.endsWith("/api/internal/keys/revoke")).map((c) => JSON.parse(c.body).jti);
     expect(pushed).toEqual(["jti-now"]);
+  });
+
+  test("mints, signs, files, lists, and revokes folder-scoped keys matching core's grant contract", async () => {
+    const a = app();
+    const o = await owner("folder-1@example.com", "fk-one");
+    const r = await a.call("/account/keys", {
+      method: "POST",
+      bearer: o.account,
+      body: { name: "claude-food", vault: "fk-one", can: "write", types: ["recipe"], paths: ["food/", "drinks/"], kind: "agent" },
+    });
+    expect(r.status, JSON.stringify(r.json)).toBe(201);
+    expect(r.json.types).toEqual(["recipe"]);
+    expect(r.json.paths).toEqual(["food/", "drinks/"]);
+    expect(r.json.kind).toBe("agent");
+
+    const filed = a.calls.find((c) => c.method === "PUT" && c.path.endsWith("/api/grants/claude-food"));
+    expect(filed, JSON.stringify(a.calls)).toBeTruthy();
+    const filedBody = JSON.parse(filed!.body);
+    expect(filedBody).toMatchObject({
+      grantee: "key:claude-food",
+      types: { recipe: ["read", "create", "update", "delete"] },
+      paths: ["food/", "drinks/"],
+    });
+    const checked = checkDoorGrant("claude-food", filedBody);
+    expect("grant" in checked, JSON.stringify(checked)).toBe(true);
+    if ("grant" in checked) {
+      const claims = decodeJwtPayload(r.json.token) as any;
+      expect(claims.permissions).toEqual({
+        app_key: "claude-food",
+        grant: "claude-food",
+        needs: grantNeeds({ paths: checked.grant.paths ?? null }),
+      });
+      expect(claims.permissions.needs).toEqual(["paths"]);
+      expect(claims.key).toEqual({ name: "claude-food", kind: "agent" });
+    }
+
+    // Plain typed key minted beside it must omit `paths` in mint, list, statements, and token needs.
+    const plain = await a.call("/account/keys", {
+      method: "POST",
+      bearer: o.account,
+      body: { name: "claude-all-recipes", vault: "fk-one", can: "read", types: ["recipe"] },
+    });
+    expect(plain.status).toBe(201);
+    expect("paths" in plain.json).toBe(false);
+    expect((decodeJwtPayload(plain.json.token) as any).permissions).toEqual({ app_key: "claude-all-recipes", grant: "claude-all-recipes" });
+
+    const listed = await a.call("/account/keys", { bearer: o.account });
+    expect(listed.status).toBe(200);
+    const listedFolder = listed.json.keys.find((k: any) => k.name === "claude-food");
+    const listedPlain = listed.json.keys.find((k: any) => k.name === "claude-all-recipes");
+    expect(listedFolder.paths).toEqual(["food/", "drinks/"]);
+    expect("paths" in listedPlain).toBe(false);
+
+    const statements = await a.call("/account/vaults/fk-one/statements", { bearer: o.account });
+    expect(statements.status).toBe(200);
+    const stmtFolder = statements.json.grants.find((g: any) => g.id === "claude-food");
+    const stmtPlain = statements.json.grants.find((g: any) => g.id === "claude-all-recipes");
+    expect(stmtFolder.paths).toEqual(["food/", "drinks/"]);
+    expect("paths" in stmtPlain).toBe(false);
+
+    // Revoking ends the filed grant at the vault.
+    expect((await a.call("/account/keys/claude-food", { method: "DELETE", bearer: o.account })).status).toBe(200);
+    expect(a.calls.some((c) => c.method === "DELETE" && c.path.endsWith("/api/grants/claude-food"))).toBe(true);
+
+    // Vault admin credential (Parachute's own client) can also mint a folder-scoped key for its own vault.
+    const own = await o.vaultAdmin("parachute-account");
+    const fromAdmin = await a.call("/account/keys", {
+      method: "POST",
+      bearer: own.token,
+      body: { name: "sharing-food", vault: "fk-one", can: "read", types: ["recipe"], paths: ["food/"] },
+    });
+    expect(fromAdmin.status, JSON.stringify(fromAdmin.json)).toBe(201);
+    expect(fromAdmin.json.paths).toEqual(["food/"]);
+    expect((decodeJwtPayload(fromAdmin.json.token) as any).permissions).toEqual({
+      app_key: "sharing-food",
+      grant: "sharing-food",
+      needs: ["paths"],
+    });
+  });
+
+  test("rejects invalid folder-scoped key requests before filing any grant or storing a key", async () => {
+    const a = app();
+    const o = await owner("folder-2@example.com", "fk-two");
+    const bad: Array<[string, Record<string, unknown>]> = [
+      ["paths without types", { name: "b-no-types", vault: "fk-two", can: "read", paths: ["food/"] }],
+      ["paths on multi-vault key", { name: "b-multi", vaults: { "fk-two": "read" }, paths: ["food/"] }],
+      ["paths with on_behalf_of", { name: "b-obo", vault: "fk-two", can: "write", types: ["recipe"], paths: ["food/"], on_behalf_of: true }],
+      ["empty paths", { name: "b-empty", vault: "fk-two", can: "read", types: ["recipe"], paths: [] }],
+      ["missing trailing slash", { name: "b-noslash", vault: "fk-two", can: "read", types: ["recipe"], paths: ["food"] }],
+      ["traversal", { name: "b-dotdot", vault: "fk-two", can: "read", types: ["recipe"], paths: ["food/../other/"] }],
+      ["reserved Parachute/", { name: "b-own", vault: "fk-two", can: "read", types: ["recipe"], paths: ["Parachute/"] }],
+      ["hidden folder", { name: "b-hidden", vault: "fk-two", can: "read", types: ["recipe"], paths: [".hidden/"] }],
+      ["case duplicate", { name: "b-casedup", vault: "fk-two", can: "read", types: ["recipe"], paths: ["food/", "FOOD/"] }],
+      ["nested folders", { name: "b-nested", vault: "fk-two", can: "read", types: ["recipe"], paths: ["food/", "food/sub/"] }],
+      ["backslash", { name: "b-backslash", vault: "fk-two", can: "read", types: ["recipe"], paths: ["a\\b/"] }],
+      ["percent", { name: "b-percent", vault: "fk-two", can: "read", types: ["recipe"], paths: ["a%20/"] }],
+      ["more than 16 folders", { name: "b-too-many", vault: "fk-two", can: "read", types: ["recipe"], paths: Array.from({ length: 17 }, (_, i) => `f${i}/`) }],
+    ];
+    for (const [label, body] of bad) {
+      const r = await a.call("/account/keys", { method: "POST", bearer: o.account, body });
+      expect(r.status, label).toBe(400);
+    }
+    expect(a.calls.some((c) => c.method === "PUT")).toBe(false);
+    const list = await a.call("/account/keys", { bearer: o.account });
+    expect(list.json.keys).toEqual([]);
+
+    // Vault refusal when filing a folder-scoped grant stores no key.
+    const refusing = app((req) => new Response("no", { status: req.method === "PUT" ? 500 : 200 }));
+    const refRes = await refusing.call("/account/keys", {
+      method: "POST",
+      bearer: o.account,
+      body: { name: "b-refused", vault: "fk-two", can: "read", types: ["recipe"], paths: ["food/"] },
+    });
+    expect(refRes.status).toBe(502);
+    const listAfter = await refusing.call("/account/keys", { bearer: o.account });
+    expect(listAfter.json.keys).toEqual([]);
   });
 });

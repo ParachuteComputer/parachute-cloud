@@ -771,4 +771,282 @@ describe("attachment tickets, streamed upload, transcript write-back, and staged
     const mutFin = await rest(w.v, k, `/attachments/staged/${mutTicket}/finalize`, { method: "POST" });
     expect(mutFin.status).toBe(404);
   });
+
+  it("revalidates folder scope and live grant at commit time across streamed upload, ticket upload, and staged finalize races", async () => {
+    const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const slowBody = (size: number) => {
+      const half = Math.floor(size / 2);
+      let release!: () => void;
+      let markStarted!: () => void;
+      const started = new Promise<void>((r) => (markStarted = r));
+      const gate = new Promise<void>((r) => (release = r));
+      const body = new ReadableStream<Uint8Array>({
+        async start(c) {
+          c.enqueue(new Uint8Array(half).fill(0x41));
+          markStarted();
+          await gate;
+          c.enqueue(new Uint8Array(size - half).fill(0x42));
+          c.close();
+        },
+      });
+      return { body, started, release };
+    };
+    const assertCleanAbort = async (v: string, noteId: string, label: string) => {
+      const attsRes = await op(v, `/api/notes/${noteId}/attachments`);
+      expect(attsRes.status, label).toBe(200);
+      expect(await attsRes.json(), label).toEqual([]);
+      const listed = await env.ATTACHMENTS.list({ prefix: `vault-${v}/attachments/` });
+      expect(listed.objects, label).toEqual([]);
+      const meter = await runInDurableObject<DurableObject, number>(doStub(v), async (inst: any) => inst.r2Bytes as number);
+      expect(meter, label).toBe(0);
+    };
+    const sha256Hex = async (bytes: Uint8Array) => {
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+    };
+    const interceptNextHead = (v: string, mutate: (inst: any) => Promise<void> | void) =>
+      runInDurableObject<DurableObject, void>(doStub(v), (inst: any) => {
+        const origEnv = inst.env;
+        const origBucket = origEnv.ATTACHMENTS;
+        let fired = false;
+        const wrappedBucket = new Proxy(origBucket, {
+          get(target, prop, receiver) {
+            if (prop === "head") {
+              return async (key: string) => {
+                if (!fired) {
+                  fired = true;
+                  inst.env = origEnv;
+                  await mutate(inst);
+                }
+                return target.head(key);
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        inst.env = { ...origEnv, ATTACHMENTS: wrappedBucket };
+      });
+    const restoreEnv = (v: string) =>
+      runInDurableObject<DurableObject, void>(doStub(v), (inst: any) => {
+        // Safety net if a test fails before the first head call fired.
+        if (inst.env.ATTACHMENTS !== env.ATTACHMENTS) {
+          inst.env = { ...inst.env, ATTACHMENTS: env.ATTACHMENTS };
+        }
+      });
+
+    // 1. Streamed upload: owner moves note out of food/ mid-stream.
+    {
+      const w = await world("fgstreamrace1");
+      expect((await fileGrant(w.v, "fg-sr1", { recipe: ALL }, ["food/"])).status).toBe(201);
+      const k = await folderKey(w.v, "fg-sr1");
+      const size = 1024;
+      const { body, started, release } = slowBody(size);
+      const upload = SELF.fetch(`${base(w.v)}/api/attachments/stream`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${k}`,
+          "x-parachute-record": w.inside,
+          "x-parachute-filename": "race.bin",
+          "x-parachute-mime-type": "application/octet-stream",
+          "content-length": String(size),
+        },
+        body,
+        duplex: "half",
+      } as RequestInit);
+      await started;
+      await tick(200);
+      expect(
+        (await op(w.v, `/api/notes/${w.inside}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: "other/soup-stream-moved", force: true }),
+        })).status,
+      ).toBe(200);
+      release();
+      expect((await upload).status).toBe(404);
+      await assertCleanAbort(w.v, w.inside, "stream move out");
+    }
+
+    // 2. Streamed upload: grant paths mutated mid-stream and note retagged out of scope mid-stream.
+    {
+      const w = await world("fgstreamrace2");
+      expect((await fileGrant(w.v, "fg-sr2", { recipe: ALL }, ["food/"])).status).toBe(201);
+      const k = await folderKey(w.v, "fg-sr2");
+      const size = 1024;
+      const first = slowBody(size);
+      const upload1 = SELF.fetch(`${base(w.v)}/api/attachments/stream`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${k}`,
+          "x-parachute-record": w.inside,
+          "x-parachute-filename": "retag.bin",
+          "x-parachute-mime-type": "application/octet-stream",
+          "content-length": String(size),
+        },
+        body: first.body,
+        duplex: "half",
+      } as RequestInit);
+      await first.started;
+      await tick(200);
+      expect(
+        (await op(w.v, `/api/notes/${w.inside}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tags: { add: ["journal"], remove: ["recipe"] }, force: true }),
+        })).status,
+      ).toBe(200);
+      first.release();
+      expect((await upload1).status).toBe(404);
+      await assertCleanAbort(w.v, w.inside, "stream retag");
+
+      const second = slowBody(size);
+      const upload2 = SELF.fetch(`${base(w.v)}/api/attachments/stream`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${k}`,
+          "x-parachute-record": w.deep,
+          "x-parachute-filename": "grant-mut.bin",
+          "x-parachute-mime-type": "application/octet-stream",
+          "content-length": String(size),
+        },
+        body: second.body,
+        duplex: "half",
+      } as RequestInit);
+      await second.started;
+      await tick(200);
+      await setGrantPaths(w.v, "fg-sr2", ["other/"]);
+      second.release();
+      expect((await upload2).status).toBe(404);
+      await assertCleanAbort(w.v, w.deep, "stream grant mutation");
+    }
+
+    // 3. Ticket upload: owner moves note out of food/ (and mutates grant) while ticket body is streaming.
+    {
+      const w = await world("fgticketrace");
+      expect((await fileGrant(w.v, "fg-tr", { recipe: ALL }, ["food/"])).status).toBe(201);
+      const k = await folderKey(w.v, "fg-tr");
+      const size = 1024;
+      const mint1 = await tool(w.v, k, "request-attachment-upload", {
+        note: w.inside,
+        filename: "tk-race.bin",
+        mime_type: "application/octet-stream",
+        size_bytes: size,
+      });
+      expect(mint1.ok, mint1.text).toBe(true);
+      const s1 = slowBody(size);
+      const put1 = SELF.fetch(`https://vault.test${new URL(mint1.out.url).pathname}`, {
+        method: "PUT",
+        headers: { "content-length": String(size) },
+        body: s1.body,
+        duplex: "half",
+      } as RequestInit);
+      await s1.started;
+      await tick(200);
+      expect(
+        (await op(w.v, `/api/notes/${w.inside}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: "foodie/soup-ticket-moved", force: true }),
+        })).status,
+      ).toBe(200);
+      s1.release();
+      expect((await put1).status).toBe(404);
+      await assertCleanAbort(w.v, w.inside, "ticket move out");
+
+      const mint2 = await tool(w.v, k, "request-attachment-upload", {
+        note: w.deep,
+        filename: "tk-grant-mut.bin",
+        mime_type: "application/octet-stream",
+        size_bytes: size,
+      });
+      expect(mint2.ok, mint2.text).toBe(true);
+      const s2 = slowBody(size);
+      const put2 = SELF.fetch(`https://vault.test${new URL(mint2.out.url).pathname}`, {
+        method: "PUT",
+        headers: { "content-length": String(size) },
+        body: s2.body,
+        duplex: "half",
+      } as RequestInit);
+      await s2.started;
+      await tick(200);
+      await setGrantPaths(w.v, "fg-tr", ["other/"]);
+      s2.release();
+      expect((await put2).status).toBe(404);
+      await assertCleanAbort(w.v, w.deep, "ticket grant mutation");
+    }
+
+    // 4. Staged finalize: note moved out of food/ or grant mutated/revoked after entry check, before addAttachment.
+    {
+      const w = await world("fgstagedrace");
+      expect((await fileGrant(w.v, "fg-str", { recipe: ALL }, ["food/"])).status).toBe(201);
+      const k = await folderKey(w.v, "fg-str");
+      const bytes = new Uint8Array(64).fill(0x55);
+      const digest = await sha256Hex(bytes);
+      const stage = async (record: string, filename: string) => {
+        const create = await rest(w.v, k, "/attachments/staged", {
+          method: "POST",
+          body: JSON.stringify({
+            record,
+            size_bytes: bytes.length,
+            mime_type: "application/octet-stream",
+            filename,
+            digest: { algorithm: "sha-256", value: digest },
+          }),
+        });
+        expect(create.status, await create.clone().text()).toBe(201);
+        const { ticket_id, upload_path } = (await create.json()) as any;
+        const put = await SELF.fetch(`https://vault.test${upload_path}`, {
+          method: "PUT",
+          headers: { "content-type": "application/octet-stream", "content-length": String(bytes.length) },
+          body: bytes,
+        });
+        expect(put.status).toBe(200);
+        return ticket_id as string;
+      };
+
+      const tMove = await stage(w.inside, "move-race.bin");
+      await interceptNextHead(w.v, async (inst) => {
+        await inst.store.updateNote(w.inside, { path: "other/soup-staged-moved", force: true, skillAuthority: "owner-below-door" });
+      });
+      try {
+        const res = await rest(w.v, k, `/attachments/staged/${tMove}/finalize`, { method: "POST" });
+        expect(res.status).toBe(404);
+      } finally {
+        await restoreEnv(w.v);
+      }
+      await assertCleanAbort(w.v, w.inside, "staged finalize move out");
+      const rowMove = await runInDurableObject<DurableObject, unknown>(doStub(w.v), async (inst: any) => inst.attachmentTickets.getStaged(tMove));
+      expect(rowMove).toBeNull();
+
+      const tGrant = await stage(w.deep, "grant-race.bin");
+      await interceptNextHead(w.v, async (inst) => {
+        inst.ctx.storage.sql.exec("UPDATE grants SET paths = ? WHERE id = ?", JSON.stringify(["other/"]), "fg-str");
+      });
+      try {
+        const res = await rest(w.v, k, `/attachments/staged/${tGrant}/finalize`, { method: "POST" });
+        expect(res.status).toBe(404);
+      } finally {
+        await restoreEnv(w.v);
+      }
+      await assertCleanAbort(w.v, w.deep, "staged finalize grant mutation");
+      const rowGrant = await runInDurableObject<DurableObject, unknown>(doStub(w.v), async (inst: any) => inst.attachmentTickets.getStaged(tGrant));
+      expect(rowGrant).toBeNull();
+
+      await setGrantPaths(w.v, "fg-str", ["food/"]);
+      const tRevoke = await stage(w.cased, "revoke-race.bin");
+      await interceptNextHead(w.v, async (inst) => {
+        inst.ctx.storage.sql.exec("UPDATE grants SET revoked_at = ? WHERE id = ?", new Date().toISOString(), "fg-str");
+      });
+      try {
+        const res = await rest(w.v, k, `/attachments/staged/${tRevoke}/finalize`, { method: "POST" });
+        expect(res.status).toBe(404);
+      } finally {
+        await restoreEnv(w.v);
+      }
+      await assertCleanAbort(w.v, w.cased, "staged finalize grant revoke");
+      const rowRevoke = await runInDurableObject<DurableObject, unknown>(doStub(w.v), async (inst: any) => inst.attachmentTickets.getStaged(tRevoke));
+      expect(rowRevoke).toBeNull();
+    }
+  });
 });

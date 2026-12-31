@@ -70,7 +70,7 @@ import { appletWriteRefusal, skillWriteRefusal } from "./rest/applet-refusal.js"
 import type { ProviderAvailability as TranscriptionAvailability } from "@openparachute/core/src/transcription/provider.js";
 import { handleView, VIEW_PATH, viewMethodNotAllowed, viewNotFound } from "./view.js";
 import { normalizePath } from "@openparachute/core/src/paths.js";
-import { validateExtension, getVaultStats } from "@openparachute/core/src/notes.js";
+import { getNote, validateExtension, getVaultStats } from "@openparachute/core/src/notes.js";
 import { withValidators } from "@openparachute/core/src/http-validators.js";
 
 /** One record by id or path, on either REST door: `/vault/<v>/api/notes/<x>` or `/vault/<v>/api/records/<x>`. */
@@ -222,6 +222,7 @@ import {
   DoAttachmentTicketProvider,
   StreamEmptyError,
   StreamTooLargeError,
+  UploadScopeDeniedError,
   handleTicketSpend,
   registerUpload,
   storeTicketUpload,
@@ -1593,6 +1594,7 @@ export class VaultDO extends DurableObject {
               transcriptionAvailable: () => this.transcriptionProvider().available(),
               autoTranscribePolicy: () => this.autoTranscribePolicy(),
               onTranscriptionUnavailable: (att) => this.handleTranscriptionUnavailable(vaultName, att),
+              grantInForce: (grant) => grantInForce(this.store, grant, mauth.grant === grant ? (mauth.keyName ?? grant) : grant) !== null,
             }),
         },
         (subject, outcome) => this.health.record(subject, outcome),
@@ -4178,6 +4180,7 @@ export class VaultDO extends DurableObject {
       transcriptionAvailable: () => this.transcriptionProvider().available(),
       autoTranscribePolicy: () => this.autoTranscribePolicy(),
       onTranscriptionUnavailable: (att: Attachment) => this.handleTranscriptionUnavailable(vaultName, att),
+      grantInForce: (grant: string) => grantInForce(this.store, grant, auth.grant === grant ? (auth.keyName ?? grant) : grant) !== null,
     };
 
     const resolveScopedNote = async (recordRef: string) => {
@@ -4359,7 +4362,7 @@ export class VaultDO extends DurableObject {
       // Re-check grant (including its folders matching mint time) & record scope before returning even an idempotent result.
       let stagedFolders: string[] | null = staged.scopedPaths ?? null;
       if (staged.grantId) {
-        const liveGrant = grantInForce(this.store, staged.grantId, staged.grantId);
+        const liveGrant = grantInForce(this.store, staged.grantId, auth.grant === staged.grantId ? (auth.keyName ?? staged.grantId) : staged.grantId);
         if (!liveGrant) {
           return failAndCleanup({ error: "Not found", error_type: "not_found" }, 404);
         }
@@ -4485,7 +4488,23 @@ export class VaultDO extends DurableObject {
 
       let attachment: Attachment;
       try {
-        attachment = await registerUpload(ticket, relativePath, size, r2KeyStaged, uploadStoreDeps);
+        attachment = await registerUpload(ticket, relativePath, size, r2KeyStaged, {
+          ...uploadStoreDeps,
+          beforeCommit: () => {
+            if (auth.grant) {
+              const liveCallerGrant = grantInForce(this.store, auth.grant, auth.keyName ?? auth.grant);
+              if (!liveCallerGrant || JSON.stringify(auth.scoped_paths ?? null) !== JSON.stringify(liveCallerGrant.paths ?? null)) {
+                throw new UploadScopeDeniedError(staged.noteId);
+              }
+            }
+            if (scope.raw !== null || scope.skillsPin) {
+              const liveNote = getNote(this.store.db as never, staged.noteId);
+              if (!liveNote || !noteVisibleWithSkillsPin(this.store.db as never, liveNote, scope.allowed, scope.raw, scope.skillsPin)) {
+                throw new UploadScopeDeniedError(staged.noteId);
+              }
+            }
+          },
+        });
       } catch (e: any) {
         // The row may be written already (a later step, like the transcribe stamp, threw): then it is stored, and a
         // retry must get it rather than upload the file again.
@@ -4504,6 +4523,9 @@ export class VaultDO extends DurableObject {
         }
         // Not written: registerUpload already deleted the bytes.
         this.attachmentTickets.deleteStaged(ticketId);
+        if (e instanceof UploadScopeDeniedError) {
+          return json({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
+        }
         if (e && e.code === "SKILL_NEEDS_ADMIN") return skillWriteRefusal(e);
         if (e && e.code === "APPLET_NEEDS_ADMIN") return appletForbidden();
         throw e;
@@ -4715,6 +4737,7 @@ export class VaultDO extends DurableObject {
         ...(auth.scoped_tags ? { scopedTags: [...auth.scoped_tags] } : {}),
         ...(auth.scoped_paths ? { scopedPaths: [...auth.scoped_paths] } : {}),
         ...(auth.grant ? { grant: auth.grant } : {}),
+        ...(auth.skills_pin ? { skillsPin: auth.skills_pin } : {}),
         skillAuthority: callerSkillAuthority,
       };
 
@@ -4722,6 +4745,9 @@ export class VaultDO extends DurableObject {
       try {
         attachment = await registerUpload(ticket, relativePath, actualSize, key, uploadStoreDeps);
       } catch (e: any) {
+        if (e instanceof UploadScopeDeniedError) {
+          return json({ error: `Note not found: "${recordRef}"`, error_type: "not_found", field: "record" }, 404);
+        }
         if (e && e.code === "SKILL_NEEDS_ADMIN") return skillWriteRefusal(e);
         if (e && e.code === "APPLET_NEEDS_ADMIN") return appletForbidden();
         throw e;

@@ -1,6 +1,6 @@
 # Folder-scoped grants (`paths`) on the Cloud door
 
-Status: **implemented in `workers/vault/` (code and tests written on top of `b6f44b1`), awaiting verification commands that require `../parachute-hub` and `node_modules`.**
+Status: **implemented in `workers/vault/` and `workers/identity/` (including Codex r1 fixes N1 and N2 on top of `6677f3c`), awaiting verification commands that require `../parachute-hub` and a writable Bun install cache.**
 
 ## Design
 
@@ -43,8 +43,14 @@ Cloud reuses core `3374297e`'s folder-grant implementation (`/home/agi/Code/wt/p
 - **Attachment tickets, streamed upload, and staged finalize (`workers/vault/src/attachment-tickets.ts`, `vault-do.ts`):**
   - Adds optional `scopedPaths?: string[]` to `CloudAttachmentTicket` and `scopedPaths: string[] | null` to `StagedUploadRecord`.
   - Adds additive `scoped_paths TEXT` columns via `ALTER TABLE` to both `attachment_tickets` and `staged_uploads` in `DoAttachmentTicketProvider.ensureTable()`.
-  - `takeValidTicket` verifies `deps.grantInForce`, reads the live grant via `getGrant`, fails closed (`null` → `404`) if missing/inactive, if `liveGrant.paths` differs from `cloudTicket.scopedPaths`, or if `liveGrant.paths !== null` without `scopedTags`, then calls `noteVisibleWithSkillsPin` with `tagScopeFor(..., folders).allowed`.
-  - `POST /api/attachments/staged` stores `scopedPaths`, `POST /api/attachments/stream` attaches `scopedPaths` to the ticket, and `POST /api/attachments/staged/:ticketId/finalize` re-checks `liveGrant.paths` against `staged.scopedPaths`, `scope.allowed`, and `tagScopeFor(store, staged.scopedTags, stagedFolders)` before returning even an idempotent result.
+  - `takeValidTicket` and `registerUpload` share `resolveAllowedTicketFolders` (verifying `deps.grantInForce`, reading the live grant via `getGrant`, failing closed if missing/inactive, if `liveGrant.paths` differs from `cloudTicket.scopedPaths`, or if `liveGrant.paths !== null` without `scopedTags`) and check `noteVisibleWithSkillsPin` with `tagScopeFor(..., folders).allowed`.
+  - `registerUpload` re-checks the live grant, folder/tag scope, `skills_pin`, and optional `beforeCommit` synchronously inside the same `transaction(deps.store.db, ...)` as `addAttachment` (covering ticket upload, streamed upload, staged finalize, and MCP `add-attachment`), deleting the uploaded R2 object and throwing `UploadScopeDeniedError` (`404` on all three HTTP routes) if scope changed during body streaming, digest hashing, or transcription-availability checks.
+  - `vault-do.ts` wires `grantInForce` into `storeUpload`, `uploadStoreDeps`, and `staged finalize`, passes `auth.skills_pin` on streamed uploads, and passes `beforeCommit` on staged finalize to re-check the finalizing caller's own live grant and record visibility when distinct from the ticket.
+  - `POST /api/attachments/staged` stores `scopedPaths`, `POST /api/attachments/stream` attaches `scopedPaths` to the ticket, and `POST /api/attachments/staged/:ticketId/finalize` re-checks `liveGrant.paths` against `staged.scopedPaths`, `scope.allowed`, and `tagScopeFor(store, staged.scopedTags, stagedFolders)` both before returning even an idempotent result and again in `beforeCommit` inside the commit transaction.
+- **Identity account keys (`workers/identity/src/account-keys.ts`, `vault-grants.ts`, `migrations/0044_folder_keys.sql`):**
+  - Migration `0044_folder_keys.sql` adds nullable additive `paths TEXT` on `app_keys` (matching `0034_typed_keys.sql`).
+  - `POST /account/keys` accepts `paths`, rejects it without `types`, on multi-vault keys, with `on_behalf_of: true`, or when core's `foldersProblem(body.paths)` fails, preserves folder order (first folder is default placement), signs `permissions.needs: ["paths"]` via `grantPermissions`, files `paths` in `PUT /api/grants/<name>`, and stores `paths` in `app_keys`.
+  - `GET /account/keys` and `GET /account/vaults/<v>/statements` include `paths` only when present (omitted for non-folder keys). Revoking a folder-scoped key ends its filed grant as for any typed key (`typesOf(row)`).
 
 ## Path matching semantics (from core `folders.ts`)
 
@@ -62,20 +68,22 @@ Cloud reuses core `3374297e`'s folder-grant implementation (`/home/agi/Code/wt/p
   - MCP `initialize` instructions, `query-notes`, `query-records`, `create-note` (default placement + `not_granted` no-oracle), `update-note`, `list-tags`, `vault-info`, `find-path`, `expand_links`, `near`, `versions`.
   - WebSocket auth snapshot, live fan-out (including moves into/out of `food/`), re-auth rejecting changed `scopedPaths` (`4403`), hibernation wake (`__simulateEviction()`), SSE `/api/subscribe`, and `parseAttachment` `scopedPaths` validation.
   - Attachment tickets (mint rejection, spend 404 after moving note out of `food/` or mutating `grants.paths`), streamed upload, transcript write-back, and staged finalize (after move out of `food/` or mutating `grants.paths`).
+  - Transactional commit-time race tests (N1): streamed upload (note moved, note retagged, grant `paths` mutated mid-stream), ticket upload (note moved, grant `paths` mutated mid-stream), and staged finalize (note moved, grant `paths` mutated, grant revoked during `ATTACHMENTS.head`), asserting `404`, zero attachments, zero R2 objects, `r2Bytes === 0`, and deleted staged row.
 - `workers/vault/test/typed-keys.test.ts` (updated): replaced the obsolete refusal assertions with folder-grant filing, `grant_needs_mismatch` without `permissions.needs`, live narrowing, and ticket refusal when a stored grant gains `paths`.
+- `workers/identity/test/typed-keys.test.ts` (updated, N2): folder-scoped key minting through `POST /account/keys`, `checkDoorGrant` and `grantNeeds` verification of the filed grant and signed `permissions.needs: ["paths"]`, `GET /account/keys` and `GET /account/vaults/<v>/statements` output, revoke ending the grant, vault-admin minting, invalid `paths` rejections before any grant PUT, and vault refusal storing no key.
 
 ## Left out / follow-ups
 
-- **`workers/identity/`** is not changed here: `POST /account/keys` does not accept `paths` or sign `permissions.needs: ["paths"]` yet.
+- **Cross-worker identity → vault test:** `workers/identity/test/typed-keys.test.ts` exercises the real identity worker against a `VAULT_SERVICE` stub validated with core's `checkDoorGrant` and `grantNeeds`, because `workers/vault` and `workers/identity` run in separate vitest worker pools (different `jose` majors; `workers/vault` has no D1 or `door-contract`). Full two-worker execution runs via `scripts/door-parity.sh`.
 - **Link-scope resolver (`setLinkScopeResolver` / `linkScopeName`):** Cloud still installs no resolver in `buildStore()` or `createCloudDoorHost`, so deferred wikilink healing stays fail-closed (frozen links never heal onto out-of-folder targets).
-- **`grant` id vs `keyName` on ticket spend and staged finalize:** `vault-do.ts` calls `grantInForce(this.store, grant, grant)` (matching the existing `typed-keys.test.ts` invariant where `grant` equals `keyName`). Storing `key_name` on `attachment_tickets` / `staged_uploads` is left out; a mismatch fails closed (`404`).
+- **`grant` id vs `keyName` on ticket spend and staged finalize:** `vault-do.ts` falls back to `grant` when no live caller matches `grant` (matching the existing `typed-keys.test.ts` invariant where `grant` equals `keyName`). On `stream`, `storeUpload`, and matching-caller `finalize`, `auth.keyName` is used. Storing `key_name` on `attachment_tickets` / `staged_uploads` is left out; a mismatch fails closed (`404`).
 - **`GET /api/vault` and MCP `vault-info` `grant` summary:** Cloud does not pass `grantId` into `handleVault` / `overrideVaultInfo` yet (same as pre-existing `NOTES-door-bump.md` note).
 - **`narrowedSearch` recall under `limit`:** same pre-existing behavior as tag-scoped keys (out-of-folder matches can fill the pre-filter page and yield fewer visible hits, never leaking hidden rows or counts).
 - **`test/door-parity` (`scripts/door-parity.sh`)** and **`contracts/suites/safety/folder-scope.test.ts`** were not run here.
 
 ## Commands that could not run in this sandbox
 
-`node_modules/` is absent, `tsc` is not on `PATH`, and `../parachute-hub` is absent (and `scripts/materialize-vault-core.sh` / `scripts/materialize-door-contract.sh` write outside this folder, which this run forbids). Run outside the sandbox:
+`../parachute-hub` is absent (and `scripts/materialize-door-contract.sh` writes outside this folder), and `~/.bun/install/cache` is read-only (`bun install --frozen-lockfile` fails with `ENOENT` linking `@openparachute/door-contract` and `EROFS`), leaving `node_modules/.bin` and `vite-node` absent. Run outside the sandbox:
 
 ```bash
 ./scripts/materialize-vault-core.sh
@@ -83,6 +91,8 @@ Cloud reuses core `3374297e`'s folder-grant implementation (`/home/agi/Code/wt/p
 bun install
 bunx tsc --noEmit
 (cd workers/vault && bunx tsc --noEmit)
+(cd workers/identity && bunx tsc --noEmit)
 (cd workers/vault && bunx vitest run test/folder-grants.test.ts test/typed-keys.test.ts test/unknown-permission.test.ts test/tag-scope-fail-closed.test.ts test/live-frame-parity.test.ts)
+(cd workers/identity && bunx vitest run test/typed-keys.test.ts)
 bun test test-bun
 ```

@@ -44,6 +44,7 @@
 import { requireAccount, readJsonBody } from "./account-api.ts";
 import { isUniqueViolation } from "./nostr-auth.ts";
 import { composedVaultScope } from "@openparachute/door-contract";
+import { foldersProblem } from "@openparachute/core/src/folders.js";
 import { ACCOUNT_TOKEN_AUDIENCE } from "./account-auth.ts";
 import { ACCOUNT_TOKEN_CLIENT_ID } from "./account-token.ts";
 import { jsonResponse, type OAuthDeps } from "./oauth-shared.ts";
@@ -58,7 +59,7 @@ export const APP_KEY_MIN_TTL_SECONDS = 60;
 export const APP_KEY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const VAULT_NAME_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
 const CLIENT_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-\d+)?$/i;
-const BODY_FIELDS = new Set(["name", "vault", "can", "expires_in", "on_behalf_of", "vaults", "types", "kind"]);
+const BODY_FIELDS = new Set(["name", "vault", "can", "expires_in", "on_behalf_of", "vaults", "types", "paths", "kind"]);
 /** A type a key may be held to (core grants.ts): printable ASCII with no space, not `*`; at most 64 on one key. */
 const TYPE_NAME_RE = /^[!-~]{1,128}$/;
 const MAX_KEY_TYPES = 64;
@@ -101,6 +102,8 @@ interface AppKeyRow {
   vaults: string | null;
   /** The JSON list of types a one-vault key is held to (migration 0034, T-476); null: the whole vault. */
   types: string | null;
+  /** The JSON list of folder prefixes a one-vault typed key is held to (migration 0044, S15); null: anywhere. */
+  paths: string | null;
   /** 'agent' for a key made for an AI (migration 0034); null: an app. */
   kind: string | null;
 }
@@ -114,6 +117,25 @@ export function typesOf(r: { types: string | null }): string[] | null {
     return null;
   }
 }
+
+export function pathsOf(r: { paths: string | null }): string[] | null {
+  if (!r.paths) return null;
+  try {
+    const p = JSON.parse(r.paths) as unknown;
+    return Array.isArray(p) && p.every((x) => typeof x === "string") ? (p as string[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What a token under a grant carries: the grant's id, and the features of it the vault must understand to serve it
+ * (`needs`), matching core `packages/hub/src/vault-grants.ts`.
+ */
+export const grantPermissions = (id: string, paths: readonly string[] | null): Record<string, unknown> => ({
+  grant: id,
+  ...(paths ? { needs: ["paths"] } : {}),
+});
 
 function vaultsOf(r: AppKeyRow): Record<string, "read" | "write"> | null {
   if (!r.vaults) return null;
@@ -152,15 +174,16 @@ function view(r: AppKeyRow, now: Date) {
     revoked_at: r.revoked_at,
     // Present only on a key that may write on behalf of others, so every other key's shape is unchanged.
     ...(actsFor(r.permissions) !== null ? { on_behalf_of: true } : {}),
-    // T-476: the types a key is held to, and `kind: "agent"` on a key made for an AI; absent otherwise.
+    // T-476 / S15: the types and folders a key is held to, and `kind: "agent"` on a key made for an AI; absent otherwise.
     ...(typesOf(r) ? { types: typesOf(r) } : {}),
+    ...(pathsOf(r) ? { paths: pathsOf(r) } : {}),
     ...(r.kind === "agent" ? { kind: "agent" } : {}),
   };
 }
 
 // The registry's revocation (vault delete, account delete, a family sweep) also ends an app key: read it live.
 const ROWS_SQL = `SELECT a.name, a.jti, a.vault_name, a.can, a.created_at, a.expires_at, a.last_used_at,
-         COALESCE(a.revoked_at, t.revoked_at) AS revoked_at, t.permissions, a.vaults, a.types, a.kind
+         COALESCE(a.revoked_at, t.revoked_at) AS revoked_at, t.permissions, a.vaults, a.types, a.paths, a.kind
     FROM app_keys a LEFT JOIN tokens t ON t.jti = a.jti
    WHERE a.user_id = ?`;
 
@@ -209,7 +232,7 @@ export async function mintAppKeyForOwner(
 async function mintKey(db: D1Database, body: Record<string, unknown>, deps: OAuthDeps, userId: string, adminOf: string | null): Promise<Response> {
   const extra = Object.keys(body).filter((k) => !BODY_FIELDS.has(k));
   if (extra.length) {
-    return err(400, "invalid_request", `unknown field(s): ${extra.join(", ")}; an app key takes name, vault, can, expires_in and on_behalf_of, or name, vaults and expires_in`);
+    return err(400, "invalid_request", `unknown field(s): ${extra.join(", ")}; an app key takes name, vault, can, types, paths, kind, expires_in and on_behalf_of (or name, vaults and expires_in)`);
   }
   const { name, vault, can, expires_in } = body;
   if (typeof name !== "string" || !APP_KEY_NAME_RE.test(name)) {
@@ -230,6 +253,7 @@ async function mintKey(db: D1Database, body: Record<string, unknown>, deps: OAut
   }
   if (body.vaults !== undefined) {
     if (body.types !== undefined) return err(400, "invalid_request", "types: a key held to some types reaches one vault (vault and can)");
+    if (body.paths !== undefined) return err(400, "invalid_request", "paths: a key for several vaults can't be held to folders; make a key for one vault");
     return mintMultiVaultKey(db, deps, userId, name, body);
   }
   if (typeof vault !== "string" || !VAULT_NAME_RE.test(vault)) {
@@ -255,6 +279,15 @@ async function mintKey(db: D1Database, body: Record<string, unknown>, deps: OAut
     }
     if (onBehalf === true) return err(400, "invalid_request", "a key held to some types can't write on behalf of others");
     types = [...(t as string[])].sort();
+  }
+  // Folders beside the types (S15): only records of those types that are in one of these. In the order given: a
+  // record the key makes with no path goes in the first.
+  let paths: string[] | null = null;
+  if (body.paths !== undefined) {
+    if (!types) return err(400, "invalid_request", "paths: folders go with types; name the types of record the key reaches in them");
+    const problem = foldersProblem(body.paths);
+    if (problem) return err(400, "invalid_request", `paths: ${problem}`);
+    paths = [...(body.paths as string[])];
   }
   let ttl = APP_KEY_MAX_TTL_SECONDS;
   if (expires_in !== undefined) {
@@ -285,8 +318,9 @@ async function mintKey(db: D1Database, body: Record<string, unknown>, deps: OAut
     // The key's name twice: `permissions.app_key` for a vault worker that reads only that (T-430), and the top-level
     // `key` claim the 0.9.1 engine reads (core write-stamp.ts parseKeyClaim, as the box mints it), with its kind. The
     // owner's on-behalf-of grant rides beside app_key in `permissions`. A typed key carries only its grant's id
-    // (T-476): the vault reads the rules from its own table, and a vault that doesn't know `grant` refuses the key.
-    permissions: { app_key: name, ...(permissions ?? {}), ...(types ? { grant: name } : {}) },
+    // (T-476), plus `needs: ["paths"]` when folder-scoped (S15): the vault reads the rules from its own table, and a
+    // vault that doesn't know `grant` or `needs` refuses the key.
+    permissions: { app_key: name, ...(permissions ?? {}), ...(types ? grantPermissions(name, paths) : {}) },
     ttlSeconds: ttl,
     now: () => now,
     key: { name, kind: keyKind },
@@ -296,7 +330,12 @@ async function mintKey(db: D1Database, body: Record<string, unknown>, deps: OAut
   // can present the key. A vault that can't keep it means no key.
   if (types) {
     const verbs = can === "write" ? GRANT_VERBS_WRITE : GRANT_VERBS_READ;
-    const filed = await callGrant(db, deps, userId, vault, "PUT", name, { grantee: `key:${name}`, types: Object.fromEntries(types.map((t) => [t, verbs])), expires_at: signed.expiresAt });
+    const filed = await callGrant(db, deps, userId, vault, "PUT", name, {
+      grantee: `key:${name}`,
+      types: Object.fromEntries(types.map((t) => [t, verbs])),
+      ...(paths ? { paths } : {}),
+      expires_at: signed.expiresAt,
+    });
     if (filed?.status === 409) {
       return err(409, "name_taken", `the vault has held a grant called "${name}" before (an ended key's name is never reused); pick another`);
     }
@@ -314,10 +353,22 @@ async function mintKey(db: D1Database, body: Record<string, unknown>, deps: OAut
         .bind(signed.jti, userId, name, APP_KEY_CLIENT_ID, scopes.join(" "), signed.expiresAt, createdAt, permissions ? JSON.stringify(permissions) : null),
       db
         .prepare(
-          `INSERT INTO app_keys (user_id, name, jti, vault_name, can, kid, created_at, expires_at, types, kind)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO app_keys (user_id, name, jti, vault_name, can, kid, created_at, expires_at, types, paths, kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .bind(userId, name, signed.jti, vault, can, signed.kid, createdAt, signed.expiresAt, types ? JSON.stringify(types) : null, keyKind === "agent" ? "agent" : null),
+        .bind(
+          userId,
+          name,
+          signed.jti,
+          vault,
+          can,
+          signed.kid,
+          createdAt,
+          signed.expiresAt,
+          types ? JSON.stringify(types) : null,
+          paths ? JSON.stringify(paths) : null,
+          keyKind === "agent" ? "agent" : null,
+        ),
     ]);
   } catch (e) {
     // The batch is one transaction: a racing mint of the same name lost the PRIMARY KEY, and nothing was written.
@@ -340,6 +391,7 @@ async function mintKey(db: D1Database, body: Record<string, unknown>, deps: OAut
     permissions: permissions ? JSON.stringify(permissions) : null,
     vaults: null,
     types: types ? JSON.stringify(types) : null,
+    paths: paths ? JSON.stringify(paths) : null,
     kind: keyKind === "agent" ? "agent" : null,
   };
   return ok({ ...view(row, now), scopes, token: signed.token }, 201);
@@ -441,6 +493,7 @@ async function mintMultiVaultKey(
     permissions: null,
     vaults: vaultsJson,
     types: null,
+    paths: null,
     kind: keyKind === "agent" ? "agent" : null,
   };
   return ok({ ...view(row, now), scopes, token: signed.token }, 201);
