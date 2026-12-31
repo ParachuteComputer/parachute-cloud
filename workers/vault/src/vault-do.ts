@@ -1788,6 +1788,7 @@ export class VaultDO extends DurableObject {
         via: auth.via,
         scopes: auth.scopes,
         scopedTags: auth.scoped_tags ?? null,
+        scopedPaths: auth.scoped_paths ?? null,
         skillsPin: auth.skills_pin ?? null,
         admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
         write: hasScopeForVault(auth.scopes, vaultName, "write"),
@@ -1865,6 +1866,7 @@ export class VaultDO extends DurableObject {
       via: auth.via,
       scopes: auth.scopes,
       scopedTags: auth.scoped_tags ?? null,
+      scopedPaths: auth.scoped_paths ?? null,
       skillsPin: auth.skills_pin ?? null,
       admin: isAdmin,
       write: hasScopeForVault(auth.scopes, vaultName, "write"),
@@ -2666,9 +2668,9 @@ export class VaultDO extends DurableObject {
     return narrowToGrant(auth, this.store, vaultName);
   }
 
-  /** A typed key's tag scope + skills_pin + noHistory, read from the hierarchy now. */
+  /** A typed key's tag and folder scope + skills_pin + noHistory, read from the hierarchy now. */
   private scopeOf(auth: AuthResult): TagScopeCtx {
-    const base = auth.scoped_tags ? tagScopeFor(this.store, auth.scoped_tags) : NO_TAG_SCOPE;
+    const base = auth.scoped_tags ? tagScopeFor(this.store, auth.scoped_tags, auth.scoped_paths ?? null) : NO_TAG_SCOPE;
     const skillsPin = auth.skills_pin ?? null;
     const noHistory = Boolean(auth.grant || skillsPin);
     if (!skillsPin && !noHistory) return base;
@@ -4304,6 +4306,7 @@ export class VaultDO extends DurableObject {
         ...(parsedStagedHint.diarize !== undefined ? { transcribeDiarize: parsedStagedHint.diarize } : {}),
         grantId: auth.grant ?? null,
         scopedTags: auth.scoped_tags ? [...auth.scoped_tags] : null,
+        scopedPaths: auth.scoped_paths ? [...auth.scoped_paths] : null,
         skillAuthority: callerSkillAuthority,
         skillsPin: auth.skills_pin ?? null,
         createdAt: now,
@@ -4353,9 +4356,20 @@ export class VaultDO extends DurableObject {
         return failAndCleanup({ error: "Upload state is invalid or expired", error_type: "invalid_state" }, 400);
       }
 
-      // Re-check grant & record scope before returning even an idempotent result.
-      if (staged.grantId && grantInForce(this.store, staged.grantId, staged.grantId) === null) {
-        return failAndCleanup({ error: "Not found", error_type: "not_found" }, 404);
+      // Re-check grant (including its folders matching mint time) & record scope before returning even an idempotent result.
+      let stagedFolders: string[] | null = staged.scopedPaths ?? null;
+      if (staged.grantId) {
+        const liveGrant = grantInForce(this.store, staged.grantId, staged.grantId);
+        if (!liveGrant) {
+          return failAndCleanup({ error: "Not found", error_type: "not_found" }, 404);
+        }
+        stagedFolders = liveGrant.paths;
+        if (JSON.stringify(staged.scopedPaths ?? null) !== JSON.stringify(stagedFolders ?? null)) {
+          return failAndCleanup({ error: "Not found", error_type: "not_found" }, 404);
+        }
+        if (stagedFolders !== null && staged.scopedTags === null) {
+          return failAndCleanup({ error: "Not found", error_type: "not_found" }, 404);
+        }
       }
       const note = await this.store.getNote(staged.noteId);
       if (!note) {
@@ -4365,7 +4379,7 @@ export class VaultDO extends DurableObject {
         return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
       }
       if (staged.scopedTags !== null) {
-        const ticketScope = tagScopeFor(this.store, staged.scopedTags);
+        const ticketScope = tagScopeFor(this.store, staged.scopedTags, stagedFolders);
         if (!noteWithinTagScope(note, ticketScope.allowed, staged.scopedTags)) {
           return failAndCleanup({ error: `Note not found: "${staged.noteId}"`, error_type: "not_found", field: "record" }, 404);
         }
@@ -4460,6 +4474,7 @@ export class VaultDO extends DurableObject {
         ...(staged.transcribe !== undefined ? { transcribe: staged.transcribe } : {}),
         ...(staged.transcribeDiarize !== undefined ? { transcribeDiarize: staged.transcribeDiarize } : {}),
         ...(staged.scopedTags ? { scopedTags: staged.scopedTags } : {}),
+        ...(staged.scopedPaths ? { scopedPaths: staged.scopedPaths } : {}),
         ...(staged.grantId ? { grant: staged.grantId } : {}),
         skillAuthority: effectiveSkillAuthority,
       };
@@ -4698,6 +4713,7 @@ export class VaultDO extends DurableObject {
         ...(transcribe !== undefined ? { transcribe } : {}),
         ...(transcribeDiarize !== undefined ? { transcribeDiarize } : {}),
         ...(auth.scoped_tags ? { scopedTags: [...auth.scoped_tags] } : {}),
+        ...(auth.scoped_paths ? { scopedPaths: [...auth.scoped_paths] } : {}),
         ...(auth.grant ? { grant: auth.grant } : {}),
         skillAuthority: callerSkillAuthority,
       };
@@ -5035,6 +5051,10 @@ export class VaultDO extends DurableObject {
         this.closeWs(ws, WS_CLOSE.FORBIDDEN, "scope names no type");
         continue;
       }
+      if (prepared === "grant-ended") {
+        this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, "grant ended");
+        continue;
+      }
       const handle = this.registerWsSub(ws, prepared, att);
       if (handle) this.wsSubs.set(ws, handle);
       else this.closeWs(ws, WS_CLOSE.PROTOCOL, "could not register subscription");
@@ -5212,7 +5232,10 @@ export class VaultDO extends DurableObject {
 
     // Snapshot FIRST (await), from the engine: the scoped matching set, at most 5,000 records (`truncated: true`
     // past that), the lean shape for `include_body=false`, and nothing read whole for `snapshot=none`.
-    const prepared = await this.prepareSocket({ ...att, scoped: auth.scoped_tags, skillsPin: auth.skills_pin ?? null }, { wake: false });
+    const prepared = await this.prepareSocket(
+      { ...att, grant: auth.grant ?? null, keyName: auth.keyName ?? null, scoped: auth.scoped_tags, scopedPaths: auth.scoped_paths ?? null, skillsPin: auth.skills_pin ?? null },
+      { wake: false },
+    );
     if (prepared === "invalid") {
       this.closeWs(ws, WS_CLOSE.PROTOCOL, "invalid subscription query");
       return;
@@ -5223,6 +5246,10 @@ export class VaultDO extends DurableObject {
     }
     if (prepared === "empty-scope") {
       this.closeWs(ws, WS_CLOSE.FORBIDDEN, "scope names no type");
+      return;
+    }
+    if (prepared === "grant-ended") {
+      this.closeWs(ws, WS_CLOSE.UNAUTHORIZED, "grant ended");
       return;
     }
 
@@ -5241,6 +5268,7 @@ export class VaultDO extends DurableObject {
       grant: auth.grant ?? null,
       keyName: auth.keyName ?? null,
       scoped: auth.scoped_tags,
+      scopedPaths: auth.scoped_paths ?? null,
       skillsPin: auth.skills_pin ?? null,
     };
     ws.serializeAttachment(ready);
@@ -5290,8 +5318,12 @@ export class VaultDO extends DurableObject {
       return;
     }
     const auth = narrowed;
-    // A typed key's socket stays the same key's (T-476): another grant, or none where there was one, is a re-open.
-    if ((auth.grant ?? null) !== (att.grant ?? null) || JSON.stringify(auth.scoped_tags) !== JSON.stringify(att.scoped ?? null)) {
+    // A typed key's socket stays the same key's (T-476): another grant, types, or folders is a re-open.
+    if (
+      (auth.grant ?? null) !== (att.grant ?? null) ||
+      JSON.stringify(auth.scoped_tags) !== JSON.stringify(att.scoped ?? null) ||
+      JSON.stringify(auth.scoped_paths ?? null) !== JSON.stringify(att.scopedPaths ?? null)
+    ) {
       this.closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth changes the key's grant");
       return;
     }
@@ -5342,12 +5374,22 @@ export class VaultDO extends DurableObject {
   private async prepareSocket(
     att: WsAttachment,
     opts: { wake: boolean },
-  ): Promise<PreparedLiveSubscription | "invalid" | "failed" | "empty-scope"> {
+  ): Promise<PreparedLiveSubscription | "invalid" | "failed" | "empty-scope" | "grant-ended"> {
     const validated = validateWsSubscribeQuery(urlFromQuery(att.q));
     if ("error" in validated) return "invalid";
     const scoped = att.scoped ?? null;
     // A scope that names nothing sees nothing; the engine reads an empty list as the whole vault.
     if (scoped !== null && scoped.length === 0) return "empty-scope";
+    let scopedPaths: string[] | null = att.scopedPaths ?? null;
+    if (att.grant) {
+      const liveGrant = grantInForce(this.store, att.grant, att.keyName ?? att.grant);
+      if (!liveGrant) return "grant-ended";
+      scopedPaths = liveGrant.paths;
+      if (JSON.stringify(att.scopedPaths ?? null) !== JSON.stringify(scopedPaths ?? null)) {
+        return "grant-ended";
+      }
+      if (scopedPaths !== null && scoped === null) return "empty-scope";
+    }
     try {
       return await prepareLiveSubscription({
         store: this.store,
@@ -5355,7 +5397,7 @@ export class VaultDO extends DurableObject {
         includeContent: validated.includeContent,
         snapshotNone: opts.wake || validated.snapshotNone,
         tagScopeRaw: scoped,
-        scopedPaths: null,
+        scopedPaths,
         skillsPin: att.skillsPin ?? null,
         privateTags: NO_PRIVATE_TAGS,
       });

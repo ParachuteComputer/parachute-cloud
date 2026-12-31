@@ -321,7 +321,7 @@ export function serverInstruction(
  */
 export function projectionFor(store: Store, auth: AuthResult, docsOrigin: string | null): VaultProjection {
   // Since T-476 the guide pointer is this door's docs URL (none when docs are off), never a record.
-  const scope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags) : null;
+  const scope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags, auth.scoped_paths ?? null) : null;
   const countScope = scopedCountFilterWithSkillsPin(store, scope?.allowed ?? null, auth.skills_pin);
   const projection = buildVaultProjection(store.db as never, {
     includeStats: true,
@@ -368,17 +368,17 @@ export function guideTagsFor(store: Store, auth: AuthResult): VaultProjection["t
     });
   }
   if (!auth.scoped_tags) return tags;
-  const scope = tagScopeFor(store, auth.scoped_tags);
+  const scope = tagScopeFor(store, auth.scoped_tags, auth.scoped_paths ?? null);
   return tags.filter((t) => tagVisibleInScope(t.name, scope.allowed, scope.raw));
 }
 
 /**
  * What this connection can read, in the engine's words (`connectionReach`, the box's mcp-tools.ts does the same):
- * the key's highest verb on this vault, and its tag scope. Never less than the key can do.
+ * the key's highest verb on this vault, its tag scope, and its folder scope. Never less than the key can do.
  */
 export function connectionReachFor(auth: AuthResult, vaultName: string): string {
   const level = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
-  return connectionReach(level, auth.scoped_tags);
+  return connectionReach(level, auth.scoped_tags, auth.scoped_paths ?? null);
 }
 
 /**
@@ -461,7 +461,7 @@ function overrideVaultInfo(
 
     // `help` is answered by the engine's 0.9 surface (shapeRecordSurface) before this runs.
     const includeStats = Boolean(params.include_stats);
-    const scope = opts.auth.scoped_tags ? tagScopeFor(opts.store, opts.auth.scoped_tags) : null;
+    const scope = opts.auth.scoped_tags ? tagScopeFor(opts.store, opts.auth.scoped_tags, opts.auth.scoped_paths ?? null) : null;
     const skillsPin = opts.auth.skills_pin ?? null;
     const hidden = Boolean(skillsPin && skillsHiddenForPin(ctx.db as never, skillsPin));
     const countScope = scopedCountFilterWithSkillsPin(opts.store, scope?.allowed ?? null, skillsPin);
@@ -601,7 +601,7 @@ function visibleTools(
   const writeContext = { actor: auth.actor, via: refineMcpVia(auth.via) };
   // A typed key (T-476): its types are the session's scope. The engine narrows what it can (search, rollups, links,
   // near walks, if_exists, references, files); core mcp-scope.ts wraps the rest and denies what it doesn't narrow.
-  const tagScope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags) : null;
+  const tagScope = auth.scoped_tags ? tagScopeFor(store, auth.scoped_tags, auth.scoped_paths ?? null) : null;
   const skillsPin = auth.skills_pin ?? null;
   const effectiveScope: TagScopeCtx | null =
     tagScope || skillsPin
@@ -623,7 +623,9 @@ function visibleTools(
   let transcribeOverrideActive = false;
   let diarizeOverrideActive = false;
   const withTriState = (ticket: AttachmentTicket): CloudAttachmentTicket => {
-    let out: CloudAttachmentTicket = ticket;
+    let out: CloudAttachmentTicket = auth.scoped_paths
+      ? { ...ticket, scopedPaths: [...auth.scoped_paths] }
+      : ticket;
     if (transcribeOverrideActive) {
       if (currentTranscribe === undefined) {
         const { transcribe: _drop, ...rest } = out;
@@ -663,6 +665,7 @@ function visibleTools(
     // applets that open it. A typed key's link is made from the record as it sees it (core app-links.ts).
     app,
     ...(tagScope ? { linkTagVisible: (t: string) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw) } : {}),
+    ...(auth.scoped_paths ? { folders: [...auth.scoped_paths] } : {}),
     ...(vis && idVis
       ? {
           expandVisibility: vis,
@@ -873,7 +876,7 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
   applyTagScopeWrappers(tools, {
     store,
     scopedTags: auth.scoped_tags,
-    scopedPaths: null,
+    scopedPaths: auth.scoped_paths ?? null,
     skillsPin: auth.skills_pin ?? null,
     grant: Boolean(auth.grant),
     privateTags: NO_PRIVATE_TAGS,
@@ -895,7 +898,7 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
     // A typed key: the record surface's own type lookups see only its types.
     ...(auth.scoped_tags
       ? (() => {
-          const sc = tagScopeFor(store, auth.scoped_tags!);
+          const sc = tagScopeFor(store, auth.scoped_tags!, auth.scoped_paths ?? null);
           return { tagVisible: async () => (t: string) => tagVisibleInScope(t, sc.allowed, sc.raw) };
         })()
       : {}),

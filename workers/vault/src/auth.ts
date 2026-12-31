@@ -30,6 +30,7 @@ import type { Env } from "./env.js";
 import { APP_KEY_CLIENT_ID } from "./app-keys.js";
 import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, parsePersonClaim, rememberKeyKind, StampClaimError, type StampKey } from "@openparachute/core/src/write-stamp.js";
 import { MalformedSkillsPinError, parseSkillsPin } from "@openparachute/core/src/skills-rev.js";
+import { GRANT_FEATURES, GRANT_ID_RE } from "@openparachute/core/src/grants.js";
 import { json } from "@openparachute/core/src/rest/json.js";
 
 export const SCOPE_READ = "vault:read";
@@ -76,6 +77,10 @@ export interface AuthResult {
    * (core `rest/scope.ts`), as do MCP (core `mcp-scope.ts`), live queries (core `live/`) and storage.
    */
   scoped_tags: string[] | null;
+  /** The folders the key's grant holds it to beside its types (`grants.paths`); null/absent: anywhere. */
+  scoped_paths?: string[] | null;
+  /** `permissions.needs` beside `grant`, sorted: what the token says its grant uses. `narrowToGrant` holds it to the grant row. */
+  grant_needs?: string[] | null;
   actor: string | null;
   via: string | null;
   /**
@@ -527,13 +532,31 @@ export function refineMcpVia(via: string | null | undefined): string {
  * The `permissions` keys this vault knows: `principal_pubkey` (attribution) and `app_key` (the key's own name, which
  * door/0.9's identity worker signs into every app key: a label, never a narrowing), and `scoped_tags` and `acts_for`,
  * which have their own handling below (scoped_tags is refused by name; acts_for is enforced, the on-behalf-of
- * stamp). Any other key is refused
- * (`authenticateVaultToken`). A door that starts enforcing a new key adds it here in the same change: `grant` (T-476,
- * typed keys) is read below and enforced by the vault's grants table (grants.ts).
+ * stamp). Any other key is refused (`authenticateVaultToken`). A door that starts enforcing a new key adds it here
+ * in the same change: `grant` (T-476, typed keys) is read below and enforced by the vault's grants table
+ * (grants.ts), and `needs` names the grant features (such as `paths`) the vault must understand to serve it.
  */
-const KNOWN_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "app_key", "grant", "skills_pin"]);
-/** A grant's id (core grants.ts GRANT_ID_RE): the key's own name. */
-const GRANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const KNOWN_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "app_key", "grant", "needs", "skills_pin"]);
+
+/**
+ * `permissions.needs`: the features of the token's grant this vault must understand, sorted, never empty. A name this
+ * vault doesn't know, duplicates, or anything else that can't be read fails closed (401); so does `needs` with no grant.
+ */
+function parseNeedsFromPermissions(permissions: Record<string, unknown> | undefined): string[] | null {
+  if (!permissions || !("needs" in permissions)) return null;
+  const raw = permissions.needs;
+  const known: readonly unknown[] = GRANT_FEATURES;
+  if (
+    !("grant" in permissions) ||
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    new Set(raw).size !== raw.length ||
+    !raw.every((n) => known.includes(n))
+  ) {
+    throw new MalformedScopedTagsError("JWT permissions.needs is present but names nothing this vault can hold a grant to");
+  }
+  return [...(raw as string[])].sort();
+}
 
 function unknownPermissionKeys(permissions: Record<string, unknown> | undefined): string[] {
   if (!permissions) return [];
@@ -743,6 +766,16 @@ export async function authenticateVaultToken(
     }
     grant = g;
   }
+  let grantNeedsClaim: string[] | null;
+  try {
+    grantNeedsClaim = parseNeedsFromPermissions(claims.permissions);
+  } catch (err) {
+    if (err instanceof MalformedScopedTagsError) {
+      console.warn(`[auth] JWT rejected: ${err.message}`);
+      return { ok: false, reason: "unauthorized", message: err.message };
+    }
+    throw err;
+  }
   // T-576 (P2-1, core #231): a member reads and writes and may not shape the vault, and the member checks run only for
   // callers without admin, so a token that says both would skip them. Identity never signs one (a member's grant caps at
   // read and write); a token that says both is a mint bug or a forgery, and is refused here before any handler reads it.
@@ -782,6 +815,7 @@ export async function authenticateVaultToken(
       acts_for: actsFor,
       member,
       grant,
+      grant_needs: grantNeedsClaim,
       skills_pin: skillsPin,
       keyName,
       writer: stampKey !== null
