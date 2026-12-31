@@ -100,10 +100,15 @@ describe("engine upgrade on an existing vault DO", () => {
       const cloudOwned = new Set(["attachment_tickets", "pending_file_release"]);
       const engine = master(sql).filter((o: any) => !String(o.name).startsWith("_cf_") && !String(o.name).startsWith("sqlite_") && !cloudOwned.has(String(o.name)));
       // T-700 C-2 moved the pin across Schema 32 -> 35 on purpose, one way (see the fixture's header): the rollback
-      // engine is now the pinned engine itself, so a fresh DO must hold exactly the DDL it writes on a box, with no
-      // carve-outs. The additions the f147e34 comparison allowed (idx_notes_path_nocase, the 0.9.3 search objects,
-      // tags.kind/created_by/created_via, note_versions.via_kind, key_names) are in the fixture as the engine's own.
-      expect(engine).toEqual(ROLLBACK_ENGINE_DDL.objects);
+      // engine stays 0b4905b9, so a fresh DO must match its DDL exactly except for the one additive unnumbered column
+      // added since (`types.max_versions INTEGER`, ensureTypeHistoryCap in core schema.ts, ignored on rollback).
+      const typesTable = engine.find((o: any) => o.type === "table" && o.name === "types") as any;
+      expect(String(typesTable?.sql)).toMatch(/,\n  max_versions  INTEGER\n\)$/);
+      const withoutMaxVersions = (o: any) =>
+        o.type === "table" && o.name === "types"
+          ? { ...o, sql: String(o.sql).replace(",\n  max_versions  INTEGER\n)", "\n)") }
+          : o;
+      expect(engine.map(withoutMaxVersions)).toEqual(ROLLBACK_ENGINE_DDL.objects);
       // Schema 35's shape, so a regenerated fixture can't quietly drop it: one links table with a state per row,
       // and types apart from tags.
       const names = new Set(engine.map((o: any) => String(o.name)));

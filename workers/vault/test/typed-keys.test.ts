@@ -6,7 +6,8 @@
  * naming it, MCP, the live socket and files; writes stay inside the key's types; everything that acts on the whole
  * vault refuses it; ending the grant fails the key's next request. Made-up records only.
  */
-import { SELF, env } from "cloudflare:test";
+import { SELF, env, runInDurableObject } from "cloudflare:test";
+import type { DurableObject } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { base, createNote, freshVault, mintToken, op } from "./helpers.ts";
 import { appAddress } from "../src/mcp.js";
@@ -846,6 +847,30 @@ describe("the engine's applet_manifest warning (core #180) and a typed key", () 
     const rec = await tool(v, k, "update-record", { id: r1, body: "soup, by the key again", force: true });
     expect(rec.ok, rec.text).toBe(false);
     expect(rec.text).not.toContain("applet");
+  });
+});
+
+describe("folder-scoped grants (paths) fail closed until Cloud supports them", () => {
+  it("refuses PUT /api/grants with paths and rejects any stored grant row carrying paths", async () => {
+    const { v, r1 } = await world("tkpaths");
+    const put = await op(v, "/api/grants/folder-key", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grantee: "key:folder-key", types: { recipe: ALL }, paths: ["food/"], expires_at: new Date(Date.now() + 86_400_000).toISOString() }),
+    });
+    expect(put.status, await put.clone().text()).toBe(400);
+    expect(((await put.json()) as any).error).toBe("invalid_statement");
+    expect((await op(v, "/api/grants/folder-key")).status).toBe(404);
+
+    // If a grant row with paths already exists in storage, narrowToGrant refuses tokens under it instead of widening them.
+    await fileGrant(v, "stored-paths", { recipe: ALL });
+    await runInDurableObject<DurableObject, void>(env.VAULT.get(env.VAULT.idFromName(v)), (inst: any) => {
+      inst.ctx.storage.sql.exec("UPDATE grants SET paths = ? WHERE id = ?", JSON.stringify(["food/"]), "stored-paths");
+    });
+    const k = await typedKey(v, "stored-paths");
+    const res = await rest(v, k, `/notes/${r1}`);
+    expect(res.status, await res.clone().text()).toBe(401);
+    expect(((await res.json()) as any).error).toBe("grant_ended");
   });
 });
 

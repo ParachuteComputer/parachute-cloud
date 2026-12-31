@@ -68,6 +68,10 @@ export async function handleGrants(
     const body = await req.json().catch(() => undefined);
     const checked = checkDoorGrant(id, body);
     if ("problem" in checked) return json({ error: "invalid_statement", message: checked.problem }, 400);
+    // Cloud does not enforce folder-scoped grants (`paths`) yet; refuse to file one rather than ignoring the limit.
+    if (checked.grant.paths !== undefined) {
+      return json({ error: "invalid_statement", message: "this door does not support folder-scoped grants (paths) yet" }, 400);
+    }
     const r = fileDoorGrant(db, id, checked.grant);
     if (r === "taken") return json({ error: "id_taken", message: `grant ${id} was filed before with other content, or has ended; an id is never reused` }, 409);
     return json(view(getGrant(db, id)!), r === "filed" ? 201 : 200);
@@ -110,6 +114,8 @@ export function narrowToGrant(auth: AuthResult, store: Store, vaultName: string)
   const g = grantInForce(store, auth.grant, auth.keyName);
   if (!g) return { error: grantEnded() };
   const reach = grantReach(g);
+  // Fail closed if a stored grant ever carries folder paths this door does not enforce yet.
+  if (reach.paths !== null) return { error: grantEnded() };
   const levels = reach.write ? ["read", "write"] : ["read"];
   const scopes = auth.scopes.filter((s) => levels.some((l) => s === `vault:${vaultName}:${l}`));
   return { ...auth, scopes, permission: reach.write && auth.permission === "full" ? "full" : "read", scoped_tags: reach.types };

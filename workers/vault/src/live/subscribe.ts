@@ -71,6 +71,7 @@ export async function handleSubscribe(
       includeContent: validated.includeContent,
       snapshotNone: validated.snapshotNone,
       tagScopeRaw: tagScope.raw,
+      scopedPaths: null,
       skillsPin: tagScope.skillsPin ?? null,
       privateTags: NO_PRIVATE_TAGS,
     });
