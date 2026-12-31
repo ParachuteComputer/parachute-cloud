@@ -68,6 +68,10 @@ export async function handleGrants(
     const body = await req.json().catch(() => undefined);
     const checked = checkDoorGrant(id, body);
     if ("problem" in checked) return json({ error: "invalid_statement", message: checked.problem }, 400);
+    // Cloud does not enforce folder-scoped grants (`paths`) yet; refuse to file one rather than ignoring the limit.
+    if (checked.grant.paths !== undefined) {
+      return json({ error: "invalid_statement", message: "this door does not support folder-scoped grants (paths) yet" }, 400);
+    }
     const r = fileDoorGrant(db, id, checked.grant);
     if (r === "taken") return json({ error: "id_taken", message: `grant ${id} was filed before with other content, or has ended; an id is never reused` }, 409);
     return json(view(getGrant(db, id)!), r === "filed" ? 201 : 200);
@@ -93,6 +97,8 @@ export function grantInForce(store: Store, id: string, keyName: string | null | 
   // The grant is this key's (identity names it after the key and signs the key's name into the token): one filed for
   // another key under this id never opens to it.
   if (!g || grantState(g) !== "in_force" || g.grantee !== `key:${keyName ?? ""}`) return null;
+  // Fail closed if a stored grant carries folder paths this door does not enforce yet.
+  if (grantReach(g).paths !== null) return null;
   return g;
 }
 

@@ -873,6 +873,7 @@ function scopedTools(store: Store, tools: McpToolDef[], vaultName: string, auth:
   applyTagScopeWrappers(tools, {
     store,
     scopedTags: auth.scoped_tags,
+    scopedPaths: null,
     skillsPin: auth.skills_pin ?? null,
     grant: Boolean(auth.grant),
     privateTags: NO_PRIVATE_TAGS,

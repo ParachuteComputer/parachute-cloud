@@ -1,7 +1,6 @@
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import type { DurableObject } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { markTypes } from "@openparachute/core/src/tag-kind.js";
 import { buildVaultProjection } from "@openparachute/core/src/vault-projection.js";
 import { vaultGuideFiles } from "@openparachute/core/src/skill-files.js";
 import { FIRST_PARTY_CLIENT_ID } from "../src/auth.ts";
@@ -74,7 +73,6 @@ async function seedSkills(v: string, notes: { path: string; content: string; des
         skillAuthority: "owner-below-door",
       });
     }
-    markTypes(inst.store.db, ["parachute/skill"]); // a skill is a record of the built-in type `parachute/skill` (schema 34)
   });
 }
 
@@ -132,7 +130,8 @@ describe("MCP 2026-07-28: the Skills extension", () => {
     const checklist = (await modern(v, token, "resources/read", { uri: "skill://vault/field-notes/checklist.md" })).result.contents[0].text;
     expect(checklist).toBe("- date\n- who was there");
     // The engine's skill for building a screen over the vault: the entry (how to choose), recipes for each place,
-    // kit parts and examples (core #201), and change-the-look + standalone website guides (core #302).
+    // kit parts and examples (core #201), change-the-look + standalone website guides (core #302), and Kit v2.5's
+    // theme-and-looks + change-your-frame guides (core #327).
     const build = skills[1];
     expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual([
       "SKILL.md",
@@ -140,7 +139,9 @@ describe("MCP 2026-07-28: the Skills extension", () => {
       "applet-parts.md",
       "applet.md",
       "change-the-look.md",
+      "change-your-frame.md",
       "live-page.md",
+      "theme-and-looks.md",
       "website.md",
     ]);
     const file = async (name: string) => (await modern(v, token, "resources/read", { uri: `skill://parachute/pages-and-applets/${name}` })).result.contents[0].text as string;

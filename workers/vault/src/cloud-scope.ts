@@ -45,7 +45,8 @@ export function isTagScoped(scopedTags: readonly string[] | null | undefined): s
 export function tagScopeFor(store: Store, roots: string[]): TagScopeCtx {
   // A scope that names nothing sees nothing (the engine reads an empty list as "no scope", the whole vault).
   if (roots.length === 0) return { allowed: new Set(), raw: [] };
-  const allowed = expandTokenTagScopeNow(store, roots, []);
+  // Cloud grants do not carry folder paths yet (PUT /api/grants refuses `paths`).
+  const allowed = expandTokenTagScopeNow(store, roots, null, []);
   // No expansion for named roots is never "no scope" (`NO_TAG_SCOPE`, the whole vault): it is those names and no more.
   if (!allowed) return { allowed: new Set(), raw: [...roots] };
   return { allowed, raw: [...roots] };

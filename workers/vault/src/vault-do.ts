@@ -5355,6 +5355,7 @@ export class VaultDO extends DurableObject {
         includeContent: validated.includeContent,
         snapshotNone: opts.wake || validated.snapshotNone,
         tagScopeRaw: scoped,
+        scopedPaths: null,
         skillsPin: att.skillsPin ?? null,
         privateTags: NO_PRIVATE_TAGS,
       });
