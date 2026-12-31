@@ -4,7 +4,7 @@ Status: **implemented in `workers/vault/` and `workers/identity/` (including Cod
 
 ## Design
 
-Cloud reuses core `3374297e`'s folder-grant implementation (`/home/agi/Code/wt/parachute-core/packages/vault/core/`) and mirrors the box door (`packages/vault/src/`):
+Cloud reuses core `3374297e`'s folder-grant implementation (`parachute-core/packages/vault/core/`) and mirrors the box door (`packages/vault/src/`):
 
 - **Grant validation & storage (`workers/vault/src/grants.ts`):**
   - `handleGrants` lifts the `400` refusal on `paths`; `checkDoorGrant` validates `paths` via core's `foldersProblem` (1–16 plain ASCII prefixes ending in `/`, no empty/`.`/`..` segments, no `\` or `%`, no leading/trailing segment spaces, no hidden/`.parachute/`/`Parachute/`/`Applets/`/`Components/`, no ASCII-case duplicates, no nested folders).
